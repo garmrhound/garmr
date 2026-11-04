@@ -4,30 +4,45 @@ pub mod auth;
 pub mod config;
 pub mod error;
 pub mod identity;
+pub mod proxy;
 
 use std::sync::Arc;
 
-use axum::{Router, routing::get};
+use axum::{
+    Router,
+    extract::DefaultBodyLimit,
+    middleware::from_fn_with_state,
+    routing::{get, post},
+};
 
-use crate::identity::KeyStore;
+use crate::{identity::KeyStore, proxy::Upstream};
 
 /// Shared state handed to every request handler.
 #[derive(Clone)]
 pub struct AppState {
     /// Resolves gateway keys to identities.
     pub keys: Arc<dyn KeyStore>,
+    /// The Anthropic API, with the operator's key.
+    pub upstream: Arc<Upstream>,
 }
 
 impl AppState {
-    pub fn new(keys: Arc<dyn KeyStore>) -> Self {
-        Self { keys }
+    pub fn new(keys: Arc<dyn KeyStore>, upstream: Arc<Upstream>) -> Self {
+        Self { keys, upstream }
     }
 }
 
 /// Builds the HTTP router. `main` and the integration tests both use this.
 pub fn build_app(state: AppState) -> Router {
+    // Everything under `/v1` needs a gateway key; `/healthz` does not.
+    let api = Router::new()
+        .route("/v1/messages", post(proxy::messages))
+        .layer(DefaultBodyLimit::max(proxy::MAX_REQUEST_BODY_BYTES))
+        .route_layer(from_fn_with_state(state.clone(), auth::require_identity));
+
     Router::new()
         .route("/healthz", get(healthz))
+        .merge(api)
         .with_state(state)
 }
 

@@ -19,6 +19,8 @@ pub enum GatewayError {
     InvalidKey,
     #[error("invalid request: {0}")]
     BadRequest(&'static str),
+    #[error("request body is too large")]
+    PayloadTooLarge,
     #[error("upstream provider is unavailable")]
     UpstreamUnavailable,
     #[error("upstream provider timed out")]
@@ -34,6 +36,7 @@ impl GatewayError {
         match self {
             Self::MissingKey | Self::InvalidKey => StatusCode::UNAUTHORIZED,
             Self::BadRequest(_) => StatusCode::BAD_REQUEST,
+            Self::PayloadTooLarge => StatusCode::PAYLOAD_TOO_LARGE,
             Self::UpstreamUnavailable => StatusCode::BAD_GATEWAY,
             Self::UpstreamTimeout => StatusCode::GATEWAY_TIMEOUT,
             Self::AuthUnavailable => StatusCode::SERVICE_UNAVAILABLE,
@@ -46,6 +49,7 @@ impl GatewayError {
         match self {
             Self::MissingKey | Self::InvalidKey => "authentication_error",
             Self::BadRequest(_) => "invalid_request_error",
+            Self::PayloadTooLarge => "request_too_large",
             Self::UpstreamUnavailable
             | Self::UpstreamTimeout
             | Self::AuthUnavailable

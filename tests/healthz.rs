@@ -1,15 +1,14 @@
-use std::sync::Arc;
+mod common;
 
 use axum::{
     body::Body,
     http::{Request, StatusCode},
 };
-use garmr::{AppState, build_app, identity::ConfigKeyStore};
 use tower::ServiceExt;
 
 #[tokio::test]
 async fn healthz_returns_200_without_a_key() {
-    let app = build_app(AppState::new(Arc::new(ConfigKeyStore::new(&[]))));
+    let app = common::gateway("http://127.0.0.1:9", "");
 
     let response = app
         .oneshot(Request::get("/healthz").body(Body::empty()).unwrap())

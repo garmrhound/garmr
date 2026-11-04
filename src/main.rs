@@ -6,7 +6,12 @@ use std::{
 };
 
 use anyhow::Context;
-use garmr::{AppState, build_app, config::Config, identity::ConfigKeyStore};
+use garmr::{
+    AppState, build_app,
+    config::Config,
+    identity::ConfigKeyStore,
+    proxy::{Upstream, is_cleartext_remote},
+};
 use tokio::sync::Notify;
 use tracing_subscriber::{EnvFilter, fmt};
 
@@ -43,12 +48,19 @@ async fn run(config_path: &Path) -> anyhow::Result<()> {
         tracing::warn!("no gateway keys configured: every request will be rejected");
     }
 
+    if is_cleartext_remote(&config.upstream.base_url) {
+        tracing::warn!(
+            "upstream.base_url uses plain http to a non-local host: the Anthropic key is sent unencrypted"
+        );
+    }
+
     let listener = tokio::net::TcpListener::bind(config.listen_addr)
         .await
         .with_context(|| format!("failed to bind {}", config.listen_addr))?;
     tracing::info!(addr = %config.listen_addr, keys = config.keys.len(), "gateway listening");
 
-    let state = AppState::new(Arc::new(ConfigKeyStore::new(&config.keys)));
+    let upstream = Arc::new(Upstream::new(&config.upstream).context("failed to set up upstream")?);
+    let state = AppState::new(Arc::new(ConfigKeyStore::new(&config.keys)), upstream);
     let stop_accepting = Arc::new(Notify::new());
     let server = axum::serve(listener, build_app(state)).with_graceful_shutdown({
         let stop_accepting = Arc::clone(&stop_accepting);

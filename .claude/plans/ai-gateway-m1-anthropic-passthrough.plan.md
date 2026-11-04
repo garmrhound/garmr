@@ -184,6 +184,25 @@ Deferred:
 - **Task 8**: log 401s at `warn` with the peer IP (needs `ConnectInfo`), sampled or rate-limited.
 - **Later (post-M1)**: per-IP throttling of 401s, which with 256-bit keys is about DoS and log noise rather than guessing. Key revocation and expiry come with the M2 store. Optional HMAC pepper for stored hashes. Redact key hashes from `Config`'s `Debug` output if config is ever logged.
 
+## Review follow-ups (from /rust-review + security review after Task 5)
+Both reviews approved, with no CRITICAL or HIGH findings. All six Task 5 security criteria were verified and tested.
+
+Fixed:
+- An oversized body (over 32 MB) gets an Anthropic-shaped 413 `request_too_large`, never reaches upstream, and is tested.
+- `messages_url` has no silent fallback. A `base_url` with a query or fragment fails at startup.
+- reqwest errors are logged `without_url()`, because the base URL may carry credentials.
+- The client ignores `HTTP(S)_PROXY` (`no_proxy()`), so an env proxy never sees the key. `User-Agent` is set to `garmr/<version>`.
+- `content-encoding` is returned with the body it describes.
+- The 403 to 502 trade-off is documented in the code.
+- New tests: 405 on `GET /v1/messages`, and an unknown gateway key never reaches upstream.
+- Deviation from the plan: the response body is **streamed** through rather than buffered, so SSE already passes through, and Task 7 adds only the usage tap.
+
+Deferred:
+- **Task 7**: `request_timeout` is a total deadline that includes the body, so it would cut long SSE streams. Use a per-chunk idle (`read_timeout`) or per-request timeout for streams, and log mid-stream failures in the tap. Until Tasks 6–7 land, `stream: true` traffic passes through unmetered. That is acceptable before budgets exist (M2).
+- **Task 7**: test incremental chunk delivery with a raw `TcpListener` upstream. wiremock can't do this.
+- **Task 10 / M1 hardening**: a request-body read timeout, a header-read timeout, and a concurrency cap. Each request buffers up to 32 MB, so N slow callers mean N x 32 MB. Likely tower-http `RequestBodyTimeoutLayer` plus `ConcurrencyLimitLayer`.
+- **M2 (budgets)**: an operator allowlist for `anthropic-beta`, since betas can change pricing. Decide whether upstream billing errors ("credit balance too low") should reach clients. Decide whether to keep returning the shared `anthropic-ratelimit-*` headers once per-key limits exist.
+
 ## Acceptance
 - [ ] All tasks complete
 - [ ] Validation passes, coverage at least 80%

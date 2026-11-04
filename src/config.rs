@@ -46,6 +46,11 @@ impl Secret {
     pub fn expose(&self) -> &str {
         &self.0
     }
+
+    #[cfg(test)]
+    pub(crate) fn for_tests(value: &str) -> Self {
+        Self(value.to_string())
+    }
 }
 
 impl fmt::Debug for Secret {
