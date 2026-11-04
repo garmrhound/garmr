@@ -29,7 +29,15 @@ cleanup() {
 }
 trap cleanup EXIT
 
-fail() { echo "FAIL: $*" >&2; exit 1; }
+fail() {
+  echo "FAIL: $*" >&2
+  # The gateway's warnings and errors say why (they never contain keys).
+  if [[ -s "$work/gateway.log" ]]; then
+    echo "-- gateway warnings and errors:" >&2
+    grep -E '"level":"(WARN|ERROR)"' "$work/gateway.log" >&2 || true
+  fi
+  exit 1
+}
 
 keygen_out="$("$garmr" keygen)"
 key="$(sed -n 's/^ *\(sk-garmr-[0-9a-f]*\)$/\1/p' <<<"$keygen_out")"
