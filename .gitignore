@@ -1,0 +1,7 @@
+/target
+# Local configs may contain real key hashes; commit only the example.
+/config/*.toml
+!/config/gateway.example.toml
+.env
+# Personal notes that must never be published (identity, employer, legal).
+/.claude/private/

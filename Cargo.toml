@@ -1,0 +1,40 @@
+[package]
+name = "aigateway"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.85"
+description = "Lean LLM gateway with per-developer and per-team dollar budgets"
+license = "Apache-2.0"
+publish = false
+
+[dependencies]
+anyhow = "1.0.104"
+axum = "0.8.9"
+bytes = "1.12.1"
+futures-util = "0.3.34"
+hex = "0.4.3"
+reqwest = { version = "0.13.5", default-features = false, features = ["rustls", "http2", "stream", "json"] }
+serde = { version = "1.0.229", features = ["derive"] }
+serde_json = "1.0.154"
+sha2 = "0.11.1"
+subtle = "2.6.1"
+thiserror = "2.0.21"
+tokio = { version = "1.54.1", features = ["macros", "rt-multi-thread", "net", "signal", "time"] }
+toml = "1.2.0"
+tracing = "0.1.44"
+tracing-subscriber = { version = "0.3.23", features = ["json", "env-filter"] }
+url = "2.5.8"
+uuid = { version = "1.29.0", features = ["v4"] }
+
+# Small, fast binary for the container image. No `panic = "abort"`: a panic in
+# one request handler must not kill every other in-flight stream.
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = true
+
+[dev-dependencies]
+http-body-util = "0.1.5"
+tokio = { version = "1.54.1", features = ["macros", "rt-multi-thread", "test-util"] }
+tower = "0.5.3"
+wiremock = "0.6.5"

@@ -1,0 +1,168 @@
+# Plan: Milestone 1 — Anthropic passthrough
+
+**Source PRD**: `.claude/prds/ai-gateway.prd.md`
+**Selected Milestone**: 1. Anthropic passthrough
+**Complexity**: Medium (small in features, but it is the first Rust code and sets every pattern)
+
+## Summary
+A developer calls Claude through the gateway using a gateway-issued key, with or without streaming. The gateway works out which developer, team and organisation the key belongs to. It then replaces the key with the real Anthropic key and forwards the request. After each request it logs a structured usage record: who, which model, and how many tokens of each kind. Budgets, costs and the OpenAI-compatible format come in later milestones. This milestone builds the pieces they plug into.
+
+## Scope of this milestone
+**In**
+- `POST /v1/messages`: Anthropic's native Messages API, streaming and non-streaming.
+- Gateway keys, defined in a config file, each linked to a developer, team and organisation.
+- One usage log line per request.
+- `GET /healthz`.
+- Project tooling: fmt, clippy, tests, coverage, and a dependency/CVE audit.
+
+**Out (later milestones)**
+- Budgets and cost: M2.
+- Response headers showing remaining budget: M3.
+- Running several containers with shared budgets: M4. (A single container image is in scope here, as Task 10.)
+- The OpenAI-compatible `/v1/chat/completions` endpoint. Proposed as a **new milestone between M3 and M4**. Translating streaming responses between the two formats is a sizeable job of its own.
+- Other Anthropic endpoints, such as `/v1/models` and `/v1/messages/count_tokens`: they return 404 for now.
+
+## Key decisions
+| Decision | Choice | Why |
+|---|---|---|
+| Crate layout | One binary crate with a library inside (`src/lib.rs` + `src/main.rs`) | KISS. Split into a workspace only when the pricing API or other services need shared code. |
+| Async runtime / HTTP server | `tokio` + `axum` | The standard Rust stack. Small, fast, and well documented for learning. |
+| Upstream HTTP client | `reqwest` (rustls, streaming) | Simple API. It streams the response body, which SSE passthrough needs. |
+| Serialization | `serde`, `serde_json` | Standard. |
+| Config | A TOML file plus environment variables for secrets | Config-as-files per the PRD. The Anthropic key comes only from the environment. |
+| Errors | `thiserror` enum mapped to Anthropic's error JSON shape | SDK clients keep working, because errors look like Anthropic errors. |
+| Logging | `tracing` + `tracing-subscriber` with JSON output | Structured usage logs; container log collectors ingest JSON. |
+| Key storage | Keys stored only as SHA-256 hashes, indexed in a hash map | A leaked config file doesn't leak usable keys; lookup is O(1). |
+| Key lookup | A `KeyStore` trait with a config-file implementation | M2 and M4 swap in the cache-plus-API store without touching the proxy. |
+| Auth headers accepted | `Authorization: Bearer <key>` **and** `x-api-key: <key>` | The PRD says the Authorization header, but Anthropic's SDKs send `x-api-key`. Accepting both lets existing clients just change the base URL. |
+| Tests | `cargo test`, `tokio::test`, `wiremock` as a fake Anthropic API | Integration tests never call the real API. |
+| Supply chain | `cargo-deny` (advisories, licenses, sources) | This answers the LiteLLM "CVE tax" from day one. |
+
+Crate versions are pinned when added with `cargo add`. This plan doesn't guess them.
+
+## Patterns to Mirror
+| Category | Source | Pattern |
+|---|---|---|
+| Naming | — | **None. This is a greenfield repo.** Use standard Rust conventions: `snake_case` modules and functions, `PascalCase` types. One module per responsibility. |
+| Errors | — | None yet. Set here: a single `GatewayError` enum (`thiserror`) implementing axum's `IntoResponse`. It returns `{"type":"error","error":{"type":"…","message":"…"}}`. No `unwrap()` outside tests. |
+| Logging | — | None yet. Set here: `tracing` spans per request with a `request_id`. Usage is logged as one event with target `usage`. |
+| Data access | — | None yet. Set here: storage behind traits (`KeyStore`), with concrete implementations injected through axum `State`. |
+| Tests | — | None yet. Set here: unit tests in `#[cfg(test)] mod tests` beside the code. Integration tests in `tests/` start the real router against a `wiremock` fake Anthropic API. Tests follow the AAA pattern (arrange, act, assert). |
+
+## Files to Change
+| File | Action | Why |
+|---|---|---|
+| `Cargo.toml` | CREATE | Crate metadata and dependencies |
+| `rust-toolchain.toml` | CREATE | Pin the stable channel so builds are reproducible |
+| `.gitignore` | CREATE | `target/`, local config |
+| `deny.toml` | CREATE | Advisory, license and source policy |
+| `config/gateway.example.toml` | CREATE | Example config with hashed keys |
+| `src/main.rs` | CREATE | Load config, initialise tracing, start the server |
+| `src/lib.rs` | CREATE | `build_app(config) -> Router`, which tests use |
+| `src/config.rs` | CREATE | Config types, loading and validation |
+| `src/identity.rs` | CREATE | `Identity {org, team, developer, key_id}` and the `KeyStore` trait with its config-backed implementation |
+| `src/auth.rs` | CREATE | Read the key from the request headers and resolve it to an `Identity` |
+| `src/proxy.rs` | CREATE | Forward the request to Anthropic: swap the auth header, pass through version/beta headers, stream the body |
+| `src/usage.rs` | CREATE | `Usage` type; extract usage from JSON and from SSE events; emit the log record |
+| `src/error.rs` | CREATE | `GatewayError` and its conversion to an HTTP response |
+| `tests/passthrough.rs` | CREATE | End-to-end tests against the fake Anthropic API |
+| `README.md` | CREATE | What the project is, how to run it, config example |
+| `Dockerfile`, `.dockerignore` | CREATE | Minimal non-root runtime image (Task 10) |
+| `.claude/prds/ai-gateway.prd.md` | UPDATE | Mark M1 in-progress; add the OpenAI-compatible milestone |
+
+## Tasks
+Each task is test-first: write the failing test, make it pass, then clean up.
+
+### Task 1: Scaffold the project and tooling
+- **Action**: `cargo init --name aigateway`; add `rust-toolchain.toml`, `.gitignore` and `deny.toml`; add the dependencies; create an empty `build_app()` and a `/healthz` route.
+- **Mirror**: Standard Cargo layout.
+- **Validate**: `cargo fmt --check && cargo clippy --all-targets -- -D warnings && cargo test && cargo deny check`. A test confirms `/healthz` returns 200.
+
+### Task 2: Config loading
+- **Action**: Read a TOML file holding the listen address, upstream base URL, timeouts, and keys (`key_sha256`, `developer`, `team`, `org`). Read `ANTHROPIC_API_KEY` from the environment. Fail at startup with a clear message on bad config, a missing key, or duplicate key hashes.
+- **Mirror**: `GatewayError` / a dedicated `ConfigError`.
+- **Validate**: Unit tests cover a valid config, a missing env var, a malformed hash, and duplicates.
+
+### Task 3: Identity and `KeyStore`
+- **Action**: The `KeyStore` trait has an async `resolve(&self, presented_key) -> Option<Identity>`. The config-backed implementation builds a `HashMap<[u8; 32], Identity>` keyed by SHA-256 hash at startup. Each request hashes the presented key once and does a single map lookup, which is O(1) whatever the number of keys. Looking up by hash leaks no usable timing information about the key itself, which is the same approach GitHub and Stripe use for API tokens, so no constant-time scan is needed.
+- **Mirror**: Trait plus injected implementation, so M2/M4 can swap stores.
+- **Validate**: Unit tests cover a known key, an unknown key, and an empty key.
+
+### Task 4: Auth extraction
+- **Action**: Accept `Authorization: Bearer` or `x-api-key`. If neither is present, return 401 `authentication_error`; an unknown key also returns 401. Put the resolved `Identity` into the request extensions.
+- **Validate**: Unit tests cover both header styles, missing, malformed and unknown keys. The error body has Anthropic's shape.
+
+### Task 5: Non-streaming proxy
+- **Action**: `POST /v1/messages` forwards the body unchanged. It removes the client's auth headers and sets `x-api-key` to the real Anthropic key. It passes through `anthropic-version` and `anthropic-beta` unchanged, and returns the upstream status, headers and body. If Anthropic can't be reached, it returns 502 `api_error`. On timeout it returns 504.
+- **Validate**: Integration test with wiremock. The upstream receives the real key, never the gateway key. The response matches what upstream sent. Upstream 4xx/5xx errors are passed through unchanged.
+
+### Task 6: Usage extraction
+- **Action**: Parse `usage` from the JSON response: `input_tokens`, `output_tokens`, `cache_creation_input_tokens`, `cache_read_input_tokens`. For SSE, write an incremental parser. `message_start` carries the input and cache tokens, and `message_delta` carries the cumulative `output_tokens`. Events can be split across network chunks, so the parser must handle that.
+- **Validate**: Unit tests use recorded SSE fixtures, including events split at awkward byte boundaries, a stream with no usage, and an `error` event mid-stream.
+
+### Task 7: Streaming proxy
+- **Action**: When `"stream": true`, pass SSE bytes to the client **as they arrive**, with no buffering. A copy of each chunk goes through the usage parser. When the stream ends or the client disconnects, record the usage seen so far.
+- **Validate**: Integration test. The client receives the same bytes as upstream sent. The usage record is correct. If the client drops mid-stream, partial usage is still logged.
+
+### Task 8: Usage log record
+- **Action**: After each request, emit one `tracing` event (target `usage`) with these fields: `request_id`, `org`, `team`, `developer`, `key_id`, `model`, the four token counts, `status`, `latency_ms`, `stream`. The record never contains prompt content or keys.
+- **Validate**: A test captures logs with a test subscriber and checks the fields are present and the forbidden fields are absent.
+
+### Task 9: README and example config
+- **Action**: Explain how to hash a key, run the gateway locally, and point the Anthropic SDK or curl at it.
+- **Validate**: Follow the README by hand against the real Anthropic API once, as a manual smoke test.
+
+### Task 10: Container image
+- **Action**: A multi-stage `Dockerfile`: build the release binary, then copy it into a minimal runtime image that has CA certificates and runs as a non-root user. Config is mounted as a file; `ANTHROPIC_API_KEY` is passed as an environment variable. Add a `.dockerignore`.
+- **Validate**:
+  - `docker build` succeeds.
+  - `docker run` serves `/healthz`.
+  - One real streaming call to Anthropic works from inside the container, which proves TLS works.
+  - `docker stop` exits cleanly within the drain timeout.
+  - Image size is recorded as a baseline for the PRD metric.
+
+## Validation
+```bash
+cargo fmt --check
+cargo clippy --all-targets -- -D warnings
+cargo test
+# main.rs is startup/shutdown wiring only, covered by the Task 9 smoke test
+cargo llvm-cov --ignore-filename-regex 'src/main\.rs' --fail-under-lines 80
+cargo deny check                       # requires: cargo install cargo-deny
+```
+
+## Risks
+| Risk | Likelihood | Mitigation |
+|---|---|---|
+| SSE events split across chunks break usage parsing | High | Incremental parser with byte-boundary fixture tests (Task 6) |
+| Client disconnect loses usage, so budgets later under-count | Medium | Log partial usage when the stream is dropped (Task 7). M2 must treat this as spend. |
+| Gateway key leaks upstream, or the real key leaks to the client | Low | Explicit header-stripping tests (Task 5) |
+| Buffering adds latency or breaks streaming | Medium | Stream bytes straight through; test that chunks arrive incrementally |
+| Rust learning curve on async/streams (Task 7) | High | Do the non-streaming path first; Task 7 is the hardest task, so allow extra time |
+| Anthropic API changes its usage fields | Low | Parse with optional fields; unknown fields are ignored |
+
+## Review follow-ups (from /rust-review after Tasks 1–2)
+Fixed:
+- SIGTERM handling with an 8s bounded drain (HIGH).
+- `GatewayError` carries only static text, with an `Internal` variant for anything else.
+- API key trimmed; zero timeouts rejected, as is a connect timeout longer than the request timeout.
+- Identity labels with surrounding whitespace rejected.
+- `base_url` stored as `Url` and never echoed in errors.
+- `ConfigError` exposes causes via `source()` instead of repeating them in messages; `anyhow` context in `main`.
+- `rust-version` and release profile set.
+- `Secret` loses `PartialEq`.
+
+Deferred to the task where they belong:
+- **Task 5**: set `DefaultBodyLimit` explicitly, since image requests exceed axum's 2 MB default. Mark the upstream key header `set_sensitive(true)`.
+- **Task 7**: log usage of streams cut off by the shutdown drain or a client disconnect.
+- **Task 8**: put `request_id` in error bodies, as Anthropic's errors carry it.
+- **M1 close**: run `cargo machete` to catch unused dependencies.
+- **Task 10 (container)**: TLS: confirm the reqwest 0.13 `rustls` default (aws-lc-rs plus the platform verifier) builds in the image and has CA certificates.
+- **Later, platform-specific (not planned)**: `PORT` env override for the listen address (Cloud Run); map tracing `level` to Cloud Logging `severity`.
+
+## Acceptance
+- [ ] All tasks complete
+- [ ] Validation passes, coverage at least 80%
+- [ ] A real Anthropic SDK call works through the gateway by changing only the base URL and the key
+- [ ] Every request produces exactly one usage log record with developer, team and org
+- [ ] The patterns set here (errors, traits, tests) are documented in README/CLAUDE.md for later milestones
