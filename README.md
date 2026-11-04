@@ -52,6 +52,30 @@ client = anthropic.Anthropic(
 
 `Authorization: Bearer sk-garmr-...` works as well as `x-api-key`. Send one of them; if both are present they must carry the same key.
 
+## Container
+
+```sh
+docker build -t garmr .
+
+# The config must listen on 0.0.0.0 inside the container:
+#   [server]
+#   listen_addr = "0.0.0.0:8080"
+docker run --rm -p 127.0.0.1:8080:8080 \
+  --read-only --cap-drop ALL --security-opt no-new-privileges \
+  --pids-limit 64 --memory 512m \
+  -v "$PWD/config/gateway.toml:/etc/garmr/gateway.toml:ro" \
+  -e ANTHROPIC_API_KEY \
+  garmr
+```
+
+The hardening flags are optional, but Garmr runs fine with all of them. It only reads its config and listens on an unprivileged port.
+
+- **Small and sparse.** The image is about 14 MB: the release binary on [distroless](https://github.com/GoogleContainerTools/distroless) `cc`, which holds glibc, CA certificates and a non-root user, and no shell or package manager. Base images are pinned by digest in the `Dockerfile`.
+- **Runs as `nonroot`** (uid 65532). The config is mounted read-only. `ANTHROPIC_API_KEY` is passed through from your environment (`-e ANTHROPIC_API_KEY` with no value), so it never appears in the command line. It is still visible to anyone who can run `docker inspect` or reach the Docker socket, so treat Docker access on the host as access to the key. (Support for reading the key from a secrets file is planned.)
+- **`docker stop` is graceful.** On SIGTERM, Garmr stops accepting connections and gives open requests, streams included, up to 8 seconds to finish, inside Docker's 10-second grace period.
+- **Health check:** `GET /healthz` (no key needed). The image has no shell, so point your orchestrator's HTTP probe at it.
+- **Still needs TLS in front.** Inside the container Garmr listens on `0.0.0.0`, so the `127.0.0.1:` in `-p 127.0.0.1:8080:8080` is what keeps it local. Drop it only when a TLS-terminating proxy or load balancer sits in front. Otherwise gateway keys cross the network in clear text.
+
 ## Configuration
 
 Settings come from a TOML file. Its path is `GATEWAY_CONFIG`, defaulting to `config/gateway.toml`. Secrets come only from the environment. The full annotated example is in [`config/gateway.example.toml`](config/gateway.example.toml), and a test keeps it valid.

@@ -1,0 +1,9 @@
+# Only Cargo.toml, Cargo.lock and src/ are needed to build the image.
+# Keeping everything else out makes the build context small and stops
+# local configs, notes or git history from ever reaching an image layer.
+*
+!Cargo.toml
+!Cargo.lock
+!src/
+# rust-toolchain.toml is deliberately excluded: the builder image pins the
+# Rust version, and rustup would otherwise download a toolchain.

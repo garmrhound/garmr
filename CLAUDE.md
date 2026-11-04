@@ -11,6 +11,7 @@ cargo test
 cargo llvm-cov --ignore-filename-regex 'src/main\.rs' --fail-under-lines 80
 cargo deny check
 ANTHROPIC_API_KEY=... scripts/smoke-test.sh   # manual, real API, costs tokens
+docker build -t garmr .                       # ~14 MB distroless image, non-root
 ```
 
 ## Module map

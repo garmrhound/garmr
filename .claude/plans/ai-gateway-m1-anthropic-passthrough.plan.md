@@ -309,9 +309,39 @@ Manual validation:
   - An earlier run returned 502. The cause was Anthropic rejecting a bad operator key with 401 (confirmed with a direct `curl` to `/v1/models`). The gateway behaved as designed. The script now prints the gateway's WARN and ERROR lines on failure.
 - **M2 input from the real response**: Anthropic's `usage` also carries `cache_creation.ephemeral_5m/1h_input_tokens`, `output_tokens_details.thinking_tokens`, `service_tier`, `inference_geo` and `speed`. Pricing must account for these. The parser ignores them today.
 
+## Task 10 results (container image)
+- The `Dockerfile` has two stages:
+  - `rust:1.99.1-slim-trixie`, with cache mounts and `cargo build --release --locked`;
+  - `gcr.io/distroless/cc-debian13:nonroot`.
+- Both base images are pinned by multi-arch digest.
+- `.dockerignore` allowlists only `Cargo.toml`, `Cargo.lock` and `src/`. That keeps configs, notes and `.git` out of the build context, and keeps `rust-toolchain.toml` out so rustup downloads nothing.
+- Validated on 2026-11-04 (arm64, Docker 29.7.2):
+  - The image is **14.3 MB**, the baseline for the PRD metric. The first build took 44 s.
+  - The process runs as uid 65532 (`nonroot`). `/healthz` returned ok.
+  - **TLS from the container works.** A call with a fake key reached Anthropic, which answered 401, so the reqwest `rustls` platform verifier verified the certificate using the distroless CA store. The gateway returned its designed 502 and wrote a usage record.
+  - **`docker stop` with nothing in flight** exited with code 0 in 0.15 s.
+  - **`docker stop` mid-stream:** with a slow fake upstream streaming for about 4 s, `docker stop` waited 2.97 s while the drain finished the stream. The client received all 8 events, the usage record was `completed`/`complete`, and the exit code was 0.
+  - The plain-http startup warning fired for a non-local `base_url`, as designed.
+- Not done here: a real-key streaming call *from the container*. The host smoke test already covered real-key streaming, and the fake-key call proved TLS from the container.
+
+## Proposed Task 11: M1 hardening (not started)
+The Task 5 and Task 7 reviews deferred these to "Task 10 / M1 hardening". They are runtime behaviour, not packaging, so they need their own plan, config and tests:
+- A concurrency cap (`tower::limit::ConcurrencyLimitLayer` or a semaphore, configurable). The worst case is about 48 MiB per in-flight request.
+- A request-body read timeout, so slow uploads can't hold up to 32 MiB each indefinitely.
+- A header-read timeout for incoming connections. Check what `axum::serve` / hyper set by default.
+- A client-side idle or write timeout, plus a total stream ceiling, so a client that never reads can't pin an upstream connection.
+- From the container security review (no CRITICAL or HIGH findings; the hardened `docker run` flags were validated and documented):
+  - `ANTHROPIC_API_KEY_FILE`, read from `/run/secrets/...`, so the key is not in the container environment (`docker inspect`). Small change in `config.rs`.
+  - CI, which does not exist yet:
+    - fmt, clippy, test, coverage and `cargo deny`;
+    - a `docker buildx` build for `linux/amd64` as well (only arm64 has been tested);
+    - an image scan (Trivy or Grype);
+    - a check that `rust-toolchain.toml` matches the builder image tag.
+  - Renovate or Dependabot for Cargo and the pinned Docker digests, plus a scheduled rebuild so base-image CVE fixes are picked up.
+
 ## Acceptance
-- [ ] All tasks complete
-- [ ] Validation passes, coverage at least 80%
+- [x] All tasks complete (Tasks 1–10; hardening proposed as Task 11)
+- [x] Validation passes, coverage at least 80% (98%)
 - [x] A real Anthropic call works through the gateway by changing only the base URL and the key (smoke test, curl with SDK headers)
 - [x] Every authenticated request produces exactly one usage log record with developer, team and org
 - [x] The patterns set here (errors, traits, tests) are documented in README/CLAUDE.md for later milestones
