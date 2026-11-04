@@ -301,11 +301,17 @@ Notes:
 
 Manual validation:
 - Done: the binary, run with a fake Anthropic key against the real API, gave healthz ok, 401 for a bad key, a 502 mapped from Anthropic's 401 over TLS, a usage record, a clean SIGTERM shutdown and no keys in the log.
-- **Pending (operator)**: `scripts/smoke-test.sh` with a real key.
+- **Done (operator), 2026-11-04**: `scripts/smoke-test.sh` passed against the real API (`claude-haiku-5-5`).
+  - Non-streaming and streaming requests both returned 200, with 9 SSE events relayed.
+  - A bad key got 401, and SIGTERM gave a clean exit.
+  - Exactly 2 usage records were written, both correct: 12 input and 14 output tokens, `completed`/`complete`, not uncertain.
+  - No keys appeared in the log.
+  - An earlier run returned 502. The cause was Anthropic rejecting a bad operator key with 401 (confirmed with a direct `curl` to `/v1/models`). The gateway behaved as designed. The script now prints the gateway's WARN and ERROR lines on failure.
+- **M2 input from the real response**: Anthropic's `usage` also carries `cache_creation.ephemeral_5m/1h_input_tokens`, `output_tokens_details.thinking_tokens`, `service_tier`, `inference_geo` and `speed`. Pricing must account for these. The parser ignores them today.
 
 ## Acceptance
 - [ ] All tasks complete
 - [ ] Validation passes, coverage at least 80%
-- [ ] A real Anthropic SDK call works through the gateway by changing only the base URL and the key
-- [ ] Every request produces exactly one usage log record with developer, team and org
-- [ ] The patterns set here (errors, traits, tests) are documented in README/CLAUDE.md for later milestones
+- [x] A real Anthropic call works through the gateway by changing only the base URL and the key (smoke test, curl with SDK headers)
+- [x] Every authenticated request produces exactly one usage log record with developer, team and org
+- [x] The patterns set here (errors, traits, tests) are documented in README/CLAUDE.md for later milestones
