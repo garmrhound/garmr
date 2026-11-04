@@ -203,6 +203,32 @@ Deferred:
 - **Task 10 / M1 hardening**: a request-body read timeout, a header-read timeout, and a concurrency cap. Each request buffers up to 32 MB, so N slow callers mean N x 32 MB. Likely tower-http `RequestBodyTimeoutLayer` plus `ConcurrencyLimitLayer`.
 - **M2 (budgets)**: an operator allowlist for `anthropic-beta`, since betas can change pricing. Decide whether upstream billing errors ("credit balance too low") should reach clients. Decide whether to keep returning the shared `anthropic-ratelimit-*` headers once per-key limits exist.
 
+## Review follow-ups (from /rust-review + security review after Task 6)
+Both reviews approved with no CRITICAL findings. The security review raised two HIGH under-counting risks, both fixed.
+
+Fixed:
+- All SSE line endings are accepted: `\n`, `\r\n` and bare `\r`, including a `\r\n` split across chunks. A leading BOM is stripped. (HIGH)
+- Counts are read leniently, so one bad field (a string, or a float such as `5.0`) no longer drops the whole event. Bad values set `usage_uncertain`. (HIGH)
+- Counts are monotonic: each field keeps its maximum, so a repeated `message_start` or a smaller delta can't erase tokens. Counts are never summed.
+- The memory cap is lowered to 64 KiB per line or event. Oversized or unparsable events set `usage_uncertain`, so they are never silently billed at zero.
+- Events named as irrelevant (`event: content_block_delta`, `ping`, …) are skipped without being copied or parsed. Line and data buffers are reused.
+- `finish(self) -> StreamSummary { usage, outcome: Completed | Errored | Truncated, usage_uncertain }` is consuming, so it can't log twice, and it counts a final event that arrives with no trailing blank line.
+- `Usage` derives `Serialize` for Task 8. `#[must_use]` and field docs added.
+- Tests: every split point and one-byte chunks for LF, CRLF and CR; oversized events spanning chunks, and multi-line ones; multi-line data; cumulative deltas; counts never going down; a delta without a start; invalid counts.
+
+Deferred:
+- **Task 7**:
+  - Choose the parser from the upstream `Content-Type` (`text/event-stream` versus JSON), never from the client's `stream` field or `Accept` header.
+  - Cap the buffered non-stream body used for JSON usage (around 8 MiB, logging usage as `None` beyond that). Parse JSON usage only on 2xx responses.
+  - Pin "no decompression" with a test, or force `Accept-Encoding: identity` upstream. A gzip body would make usage `None`.
+  - On client disconnect, decide whether to keep draining upstream so final usage is seen, or cancel and accept a Truncated outcome.
+- **Task 8**: log `outcome` and `usage_uncertain` with each record, and warn on uncertain usage.
+- **M2 (budgets)**:
+  - Fail closed when usage is `None` or uncertain on a 2xx response: reserve from `max_tokens` or an estimate.
+  - Add `Usage::total()` with saturating arithmetic, and flag counts above the model's context size.
+  - Bill truncated streams conservatively.
+  - Cache TTL breakdown (`cache_creation.ephemeral_5m/1h_input_tokens`) and `server_tool_use` are not parsed yet. Pricing differs by TTL.
+
 ## Acceptance
 - [ ] All tasks complete
 - [ ] Validation passes, coverage at least 80%

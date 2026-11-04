@@ -5,6 +5,7 @@ pub mod config;
 pub mod error;
 pub mod identity;
 pub mod proxy;
+pub mod usage;
 
 use std::sync::Arc;
 
