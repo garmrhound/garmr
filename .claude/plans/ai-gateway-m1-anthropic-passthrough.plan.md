@@ -278,6 +278,31 @@ Deferred:
   - A sink must never panic in `Drop`; consider `catch_unwind`.
   - `requested_model` parses up to 32 MiB of JSON; bound it if that shows up in profiles.
 
+## Review follow-ups (from /rust-review + security review after Task 9)
+Both reviews approved with no CRITICAL or HIGH findings. Docs were checked claim by claim against the code.
+
+Fixed:
+- `main` writes stdout without panicking on a closed pipe, and reads arguments with `args_os`, so non-UTF-8 arguments give a usage error (exit 64).
+- Smoke test:
+  - refuses to run if the port is already in use, and checks the gateway is still alive while waiting for it;
+  - honours `CARGO_TARGET_DIR`, uses `--noproxy '*'`, and unsets `RUST_LOG`;
+  - says why it expects 2 records, not 3.
+- README:
+  - The Anthropic key "goes only to `base_url`", and `base_url` must be trusted.
+  - `401/403` → 502.
+  - keygen on a workstation, never in CI; the key read with `read -s`; send one auth header; model label sanitised; timeout rules documented.
+  - New "Not there yet" section: no budgets (unlimited spend), no rate limiting, revocation needs a restart, records are not durable accounting.
+- `CLAUDE.md`: precise dependency direction, plus a pointer to the known gaps.
+- Example config: the `0.0.0.0` hint says "still behind TLS"; timeout rules noted.
+
+Notes:
+- The PRD names Apigee only as a competitor product. That is not identity information, and it has been there since the first commit.
+- Deliberately not done: an assert_cmd-style binary test. The smoke test covers `main`.
+
+Manual validation:
+- Done: the binary, run with a fake Anthropic key against the real API, gave healthz ok, 401 for a bad key, a 502 mapped from Anthropic's 401 over TLS, a usage record, a clean SIGTERM shutdown and no keys in the log.
+- **Pending (operator)**: `scripts/smoke-test.sh` with a real key.
+
 ## Acceptance
 - [ ] All tasks complete
 - [ ] Validation passes, coverage at least 80%

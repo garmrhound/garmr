@@ -1,0 +1,27 @@
+# Example garmr config. Copy to config/gateway.toml (git-ignored) and edit.
+# The Anthropic API key is never stored here: set ANTHROPIC_API_KEY instead.
+
+[server]
+# Plain HTTP. Keep it on loopback, or put a TLS-terminating proxy in front.
+# In a container, use "0.0.0.0:8080" and publish the port, still behind TLS.
+listen_addr = "127.0.0.1:8080"
+
+[upstream]
+# All optional; these are the defaults.
+# base_url = "https://api.anthropic.com"
+# Timeouts must be above 0, and connect must not exceed read.
+# connect_timeout_secs = 10
+# Longest silence allowed from Anthropic (not a total limit: streams that
+# keep sending may run as long as they need).
+# read_timeout_secs = 600
+
+# One [[keys]] entry per gateway key. Create keys with `garmr keygen`; it
+# prints the key (give it to its owner) and the entry to paste here.
+# Only the SHA-256 of a key is stored, so this file holds no usable secret.
+[[keys]]
+id = "alice-laptop"
+# Placeholder: no real key hashes to this. Replace it with keygen output.
+key_sha256 = "0000000000000000000000000000000000000000000000000000000000000000"
+developer = "alice"
+team = "payments"
+org = "acme"

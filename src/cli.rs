@@ -1,0 +1,78 @@
+//! Command-line arguments. Small enough not to need a parsing crate.
+
+/// What the `garmr` binary was asked to do.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Command {
+    /// Run the gateway (no arguments).
+    Serve,
+    /// Print a new gateway key and its config entry.
+    Keygen,
+    /// Print usage.
+    Help,
+}
+
+pub const USAGE: &str = "\
+garmr: lean LLM gateway with per-developer and per-team budgets
+
+Usage:
+  garmr            Run the gateway
+  garmr keygen     Print a new gateway key and the config entry for it
+  garmr help       Show this help
+
+Environment:
+  GATEWAY_CONFIG     Config file path (default: config/gateway.toml)
+  ANTHROPIC_API_KEY  The Anthropic API key the gateway uses upstream (required to serve)
+  RUST_LOG           Log filter (default: info); usage records are always logged
+";
+
+/// Parses the arguments after the program name.
+///
+/// # Errors
+/// Unknown or extra arguments; the message is meant for the user.
+pub fn parse_args<I: IntoIterator<Item = String>>(args: I) -> Result<Command, String> {
+    let args: Vec<String> = args.into_iter().collect();
+    match args.as_slice() {
+        [] => Ok(Command::Serve),
+        [command] => match command.as_str() {
+            "keygen" => Ok(Command::Keygen),
+            "help" | "--help" | "-h" => Ok(Command::Help),
+            other => Err(format!("unknown command `{other}`")),
+        },
+        [_, extra, ..] => Err(format!("unexpected argument `{extra}`")),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn parse(args: &[&str]) -> Result<Command, String> {
+        parse_args(args.iter().map(|arg| arg.to_string()))
+    }
+
+    #[test]
+    fn no_arguments_serves() {
+        assert_eq!(parse(&[]), Ok(Command::Serve));
+    }
+
+    #[test]
+    fn keygen_and_help_are_recognised() {
+        assert_eq!(parse(&["keygen"]), Ok(Command::Keygen));
+        for help in ["help", "--help", "-h"] {
+            assert_eq!(parse(&[help]), Ok(Command::Help));
+        }
+    }
+
+    #[test]
+    fn unknown_and_extra_arguments_are_errors() {
+        assert!(parse(&["serve-all"]).unwrap_err().contains("serve-all"));
+        assert!(parse(&["keygen", "extra"]).is_err());
+    }
+
+    #[test]
+    fn usage_mentions_every_command_and_the_config_variable() {
+        for word in ["keygen", "help", "GATEWAY_CONFIG", "ANTHROPIC_API_KEY"] {
+            assert!(USAGE.contains(word), "usage should mention {word}");
+        }
+    }
+}

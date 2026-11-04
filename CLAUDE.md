@@ -1,0 +1,48 @@
+# CLAUDE.md
+
+Garmr is a lean Rust LLM gateway (axum 0.8, reqwest 0.13 with rustls, tokio). Product goals live in `.claude/prds/ai-gateway.prd.md`. The current milestone plan, including every review follow-up, lives in `.claude/plans/`.
+
+## Commands
+
+```sh
+cargo fmt --check
+cargo clippy --all-targets -- -D warnings
+cargo test
+cargo llvm-cov --ignore-filename-regex 'src/main\.rs' --fail-under-lines 80
+cargo deny check
+ANTHROPIC_API_KEY=... scripts/smoke-test.sh   # manual, real API, costs tokens
+```
+
+## Module map
+
+| Module | Responsibility |
+|---|---|
+| `config` | TOML file plus env secrets → validated `Config`. `deny_unknown_fields`; errors never echo URLs or secrets. |
+| `identity` | `Identity`, the `KeyStore` trait (async, object-safe), and `ConfigKeyStore` (lookup by SHA-256 hash). |
+| `auth` | Key extraction rules (strict: no fallback between headers) and the `require_identity` middleware. |
+| `proxy` | The `POST /v1/messages` handler, with header allowlists both ways and the fixed upstream URL. |
+| `usage` | The SSE and JSON usage parser: incremental, monotonic counts, flags uncertainty. |
+| `metering` | `MeteredBody`: meters chunks as they stream and reports once at end or drop. |
+| `record` | `UsageRecord`, the `UsageSink` trait, and the `UsageRecorder` guard (exactly one record per request). |
+| `request_id`, `logging`, `cli`, `keygen`, `error` | As named. |
+
+Accounting modules depend in one direction: `usage ← record ← metering ← proxy`. No module imports a module to its left. `record` also uses `identity`, `error` and `request_id`.
+
+## Patterns to follow
+
+- **Errors.** `GatewayError` carries only static text and renders Anthropic's error shape. Log the real cause with `tracing` at the call site, then return a variant. No `unwrap`/`expect` outside tests.
+- **Storage behind traits.** `KeyStore` and `UsageSink` are `Arc<dyn …>` in `AppState`. Milestone 2's cache-plus-API store and budget sink plug in there without touching the proxy.
+- **Exactly-once via ownership.** Anything that must happen once per request (usage records, budget settlement) is a guard holding an `Option<…>` that is taken on every exit path, with `Drop` as the fallback. Sinks run in `Drop`, so they must never block or panic.
+- **Never trust the client for accounting.** Choose the meter from upstream's response, not the request. Treat client-supplied fields (such as `model`) as labels only. When tokens might have been spent unseen, set `usage_uncertain` rather than reporting zero.
+- **Allowlists over denylists** for headers crossing the gateway, in both directions.
+- **Tests.** Write them first (RED, then GREEN), in Arrange-Act-Assert form, with descriptive names. Unit tests sit beside the code. Integration tests in `tests/` drive the real router against a fake Anthropic: `wiremock`, or `tests/common` scripted TCP servers when timing matters. Tests never call the real API.
+- **Known gaps** (no budgets, rate limiting, revocation or durable records yet) are listed in the README under "Not there yet". Keep that list true as milestones land.
+- **Secrets.** Keys exist only as SHA-256 hashes in config. The Anthropic key comes only from env, wrapped in `Secret` (redacted `Debug`). Header values holding keys are `set_sensitive`. Usage records and logs never contain prompts, responses or keys.
+
+## Workflow
+
+1. Plan (`/plan`)
+2. TDD (`/rust-test`)
+3. Run `/rust-review` and `security-reviewer` in parallel. Code touching auth, network, parsing or accounting always gets the security review.
+4. Fix CRITICAL and HIGH findings. Record deferrals in the plan's "Review follow-ups".
+5. Commit with conventional messages, then push.

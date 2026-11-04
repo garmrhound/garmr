@@ -1,9 +1,11 @@
 //! Garmr: a lean LLM gateway with per-developer and per-team budgets.
 
 pub mod auth;
+pub mod cli;
 pub mod config;
 pub mod error;
 pub mod identity;
+pub mod keygen;
 pub mod logging;
 pub mod metering;
 pub mod proxy;
