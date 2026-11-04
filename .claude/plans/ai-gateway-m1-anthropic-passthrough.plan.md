@@ -229,6 +229,26 @@ Deferred:
   - Bill truncated streams conservatively.
   - Cache TTL breakdown (`cache_creation.ephemeral_5m/1h_input_tokens`) and `server_tool_use` are not parsed yet. Pricing differs by TTL.
 
+## Review follow-ups (from /rust-review + security review after Task 7)
+Both reviews approved with no CRITICAL findings. Their HIGH items are design work for Task 8 and M2, recorded below.
+
+Fixed:
+- `UsageReport.body_end` (`Complete | UpstreamFailed | ClientGone`) separates upstream failures from client disconnects. Previously both were `Truncated`.
+- Upstream body errors are logged with `Debug`, so the cause chain shows.
+- `streamed` renamed to `stream`, matching the Task 8 record. Imports tidied.
+
+Decisions:
+- **Timeouts.** `upstream.request_timeout_secs` is renamed to `read_timeout_secs` and is now an idle timeout (reqwest `read_timeout`). It covers connect, time to first byte and every gap between chunks, so long streams that keep sending are never cut.
+- **Client disconnect: cancel, don't drain.** Dropping the body cancels upstream, and the report is `ClientGone` with the usage seen so far. M2 bills a reservation (input estimate plus `max_tokens`) whenever usage is `None`, uncertain or truncated, instead of draining upstream for a client that has gone.
+
+Deferred:
+- **Task 8 (HIGH, design)**: exactly one record per request needs a **per-request guard** created by a middleware before auth or the upstream call. It holds `request_id`, the identity (once known), `start: Instant` and the client-facing status. `messages` moves the guard into `MeteredBody` once upstream headers arrive. Otherwise the guard's `Drop` emits the record. This covers auth 401s, body rejections, unreachable upstream, 401/403→502, and a client that disconnects before upstream headers. Keep both statuses (client-facing and upstream). Compute latency at report time. Take `model` from the request (marked as client-supplied) and from the response `message_start` where available. Sinks must never block or panic, because they run in `Drop`.
+- **Task 8**: usage records must not vanish under `RUST_LOG=warn`. Write them at a level or through a layer that operator log filters don't drop, and flush on shutdown.
+- **Task 10 hardening**:
+  - A slow-reading client holds an upstream connection (the idle timeout only runs while polled). Add a client-side idle or write timeout, a total stream ceiling, `ConcurrencyLimitLayer`, and request-body and header-read timeouts.
+  - Worst-case memory is about 48 MiB per request (32 MiB request plus up to 16 MiB JSON meter).
+- **M2**: reserve-then-settle billing, charging the reservation for uncertain or truncated usage (fail closed). Confirm Anthropic doesn't bill 5xx or 529.
+
 ## Acceptance
 - [ ] All tasks complete
 - [ ] Validation passes, coverage at least 80%

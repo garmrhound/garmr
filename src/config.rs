@@ -14,8 +14,9 @@ use url::Url;
 pub const ANTHROPIC_API_KEY_ENV: &str = "ANTHROPIC_API_KEY";
 const DEFAULT_UPSTREAM_BASE_URL: &str = "https://api.anthropic.com";
 const DEFAULT_CONNECT_TIMEOUT_SECS: u64 = 10;
-/// Long, because streamed responses from large models can run for minutes.
-const DEFAULT_REQUEST_TIMEOUT_SECS: u64 = 600;
+/// Longest silence allowed from upstream. Long, because a non-streaming
+/// response from a large model sends nothing until it is fully generated.
+const DEFAULT_READ_TIMEOUT_SECS: u64 = 600;
 const SHA256_HEX_LEN: usize = 64;
 
 /// Underlying causes are exposed via `source()`, not repeated in the message,
@@ -72,7 +73,9 @@ pub struct UpstreamConfig {
     pub base_url: Url,
     pub api_key: Secret,
     pub connect_timeout: Duration,
-    pub request_timeout: Duration,
+    /// Longest silence from upstream, not a total deadline: a stream that keeps
+    /// sending may run as long as it needs.
+    pub read_timeout: Duration,
 }
 
 /// A gateway-issued key. Only its SHA-256 hash is stored.
@@ -108,7 +111,7 @@ struct FileServer {
 struct FileUpstream {
     base_url: Option<String>,
     connect_timeout_secs: Option<u64>,
-    request_timeout_secs: Option<u64>,
+    read_timeout_secs: Option<u64>,
 }
 
 #[derive(Deserialize)]
@@ -162,17 +165,15 @@ fn validate_upstream(raw: FileUpstream, api_key: Secret) -> Result<UpstreamConfi
     let connect_secs = raw
         .connect_timeout_secs
         .unwrap_or(DEFAULT_CONNECT_TIMEOUT_SECS);
-    let request_secs = raw
-        .request_timeout_secs
-        .unwrap_or(DEFAULT_REQUEST_TIMEOUT_SECS);
-    if connect_secs == 0 || request_secs == 0 {
+    let read_secs = raw.read_timeout_secs.unwrap_or(DEFAULT_READ_TIMEOUT_SECS);
+    if connect_secs == 0 || read_secs == 0 {
         return Err(ConfigError::Invalid(
             "upstream timeouts must be greater than 0".to_string(),
         ));
     }
-    if connect_secs > request_secs {
+    if connect_secs > read_secs {
         return Err(ConfigError::Invalid(
-            "upstream.connect_timeout_secs must not exceed request_timeout_secs".to_string(),
+            "upstream.connect_timeout_secs must not exceed read_timeout_secs".to_string(),
         ));
     }
 
@@ -180,7 +181,7 @@ fn validate_upstream(raw: FileUpstream, api_key: Secret) -> Result<UpstreamConfi
         base_url,
         api_key,
         connect_timeout: Duration::from_secs(connect_secs),
-        request_timeout: Duration::from_secs(request_secs),
+        read_timeout: Duration::from_secs(read_secs),
     })
 }
 
@@ -286,7 +287,7 @@ org = "acme"
             "https://api.anthropic.com/"
         );
         assert_eq!(config.upstream.api_key.expose(), "sk-ant-test");
-        assert_eq!(config.upstream.request_timeout, Duration::from_secs(600));
+        assert_eq!(config.upstream.read_timeout, Duration::from_secs(600));
         assert_eq!(config.keys.len(), 1);
         assert_eq!(config.keys[0].developer, "alice");
         assert_eq!(hex::encode(config.keys[0].key_sha256), ALICE_HASH);
@@ -296,14 +297,14 @@ org = "acme"
     fn upstream_settings_override_defaults() {
         let source = config_toml(
             "[upstream]\nbase_url = \"http://localhost:9999\"\n\
-             connect_timeout_secs = 2\nrequest_timeout_secs = 5\n",
+             connect_timeout_secs = 2\nread_timeout_secs = 5\n",
         );
 
         let config = Config::parse(&source, env_with_key).unwrap();
 
         assert_eq!(config.upstream.base_url.as_str(), "http://localhost:9999/");
         assert_eq!(config.upstream.connect_timeout, Duration::from_secs(2));
-        assert_eq!(config.upstream.request_timeout, Duration::from_secs(5));
+        assert_eq!(config.upstream.read_timeout, Duration::from_secs(5));
     }
 
     #[test]
@@ -400,8 +401,8 @@ org = "acme"
     }
 
     #[test]
-    fn zero_request_timeout_is_rejected() {
-        assert_invalid(&config_toml("[upstream]\nrequest_timeout_secs = 0\n"));
+    fn zero_read_timeout_is_rejected() {
+        assert_invalid(&config_toml("[upstream]\nread_timeout_secs = 0\n"));
     }
 
     #[test]
@@ -410,9 +411,9 @@ org = "acme"
     }
 
     #[test]
-    fn connect_timeout_longer_than_request_timeout_is_rejected() {
+    fn connect_timeout_longer_than_read_timeout_is_rejected() {
         assert_invalid(&config_toml(
-            "[upstream]\nconnect_timeout_secs = 30\nrequest_timeout_secs = 5\n",
+            "[upstream]\nconnect_timeout_secs = 30\nread_timeout_secs = 5\n",
         ));
     }
 

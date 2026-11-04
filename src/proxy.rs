@@ -9,15 +9,23 @@
 //! - Only allowlisted response headers come back, so operator details (such as
 //!   the Anthropic organisation id) stay private.
 
+use std::sync::Arc;
+
 use axum::{
     body::{Body, Bytes},
     extract::{State, rejection::BytesRejection},
     http::{HeaderMap, HeaderName, HeaderValue, StatusCode, header},
     response::Response,
 };
+use futures_util::TryStreamExt;
 use url::{Host, Url};
 
-use crate::{AppState, config::UpstreamConfig, error::GatewayError};
+use crate::{
+    AppState,
+    config::UpstreamConfig,
+    error::GatewayError,
+    metering::{Meter, MeteredBody},
+};
 
 /// Largest request body accepted. Matches the Messages API limit; images and
 /// PDFs make requests far bigger than axum's 2 MB default.
@@ -81,7 +89,7 @@ impl Upstream {
             .no_proxy()
             .user_agent(USER_AGENT)
             .connect_timeout(config.connect_timeout)
-            .timeout(config.request_timeout)
+            .read_timeout(config.read_timeout)
             .build()
             .map_err(UpstreamInitError::Client)?;
 
@@ -142,8 +150,11 @@ pub async fn messages(
     check_upstream_status(status)?;
 
     let headers = client_response_headers(response.headers());
-    // Stream the body through: no buffering, and SSE works unchanged.
-    let mut client_response = Response::new(Body::from_stream(response.bytes_stream()));
+    let meter = Meter::for_response(status, response.headers());
+    // Stream the body through as it arrives, metering each chunk on the way.
+    let upstream_body = Box::pin(response.bytes_stream().map_err(reqwest::Error::without_url));
+    let metered = MeteredBody::new(upstream_body, meter, status, Arc::clone(&state.usage_sink));
+    let mut client_response = Response::new(Body::from_stream(metered));
     *client_response.status_mut() = status;
     *client_response.headers_mut() = headers;
     Ok(client_response)

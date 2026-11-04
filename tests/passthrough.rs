@@ -282,7 +282,7 @@ async fn slow_upstream_returns_504() {
     let request = sdk_request(&message_request())
         .body(Body::from(message_request().to_string()))
         .unwrap();
-    let timeouts = "connect_timeout_secs = 1\nrequest_timeout_secs = 1";
+    let timeouts = "connect_timeout_secs = 1\nread_timeout_secs = 1";
 
     let response = send(gateway(&upstream.uri(), timeouts), request).await;
 

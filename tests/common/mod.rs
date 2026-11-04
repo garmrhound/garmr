@@ -1,14 +1,22 @@
 //! Helpers shared by the integration tests.
 #![allow(dead_code)] // each test binary uses a different subset
 
-use std::sync::Arc;
+use std::{
+    sync::{Arc, Mutex},
+    time::Duration,
+};
 
 use axum::Router;
 use garmr::{
     AppState, build_app,
     config::{ANTHROPIC_API_KEY_ENV, Config},
     identity::{ConfigKeyStore, hash_key},
+    metering::{UsageReport, UsageSink},
     proxy::Upstream,
+};
+use tokio::{
+    io::{AsyncReadExt, AsyncWriteExt},
+    net::{TcpListener, TcpStream},
 };
 
 /// A gateway key that the test config accepts.
@@ -19,6 +27,17 @@ pub const REAL_ANTHROPIC_KEY: &str = "sk-ant-real-operator-key";
 /// Builds the gateway against `base_url` (usually a wiremock server).
 /// `upstream_extra` is appended to the `[upstream]` table, e.g. timeouts.
 pub fn gateway(base_url: &str, upstream_extra: &str) -> Router {
+    build_app(state(base_url, upstream_extra))
+}
+
+/// Like [`gateway`], but usage reports go to the returned recording sink.
+pub fn gateway_with_sink(base_url: &str, upstream_extra: &str) -> (Router, Arc<RecordingSink>) {
+    let sink = Arc::new(RecordingSink::default());
+    let app = build_app(state(base_url, upstream_extra).with_usage_sink(sink.clone()));
+    (app, sink)
+}
+
+fn state(base_url: &str, upstream_extra: &str) -> AppState {
     let source = format!(
         r#"
 [server]
@@ -44,5 +63,80 @@ org = "acme"
 
     let keys = Arc::new(ConfigKeyStore::new(&config.keys));
     let upstream = Arc::new(Upstream::new(&config.upstream).expect("upstream builds"));
-    build_app(AppState::new(keys, upstream))
+    AppState::new(keys, upstream)
+}
+
+/// Keeps every usage report so tests can inspect them.
+#[derive(Default)]
+pub struct RecordingSink {
+    reports: Mutex<Vec<UsageReport>>,
+}
+
+impl RecordingSink {
+    pub fn reports(&self) -> Vec<UsageReport> {
+        self.reports.lock().unwrap().clone()
+    }
+}
+
+impl UsageSink for RecordingSink {
+    fn record(&self, report: UsageReport) {
+        self.reports.lock().unwrap().push(report);
+    }
+}
+
+/// One step of a [`scripted_upstream`] response body.
+pub enum Step {
+    Send(String),
+    Pause(Duration),
+    /// Keep the connection open and send nothing more.
+    Hang,
+}
+
+/// A fake Anthropic that answers one request with a 200 whose body follows
+/// `steps`, so tests control exactly when bytes arrive. wiremock cannot.
+pub async fn scripted_upstream(content_type: &'static str, steps: Vec<Step>) -> String {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let (mut socket, _) = listener.accept().await.unwrap();
+        read_request(&mut socket).await;
+        let head =
+            format!("HTTP/1.1 200 OK\r\ncontent-type: {content_type}\r\nconnection: close\r\n\r\n");
+        socket.write_all(head.as_bytes()).await.unwrap();
+        for step in steps {
+            match step {
+                Step::Send(bytes) => {
+                    if socket.write_all(bytes.as_bytes()).await.is_err() {
+                        return; // the gateway hung up
+                    }
+                }
+                Step::Pause(duration) => tokio::time::sleep(duration).await,
+                Step::Hang => std::future::pending::<()>().await,
+            }
+        }
+    });
+    format!("http://{addr}")
+}
+
+/// Reads one HTTP/1.1 request (headers plus `content-length` body).
+async fn read_request(socket: &mut TcpStream) {
+    let mut buffer = Vec::new();
+    let mut chunk = [0u8; 4096];
+    loop {
+        let read = socket.read(&mut chunk).await.unwrap();
+        buffer.extend_from_slice(&chunk[..read]);
+        if let Some(end) = buffer.windows(4).position(|w| w == b"\r\n\r\n") {
+            let head = String::from_utf8_lossy(&buffer[..end]).to_ascii_lowercase();
+            let body_len: usize = head
+                .lines()
+                .find_map(|line| line.strip_prefix("content-length:"))
+                .map_or(0, |value| value.trim().parse().unwrap());
+            if buffer.len() >= end + 4 + body_len {
+                return;
+            }
+        }
+        if read == 0 {
+            return;
+        }
+    }
 }
