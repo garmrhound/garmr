@@ -74,7 +74,7 @@ Crate versions are pinned when added with `cargo add`. This plan doesn't guess t
 Each task is test-first: write the failing test, make it pass, then clean up.
 
 ### Task 1: Scaffold the project and tooling
-- **Action**: `cargo init --name aigateway`; add `rust-toolchain.toml`, `.gitignore` and `deny.toml`; add the dependencies; create an empty `build_app()` and a `/healthz` route.
+- **Action**: `cargo init --name garmr` (originally `aigateway`, renamed after Task 2); add `rust-toolchain.toml`, `.gitignore` and `deny.toml`; add the dependencies; create an empty `build_app()` and a `/healthz` route.
 - **Mirror**: Standard Cargo layout.
 - **Validate**: `cargo fmt --check && cargo clippy --all-targets -- -D warnings && cargo test && cargo deny check`. A test confirms `/healthz` returns 200.
 

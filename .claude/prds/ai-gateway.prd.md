@@ -1,4 +1,6 @@
-# AI Gateway (working name) — lean Rust LLM gateway with dollar budgets
+# Garmr — lean Rust LLM gateway with dollar budgets
+
+*Named after Garmr, the hound that guards the gate of Hel in Norse myth.*
 
 ## Problem
 Enterprises letting developers use LLMs have no reliable way to say "this developer may spend $X/month and this team $Y/month" and have it enforced. Spend is discovered after the bill arrives, and can't be attributed to people or teams. Existing gateways either lock dollar budgets behind enterprise tiers (Kong, Portkey, agentgateway/Solo), count only tokens (Apigee, agentgateway OSS), or carry a heavy operational and security burden (LiteLLM). The cost of leaving it unsolved: uncontrolled LLM spend and no chargeback to the teams that caused it.

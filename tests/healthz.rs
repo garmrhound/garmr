@@ -1,8 +1,8 @@
-use aigateway::{AppState, build_app};
 use axum::{
     body::Body,
     http::{Request, StatusCode},
 };
+use garmr::{AppState, build_app};
 use tower::ServiceExt;
 
 #[tokio::test]

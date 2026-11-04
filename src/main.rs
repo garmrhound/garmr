@@ -5,8 +5,8 @@ use std::{
     time::Duration,
 };
 
-use aigateway::{AppState, build_app, config::Config};
 use anyhow::Context;
+use garmr::{AppState, build_app, config::Config};
 use tokio::sync::Notify;
 use tracing_subscriber::{EnvFilter, fmt};
 
