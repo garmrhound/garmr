@@ -14,6 +14,8 @@ ANTHROPIC_API_KEY=... scripts/smoke-test.sh   # manual, real API, costs tokens
 docker build -t garmr .                       # ~14 MB distroless image, non-root
 ```
 
+Diagrams of the architecture, request flows, usage accounting and operations are in `docs/`. Update them in the same commit as the code they describe.
+
 ## Module map
 
 | Module | Responsibility |

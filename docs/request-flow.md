@@ -1,0 +1,265 @@
+# Request flow
+
+Sequence diagrams for `POST /v1/messages`. The participants are the same in every diagram:
+
+| Participant | Code |
+|---|---|
+| Client | A developer's SDK or curl |
+| RequestId | `request_id::assign_request_id` middleware |
+| Auth | `auth::require_identity` middleware, using the `KeyStore` |
+| Handler | `proxy::messages` |
+| Recorder | `record::UsageRecorder`, the per-request guard |
+| Anthropic | The upstream API, reached over HTTPS with the operator key |
+| Body | `metering::MeteredBody`, the response body wrapper |
+| Sink | `UsageSink`, today `LogUsageSink` |
+
+## 1. Non-streaming success
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant C as Client
+    participant R as RequestId
+    participant A as Auth
+    participant H as Handler
+    participant Rec as Recorder
+    participant AN as Anthropic
+    participant B as Body
+    participant S as Sink
+
+    C->>R: POST /v1/messages<br/>x-api-key: sk-garmr-…
+    R->>R: generate req_garmr_…<br/>open tracing span
+    R->>A: request
+    A->>A: presented_key(): one header, sk-garmr- prefix, ≤ 256 bytes
+    A->>A: KeyStore.resolve(SHA-256 of key)
+    A->>A: mark credential headers sensitive<br/>put Identity in request extensions
+    A->>H: request + identity + request ID
+    Note over A,H: axum reads the body (≤ 32 MiB) before the handler runs
+    H->>Rec: start(sink, request_id, identity)
+    H->>H: requested_model(body) → label
+    H->>Rec: with_model(label).sent_upstream()
+    H->>AN: POST {base_url}/v1/messages<br/>allowlisted headers + operator x-api-key
+    AN-->>H: 200 application/json
+    H->>H: Meter::for_response → Json meter
+    H->>B: wrap upstream body, move Recorder into it
+    H-->>R: response (status 200, allowlisted headers)
+    R-->>C: + x-garmr-request-id
+    loop each chunk
+        AN-->>B: bytes
+        B->>B: meter.observe(chunk)
+        B-->>C: same bytes
+    end
+    AN-->>B: end of body
+    B->>B: parse usage from buffered JSON
+    B->>Rec: finish_body(report)
+    Rec->>S: record(UsageRecord) — exactly once
+```
+
+## 2. Streaming success
+
+The flow matches the non-streaming case up to the upstream response. The difference is the meter: an SSE parser reads usage from events as they pass through, without buffering the body.
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant C as Client
+    participant H as Handler
+    participant AN as Anthropic
+    participant B as Body
+    participant P as SSE parser
+    participant Rec as Recorder
+    participant S as Sink
+
+    Note over C,H: auth, request ID and recorder start as in diagram 1
+    H->>AN: POST /v1/messages ("stream": true)
+    AN-->>H: 200 text/event-stream
+    H->>B: Meter::Sse, recorder moved in
+    H-->>C: 200 headers (body starts streaming)
+    AN-->>B: event: message_start (input + cache tokens)
+    B->>P: feed(chunk)
+    B-->>C: message_start
+    loop content
+        AN-->>B: event: content_block_delta
+        B->>P: feed(chunk) — skipped cheaply by event name
+        B-->>C: delta
+    end
+    AN-->>B: event: message_delta (cumulative output tokens)
+    B->>P: feed(chunk)
+    B-->>C: message_delta
+    AN-->>B: event: message_stop
+    B-->>C: message_stop
+    AN-->>B: end of body
+    B->>P: finish() → usage, outcome = completed
+    B->>Rec: finish_body(report, body_end = complete)
+    Rec->>S: record(UsageRecord, stream = true)
+```
+
+The client gets every byte as soon as it arrives. Metering only reads a copy.
+
+## 3. Rejected gateway key
+
+There is no usage record, because no identity is known to charge. The only trace is a throttled warning.
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant C as Client
+    participant R as RequestId
+    participant A as Auth
+    participant L as Logs
+
+    C->>R: POST /v1/messages<br/>x-api-key: sk-garmr-wrong
+    R->>A: request
+    alt header missing
+        A-->>R: 401 authentication_error
+    else malformed, wrong prefix or too long
+        A-->>R: 401 authentication_error
+    else header repeated, or two headers disagree
+        A-->>R: 400 invalid_request_error
+    else KeyStore says unknown
+        A-->>R: 401 authentication_error
+    else KeyStore unavailable (M2 store down)
+        A-->>R: 503 api_error
+    end
+    A->>L: warn "rejected unauthenticated request"<br/>peer IP, reason (at most 1 per second,<br/>with a count of suppressed lines)
+    R-->>C: error + x-garmr-request-id
+    Note over A: the handler never runs and nothing reaches Anthropic
+```
+
+## 4. Failures before a response body exists
+
+The handler owns the recorder. Every early exit calls `recorder.fail(...)`, which writes the record and builds the error response in one step. A client that disconnects while still uploading its body never reaches the handler, so it gets no record; nothing was sent upstream either.
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant C as Client
+    participant H as Handler
+    participant Rec as Recorder
+    participant AN as Anthropic
+    participant S as Sink
+
+    Note over C,H: authenticated, recorder started
+    alt body over 32 MiB or unreadable
+        H->>Rec: fail(413 or 400, upstream none, uncertain = false)
+        Rec->>S: record (nothing was sent)
+        H-->>C: 413 request_too_large
+    else cannot connect to Anthropic
+        H->>AN: connect
+        AN--xH: connection refused / DNS failure
+        H->>Rec: fail(502, upstream none, uncertain = false)
+        Rec->>S: record (request never delivered)
+        H-->>C: 502 api_error
+    else connect takes longer than connect_timeout
+        H->>AN: connect
+        Note over H,AN: no connection within connect_timeout_secs
+        H->>Rec: fail(504, upstream none, uncertain = false)
+        Rec->>S: record (request never delivered)
+        H-->>C: 504 api_error
+    else connection lost after sending
+        H->>AN: request delivered
+        AN--xH: connection closed, no status
+        H->>Rec: fail(502, upstream none, uncertain = true)
+        Rec->>S: record (Anthropic may be generating)
+        H-->>C: 502 api_error
+    else connected, but no response within read_timeout
+        H->>AN: request delivered
+        Note over H,AN: silence for read_timeout_secs
+        H->>Rec: fail(504, upstream none, uncertain = true)
+        Rec->>S: record
+        H-->>C: 504 api_error
+    else Anthropic rejects the operator key (401/403) or redirects (3xx)
+        H->>AN: request
+        AN-->>H: 401 / 403 / 3xx
+        H->>Rec: fail(502, upstream 401/403/3xx, uncertain = false)
+        Rec->>S: record (both statuses kept)
+        H-->>C: 502 api_error (client keeps trusting its own key)
+    end
+```
+
+Any other upstream status (400, 404, 429, 500, 529…) is passed through unchanged as a normal response body, as in diagram 1, together with `retry-after` and the rate-limit headers. The record keeps the status and notes that there is no usage.
+
+## 5. Client disconnects
+
+Rust drops whatever the client no longer needs, and `Drop` writes the record. Two cases:
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant C as Client
+    participant H as Handler
+    participant Rec as Recorder
+    participant AN as Anthropic
+    participant B as Body
+    participant S as Sink
+
+    alt client leaves before Anthropic answers
+        H->>AN: request delivered
+        C--xH: connection closed
+        Note over H: axum drops the handler future
+        H->>Rec: Drop
+        Rec->>S: record(status none, body_end = client_gone,<br/>uncertain = true)
+        Note over AN: the dropped connection cancels upstream
+    else client leaves mid-stream
+        AN-->>B: message_start …
+        B-->>C: …
+        C--xB: connection closed
+        Note over B: axum drops the response body
+        B->>B: Drop → report(client_gone)
+        B->>Rec: finish_body(usage seen so far, outcome = truncated)
+        Rec->>S: record(body_end = client_gone, outcome = truncated)
+        Note over AN: upstream connection dropped (cancel, not drain)
+    end
+```
+
+How the record marks an incomplete count after a mid-body disconnect:
+
+| Response type | `usage` | `outcome` | `usage_uncertain` |
+|---|---|---|---|
+| SSE stream | tokens seen so far (input known, output partial) | `truncated` | `false` unless the parser hit something unreadable |
+| JSON body | none (an unfinished JSON body can't be parsed) | `truncated` | `true` |
+
+Milestone 2 bills `truncated` and uncertain records conservatively, from a reservation (see the plan).
+
+## 6. Upstream fails mid-stream
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant C as Client
+    participant B as Body
+    participant AN as Anthropic
+    participant Rec as Recorder
+    participant S as Sink
+
+    AN-->>B: message_start, deltas…
+    B-->>C: same bytes
+    alt connection reset
+        AN--xB: error
+    else silent longer than read_timeout
+        Note over B,AN: no bytes for read_timeout_secs
+        AN--xB: timeout error
+    end
+    B->>B: warn "upstream response body failed" (with request_id)
+    B->>Rec: finish_body(body_end = upstream_failed, outcome = truncated)
+    Rec->>S: record (partial usage)
+    B--xC: stream aborted (headers already sent, so no error status)
+```
+
+## Status codes at a glance
+
+| Situation | Client sees | `upstream_status` | Usage record? |
+|---|---|---|---|
+| Success | upstream status (200) | 200 | yes |
+| Missing or bad gateway key | 401 | none | no, throttled warning only |
+| Repeated or conflicting auth headers | 400 | none | no |
+| Key store down (M2) | 503 | none | no |
+| Body over 32 MiB | 413 `request_too_large` | none | yes |
+| `GET /v1/messages` | 401 without a key, 405 with a valid one (auth runs first) | none | no |
+| Cannot connect (refused, DNS) | 502 | none | yes |
+| Connect timeout | 504 | none | yes |
+| Connection lost after send | 502 | none | yes, uncertain |
+| Upstream silent past `read_timeout` | 504 | none | yes, uncertain |
+| Anthropic rejects operator key | 502 | 401 / 403 | yes |
+| Anthropic redirects | 502 | 3xx | yes |
+| Other Anthropic errors (400, 429, 500, 529…) | passed through | same | yes, no usage |

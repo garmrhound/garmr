@@ -60,7 +60,7 @@ docker build -t garmr .
 # The config must listen on 0.0.0.0 inside the container:
 #   [server]
 #   listen_addr = "0.0.0.0:8080"
-docker run --rm -p 127.0.0.1:8080:8080 \
+docker run --rm -p 127.0.0.1:8080:8080 --stop-timeout 10 \
   --read-only --cap-drop ALL --security-opt no-new-privileges \
   --pids-limit 64 --memory 512m \
   -v "$PWD/config/gateway.toml:/etc/garmr/gateway.toml:ro" \
@@ -72,7 +72,7 @@ The hardening flags are optional, but Garmr runs fine with all of them. It only 
 
 - **Small and sparse.** The image is about 14 MB: the release binary on [distroless](https://github.com/GoogleContainerTools/distroless) `cc`, which holds glibc, CA certificates and a non-root user, and no shell or package manager. Base images are pinned by digest in the `Dockerfile`.
 - **Runs as `nonroot`** (uid 65532). The config is mounted read-only. `ANTHROPIC_API_KEY` is passed through from your environment (`-e ANTHROPIC_API_KEY` with no value), so it never appears in the command line. It is still visible to anyone who can run `docker inspect` or reach the Docker socket, so treat Docker access on the host as access to the key. (Support for reading the key from a secrets file is planned.)
-- **`docker stop` is graceful.** On SIGTERM, Garmr stops accepting connections and gives open requests, streams included, up to 8 seconds to finish, inside Docker's 10-second grace period.
+- **`docker stop` is graceful.** On SIGTERM, Garmr stops accepting connections and gives open requests, streams included, up to 8 seconds to finish. Streams still open after that are cut, but still get a usage record. Give the container more than 8 seconds before SIGKILL: `--stop-timeout 10` as above. Docker Desktop was seen killing after about 3 seconds without it, which loses those records.
 - **Health check:** `GET /healthz` (no key needed). The image has no shell, so point your orchestrator's HTTP probe at it.
 - **Still needs TLS in front.** Inside the container Garmr listens on `0.0.0.0`, so the `127.0.0.1:` in `-p 127.0.0.1:8080:8080` is what keeps it local. Drop it only when a TLS-terminating proxy or load balancer sits in front. Otherwise gateway keys cross the network in clear text.
 
@@ -139,6 +139,10 @@ Records never contain prompts, responses or keys. Requests with a bad gateway ke
 | `GET /healthz` | none | Returns `ok`. |
 
 Errors use Anthropic's error shape (`{"type":"error","error":{"type":…,"message":…}}`), so SDKs handle them as usual. Every response carries `x-garmr-request-id`, and Anthropic's own `request-id` header is passed through.
+
+## How it works
+
+Architecture and sequence diagrams are in [`docs/`](docs/README.md): the request flow for every success and failure path, how usage is counted, startup, shutdown and deployment.
 
 ## Development
 

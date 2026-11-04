@@ -40,6 +40,7 @@ ENV GATEWAY_CONFIG=/etc/garmr/gateway.toml
 EXPOSE 8080
 USER nonroot:nonroot
 
-# SIGTERM (the default stop signal) drains open requests for up to 8s,
-# inside the 10s that `docker stop` allows.
+# SIGTERM (the default stop signal) drains open requests for up to 8s.
+# Run with --stop-timeout 10 (or more): Docker Desktop has been seen to
+# SIGKILL after ~3s otherwise, losing records of cut streams.
 ENTRYPOINT ["/usr/local/bin/garmr"]

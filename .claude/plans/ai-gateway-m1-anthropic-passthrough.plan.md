@@ -321,6 +321,7 @@ Manual validation:
   - **TLS from the container works.** A call with a fake key reached Anthropic, which answered 401, so the reqwest `rustls` platform verifier verified the certificate using the distroless CA store. The gateway returned its designed 502 and wrote a usage record.
   - **`docker stop` with nothing in flight** exited with code 0 in 0.15 s.
   - **`docker stop` mid-stream:** with a slow fake upstream streaming for about 4 s, `docker stop` waited 2.97 s while the drain finished the stream. The client received all 8 events, the usage record was `completed`/`complete`, and the exit code was 0.
+  - **Correction (found while fact-checking `docs/`):** plain `docker stop` on Docker Desktop 29.7.2 sent SIGKILL after about **3 s**, not 10 s. The test above passed only because its stream finished within 3 s. A 16 s stream with plain `docker stop` gave exit code 137 and no record. With `docker stop -t 15`, Garmr drained for 8 s, logged "drain timed out", still wrote the record (`truncated`/`client_gone`) and exited 0. The README, Dockerfile and docs now say to set `--stop-timeout 10` or more.
   - The plain-http startup warning fired for a non-local `base_url`, as designed.
 - Not done here: a real-key streaming call *from the container*. The host smoke test already covered real-key streaming, and the fake-key call proved TLS from the container.
 
