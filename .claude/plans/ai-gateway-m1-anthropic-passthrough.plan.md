@@ -95,6 +95,12 @@ Each task is test-first: write the failing test, make it pass, then clean up.
 ### Task 5: Non-streaming proxy
 - **Action**: `POST /v1/messages` forwards the body unchanged. It removes the client's auth headers and sets `x-api-key` to the real Anthropic key. It passes through `anthropic-version` and `anthropic-beta` unchanged, and returns the upstream status, headers and body. If Anthropic can't be reached, it returns 502 `api_error`. On timeout it returns 504.
 - **Validate**: Integration test with wiremock. The upstream receives the real key, never the gateway key. The response matches what upstream sent. Upstream 4xx/5xx errors are passed through unchanged.
+- **Security acceptance criteria** (from the security review of Tasks 3–4):
+  - Disable redirects (`reqwest::redirect::Policy::none()`). reqwest strips `Authorization` on cross-origin redirects but not `x-api-key`, so the real Anthropic key could follow a redirect to another host.
+  - Build upstream headers from an **allowlist**: `content-type`, `accept`, `anthropic-version`, `anthropic-beta`. Never forward `Authorization`, `x-api-key`, `Proxy-Authorization`, `Cookie`, `Host`, `Forwarded`, `X-Forwarded-*` or hop-by-hop headers.
+  - Set the real key with `set_sensitive(true)`.
+  - Map upstream **401/403 to 502 `api_error`**. Otherwise clients think their gateway key is bad when the operator's Anthropic key is the problem.
+  - Build the upstream URL by joining a fixed path onto `base_url`, never from client input. Warn at startup if `base_url` is plain `http` to a non-loopback host.
 
 ### Task 6: Usage extraction
 - **Action**: Parse `usage` from the JSON response: `input_tokens`, `output_tokens`, `cache_creation_input_tokens`, `cache_read_input_tokens`. For SSE, write an incremental parser. `message_start` carries the input and cache tokens, and `message_delta` carries the cumulative `output_tokens`. Events can be split across network chunks, so the parser must handle that.
@@ -108,8 +114,12 @@ Each task is test-first: write the failing test, make it pass, then clean up.
 - **Action**: After each request, emit one `tracing` event (target `usage`) with these fields: `request_id`, `org`, `team`, `developer`, `key_id`, `model`, the four token counts, `status`, `latency_ms`, `stream`. The record never contains prompt content or keys.
 - **Validate**: A test captures logs with a test subscriber and checks the fields are present and the forbidden fields are absent.
 
-### Task 9: README and example config
-- **Action**: Explain how to hash a key, run the gateway locally, and point the Anthropic SDK or curl at it.
+### Task 9: Key generation, README and example config
+- **Action**:
+  - Add a `garmr keygen` subcommand. It prints a new key, `sk-garmr-` followed by 32 CSPRNG bytes (256 bits), together with its SHA-256 hash to paste into the config.
+  - Document that hand-made keys are unsupported. The SHA-256 storage is only safe because keys are high-entropy.
+  - Explain how to run the gateway locally and point the Anthropic SDK or curl at it.
+  - Document TLS termination. The gateway speaks plain HTTP, so it should bind to loopback or sit behind TLS.
 - **Validate**: Follow the README by hand against the real Anthropic API once, as a manual smoke test.
 
 ### Task 10: Container image
@@ -159,6 +169,20 @@ Deferred to the task where they belong:
 - **M1 close**: run `cargo machete` to catch unused dependencies.
 - **Task 10 (container)**: TLS: confirm the reqwest 0.13 `rustls` default (aws-lc-rs plus the platform verifier) builds in the image and has CA certificates.
 - **Later, platform-specific (not planned)**: `PORT` env override for the listen address (Cloud Run); map tracing `level` to Cloud Logging `severity`.
+
+## Review follow-ups (from /rust-review + security review after Tasks 3–4)
+Fixed:
+- `KeyStore::resolve` returns `Result<Option<Arc<Identity>>, KeyStoreError>`, so a store outage gives 503 `AuthUnavailable`, not a misleading 401.
+- `Identity` is shared as `Arc` so cached stores don't clone strings per request.
+- Repeated `Authorization`/`x-api-key` headers are rejected (400).
+- Keys must start with `sk-garmr-` and be at most 256 bytes, checked before hashing.
+- Credential headers are marked sensitive after auth.
+- Strict rules are documented and pinned by tests: a malformed header never falls back to the other one, and a tab separator is rejected.
+- Trait and error docs added; test helpers simplified.
+
+Deferred:
+- **Task 8**: log 401s at `warn` with the peer IP (needs `ConnectInfo`), sampled or rate-limited.
+- **Later (post-M1)**: per-IP throttling of 401s, which with 256-bit keys is about DoS and log noise rather than guessing. Key revocation and expiry come with the M2 store. Optional HMAC pepper for stored hashes. Redact key hashes from `Config`'s `Debug` output if config is ever logged.
 
 ## Acceptance
 - [ ] All tasks complete

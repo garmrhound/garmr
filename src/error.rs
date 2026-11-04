@@ -23,6 +23,8 @@ pub enum GatewayError {
     UpstreamUnavailable,
     #[error("upstream provider timed out")]
     UpstreamTimeout,
+    #[error("authentication service is temporarily unavailable")]
+    AuthUnavailable,
     #[error("internal error")]
     Internal,
 }
@@ -34,6 +36,7 @@ impl GatewayError {
             Self::BadRequest(_) => StatusCode::BAD_REQUEST,
             Self::UpstreamUnavailable => StatusCode::BAD_GATEWAY,
             Self::UpstreamTimeout => StatusCode::GATEWAY_TIMEOUT,
+            Self::AuthUnavailable => StatusCode::SERVICE_UNAVAILABLE,
             Self::Internal => StatusCode::INTERNAL_SERVER_ERROR,
         }
     }
@@ -43,7 +46,10 @@ impl GatewayError {
         match self {
             Self::MissingKey | Self::InvalidKey => "authentication_error",
             Self::BadRequest(_) => "invalid_request_error",
-            Self::UpstreamUnavailable | Self::UpstreamTimeout | Self::Internal => "api_error",
+            Self::UpstreamUnavailable
+            | Self::UpstreamTimeout
+            | Self::AuthUnavailable
+            | Self::Internal => "api_error",
         }
     }
 }
@@ -76,6 +82,14 @@ mod tests {
         let body = body_json(response).await;
         assert_eq!(body["type"], "error");
         assert_eq!(body["error"]["type"], "authentication_error");
+    }
+
+    #[tokio::test]
+    async fn auth_unavailable_maps_to_503_api_error() {
+        let response = GatewayError::AuthUnavailable.into_response();
+
+        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(body_json(response).await["error"]["type"], "api_error");
     }
 
     #[tokio::test]

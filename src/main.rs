@@ -6,7 +6,7 @@ use std::{
 };
 
 use anyhow::Context;
-use garmr::{AppState, build_app, config::Config};
+use garmr::{AppState, build_app, config::Config, identity::ConfigKeyStore};
 use tokio::sync::Notify;
 use tracing_subscriber::{EnvFilter, fmt};
 
@@ -48,8 +48,9 @@ async fn run(config_path: &Path) -> anyhow::Result<()> {
         .with_context(|| format!("failed to bind {}", config.listen_addr))?;
     tracing::info!(addr = %config.listen_addr, keys = config.keys.len(), "gateway listening");
 
+    let state = AppState::new(Arc::new(ConfigKeyStore::new(&config.keys)));
     let stop_accepting = Arc::new(Notify::new());
-    let server = axum::serve(listener, build_app(AppState::default())).with_graceful_shutdown({
+    let server = axum::serve(listener, build_app(state)).with_graceful_shutdown({
         let stop_accepting = Arc::clone(&stop_accepting);
         async move { stop_accepting.notified().await }
     });
