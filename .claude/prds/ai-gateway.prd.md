@@ -104,7 +104,7 @@ We'll know we're right when **3 design partners from the author's customer conve
 
 | # | Milestone | Outcome | Status | Plan |
 |---|---|---|---|---|
-| 1 | Anthropic passthrough | A developer calls Claude through the gateway with a gateway-issued key, including streaming. Usage is logged per developer and team. | in-progress | `.claude/plans/ai-gateway-m1-anthropic-passthrough.plan.md` |
+| 1 | Anthropic passthrough | A developer calls Claude through the gateway with a gateway-issued key, including streaming. Usage is logged per developer and team. | complete | `.claude/plans/ai-gateway-m1-anthropic-passthrough.plan.md` |
 | 2 | Dollar & token budgets | Budgets per developer and team are enforced, with reset periods. Requests are blocked when a budget is used up. Costs come from the pricing API. | pending | — |
 | 3 | Budget visibility | Remaining budget appears in response headers and from the "my budget" endpoint. Prometheus metrics. | pending | — |
 | 3b | OpenAI-compatible endpoint | OpenAI SDK clients call Claude through `/v1/chat/completions`, streaming included. Budgets apply the same way. | pending | — |
