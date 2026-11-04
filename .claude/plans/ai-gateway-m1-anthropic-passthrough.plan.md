@@ -249,6 +249,35 @@ Deferred:
   - Worst-case memory is about 48 MiB per request (32 MiB request plus up to 16 MiB JSON meter).
 - **M2**: reserve-then-settle billing, charging the reservation for uncertain or truncated usage (fail closed). Confirm Anthropic doesn't bill 5xx or 529.
 
+## Review follow-ups (from /rust-review + security review after Task 8)
+Both reviews approved, with no CRITICAL findings. Both flagged the same uncertainty rule (HIGH and MEDIUM), which is fixed.
+
+Built differently from the Task 7 suggestion:
+- There is no middleware or shared `Mutex`. The handler owns a `UsageRecorder` guard (an `Option<Draft>` with a `Drop` impl) that writes exactly one record. `fail()` writes it on error. On success the guard moves into `MeteredBody`, which writes it when the body ends or is dropped. `Drop` writes it when the client leaves before any response, or on a panic.
+- Unauthenticated requests get **no usage record**, because spend is attributed to identities. They get a throttled `warn` line with the peer IP instead.
+- The request ID goes in an `x-garmr-request-id` header on every response, and in a tracing span. It is **not** added to JSON error bodies (a decision that replaces the Task 8 note after Tasks 1–2).
+
+Fixed after review:
+- Uncertainty is explicit: `fail(error, upstream_status, usage_uncertain)`. A send error counts as uncertain unless the connection was never made (`!is_connect()`). A reset after delivery was previously certain and is now uncertain; a connect timeout is no longer uncertain. Tested with a fake upstream that closes after reading the request.
+- `BodyEnd` and `BodyReport` moved into `record.rs`, so `metering → record` is the only dependency direction.
+- The request-ID middleware wraps the whole router, so 404 and 405 responses carry the ID too.
+- The model label is restricted to model-ID characters (`[A-Za-z0-9._:@/-]`, at most 128). Anything else becomes `"invalid"`.
+- Rejected-key warnings are throttled to one per second, with a count of the suppressed ones. The peer is logged as a plain IP string.
+- Config labels with control characters are rejected.
+- `logging::log_filter` warns on an invalid `RUST_LOG`. The forced `usage=info` directive is pinned by a test, and it is intentional that `usage=off` is overridden.
+- The upstream-body-failed warning carries `request_id`. Calls to the fake upstream log `Debug` causes.
+- Log tests now check every field, both levels (INFO and WARN) and unknown counts.
+- New integration tests: SSE end to end, upstream 500, a response dropped unread, a connection lost after send, the invalid-model label, and 405 with a request ID.
+
+Deferred:
+- **Task 9/10 docs**: behind a load balancer the logged peer is the balancer's IP. `X-Forwarded-For` is deliberately not trusted. If it is added later, trust it only from configured proxy CIDRs.
+- **Post-M1**: per-IP throttling of 401s.
+- **M2**:
+  - Price from the model in Anthropic's response (`message_start.message.model` or the JSON `model`), not the client's label, and fail closed when it is unknown.
+  - A durable sink, since log-line records are lost on SIGKILL, an abort, or the drain deadline.
+  - A sink must never panic in `Drop`; consider `catch_unwind`.
+  - `requested_model` parses up to 32 MiB of JSON; bound it if that shows up in profiles.
+
 ## Acceptance
 - [ ] All tasks complete
 - [ ] Validation passes, coverage at least 80%

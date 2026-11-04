@@ -1,0 +1,464 @@
+//! The usage record: one per authenticated `/v1/messages` request, written
+//! exactly once whatever happens to the request.
+//!
+//! [`UsageRecorder`] is a guard owned by the request handler:
+//! - on an error response, [`UsageRecorder::fail`] writes the record;
+//! - on success it moves into the metered response body, which writes the
+//!   record when the body ends or is dropped;
+//! - if the client leaves before any response (the handler future is
+//!   dropped, or a panic unwinds it), the guard's `Drop` writes it.
+//!
+//! A client that disconnects while still uploading its body never reaches
+//! the handler, so it gets no record; nothing was sent upstream either.
+//!
+//! The record never holds prompt content or keys: only identity labels, the
+//! requested model name, statuses, counts and timing.
+
+use std::{
+    sync::Arc,
+    time::{Duration, Instant},
+};
+
+use axum::{
+    http::StatusCode,
+    response::{IntoResponse, Response},
+};
+
+use crate::{
+    error::GatewayError,
+    identity::Identity,
+    request_id::RequestId,
+    usage::{StreamOutcome, Usage},
+};
+
+/// How a response body ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BodyEnd {
+    /// Upstream sent the whole body.
+    Complete,
+    /// Upstream failed mid-body (reset, idle timeout).
+    UpstreamFailed,
+    /// The body was dropped first: client disconnect or server shutdown.
+    ClientGone,
+}
+
+impl BodyEnd {
+    #[must_use]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Complete => "complete",
+            Self::UpstreamFailed => "upstream_failed",
+            Self::ClientGone => "client_gone",
+        }
+    }
+}
+
+/// What metering saw of one response body; becomes part of the usage record.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BodyReport {
+    /// Status sent to the client; `None` if no response was sent.
+    pub client_status: Option<StatusCode>,
+    pub upstream_status: Option<StatusCode>,
+    /// The response was an SSE stream.
+    pub stream: bool,
+    pub usage: Option<Usage>,
+    pub outcome: Option<StreamOutcome>,
+    pub body_end: BodyEnd,
+    /// Usage may be too low (unreadable, compressed or oversized response).
+    pub usage_uncertain: bool,
+}
+
+impl BodyReport {
+    /// The client left before any response existed.
+    pub(crate) fn client_gone_before_response() -> Self {
+        Self {
+            client_status: None,
+            upstream_status: None,
+            stream: false,
+            usage: None,
+            outcome: None,
+            body_end: BodyEnd::ClientGone,
+            usage_uncertain: false,
+        }
+    }
+}
+
+/// What one authenticated request used.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UsageRecord {
+    pub request_id: String,
+    pub identity: Arc<Identity>,
+    /// Model named in the request body (client-supplied, at most 128 bytes).
+    pub model: Option<String>,
+    /// Status sent to the client; `None` if it left before any response.
+    pub status: Option<StatusCode>,
+    /// Status Anthropic returned; `None` if it never answered.
+    pub upstream_status: Option<StatusCode>,
+    /// The response was an SSE stream.
+    pub stream: bool,
+    pub usage: Option<Usage>,
+    /// What the usage parser saw; `None` when there was no upstream body.
+    pub outcome: Option<StreamOutcome>,
+    /// How the response body ended; `None` when there was no upstream body.
+    pub body_end: Option<BodyEnd>,
+    /// Usage may be too low: tokens may have been spent that we did not see.
+    pub usage_uncertain: bool,
+    /// From the start of the handler until the record was written.
+    pub latency: Duration,
+}
+
+/// Where usage records go: a log line today, budget accounting in M2.
+/// Called from `Drop` and stream polls, so it must never block or panic.
+pub trait UsageSink: Send + Sync {
+    fn record(&self, record: UsageRecord);
+}
+
+/// Writes each record as a structured log event with target `usage`.
+/// `main` keeps that target enabled whatever `RUST_LOG` says.
+pub struct LogUsageSink;
+
+macro_rules! log_usage_record {
+    ($level:ident, $record:expr) => {{
+        let record = $record;
+        let usage = record.usage.unwrap_or_default();
+        tracing::$level!(
+            target: "usage",
+            request_id = record.request_id.as_str(),
+            org = record.identity.org.as_str(),
+            team = record.identity.team.as_str(),
+            developer = record.identity.developer.as_str(),
+            key_id = record.identity.key_id.as_str(),
+            model = record.model.as_deref(),
+            status = record.status.map(|status| status.as_u16()),
+            upstream_status = record.upstream_status.map(|status| status.as_u16()),
+            stream = record.stream,
+            outcome = record.outcome.map(StreamOutcome::as_str),
+            body_end = record.body_end.map(BodyEnd::as_str),
+            usage_known = record.usage.is_some(),
+            usage_uncertain = record.usage_uncertain,
+            input_tokens = usage.input_tokens,
+            output_tokens = usage.output_tokens,
+            cache_creation_input_tokens = usage.cache_creation_input_tokens,
+            cache_read_input_tokens = usage.cache_read_input_tokens,
+            latency_ms = u64::try_from(record.latency.as_millis()).unwrap_or(u64::MAX),
+            "usage"
+        )
+    }};
+}
+
+impl UsageSink for LogUsageSink {
+    fn record(&self, record: UsageRecord) {
+        if record.usage_uncertain {
+            log_usage_record!(warn, &record);
+        } else {
+            log_usage_record!(info, &record);
+        }
+    }
+}
+
+/// Guard that writes exactly one [`UsageRecord`]; see the module docs.
+pub struct UsageRecorder {
+    draft: Option<Draft>,
+}
+
+struct Draft {
+    sink: Arc<dyn UsageSink>,
+    request_id: RequestId,
+    identity: Arc<Identity>,
+    model: Option<String>,
+    start: Instant,
+    /// The request has been handed to Anthropic, so tokens may be spent.
+    sent_upstream: bool,
+}
+
+impl UsageRecorder {
+    #[must_use]
+    pub fn start(sink: Arc<dyn UsageSink>, request_id: RequestId, identity: Arc<Identity>) -> Self {
+        Self {
+            draft: Some(Draft {
+                sink,
+                request_id,
+                identity,
+                model: None,
+                start: Instant::now(),
+                sent_upstream: false,
+            }),
+        }
+    }
+
+    #[must_use]
+    pub fn with_model(mut self, model: Option<String>) -> Self {
+        if let Some(draft) = self.draft.as_mut() {
+            draft.model = model;
+        }
+        self
+    }
+
+    /// Call just before the request goes to Anthropic.
+    #[must_use]
+    pub fn sent_upstream(mut self) -> Self {
+        if let Some(draft) = self.draft.as_mut() {
+            draft.sent_upstream = true;
+        }
+        self
+    }
+
+    /// Writes the record for a request that ends in `error`, and returns the
+    /// error response. `upstream_status` is set if Anthropic answered;
+    /// `usage_uncertain` when Anthropic may have spent tokens anyway (the
+    /// request was delivered but no answer came back).
+    pub fn fail(
+        mut self,
+        error: GatewayError,
+        upstream_status: Option<StatusCode>,
+        usage_uncertain: bool,
+    ) -> Response {
+        if let Some(draft) = self.draft.take() {
+            draft.write(Some(error.status()), upstream_status, None, usage_uncertain);
+        }
+        error.into_response()
+    }
+
+    /// The request ID, for log lines written outside the request span.
+    #[must_use]
+    pub fn request_id(&self) -> &str {
+        self.draft
+            .as_ref()
+            .map_or("", |draft| draft.request_id.as_str())
+    }
+
+    /// Writes the record for a response whose body has ended.
+    pub(crate) fn finish_body(mut self, report: BodyReport) {
+        if let Some(draft) = self.draft.take() {
+            draft.write_body(report);
+        }
+    }
+}
+
+impl Drop for UsageRecorder {
+    /// The client left before any response was produced.
+    fn drop(&mut self) {
+        if let Some(draft) = self.draft.take() {
+            let uncertain = draft.sent_upstream;
+            let gone = BodyReport::client_gone_before_response();
+            draft.write_body(BodyReport {
+                usage_uncertain: uncertain,
+                ..gone
+            });
+        }
+    }
+}
+
+impl Draft {
+    fn write(
+        self,
+        status: Option<StatusCode>,
+        upstream_status: Option<StatusCode>,
+        body: Option<BodyReport>,
+        usage_uncertain: bool,
+    ) {
+        let record = UsageRecord {
+            request_id: self.request_id.as_str().to_string(),
+            identity: self.identity,
+            model: self.model,
+            status,
+            upstream_status,
+            stream: body.as_ref().is_some_and(|body| body.stream),
+            usage: body.as_ref().and_then(|body| body.usage),
+            outcome: body.as_ref().and_then(|body| body.outcome),
+            body_end: body.as_ref().map(|body| body.body_end),
+            usage_uncertain,
+            latency: self.start.elapsed(),
+        };
+        self.sink.record(record);
+    }
+
+    fn write_body(self, body: BodyReport) {
+        let uncertain = body.usage_uncertain;
+        let status = body.client_status;
+        let upstream_status = body.upstream_status;
+        self.write(status, upstream_status, Some(body), uncertain);
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod test_support {
+    use std::sync::Mutex;
+
+    use super::*;
+
+    /// Keeps every record so tests can inspect them.
+    #[derive(Default)]
+    pub struct Recorder(pub Mutex<Vec<UsageRecord>>);
+
+    impl UsageSink for Recorder {
+        fn record(&self, record: UsageRecord) {
+            self.0.lock().unwrap().push(record);
+        }
+    }
+
+    pub fn alice() -> Arc<Identity> {
+        Arc::new(Identity {
+            key_id: "alice-laptop".to_string(),
+            developer: "alice".to_string(),
+            team: "payments".to_string(),
+            org: "acme".to_string(),
+        })
+    }
+
+    pub fn recorder_into(sink: &Arc<Recorder>) -> UsageRecorder {
+        UsageRecorder::start(sink.clone(), RequestId::generate(), alice())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{
+        io::Write,
+        sync::{Arc, Mutex},
+    };
+
+    use super::{test_support::*, *};
+
+    #[test]
+    fn dropped_recorder_writes_one_client_gone_record() {
+        let sink = Arc::new(Recorder::default());
+
+        drop(
+            recorder_into(&sink)
+                .with_model(Some("m".into()))
+                .sent_upstream(),
+        );
+
+        let records = sink.0.lock().unwrap();
+        assert_eq!(records.len(), 1);
+        assert_eq!(records[0].status, None);
+        assert_eq!(records[0].body_end, Some(BodyEnd::ClientGone));
+        assert!(records[0].usage_uncertain);
+        assert_eq!(records[0].model.as_deref(), Some("m"));
+    }
+
+    #[test]
+    fn dropped_before_sending_upstream_is_not_uncertain() {
+        let sink = Arc::new(Recorder::default());
+
+        drop(recorder_into(&sink));
+
+        assert!(!sink.0.lock().unwrap()[0].usage_uncertain);
+    }
+
+    #[test]
+    fn fail_writes_one_record_with_the_error_status() {
+        let sink = Arc::new(Recorder::default());
+
+        let response = recorder_into(&sink).fail(GatewayError::UpstreamUnavailable, None, false);
+
+        assert_eq!(response.status(), StatusCode::BAD_GATEWAY);
+        let records = sink.0.lock().unwrap();
+        assert_eq!(records.len(), 1, "fail then drop must not write twice");
+        assert_eq!(records[0].status, Some(StatusCode::BAD_GATEWAY));
+        assert_eq!(records[0].body_end, None);
+    }
+
+    /// Captures what the JSON log formatter writes.
+    #[derive(Clone, Default)]
+    struct Captured(Arc<Mutex<Vec<u8>>>);
+
+    impl Write for Captured {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(bytes);
+            Ok(bytes.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    /// Logs `record` through [`LogUsageSink`] and returns the JSON event.
+    fn log_as_json(record: UsageRecord) -> (serde_json::Value, String) {
+        let captured = Captured::default();
+        let writer = captured.clone();
+        let subscriber = tracing_subscriber::fmt()
+            .json()
+            .with_writer(move || writer.clone())
+            .finish();
+
+        tracing::subscriber::with_default(subscriber, || LogUsageSink.record(record));
+
+        let line = String::from_utf8(captured.0.lock().unwrap().clone()).unwrap();
+        (serde_json::from_str(line.trim()).unwrap(), line)
+    }
+
+    fn complete_record() -> UsageRecord {
+        UsageRecord {
+            request_id: "req_garmr_1".to_string(),
+            identity: alice(),
+            model: Some("claude-sonnet-5-5".to_string()),
+            status: Some(StatusCode::OK),
+            upstream_status: Some(StatusCode::OK),
+            stream: true,
+            usage: Some(Usage {
+                input_tokens: 25,
+                output_tokens: 15,
+                cache_creation_input_tokens: 0,
+                cache_read_input_tokens: 10,
+            }),
+            outcome: Some(StreamOutcome::Completed),
+            body_end: Some(BodyEnd::Complete),
+            usage_uncertain: false,
+            latency: Duration::from_millis(1234),
+        }
+    }
+
+    #[test]
+    fn log_record_has_the_documented_fields_and_nothing_secret() {
+        let (event, line) = log_as_json(complete_record());
+
+        assert_eq!(event["target"], "usage");
+        assert_eq!(event["level"], "INFO");
+        let fields = &event["fields"];
+        for (name, expected) in [
+            ("request_id", serde_json::json!("req_garmr_1")),
+            ("org", serde_json::json!("acme")),
+            ("team", serde_json::json!("payments")),
+            ("developer", serde_json::json!("alice")),
+            ("key_id", serde_json::json!("alice-laptop")),
+            ("model", serde_json::json!("claude-sonnet-5-5")),
+            ("status", serde_json::json!(200)),
+            ("stream", serde_json::json!(true)),
+            ("outcome", serde_json::json!("completed")),
+            ("body_end", serde_json::json!("complete")),
+            ("input_tokens", serde_json::json!(25)),
+            ("output_tokens", serde_json::json!(15)),
+            ("cache_creation_input_tokens", serde_json::json!(0)),
+            ("cache_read_input_tokens", serde_json::json!(10)),
+            ("latency_ms", serde_json::json!(1234)),
+            ("upstream_status", serde_json::json!(200)),
+            ("usage_known", serde_json::json!(true)),
+            ("usage_uncertain", serde_json::json!(false)),
+        ] {
+            assert_eq!(fields[name], expected, "field {name}");
+        }
+        for forbidden in ["sk-", "key_sha256", "messages", "content", "api_key"] {
+            assert!(
+                !line.contains(forbidden),
+                "log line must not contain {forbidden}"
+            );
+        }
+    }
+
+    #[test]
+    fn uncertain_usage_is_logged_at_warn_with_unknown_counts() {
+        let record = UsageRecord {
+            usage: None,
+            usage_uncertain: true,
+            ..complete_record()
+        };
+
+        let (event, _) = log_as_json(record);
+
+        assert_eq!(event["level"], "WARN");
+        assert_eq!(event["fields"]["usage_known"], false);
+        assert_eq!(event["fields"]["usage_uncertain"], true);
+    }
+}

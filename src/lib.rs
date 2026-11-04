@@ -4,8 +4,11 @@ pub mod auth;
 pub mod config;
 pub mod error;
 pub mod identity;
+pub mod logging;
 pub mod metering;
 pub mod proxy;
+pub mod record;
+pub mod request_id;
 pub mod usage;
 
 use std::sync::Arc;
@@ -13,14 +16,14 @@ use std::sync::Arc;
 use axum::{
     Router,
     extract::DefaultBodyLimit,
-    middleware::from_fn_with_state,
+    middleware::{from_fn, from_fn_with_state},
     routing::{get, post},
 };
 
 use crate::{
     identity::KeyStore,
-    metering::{LogUsageSink, UsageSink},
     proxy::Upstream,
+    record::{LogUsageSink, UsageSink},
 };
 
 /// Shared state handed to every request handler.
@@ -30,7 +33,7 @@ pub struct AppState {
     pub keys: Arc<dyn KeyStore>,
     /// The Anthropic API, with the operator's key.
     pub upstream: Arc<Upstream>,
-    /// Receives one usage report per proxied request.
+    /// Receives one usage record per authenticated request.
     pub usage_sink: Arc<dyn UsageSink>,
 }
 
@@ -61,6 +64,8 @@ pub fn build_app(state: AppState) -> Router {
     Router::new()
         .route("/healthz", get(healthz))
         .merge(api)
+        // Outermost, so every response (auth errors, 404, 405) carries an ID.
+        .layer(from_fn(request_id::assign_request_id))
         .with_state(state)
 }
 

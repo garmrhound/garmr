@@ -11,8 +11,8 @@ use garmr::{
     AppState, build_app,
     config::{ANTHROPIC_API_KEY_ENV, Config},
     identity::{ConfigKeyStore, hash_key},
-    metering::{UsageReport, UsageSink},
     proxy::Upstream,
+    record::{UsageRecord, UsageSink},
 };
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
@@ -69,17 +69,17 @@ org = "acme"
 /// Keeps every usage report so tests can inspect them.
 #[derive(Default)]
 pub struct RecordingSink {
-    reports: Mutex<Vec<UsageReport>>,
+    reports: Mutex<Vec<UsageRecord>>,
 }
 
 impl RecordingSink {
-    pub fn reports(&self) -> Vec<UsageReport> {
+    pub fn reports(&self) -> Vec<UsageRecord> {
         self.reports.lock().unwrap().clone()
     }
 }
 
 impl UsageSink for RecordingSink {
-    fn record(&self, report: UsageReport) {
+    fn record(&self, report: UsageRecord) {
         self.reports.lock().unwrap().push(report);
     }
 }
@@ -114,6 +114,34 @@ pub async fn scripted_upstream(content_type: &'static str, steps: Vec<Step>) -> 
                 Step::Hang => std::future::pending::<()>().await,
             }
         }
+    });
+    format!("http://{addr}")
+}
+
+/// A fake Anthropic that reads one request and then never answers.
+/// The returned receiver fires once the request has fully arrived.
+pub async fn silent_upstream() -> (String, tokio::sync::oneshot::Receiver<()>) {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (arrived, arrived_rx) = tokio::sync::oneshot::channel();
+    tokio::spawn(async move {
+        let (mut socket, _) = listener.accept().await.unwrap();
+        read_request(&mut socket).await;
+        let _ = arrived.send(());
+        std::future::pending::<()>().await;
+    });
+    (format!("http://{addr}"), arrived_rx)
+}
+
+/// A fake Anthropic that reads one request, then closes the connection
+/// without answering: the request was delivered, the response never came.
+pub async fn closing_upstream() -> String {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let (mut socket, _) = listener.accept().await.unwrap();
+        read_request(&mut socket).await;
+        drop(socket);
     });
     format!("http://{addr}")
 }

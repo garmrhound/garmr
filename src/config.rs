@@ -218,9 +218,12 @@ fn validate_key(raw: FileKey) -> Result<KeyEntry, ConfigError> {
         ("org", &raw.org),
     ] {
         // Labels become budget buckets, so "alice" and "alice " must not both exist.
-        if value.trim().is_empty() || value.trim() != value.as_str() {
+        let malformed = value.trim().is_empty()
+            || value.trim() != value.as_str()
+            || value.chars().any(char::is_control);
+        if malformed {
             return Err(ConfigError::Invalid(format!(
-                "key {:?}: {field} must not be blank or have surrounding whitespace",
+                "key {:?}: {field} must not be blank, have surrounding whitespace or contain control characters",
                 raw.id
             )));
         }
@@ -421,6 +424,12 @@ org = "acme"
     fn identity_label_with_surrounding_whitespace_is_rejected() {
         // "alice " and "alice" would otherwise become separate budget buckets.
         assert_invalid(&config_toml(&key_toml("alice", ALICE_HASH, "alice ")));
+    }
+
+    #[test]
+    fn identity_label_with_control_characters_is_rejected() {
+        // Labels are written to logs and later to budget storage.
+        assert_invalid(&config_toml(&key_toml("alice", ALICE_HASH, "ali\\u0007ce")));
     }
 
     #[test]

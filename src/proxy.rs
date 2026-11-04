@@ -9,28 +9,37 @@
 //! - Only allowlisted response headers come back, so operator details (such as
 //!   the Anthropic organisation id) stay private.
 
-use std::sync::Arc;
+use std::{borrow::Cow, sync::Arc};
 
 use axum::{
+    Extension,
     body::{Body, Bytes},
     extract::{State, rejection::BytesRejection},
     http::{HeaderMap, HeaderName, HeaderValue, StatusCode, header},
     response::Response,
 };
 use futures_util::TryStreamExt;
+use serde::Deserialize;
 use url::{Host, Url};
 
 use crate::{
     AppState,
     config::UpstreamConfig,
     error::GatewayError,
+    identity::Identity,
     metering::{Meter, MeteredBody},
+    record::UsageRecorder,
+    request_id::RequestId,
 };
 
 /// Largest request body accepted. Matches the Messages API limit; images and
 /// PDFs make requests far bigger than axum's 2 MB default.
 pub const MAX_REQUEST_BODY_BYTES: usize = 32 * 1024 * 1024;
 
+/// Longest model name kept in the usage record.
+const MAX_MODEL_LEN: usize = 128;
+/// Usage-record label for a `model` that is not a plausible model name.
+const INVALID_MODEL_LABEL: &str = "invalid";
 const USER_AGENT: &str = concat!("garmr/", env!("CARGO_PKG_VERSION"));
 const MESSAGES_PATH: &str = "v1/messages";
 const X_API_KEY: HeaderName = HeaderName::from_static("x-api-key");
@@ -129,35 +138,80 @@ pub fn is_cleartext_remote(url: &Url) -> bool {
     url.scheme() == "http" && !is_loopback
 }
 
-/// `POST /v1/messages`. Runs after [`crate::auth::require_identity`].
+/// `POST /v1/messages`. Runs after [`crate::auth::require_identity`], so the
+/// identity and request ID are in the request extensions.
+///
+/// Owns the request's [`UsageRecorder`]; every exit path hands it on, so
+/// exactly one usage record is written.
 pub async fn messages(
     State(state): State<AppState>,
+    Extension(request_id): Extension<RequestId>,
+    Extension(identity): Extension<Arc<Identity>>,
     headers: HeaderMap,
     body: Result<Bytes, BytesRejection>,
-) -> Result<Response, GatewayError> {
-    let body = body.map_err(body_rejection)?;
+) -> Response {
+    let recorder = UsageRecorder::start(Arc::clone(&state.usage_sink), request_id, identity);
+    let body = match body {
+        Ok(body) => body,
+        Err(rejection) => return recorder.fail(body_rejection(rejection), None, false),
+    };
+    let recorder = recorder.with_model(requested_model(&body)).sent_upstream();
+
     let upstream = &state.upstream;
-    let response = upstream
+    let sent = upstream
         .client
         .post(upstream.messages_url.clone())
         .headers(upstream_request_headers(&headers, &upstream.api_key))
         .body(body)
         .send()
-        .await
-        .map_err(upstream_send_error)?;
+        .await;
+    let response = match sent {
+        Ok(response) => response,
+        Err(error) => {
+            let (error, usage_uncertain) = upstream_send_error(error);
+            return recorder.fail(error, None, usage_uncertain);
+        }
+    };
 
     let status = response.status();
-    check_upstream_status(status)?;
+    if let Err(error) = check_upstream_status(status) {
+        // Anthropic answered with a status it does not bill for.
+        return recorder.fail(error, Some(status), false);
+    }
 
     let headers = client_response_headers(response.headers());
     let meter = Meter::for_response(status, response.headers());
     // Stream the body through as it arrives, metering each chunk on the way.
     let upstream_body = Box::pin(response.bytes_stream().map_err(reqwest::Error::without_url));
-    let metered = MeteredBody::new(upstream_body, meter, status, Arc::clone(&state.usage_sink));
+    let metered = MeteredBody::new(upstream_body, meter, status, recorder);
     let mut client_response = Response::new(Body::from_stream(metered));
     *client_response.status_mut() = status;
     *client_response.headers_mut() = headers;
-    Ok(client_response)
+    client_response
+}
+
+/// The `model` named in the request body, cut to [`MAX_MODEL_LEN`] bytes, or
+/// [`INVALID_MODEL_LABEL`] if it holds anything but model-name characters.
+/// Client-supplied: only a label. M2 prices from the model Anthropic reports.
+fn requested_model(body: &[u8]) -> Option<String> {
+    #[derive(Deserialize)]
+    struct MessagesRequest<'a> {
+        #[serde(borrow)]
+        model: Option<Cow<'a, str>>,
+    }
+    let request: MessagesRequest = serde_json::from_slice(body).ok()?;
+    let model = request.model?;
+    let is_model_name = !model.is_empty() && model.bytes().all(is_model_name_byte);
+    if !is_model_name {
+        return Some(INVALID_MODEL_LABEL.to_string());
+    }
+    // ASCII only, so any byte index is a char boundary.
+    Some(model[..model.len().min(MAX_MODEL_LEN)].to_string())
+}
+
+/// Characters seen in Anthropic, Bedrock and Vertex model IDs.
+fn is_model_name_byte(byte: u8) -> bool {
+    byte.is_ascii_alphanumeric() || b"._:@/-".contains(&byte)
 }
 
 fn upstream_request_headers(client_headers: &HeaderMap, api_key: &HeaderValue) -> HeaderMap {
@@ -208,15 +262,19 @@ fn body_rejection(rejection: BytesRejection) -> GatewayError {
     }
 }
 
-fn upstream_send_error(error: reqwest::Error) -> GatewayError {
+/// Maps a failed upstream call to the client error, plus whether Anthropic
+/// may have spent tokens: anything but a failed connection means the request
+/// may have been delivered.
+fn upstream_send_error(error: reqwest::Error) -> (GatewayError, bool) {
     // `without_url`: the base URL may carry credentials for an internal proxy.
     let error = error.without_url();
+    let maybe_delivered = !error.is_connect();
     if error.is_timeout() {
-        tracing::warn!(error = %error, "upstream timed out");
-        GatewayError::UpstreamTimeout
+        tracing::warn!(error = ?error, "upstream timed out");
+        (GatewayError::UpstreamTimeout, maybe_delivered)
     } else {
-        tracing::warn!(error = %error, "upstream request failed");
-        GatewayError::UpstreamUnavailable
+        tracing::warn!(error = ?error, "upstream request failed");
+        (GatewayError::UpstreamUnavailable, maybe_delivered)
     }
 }
 
@@ -272,6 +330,56 @@ mod tests {
             assert_eq!(
                 messages_url(&url(base)).unwrap().as_str(),
                 "https://proxy.internal/anthropic/v1/messages"
+            );
+        }
+    }
+
+    #[test]
+    fn requested_model_is_read_from_the_body() {
+        let model = requested_model(br#"{"max_tokens":1,"model":"claude-sonnet-5-5"}"#);
+
+        assert_eq!(model.as_deref(), Some("claude-sonnet-5-5"));
+    }
+
+    #[test]
+    fn requested_model_is_none_for_odd_bodies() {
+        for body in [&b"not json"[..], br#"{"model":7}"#, br#"{}"#] {
+            assert_eq!(requested_model(body), None);
+        }
+    }
+
+    #[test]
+    fn long_model_name_is_cut_to_the_limit() {
+        let body = serde_json::json!({ "model": "m".repeat(1000) }).to_string();
+
+        assert_eq!(
+            requested_model(body.as_bytes()).unwrap().len(),
+            MAX_MODEL_LEN
+        );
+    }
+
+    #[test]
+    fn model_names_from_all_providers_are_kept() {
+        for model in [
+            "claude-sonnet-5-5",
+            "anthropic.claude-v2:1",
+            "claude@20250101",
+            "org/model_1",
+        ] {
+            let body = serde_json::json!({ "model": model }).to_string();
+
+            assert_eq!(requested_model(body.as_bytes()).as_deref(), Some(model));
+        }
+    }
+
+    #[test]
+    fn model_name_with_other_characters_is_labelled_invalid() {
+        for model in ["é", "a b", "a\nb", "a\"b", ""] {
+            let body = serde_json::json!({ "model": model }).to_string();
+
+            assert_eq!(
+                requested_model(body.as_bytes()).as_deref(),
+                Some(INVALID_MODEL_LABEL)
             );
         }
     }

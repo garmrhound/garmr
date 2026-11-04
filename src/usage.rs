@@ -66,6 +66,17 @@ pub enum StreamOutcome {
     Truncated,
 }
 
+impl StreamOutcome {
+    #[must_use]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Completed => "completed",
+            Self::Errored => "errored",
+            Self::Truncated => "truncated",
+        }
+    }
+}
+
 /// What a stream used, produced by [`SseUsageParser::finish`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct StreamSummary {

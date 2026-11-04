@@ -1,4 +1,5 @@
 use std::{
+    net::SocketAddr,
     path::{Path, PathBuf},
     process::ExitCode,
     sync::Arc,
@@ -10,6 +11,7 @@ use garmr::{
     AppState, build_app,
     config::Config,
     identity::ConfigKeyStore,
+    logging::log_filter,
     proxy::{Upstream, is_cleartext_remote},
 };
 use tokio::sync::Notify;
@@ -24,10 +26,12 @@ const SHUTDOWN_DRAIN_TIMEOUT: Duration = Duration::from_secs(8);
 
 #[tokio::main]
 async fn main() -> ExitCode {
-    fmt()
-        .json()
-        .with_env_filter(EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into()))
-        .init();
+    let rust_log = std::env::var(EnvFilter::DEFAULT_ENV).ok();
+    let (filter, rust_log_invalid) = log_filter(rust_log.as_deref());
+    fmt().json().with_env_filter(filter).init();
+    if rust_log_invalid {
+        tracing::warn!("RUST_LOG is invalid; using the default log level");
+    }
 
     let config_path = std::env::var(CONFIG_PATH_ENV)
         .map(PathBuf::from)
@@ -62,7 +66,8 @@ async fn run(config_path: &Path) -> anyhow::Result<()> {
     let upstream = Arc::new(Upstream::new(&config.upstream).context("failed to set up upstream")?);
     let state = AppState::new(Arc::new(ConfigKeyStore::new(&config.keys)), upstream);
     let stop_accepting = Arc::new(Notify::new());
-    let server = axum::serve(listener, build_app(state)).with_graceful_shutdown({
+    let app = build_app(state).into_make_service_with_connect_info::<SocketAddr>();
+    let server = axum::serve(listener, app).with_graceful_shutdown({
         let stop_accepting = Arc::clone(&stop_accepting);
         async move { stop_accepting.notified().await }
     });

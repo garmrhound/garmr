@@ -10,7 +10,7 @@ use axum::{
 };
 use common::{ALICE_KEY, Step, gateway_with_sink, scripted_upstream};
 use garmr::{
-    metering::BodyEnd,
+    record::BodyEnd,
     usage::{StreamOutcome, Usage},
 };
 use http_body_util::BodyExt;
@@ -68,10 +68,11 @@ async fn non_streaming_response_reports_usage_once() {
     let reports = sink.reports();
     assert_eq!(reports.len(), 1);
     let report = &reports[0];
-    assert_eq!(report.status, StatusCode::OK);
+    assert_eq!(report.status, Some(StatusCode::OK));
+    assert_eq!(report.upstream_status, Some(StatusCode::OK));
     assert!(!report.stream);
-    assert_eq!(report.outcome, StreamOutcome::Completed);
-    assert_eq!(report.body_end, BodyEnd::Complete);
+    assert_eq!(report.outcome, Some(StreamOutcome::Completed));
+    assert_eq!(report.body_end, Some(BodyEnd::Complete));
     assert!(!report.usage_uncertain);
     let usage = report.usage.unwrap();
     assert_eq!((usage.input_tokens, usage.output_tokens), (3, 2));
@@ -94,7 +95,7 @@ async fn stream_is_relayed_byte_for_byte_and_reports_usage() {
     assert_eq!(reports.len(), 1);
     assert!(reports[0].stream);
     assert_eq!(reports[0].usage, Some(COMPLETE_USAGE));
-    assert_eq!(reports[0].outcome, StreamOutcome::Completed);
+    assert_eq!(reports[0].outcome, Some(StreamOutcome::Completed));
 }
 
 #[tokio::test]
@@ -121,8 +122,8 @@ async fn events_reach_client_before_upstream_finishes_and_disconnect_is_reported
 
     let reports = sink.reports();
     assert_eq!(reports.len(), 1);
-    assert_eq!(reports[0].outcome, StreamOutcome::Truncated);
-    assert_eq!(reports[0].body_end, BodyEnd::ClientGone);
+    assert_eq!(reports[0].outcome, Some(StreamOutcome::Truncated));
+    assert_eq!(reports[0].body_end, Some(BodyEnd::ClientGone));
     assert_eq!(reports[0].usage.unwrap().input_tokens, 25);
 }
 
@@ -145,7 +146,7 @@ async fn stream_may_outlast_read_timeout_while_upstream_keeps_sending() {
     let relayed = response.into_body().collect().await.unwrap().to_bytes();
 
     assert_eq!(relayed, COMPLETE_SSE.as_bytes());
-    assert_eq!(sink.reports()[0].outcome, StreamOutcome::Completed);
+    assert_eq!(sink.reports()[0].outcome, Some(StreamOutcome::Completed));
 }
 
 #[tokio::test]
@@ -163,8 +164,8 @@ async fn stalled_stream_is_cut_after_read_timeout_and_reported() {
     assert!(result.is_err(), "client sees the stream end abnormally");
     let reports = sink.reports();
     assert_eq!(reports.len(), 1);
-    assert_eq!(reports[0].outcome, StreamOutcome::Truncated);
-    assert_eq!(reports[0].body_end, BodyEnd::UpstreamFailed);
+    assert_eq!(reports[0].outcome, Some(StreamOutcome::Truncated));
+    assert_eq!(reports[0].body_end, Some(BodyEnd::UpstreamFailed));
     assert_eq!(reports[0].usage.unwrap().input_tokens, 25);
 }
 
@@ -185,7 +186,7 @@ async fn upstream_error_response_is_reported_without_usage() {
 
     let reports = sink.reports();
     assert_eq!(reports.len(), 1);
-    assert_eq!(reports[0].status, StatusCode::BAD_REQUEST);
+    assert_eq!(reports[0].status, Some(StatusCode::BAD_REQUEST));
     assert_eq!(reports[0].usage, None);
     assert!(!reports[0].usage_uncertain);
 }

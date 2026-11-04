@@ -1,5 +1,5 @@
 //! Metering: counts the usage of each proxied response as it streams through
-//! and reports it exactly once, when the body ends or is dropped (client
+//! and reports it exactly once (through the request's [`UsageRecorder`]), when the body ends or is dropped (client
 //! disconnect, upstream failure, shutdown).
 //!
 //! The parser is chosen from what *upstream* sent (`Content-Type`), never from
@@ -8,7 +8,6 @@
 use std::{
     fmt::Debug,
     pin::Pin,
-    sync::Arc,
     task::{Context, Poll},
 };
 
@@ -16,76 +15,14 @@ use axum::http::{HeaderMap, StatusCode, header};
 use bytes::Bytes;
 use futures_util::Stream;
 
-use crate::usage::{SseUsageParser, StreamOutcome, Usage};
+use crate::{
+    record::{BodyEnd, BodyReport, UsageRecorder},
+    usage::{SseUsageParser, StreamOutcome, Usage},
+};
 
 /// Largest non-streaming response body kept for reading usage. Larger bodies
 /// still pass through, but their usage is reported as uncertain.
 pub const MAX_METERED_JSON_BYTES: usize = 8 * 1024 * 1024;
-
-/// What one proxied request used. Reported exactly once per request.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct UsageReport {
-    /// Status Anthropic returned.
-    pub status: StatusCode,
-    /// The response was an SSE stream.
-    pub stream: bool,
-    pub usage: Option<Usage>,
-    /// What the parser saw: did the message finish?
-    pub outcome: StreamOutcome,
-    /// How the body ended on the wire.
-    pub body_end: BodyEnd,
-    /// Usage may be too low (unreadable, compressed or oversized response).
-    pub usage_uncertain: bool,
-}
-
-/// How a response body ended.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum BodyEnd {
-    /// Upstream sent the whole body.
-    Complete,
-    /// Upstream failed mid-body (reset, idle timeout).
-    UpstreamFailed,
-    /// The body was dropped first: client disconnect or server shutdown.
-    ClientGone,
-}
-
-/// Where usage reports go: a log line today, budget accounting in M2.
-/// Called from a stream's poll or drop, so it must not block.
-pub trait UsageSink: Send + Sync {
-    fn record(&self, report: UsageReport);
-}
-
-/// Writes each report as a structured log event with target `usage`.
-pub struct LogUsageSink;
-
-impl UsageSink for LogUsageSink {
-    fn record(&self, report: UsageReport) {
-        let usage = report.usage.unwrap_or_default();
-        macro_rules! log_usage {
-            ($level:ident) => {
-                tracing::$level!(
-                    target: "usage",
-                    status = report.status.as_u16(),
-                    stream = report.stream,
-                    body_end = ?report.body_end,
-                    outcome = ?report.outcome,
-                    usage_known = report.usage.is_some(),
-                    usage_uncertain = report.usage_uncertain,
-                    input_tokens = usage.input_tokens,
-                    output_tokens = usage.output_tokens,
-                    cache_creation_input_tokens = usage.cache_creation_input_tokens,
-                    cache_read_input_tokens = usage.cache_read_input_tokens,
-                    "usage"
-                )
-            };
-        }
-        if report.usage_uncertain {
-            log_usage!(warn);
-        } else {
-            log_usage!(info);
-        }
-    }
-}
 
 /// How a response body is metered, chosen from upstream's status and headers.
 #[derive(Debug)]
@@ -139,7 +76,7 @@ impl Meter {
         }
     }
 
-    fn finish(self, status: StatusCode, body_end: BodyEnd) -> UsageReport {
+    fn finish(self, status: StatusCode, body_end: BodyEnd) -> BodyReport {
         let body_complete = body_end == BodyEnd::Complete;
         let ended = if body_complete {
             StreamOutcome::Completed
@@ -164,11 +101,13 @@ impl Meter {
             }
             Self::Unmetered { uncertain } => (false, None, ended, uncertain),
         };
-        UsageReport {
-            status,
+        BodyReport {
+            // A metered body is relayed with upstream's status unchanged.
+            client_status: Some(status),
+            upstream_status: Some(status),
             stream,
             usage,
-            outcome,
+            outcome: Some(outcome),
             body_end,
             usage_uncertain,
         }
@@ -198,17 +137,17 @@ pub struct MeteredBody<S> {
 struct PendingReport {
     meter: Meter,
     status: StatusCode,
-    sink: Arc<dyn UsageSink>,
+    recorder: UsageRecorder,
 }
 
 impl<S> MeteredBody<S> {
-    pub fn new(inner: S, meter: Meter, status: StatusCode, sink: Arc<dyn UsageSink>) -> Self {
+    pub fn new(inner: S, meter: Meter, status: StatusCode, recorder: UsageRecorder) -> Self {
         Self {
             inner,
             pending: Some(PendingReport {
                 meter,
                 status,
-                sink,
+                recorder,
             }),
         }
     }
@@ -217,7 +156,7 @@ impl<S> MeteredBody<S> {
     fn report(&mut self, body_end: BodyEnd) {
         if let Some(pending) = self.pending.take() {
             let report = pending.meter.finish(pending.status, body_end);
-            pending.sink.record(report);
+            pending.recorder.finish_body(report);
         }
     }
 }
@@ -239,8 +178,13 @@ where
                 }
             }
             Poll::Ready(Some(Err(error))) => {
+                // Polled after the request span has closed, so name the request.
                 // Debug shows the cause chain; Display is just "error decoding body".
-                tracing::warn!(error = ?error, "upstream response body failed");
+                let request_id = this
+                    .pending
+                    .as_ref()
+                    .map(|pending| pending.recorder.request_id().to_string());
+                tracing::warn!(request_id, error = ?error, "upstream response body failed");
                 this.report(BodyEnd::UpstreamFailed);
             }
             Poll::Ready(None) => this.report(BodyEnd::Complete),
@@ -259,21 +203,13 @@ impl<S> Drop for MeteredBody<S> {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::Mutex;
+    use std::sync::Arc;
 
     use axum::http::HeaderValue;
     use futures_util::{StreamExt, stream};
 
     use super::*;
-
-    #[derive(Default)]
-    struct Recorder(Mutex<Vec<UsageReport>>);
-
-    impl UsageSink for Recorder {
-        fn record(&self, report: UsageReport) {
-            self.0.lock().unwrap().push(report);
-        }
-    }
+    use crate::record::test_support::{Recorder, recorder_into};
 
     fn headers(pairs: &[(header::HeaderName, &'static str)]) -> HeaderMap {
         pairs
@@ -299,7 +235,7 @@ mod tests {
             stream::iter(chunks),
             json_meter(),
             StatusCode::OK,
-            sink.clone(),
+            recorder_into(sink),
         )
     }
 
@@ -346,7 +282,7 @@ mod tests {
         let reports = sink.0.lock().unwrap();
         assert_eq!(reports.len(), 1);
         assert_eq!(reports[0].usage.unwrap().input_tokens, 3);
-        assert_eq!(reports[0].outcome, StreamOutcome::Completed);
+        assert_eq!(reports[0].outcome, Some(StreamOutcome::Completed));
     }
 
     #[tokio::test]
@@ -362,8 +298,8 @@ mod tests {
 
         let reports = sink.0.lock().unwrap();
         assert_eq!(reports.len(), 1);
-        assert_eq!(reports[0].outcome, StreamOutcome::Truncated);
-        assert_eq!(reports[0].body_end, BodyEnd::ClientGone);
+        assert_eq!(reports[0].outcome, Some(StreamOutcome::Truncated));
+        assert_eq!(reports[0].body_end, Some(BodyEnd::ClientGone));
         assert!(reports[0].usage_uncertain);
     }
 
@@ -380,7 +316,7 @@ mod tests {
 
         let reports = sink.0.lock().unwrap();
         assert_eq!(reports.len(), 1);
-        assert_eq!(reports[0].body_end, BodyEnd::UpstreamFailed);
+        assert_eq!(reports[0].body_end, Some(BodyEnd::UpstreamFailed));
     }
 
     #[tokio::test]
@@ -395,20 +331,5 @@ mod tests {
         let reports = sink.0.lock().unwrap();
         assert_eq!(reports[0].usage, None);
         assert!(reports[0].usage_uncertain);
-    }
-
-    #[test]
-    fn log_sink_accepts_known_and_unknown_usage() {
-        // Smoke test: logging must never panic, whatever the report holds.
-        for usage in [None, Some(Usage::default())] {
-            LogUsageSink.record(UsageReport {
-                status: StatusCode::OK,
-                stream: false,
-                usage,
-                outcome: StreamOutcome::Completed,
-                body_end: BodyEnd::Complete,
-                usage_uncertain: usage.is_none(),
-            });
-        }
     }
 }
