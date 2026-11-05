@@ -214,7 +214,7 @@ All nine counters are always kept up to date, even where no budget exists yet, s
   - Gateway keys are never accepted.
   - A 401 gets a throttled log line. The audit actor is `bootstrap-admin`.
 - **Errors.** An `AdminError` with static text. A uniqueness clash returns 409 and a foreign-key failure returns 422. Database errors are never echoed.
-- **Endpoints** under `/admin/v1`. All request bodies reject unknown fields.
+- **Endpoints** under `/admin/v1`. All request bodies reject unknown fields. Every route is described in an OpenAPI spec, which the 2b CLI and MCP server build on.
   - orgs, teams, developers: create, list, update.
   - memberships: add, remove (soft).
   - keys:
@@ -418,6 +418,7 @@ Each task is test-first: RED, then GREEN, with Arrange-Act-Assert tests. 🔒 ma
 
 ### Task 12: Admin HTTP API and second listener 🔒 (critical surface)
 - **Action**: the admin router, login middleware, request bodies, handlers over `service`, `build_admin_app`, and main serving it with shared shutdown.
+  - Publish an **OpenAPI spec** for the admin API (`docs/admin-api.openapi.yaml`) with stable error shapes. The 2b CLI and MCP server generate their tool definitions from it.
 - **Validate**:
   - a missing token, a wrong token or a gateway key gets 401;
   - admin routes return 404 on the gateway port, and the gateway API returns 404 on the admin port;
@@ -426,6 +427,7 @@ Each task is test-first: RED, then GREEN, with Arrange-Act-Assert tests. 🔒 ma
   - a uniqueness clash gets 409;
   - a created key is returned once, only its hash is stored, and it works on the gateway within 1 s;
   - every mutation adds one audit row, and audit pagination works;
+  - a test checks that every admin route appears in the OpenAPI spec, and that the spec lists no route the router lacks;
   - logs never contain the admin token, a key or `DATABASE_URL`.
 
 ### Task 13: Concurrency, overshoot and latency (PRD targets)
