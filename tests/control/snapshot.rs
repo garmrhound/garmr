@@ -1,14 +1,20 @@
 //! `PgStore::load_snapshot`: every usable key, and nothing else.
 
 use garmr::{
-    admin::{self, DeveloperUpdate, NameUpdate},
+    admin::{
+        self, BudgetLimit, BudgetTarget, DeveloperUpdate, NameUpdate, NewBudget, NewPolicy,
+        NewPriceOverride,
+    },
     identity::{Identity, hash_key},
+    money::Micros,
+    period::Period,
+    policy::Enforcement,
     store::PgStore,
 };
 use sqlx::PgPool;
 use time::{Duration, OffsetDateTime};
 
-use crate::fixtures::{ALICE_KEY, conn, ctx, tenant};
+use crate::fixtures::{ALICE_KEY, catalog, conn, ctx, tenant};
 
 #[sqlx::test]
 async fn a_live_key_loads_with_its_ids_and_slugs(pool: PgPool) {
@@ -18,7 +24,7 @@ async fn a_live_key_loads_with_its_ids_and_slugs(pool: PgPool) {
 
     // Act
     let snapshot = PgStore::from_pool(pool.clone())
-        .load_snapshot()
+        .load_snapshot(&catalog())
         .await
         .expect("load");
 
@@ -45,7 +51,7 @@ async fn a_live_key_loads_with_its_ids_and_slugs(pool: PgPool) {
 async fn an_empty_control_plane_loads_no_keys(pool: PgPool) {
     // Act
     let snapshot = PgStore::from_pool(pool)
-        .load_snapshot()
+        .load_snapshot(&catalog())
         .await
         .expect("load");
 
@@ -102,7 +108,7 @@ async fn keys_that_cannot_be_used_are_left_out(pool: PgPool) {
 
     // Act
     let snapshot = PgStore::from_pool(pool.clone())
-        .load_snapshot()
+        .load_snapshot(&catalog())
         .await
         .expect("load");
 
@@ -125,7 +131,7 @@ async fn a_key_expiring_later_loads_and_stops_at_its_expiry(pool: PgPool) {
 
     // Act
     let snapshot = PgStore::from_pool(pool.clone())
-        .load_snapshot()
+        .load_snapshot(&catalog())
         .await
         .expect("load");
 
@@ -133,4 +139,74 @@ async fn a_key_expiring_later_loads_and_stops_at_its_expiry(pool: PgPool) {
     let hash = hash_key(ALICE_KEY);
     assert!(snapshot.lookup(&hash, OffsetDateTime::now_utc()).is_some());
     assert!(snapshot.lookup(&hash, expires_at).is_none());
+}
+
+#[sqlx::test]
+async fn each_org_s_budgets_policies_and_overrides_load_with_it(pool: PgPool) {
+    // Arrange
+    let mut conn = conn(&pool).await;
+    let acme = tenant(&mut conn, "acme", ALICE_KEY).await;
+    let quiet = tenant(&mut conn, "quiet", "sk-garmr-quiet").await;
+    let limit = BudgetLimit::new(Some(Micros::new(5_000_000)), None).expect("limit");
+    admin::create_budget(
+        &mut conn,
+        &ctx(),
+        NewBudget {
+            org_id: acme.org,
+            target: BudgetTarget::Team(acme.team),
+            period: Period::Daily,
+            limit,
+            effective_from: None,
+        },
+    )
+    .await
+    .expect("budget");
+    admin::set_policy(
+        &mut conn,
+        &ctx(),
+        NewPolicy {
+            org_id: acme.org,
+            team_id: None,
+            on_store_unavailable: None,
+            on_budget_exhausted: None,
+            on_unknown_model: None,
+            enforcement: Some(Enforcement::Loose),
+            effective_from: None,
+        },
+    )
+    .await
+    .expect("policy");
+    for provider in ["anthropic", "bedrock"] {
+        admin::create_price_override(
+            &mut conn,
+            &ctx(),
+            NewPriceOverride {
+                org_id: acme.org,
+                provider: provider.into(),
+                model: None,
+                effective_from: None,
+                rates: None,
+                discount_ppm: 100_000,
+            },
+        )
+        .await
+        .expect("override");
+    }
+
+    // Act
+    let snapshot = PgStore::from_pool(pool.clone())
+        .load_snapshot(&catalog())
+        .await
+        .expect("load");
+
+    // Assert
+    let rules = snapshot.rules(acme.org).expect("acme has rules");
+    assert_eq!(rules.budgets.len(), 1);
+    assert_eq!(rules.policies.len(), 1);
+    assert_eq!(rules.policies[0].enforcement, Some(Enforcement::Loose));
+    assert_eq!(rules.prices.catalog().provider(), "anthropic");
+    let quiet_rules = snapshot
+        .rules(quiet.org)
+        .expect("every live org has an entry");
+    assert!(quiet_rules.budgets.is_empty() && quiet_rules.policies.is_empty());
 }

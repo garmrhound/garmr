@@ -293,6 +293,7 @@ async fn a_team_policy_version_records_the_one_it_replaces(pool: PgPool) {
         on_store_unavailable: Some(StoreUnavailable::Allow),
         on_budget_exhausted: Some(exhausted),
         on_unknown_model: None,
+        enforcement: None,
         effective_from: Some(from),
     };
     admin::set_policy(
@@ -334,6 +335,7 @@ async fn an_org_policy_ignores_team_versions_when_finding_the_one_it_replaces(po
         on_store_unavailable: None,
         on_budget_exhausted: None,
         on_unknown_model: Some(UnknownModel::Block),
+        enforcement: None,
         effective_from: None,
     };
     admin::set_policy(&mut conn, &ctx(), team_policy)
@@ -347,6 +349,7 @@ async fn an_org_policy_ignores_team_versions_when_finding_the_one_it_replaces(po
         NewPolicy {
             team_id: None,
             on_unknown_model: Some(UnknownModel::ChargeReservation),
+            enforcement: None,
             ..team_policy
         },
     )
@@ -385,6 +388,7 @@ async fn a_policy_for_an_archived_team_is_refused(pool: PgPool) {
             on_store_unavailable: Some(StoreUnavailable::Block),
             on_budget_exhausted: None,
             on_unknown_model: None,
+            enforcement: None,
             effective_from: None,
         },
     )
@@ -415,6 +419,7 @@ async fn price_overrides_get_the_next_version_for_their_org(pool: PgPool) {
     let globex = tenant(&mut conn, "globex").await;
     let discount = |org| NewPriceOverride {
         org_id: org,
+        provider: "anthropic".into(),
         model: None,
         effective_from: None,
         rates: None,
@@ -479,6 +484,7 @@ async fn unsound_override_terms_are_refused_before_the_database(pool: PgPool) {
             &ctx(),
             NewPriceOverride {
                 org_id: t.org,
+                provider: "anthropic".into(),
                 model: Some("claude-opus-5-5".into()),
                 effective_from: None,
                 rates,
@@ -513,6 +519,7 @@ async fn versions_written_together_without_a_start_get_distinct_starts(pool: PgP
         on_store_unavailable: None,
         on_budget_exhausted: Some(BudgetExhausted::Block),
         on_unknown_model: None,
+        enforcement: None,
         effective_from: None,
     };
 

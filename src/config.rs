@@ -38,6 +38,9 @@ const DEFAULT_DATABASE_CONNECT_TIMEOUT_SECS: u64 = 5;
 /// revocation can take while the listener is reconnecting.
 /// Server-tool uses assumed when a tool sets no `max_uses`.
 const SERVER_TOOL_USES: std::ops::RangeInclusive<u64> = 0..=1000;
+/// How long a budget check may take before the store counts as down.
+const RESERVE_TIMEOUT_MS: std::ops::RangeInclusive<u64> = 10..=10_000;
+const DEFAULT_RESERVE_TIMEOUT_MS: u64 = 250;
 const REFRESH_INTERVAL_SECS: std::ops::RangeInclusive<u64> = 1..=300;
 const DEFAULT_REFRESH_INTERVAL_SECS: u64 = 30;
 
@@ -135,6 +138,9 @@ pub struct DatabaseConfig {
     /// notice, to catch any notice lost while the listener was reconnecting.
     pub refresh_interval: Duration,
     pub migrate_on_start: bool,
+    /// The longest a request's budget check (strict reservation or loose
+    /// read) may take; past it, the store counts as unavailable.
+    pub reserve_timeout: Duration,
     /// Applied at startup while the database has no orgs.
     pub seed_file: Option<PathBuf>,
 }
@@ -182,6 +188,7 @@ struct FileDatabase {
     connect_timeout_secs: Option<u64>,
     refresh_interval_secs: Option<u64>,
     migrate_on_start: Option<bool>,
+    reserve_timeout_ms: Option<u64>,
     seed_file: Option<PathBuf>,
 }
 
@@ -342,6 +349,11 @@ fn validate_database(raw: FileDatabase, url: Secret) -> Result<DatabaseConfig, C
         connect_timeout: Duration::from_secs(connect_secs),
         refresh_interval: Duration::from_secs(refresh_secs),
         migrate_on_start: raw.migrate_on_start.unwrap_or(true),
+        reserve_timeout: Duration::from_millis(in_range(
+            "database.reserve_timeout_ms",
+            raw.reserve_timeout_ms.unwrap_or(DEFAULT_RESERVE_TIMEOUT_MS),
+            RESERVE_TIMEOUT_MS,
+        )?),
         seed_file: raw.seed_file,
     })
 }
@@ -428,6 +440,7 @@ mod tests {
         assert_eq!(database.connect_timeout, Duration::from_secs(5));
         assert_eq!(database.refresh_interval, Duration::from_secs(30));
         assert!(database.migrate_on_start);
+        assert_eq!(database.reserve_timeout, Duration::from_millis(250));
         assert_eq!(database.seed_file, None);
         assert_eq!(config.budget.default_server_tool_uses, 10);
     }
@@ -485,6 +498,10 @@ mod tests {
             (
                 "refresh_interval_secs = 301",
                 "database.refresh_interval_secs must be from 1 to 300",
+            ),
+            (
+                "reserve_timeout_ms = 5",
+                "database.reserve_timeout_ms must be from 10 to 10000",
             ),
             ("seed_file = \"\"", "database.seed_file must not be empty"),
         ];

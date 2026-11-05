@@ -16,6 +16,7 @@ pub mod money;
 pub mod period;
 pub mod policy;
 pub mod pricing;
+pub mod provider;
 pub mod proxy;
 pub mod record;
 pub mod request_id;

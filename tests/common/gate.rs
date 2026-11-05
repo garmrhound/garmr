@@ -105,6 +105,10 @@ impl FakeGate {
             period: Period::Daily,
         };
         let mut spent = self.spent.lock().unwrap();
+        let held_tokens = match self.enforcement {
+            Enforcement::Strict => costed.estimate.input_tokens + costed.estimate.output_tokens,
+            Enforcement::Loose => 0,
+        };
         let held = match self.enforcement {
             Enforcement::Strict => {
                 let after = spent.checked_add(costed.amount).ok_or(exhausted)?;
@@ -127,7 +131,9 @@ impl FakeGate {
             estimate: costed.estimate,
             estimated_cost: costed.amount,
             held,
+            held_tokens,
             model_listed: costed.model_listed,
+            over_limit: false,
             prices: Arc::clone(&self.prices),
         })
     }

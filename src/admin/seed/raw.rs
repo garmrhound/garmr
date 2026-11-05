@@ -4,7 +4,7 @@ use serde::Deserialize;
 
 use crate::{
     period::Period,
-    policy::{BudgetExhausted, StoreUnavailable, UnknownModel},
+    policy::{BudgetExhausted, Enforcement, StoreUnavailable, UnknownModel},
 };
 
 #[derive(Deserialize)]
@@ -111,6 +111,7 @@ pub(super) struct RawPolicy {
     pub(super) on_store_unavailable: Option<StoreUnavailable>,
     pub(super) on_budget_exhausted: Option<BudgetExhausted>,
     pub(super) on_unknown_model: Option<UnknownModel>,
+    pub(super) enforcement: Option<Enforcement>,
     pub(super) effective_from: Option<toml::value::Datetime>,
 }
 
@@ -118,6 +119,8 @@ pub(super) struct RawPolicy {
 #[serde(deny_unknown_fields)]
 pub(super) struct RawPriceOverride {
     pub(super) org: String,
+    /// Defaults to `anthropic`, the only provider so far.
+    pub(super) provider: Option<String>,
     pub(super) model: Option<String>,
     #[serde(default)]
     pub(super) discount_ppm: i64,

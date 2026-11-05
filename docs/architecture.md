@@ -94,10 +94,11 @@ The dotted edges are the one deliberate cycle. `lib.rs` defines `AppState` and b
 | `config` | Parses the TOML file and secrets (from the environment, or files named by `*_FILE`) into a validated `Config`. Unknown fields, out-of-range settings and an old `[[keys]]` table are errors. Errors never echo URLs, secrets or text from the file. |
 | `identity` | `Identity` (the key, its membership, and the org, team and developer, each by id and slug) and the `KeyStore` trait. |
 | `control` | `ControlSnapshot`: every usable key, indexed by SHA-256, with its expiry checked on each lookup. `ControlCache` holds the current snapshot, swaps in a new one whole, and is the gateway's `KeyStore`. |
-| `store` | `PgStore`: pool, migrations, `load_snapshot`, and the `Refresher` that keeps the cache current. |
+| `store` | `PgStore`: pool, migrations, `load_snapshot` (keys and each org's budgets, policies and price overrides), the `Refresher` that keeps the cache current, and `PgBudgetGate`, which checks the spend counters (strict: reserve in one transaction; loose: one read). |
+| `provider` | Provider names. Only Anthropic so far; prices, overrides and spend are keyed by provider. |
 | `auth` | Strict key extraction rules and the `require_identity` middleware. Rejected requests get a throttled warning. |
 | `proxy` | The `POST /v1/messages` handler: reads the body's facts, asks the budget gate to admit the request, then forwards it with header allowlists to the fixed upstream URL, and maps statuses. Keeps Anthropic's `request-id` for the record. |
-| `budget` | Admission before send: `RequestFacts` (one parse of `model`, `max_tokens`, tool `max_uses`), the estimate and its price, the `BudgetGate` trait and the `Admission` ticket (strict holds the estimate; loose holds nothing). `AllowAll` admits everything until the Postgres gate lands. |
+| `budget` | Admission before send: `RequestFacts` (one parse of `model`, `max_tokens`, tool `max_uses`), the estimate and its price, the `BudgetGate` trait and the `Admission` ticket (strict holds the estimate; loose holds nothing). `rules` works out the limits and policies in force from the snapshot. `AllowAll` admits everything (tests). |
 | `metering` | Picks a meter from the upstream response and wraps the body so every chunk is metered on its way out. |
 | `record` | The usage record, the sink trait, and the guard that writes exactly one record per request. |
 | `usage` | Reads token counts, pricing details and the response model from JSON bodies (`mod.rs`) and from SSE streams, incrementally (`sse.rs`). `dimension.rs` holds the tier, region and speed enums. |

@@ -3,7 +3,9 @@
 //! Every query is a runtime `sqlx::query`, so building needs no database.
 //! Migrations are embedded in the binary and applied at startup.
 
+mod gate;
 mod refresh;
+mod rules;
 mod snapshot;
 
 use std::{net::IpAddr, str::FromStr, time::Duration};
@@ -14,6 +16,7 @@ use sqlx::{
     postgres::{PgConnectOptions, PgPoolOptions, PgSslMode},
 };
 
+pub use gate::PgBudgetGate;
 pub use refresh::Refresher;
 
 /// SQLSTATE raised when the schema refuses a change: an UPDATE, DELETE or

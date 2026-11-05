@@ -10,7 +10,7 @@ use garmr::{
 use sqlx::{PgPool, postgres::PgPoolOptions};
 
 use crate::{
-    fixtures::{ALICE_KEY, accepts, conn, ctx, listener_pid, tenant, within},
+    fixtures::{ALICE_KEY, accepts, catalog, conn, ctx, listener_pid, tenant, within},
     relay::Relay,
 };
 
@@ -19,9 +19,9 @@ const NO_TIMER: Duration = Duration::from_secs(3600);
 
 /// A cache loaded from `store`, kept current by a running refresher.
 async fn started(store: PgStore, interval: Duration) -> (Arc<ControlCache>, Refresher) {
-    let snapshot = store.load_snapshot().await.expect("initial load");
+    let snapshot = store.load_snapshot(&catalog()).await.expect("initial load");
     let cache = Arc::new(ControlCache::new(snapshot));
-    let refresher = Refresher::spawn(store, Arc::clone(&cache), interval);
+    let refresher = Refresher::spawn(store, Arc::clone(&cache), catalog(), interval);
     (cache, refresher)
 }
 

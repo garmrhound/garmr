@@ -42,12 +42,12 @@ macro_rules! budget_columns {
 macro_rules! policy_columns {
     () => {
         "id, org_id, team_id, on_store_unavailable, on_budget_exhausted, on_unknown_model, \
-         effective_from, created_at, created_by"
+         enforcement, effective_from, created_at, created_by"
     };
 }
 macro_rules! price_override_columns {
     () => {
-        "id, org_id, model, version, effective_from, input_micros, output_micros, \
+        "id, org_id, provider, model, version, effective_from, input_micros, output_micros, \
          cache_write_5m_micros, cache_write_1h_micros, cache_read_micros, discount_ppm, \
          created_at, created_by"
     };
@@ -152,6 +152,7 @@ pub struct Policy {
     pub on_store_unavailable: Option<String>,
     pub on_budget_exhausted: Option<String>,
     pub on_unknown_model: Option<String>,
+    pub enforcement: Option<String>,
     #[serde(with = "time::serde::rfc3339")]
     pub effective_from: OffsetDateTime,
     #[serde(with = "time::serde::rfc3339")]
@@ -165,6 +166,7 @@ pub struct Policy {
 pub struct PriceOverrideVersion {
     pub id: Uuid,
     pub org_id: Uuid,
+    pub provider: String,
     pub model: Option<String>,
     pub version: i64,
     #[serde(with = "time::serde::rfc3339")]

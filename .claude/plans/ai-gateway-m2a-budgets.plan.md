@@ -35,7 +35,7 @@ Keys, budgets, policies and price overrides live in Postgres.
 - Postgres store, embedded migrations, and the full control-plane data model from ADR 0003.
 - Price catalog layer 1 (built in, versioned, effective-dated) and layer 3 (org overrides).
 - A reserve-then-settle ledger: dollar and token limits, three periods, charged to the period the request started in.
-- Policies, per org with team override:
+- Policies, per org; a team can only tighten them (2026-11-06):
   - `on_store_unavailable`: allow | block
   - `on_budget_exhausted`: block | alert
   - `on_unknown_model`: charge_reservation | block
@@ -66,7 +66,7 @@ Keys, budgets, policies and price overrides live in Postgres.
 | Ledger shape | Append-only `ledger_entries(request_id, kind ∈ {reserve, settle})`, `UNIQUE(request_id, kind)` | Strictly append-only. Writing an entry twice is harmless. A later cleanup job just inserts the missing `settle` |
 | Spend vs limits | `spend_counters` keyed by (subject, period, period_start), never by budget row | ADR 0003: changing a limit never resets spend |
 | Counters in 2a | **The database is authoritative for each request**: in strict mode, one reserve transaction before send; in loose mode, one read of the counters before send and the charge written after. The in-memory mirror is used **only** during an allow-mode outage | Matches ADR 0002 |
-| Enforcement strategy | **`strict`** (default) or **`loose`**, a policy set per org with a team override, like the other three (2026-11-06) | Lets an admin trade exact caps for latency and for not blocking on large `max_tokens` |
+| Enforcement strategy | **`strict`** (default) or **`loose`**, a policy set per org, which a team can only tighten, like the other three (2026-11-06) | Lets an admin trade exact caps for latency and for not blocking on large `max_tokens` |
 | Key cache | `ControlSnapshot` behind `RwLock<Arc<…>>`, swapped whole on reload | No new crate |
 | Exactly-once settle | The reservation ticket lives in `UsageRecorder`'s `Draft` and moves into `UsageRecord`. `ledger_entries` uniqueness is the backstop | Mirrors the existing guard and `Drop` pattern |
 | `[[keys]]` in gateway.toml | **Removed**, with a friendly startup error saying keys moved to the database and the seed file. `ConfigKeyStore` stays as a test stand-in | One source of truth |
@@ -138,7 +138,7 @@ The ticket carries the `Arc<PriceBook>` captured when the reservation was made. 
 
 ### Enforcement strategies (2026-11-06)
 
-An admin chooses, per org with an optional team override, how budgets are enforced. Unset inherits (team, then org), and the default is **strict**.
+An admin chooses, per org, how budgets are enforced; the default is **strict**. A team can only tighten: the org cap is enforced under the org's own policies, and a team's budgets (and its requests' strategy) under the stricter of the org's and the team's settings. So loose mode must be allowed at org level; a team can then opt back into strict.
 
 | | **strict** (default) | **loose** |
 |---|---|---|
@@ -596,7 +596,7 @@ Each task is test-first: RED, then GREEN, with Arrange-Act-Assert tests. 🔒 ma
 ### Task 9: Postgres reserve transaction and policies 🔒
 - **Action**:
   - `budget::limits`: org cap, team, then developer override or team default; the latest `effective_from` at or before the start time; disabled versions.
-  - Policy resolution: team, then org, then the default, including `enforcement`.
+  - Policy resolution, including `enforcement`: the org's (else the default) for the org cap; the stricter of the org's and the team's for the team's budgets and the request's strategy.
   - Migration `0003`: `policies.enforcement`, the strategy on `ledger_entries`, and `ledger_entries.upstream_request_id` (nullable, with a named CHECK on length and characters). For provider neutrality (see "Provider neutrality"): a `garmr_provider` domain; `provider` on `ledger_entries` and `price_overrides` (`anthropic` for existing rows), with override versions unique per (org, provider); and `ledger_entries.usage_detail jsonb` for provider-specific dimensions.
   - `PriceBook` and the catalog loader take the provider (only `anthropic` exists); the `Admission` ticket records it. The seed file and `admin::set_policy` accept `enforcement`.
   - `PgBudgetGate::admit`: strict reserves in one transaction; loose reads the nine counters and refuses only a used-up budget. Both handle alert mode and `on_unknown_model = block`.
@@ -612,6 +612,33 @@ Each task is test-first: RED, then GREEN, with Arrange-Act-Assert tests. 🔒 ma
   - alert mode lets requests through and flags them;
   - raising a limit keeps the spend;
   - 50 concurrent reservations across two teams cause no deadlock.
+
+- **Done (2026-11-06)**:
+  - Migration `0003`: `garmr_provider` domain; `provider` on `price_overrides` (one version per provider, model and start; version numbers stay per org so the ledger's reference holds) and `ledger_entries`; `enforcement` on `policies` and `ledger_entries`; settle-only `upstream_request_id` and `usage_detail jsonb` (an object, at most 4 KiB); a settle must match its reserve's provider and strategy. New columns default to `anthropic` and `strict`, what an older gateway writes, so rolling deploys work (expand only).
+  - `src/provider.rs` (the slug rule, `ANTHROPIC`); the catalog names its provider; `PriceBook` is per provider; the admin service and seed take `enforcement` and an override's `provider` (default `anthropic`).
+  - `budget::rules` (pure): `OrgRules` (budget, policy and override versions per org), `policies(team, at)` (each setting from the team's latest version, else the org's, else the default: strict, ADR 0004's allow/block/charge_reservation) and `limits(identity, at)` (org, team, then the developer's own budget or the team default; disabled versions remove a budget; ordered so the first refusal named is stable).
+  - The control snapshot carries each org's rules, loaded with the keys in one repeatable-read transaction (`store::rules`); the refresher reloads them on the same notices.
+  - `store::PgBudgetGate`: strict creates and locks the nine counters in primary-key order, checks, adds the estimate (micros and tokens) and writes the `reserve` entry in one transaction with server-side statement and lock timeouts (`[database] reserve_timeout_ms`, 250), retried once on deadlock or serialisation failure; a replayed request ID holds nothing twice. Loose reads the counters and refuses only `spent ≥ limit`, writing nothing. Alert mode admits and flags `over_limit`; `on_unknown_model = block` refuses an unlisted model. A database failure is a 503 for now (the `allow` path is Task 11). `main` runs on it, with a startup warning that spend isn't settled yet.
+  - Tests: 16 `#[sqlx::test]` in `tests/budget_pg` (every Validate item), 8 pure rules tests, 6 schema tests, seed tests. The gate's tests were written after the gate (the rules were test-first); two mutations (loose `>=` → `>`, strict skipping its check) each failed them.
+  - Verified with the real binary: an admitted request wrote one reserve and nine counters.
+  - Review (Rust, security, database in parallel). No CRITICAL in Rust or security; the database review found one: the new `provider` column was a domain type, which rewrites `ledger_entries` under an exclusive lock (5.5 s per 2M rows, measured). Fixed, with the HIGHs:
+    - **Migration:** `provider` is plain `text` with named CHECKs (no rewrite); the ledger's new CHECKs are `NOT VALID` (no scan under the lock; they still apply to new rows); `SET LOCAL lock_timeout = '5s'`.
+    - **A team policy could loosen the org cap** (security HIGH). The user chose "teams only tighten": the org cap is checked under the org's policies, and the team's budgets and the request's strategy under the stricter of the two. Tests: a loose, alerting team can't pass a strict org cap; an alerting org's cap only flags while the team's own blocking budget refuses.
+    - **An org missing from the snapshot was admitted with no limits** (Rust and security HIGH). Every live org now has an entry; a key whose org has none gets 503.
+    - **A timeout could cancel the commit**, leaving a hold behind a 503 (Rust HIGH). The timeout now covers only the work before the commit; refusals and replays roll back explicitly.
+    - **The deadlock retry could never fire** (the 250 ms lock timeout always wins against the 1 s deadlock timeout); removed.
+    - Also: all nine counters must lock (else 503); a limit already reached refuses in both modes, so a zero limit blocks everything; the counter update and the reserve insert are one statement; the ticket carries `held_tokens` for settlement.
+    - New tests: 20 concurrent requests racing a limit that fits 5 admit exactly 5; a lock-timeout outage refuses in under 2 s and holds nothing; zero limits; tighten-only; an org missing from the snapshot.
+  - **Review follow-ups (deferred):**
+    - **Task 10, blocking:** loose mode enforces nothing until settlement writes the counters; strict holds stay at the estimate. Add a test that loose spend accumulates and then refuses. The loose writer inserts a zero `reserve` with its `settle` (the trigger requires a reserve).
+    - Task 10: settlement must lock the nine counters with the same `ORDER BY … FOR NO KEY UPDATE` (reuse `Counters::spent`); an unordered `UPDATE … IN (unnest)` deadlocked against reserves in the database review's test.
+    - Task 10/later: a reserve whose commit outcome is unknown (connection lost after `COMMIT` was sent), or a crash between reserve and settle, leaves a hold with no settle; the planned cleanup job releases those.
+    - Task 13: one org's counter row serialises its requests (about 1.4k reservations/s per org locally; 69 ms average at 64 concurrent). Measure; shard the org counter or recommend loose for big orgs if needed. The reservation is five round trips (begin, timeouts, counter insert, lock, update-and-reserve, commit); locking first and inserting only missing counters could save one.
+    - A later migration: `VALIDATE CONSTRAINT` the ledger's `NOT VALID` checks (no exclusive lock).
+    - A replayed request ID is checked after the limits; only a bug can replay (IDs are server-generated).
+    - A verification round on the fixes found no CRITICAL or HIGH. Fixed from it: `commit` and `rollback` are now bounded too (a half-open connection could hang them for minutes); a commit that times out has an unknown outcome and is reported as unavailable (the hold may stand, for the cleanup job). Its other MEDIUM, a client disconnect cancelling the commit, was already covered: the proxy runs admission in its own task (Task 8).
+    - Spend counters grow by one row per subject and period, forever; retention later. Reloads read every budget and policy version ever written; fine at today's size.
+
 
 ### Task 10: Settlement, LedgerSink, writer, shutdown flush 🔒
 - **Action**: `budget::settle::budget_spend`, a pure function implementing this table (the amount counted against the budget; Anthropic's billing is untouched):
@@ -804,7 +831,7 @@ Garmr's ledger is its own record, kept to enforce budgets. Anthropic's bill is t
 
 ## Decisions on enforcement strategies (2026-11-06)
 
-1. **The strategy is a policy**, set per org with an optional team override, unset inheriting.
+1. **The strategy is a policy**, set per org, unset inheriting. Revised in Task 9's review: **a team can only tighten** (the user's choice), for every policy, not only enforcement.
 2. **The default is strict.**
 3. **Loose mode counts the estimate against the budget when usage is unknown or cut short**: `max(estimate, priced known part)`, like strict mode's fallback.
 

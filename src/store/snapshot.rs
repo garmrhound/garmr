@@ -9,6 +9,7 @@ use super::PgStore;
 use crate::{
     control::{ControlSnapshot, KeyRecord},
     identity::Identity,
+    pricing::Catalog,
 };
 
 /// One statement, so the result is a consistent view even while admin
@@ -78,29 +79,35 @@ impl TryFrom<KeyRow> for KeyRecord {
 
 /// Server-side limits, so a reload stuck behind a lock (say, a migration
 /// holding `keys`) gives up on the server too, not just in the gateway.
+/// Repeatable read: the keys and the rules come from one moment.
 const LOAD_LIMITS: [&str; 3] = [
-    "SET TRANSACTION READ ONLY",
+    "SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY",
     "SET LOCAL statement_timeout = '8s'",
     "SET LOCAL lock_timeout = '2s'",
 ];
 
 impl PgStore {
-    /// Reads the whole control snapshot, in a read-only transaction with a
-    /// statement and lock timeout.
+    /// Reads the whole control snapshot (keys, and each org's budgets,
+    /// policies and `catalog`'s provider's price overrides) in one read-only
+    /// transaction with a statement and lock timeout.
     ///
     /// # Errors
     /// Postgres is unreachable or too slow, or a row doesn't decode.
-    pub async fn load_snapshot(&self) -> Result<ControlSnapshot, sqlx::Error> {
+    pub async fn load_snapshot(
+        &self,
+        catalog: &Arc<Catalog>,
+    ) -> Result<ControlSnapshot, sqlx::Error> {
         let mut tx = self.pool().begin().await?;
         for limit in LOAD_LIMITS {
             sqlx::query(limit).execute(&mut *tx).await?;
         }
         let rows: Vec<KeyRow> = sqlx::query_as(USABLE_KEYS).fetch_all(&mut *tx).await?;
+        let rules = super::rules::load(&mut tx, catalog).await?;
         tx.commit().await?;
         let keys = rows
             .into_iter()
             .map(KeyRecord::try_from)
             .collect::<Result<Vec<_>, _>>()?;
-        Ok(ControlSnapshot::new(keys))
+        Ok(ControlSnapshot::new(keys).with_rules(rules))
     }
 }

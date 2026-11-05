@@ -30,6 +30,14 @@ impl Period {
         }
     }
 
+    /// The period stored as `value`, the inverse of [`Period::as_str`].
+    #[must_use]
+    pub fn from_stored(value: &str) -> Option<Self> {
+        Self::ALL
+            .into_iter()
+            .find(|period| period.as_str() == value)
+    }
+
     /// The first day of the period that contains `at`.
     ///
     /// Takes `UtcDateTime`, not `OffsetDateTime`: converting an offset time

@@ -62,10 +62,12 @@ erDiagram
         text on_store_unavailable
         text on_budget_exhausted
         text on_unknown_model
+        text enforcement "strict or loose"
     }
     price_overrides {
         uuid id PK
-        text model "null means every model"
+        text provider "such as anthropic"
+        text model "null means every model of the provider"
         bigint version UK
         bigint input_micros "and four more rates"
         int discount_ppm
@@ -73,9 +75,13 @@ erDiagram
     ledger_entries {
         text request_id PK
         text kind PK "reserve or settle"
+        text provider
+        text enforcement "strict or loose"
         timestamptz started_at
         bigint amount_micros
         bigint tokens
+        text upstream_request_id "settle only"
+        jsonb usage_detail "settle only"
     }
     spend_counters {
         text subject_kind PK "org, team, membership"
@@ -99,22 +105,38 @@ erDiagram
 - **Limits are separate from spend.** `budgets` hold limits; `spend_counters` hold what was spent, keyed by subject and period, never by budget version. A new limit never resets spend.
 - **Versions, not edits.** A budget, policy or price override is changed by inserting a row with a later `effective_from`. The one in force at an instant is the latest at or before it.
 - **Money** is integer micro-USD (`Micros`), rates are micro-USD per million tokens, and discounts are parts per million.
+- **Keyed by provider as well as model.** More providers come later (Bedrock, Vertex AI, open models), and the same model has different IDs and prices on each. A price override names its provider, and every ledger entry names the provider that served it. The common usage columns fit every provider; anything provider-specific beyond them goes in a settle's `usage_detail` (a small JSON object), not in new columns.
+- **Garmr enforces budgets; providers bill.** Amounts here are what Garmr counts against budgets.
 
 ## A request in the ledger
+
+How a request is admitted depends on its `enforcement` policy: the org's (default strict), unless the team asks for stricter. A team can only tighten: the org cap is enforced under the org's own policies, and a team's budgets (and its requests' strategy) under the stricter of the org's and the team's settings.
 
 ```mermaid
 sequenceDiagram
     participant G as Gateway
     participant L as ledger_entries
     participant C as spend_counters
-    G->>L: insert reserve (request_id, started_at, amount held)
-    G->>C: add the amount to 9 counters (org, team, membership × day, week, month)
+    alt strict (default)
+        G->>C: lock the 9 counters (org, team, membership × day, week, month), in key order
+        G->>G: refuse (403) if the estimate doesn't fit a limit
+        G->>C: add the estimate to all 9
+        G->>L: insert reserve (request_id, started_at, amount held, provider, strict)
+    else loose
+        G->>C: read the 9 counters
+        G->>G: refuse (403) only if a limit is already used up
+    end
     Note over G: request runs
-    G->>L: insert settle (same ids and started_at, final charge, usage)
-    G->>C: add final − reserved to the same 9 counters
+    alt strict
+        G->>L: insert settle (same ids, start, provider and strategy; final amount, usage)
+        G->>C: add final − held to the same 9 counters
+    else loose
+        G->>L: insert reserve (amount 0) and settle together
+        G->>C: add final to the same 9 counters
+    end
 ```
 
-Both inserts are idempotent: `(request_id, kind)` is the primary key, so a replayed settle is ignored and its counter change skipped. Spend is charged to the periods the request **started** in.
+Both inserts are idempotent: `(request_id, kind)` is the primary key, so a replayed reserve or settle is ignored and its counter change skipped. Spend counts against the periods the request **started** in. The settle steps arrive in Task 10; until then a strict hold stays at the estimate, and loose admissions count nothing.
 
 ## Rules the database enforces
 
@@ -128,7 +150,10 @@ These hold whoever writes: the gateway, the admin API, the seed or someone in `p
 | A revoked key stays revoked | `keys_stay_revoked` | `GR001` |
 | A spend counter keeps its subject and period | `spend_counters_keep_identity` (`UPDATE OF`, so the hot path never fires it) | `GR001` |
 | No cross-org or cross-team links | Composite foreign keys | 23503 |
-| A settle matches its reserve (same org, team, membership, key, start time) | `ledger_entries_settle_matches_reserve` trigger | 23503 |
+| A settle matches its reserve (same org, team, membership, key, start time, provider and strategy) | `ledger_entries_settle_matches_reserve` trigger | 23503 |
+| A provider is a lowercase slug | `price_overrides_provider_format`, `ledger_entries_provider_format` | 23514 |
+| An override version starts once per provider and model | `price_overrides_one_version_per_provider_start` | 23505 |
+| A strategy is `strict` or `loose`; the provider's request ID is short and plain; usage details are one small object; both only on a settle | `policies_enforcement_known`, `ledger_entries_enforcement_known`, `ledger_entries_upstream_request_id_format`, `ledger_entries_usage_detail_shape`, `ledger_entries_settle_only_fields` | 23514 |
 | A key hash is 32 bytes and unique | `keys_sha256_length`, `keys_sha256_unique` | 23514, 23505 |
 | A budget's target matches its scope | `budgets_target_matches_scope` | 23514 |
 | Amounts, token counts and limits are 0 to 10^15; spend never goes negative | Range CHECKs | 23514 |

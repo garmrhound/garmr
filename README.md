@@ -4,7 +4,7 @@ A lean LLM gateway, written in Rust, that will enforce **dollar and token budget
 
 Garmr sits between your developers and Anthropic. Each developer gets their own gateway key. Garmr checks the key, forwards the request with your real Anthropic key, streams the response back untouched, and writes one usage record per request saying who spent what.
 
-> **Status: milestone 2a in progress (budgets).** Garmr authenticates, proxies and meters `POST /v1/messages`, streaming included. Keys, orgs, teams and developers now live in Postgres, and a revoked key normally stops working within a second (at most `refresh_interval_secs`, 30 s by default, while Postgres is reachable). Budgets are not enforced yet: they are the rest of milestone 2a, built on the usage records described below.
+> **Status: milestone 2a in progress (budgets).** Garmr authenticates, proxies and meters `POST /v1/messages`, streaming included. Keys, orgs, teams, developers, budgets and policies live in Postgres, and a revoked key normally stops working within a second (at most `refresh_interval_secs`, 30 s by default, while Postgres is reachable). Requests are now checked against budgets before they are sent, strictly or loosely per org (a team can only tighten its org's settings). What is still missing is counting real spend after the response (settlement), so for now a strict request counts at its estimate and a loose one counts nothing.
 
 ## Quick start
 
@@ -104,6 +104,7 @@ Settings come from a TOML file. Its path is `GATEWAY_CONFIG`, defaulting to `con
 | `database.max_connections` | `16` | Postgres pool size, 4 to 1000. The change listener uses one more connection, of its own. |
 | `database.connect_timeout_secs` | `5` | How long to wait for a database connection, 1 to 300. |
 | `database.refresh_interval_secs` | `30` | How often keys are reloaded even without a change notice, 1 to 300. Changes normally arrive within a second through `LISTEN/NOTIFY`; this catches any notice missed while the listener reconnects, so it is the worst case for a revocation to land while Postgres is reachable. |
+| `database.reserve_timeout_ms` | `250` | How long a request's budget check may take, 10 to 10000 ms; past it, the budget store counts as unavailable and the request gets `503`. |
 | `database.migrate_on_start` | `true` | Create or update the tables at startup. Turn off if migrations run separately, with a more privileged role. |
 | `database.seed_file` | none | A seed file ([`config/seed.example.toml`](config/seed.example.toml)) applied at startup while the database has no orgs: orgs, teams, developers, memberships, keys (by hash), budgets, policies and price overrides. Checked in full before anything is written, then applied in one transaction. |
 
@@ -156,7 +157,8 @@ Records never contain prompts, responses or keys. Requests with a bad gateway ke
 
 ### Not there yet (know these before deploying)
 
-- **No budgets yet.** Until the rest of milestone 2a lands, every valid gateway key can spend without limit on your Anthropic account. Garmr logs a warning saying so at startup.
+- **Budgets count estimates, not real spend, yet.** Requests are checked against budgets before they are sent, but the real cost isn't counted after the response until settlement lands (the rest of milestone 2a). Until then a strict request counts at its estimate (an overcount, so budgets run out early), and loose admissions count nothing (so loose budgets never run out). Garmr logs a warning saying so at startup.
+- **A budget store outage refuses requests (`503`) whatever `on_store_unavailable` says.** The `allow` policy (serve from an in-memory copy and replay later) arrives with the rest of milestone 2a.
 - **No admin API yet.** The seed file only applies to an empty database. After the first start, add, revoke or expire keys with SQL (see [operations](docs/operations.md#issuing-a-gateway-key)); running gateways pick the change up within a second. SQL skips the admin service's rules: removing a membership by hand does not revoke its keys, so revoke them first.
 - **No rate limiting.** Neither leaked keys nor unauthenticated floods are throttled. Only the rejection *log line* is limited, to one per second.
 - **A key revoked while Postgres is unreachable** keeps working on gateways that can't reach it, until the database is back. There is no maximum snapshot age yet, and `/healthz` doesn't report the snapshot's age; watch for the "cannot reload the control snapshot" warning.

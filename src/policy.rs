@@ -1,6 +1,7 @@
 //! How budgets are enforced, and what the gateway does when it can't check
 //! or can't fit a budget (ADR 0004). Set per org, optionally overridden per
-//! team; an unset value inherits (team, then org, then the default).
+//! team, which can only tighten them; an unset value inherits (from the org,
+//! then the default). See `budget::rules`.
 
 use serde::Deserialize;
 
@@ -48,6 +49,14 @@ pub enum Enforcement {
 }
 
 impl Enforcement {
+    /// The setting stored as `value`, the inverse of `as_str`.
+    #[must_use]
+    pub fn from_stored(value: &str) -> Option<Self> {
+        [Self::Strict, Self::Loose]
+            .into_iter()
+            .find(|setting| setting.as_str() == value)
+    }
+
     /// The value stored in `policies.enforcement`.
     #[must_use]
     pub fn as_str(self) -> &'static str {
@@ -59,6 +68,14 @@ impl Enforcement {
 }
 
 impl StoreUnavailable {
+    /// The setting stored as `value`, the inverse of `as_str`.
+    #[must_use]
+    pub fn from_stored(value: &str) -> Option<Self> {
+        [Self::Allow, Self::Block]
+            .into_iter()
+            .find(|setting| setting.as_str() == value)
+    }
+
     /// The value stored in `policies.on_store_unavailable`.
     #[must_use]
     pub fn as_str(self) -> &'static str {
@@ -70,6 +87,14 @@ impl StoreUnavailable {
 }
 
 impl BudgetExhausted {
+    /// The setting stored as `value`, the inverse of `as_str`.
+    #[must_use]
+    pub fn from_stored(value: &str) -> Option<Self> {
+        [Self::Block, Self::Alert]
+            .into_iter()
+            .find(|setting| setting.as_str() == value)
+    }
+
     /// The value stored in `policies.on_budget_exhausted`.
     #[must_use]
     pub fn as_str(self) -> &'static str {
@@ -81,6 +106,14 @@ impl BudgetExhausted {
 }
 
 impl UnknownModel {
+    /// The setting stored as `value`, the inverse of `as_str`.
+    #[must_use]
+    pub fn from_stored(value: &str) -> Option<Self> {
+        [Self::ChargeReservation, Self::Block]
+            .into_iter()
+            .find(|setting| setting.as_str() == value)
+    }
+
     /// The value stored in `policies.on_unknown_model`.
     #[must_use]
     pub fn as_str(self) -> &'static str {
@@ -125,5 +158,19 @@ mod tests {
         assert_eq!(UnknownModel::Block.as_str(), "block");
         assert_eq!(parsed.enforcement.as_str(), "loose");
         assert_eq!(Enforcement::default().as_str(), "strict");
+        assert_eq!(Enforcement::from_stored("loose"), Some(Enforcement::Loose));
+        assert_eq!(
+            StoreUnavailable::from_stored("block"),
+            Some(StoreUnavailable::Block)
+        );
+        assert_eq!(
+            BudgetExhausted::from_stored("alert"),
+            Some(BudgetExhausted::Alert)
+        );
+        assert_eq!(
+            UnknownModel::from_stored("block"),
+            Some(UnknownModel::Block)
+        );
+        assert_eq!(UnknownModel::from_stored("Block"), None);
     }
 }

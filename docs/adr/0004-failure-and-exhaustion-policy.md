@@ -17,6 +17,8 @@ Organisations answer these differently. Some never want an infrastructure fault 
 
 Two independent settings, managed through the control plane ([ADR 0003](0003-control-plane-admin-api.md)). Each is set per organisation, and a team can override it.
 
+> **Amended 2026-11-06 (milestone 2a, Task 9):** a team can only **tighten** these settings, never loosen them. The org's budget is enforced under the org's own settings; a team's budgets use the stricter of the org's and the team's. So a team can't switch the org cap to `alert`, or choose `allow` where the org says `block`. The same rule covers the enforcement strategy (strict or loose) added in 2a.
+
 | Setting | Values | Default |
 |---|---|---|
 | `on_store_unavailable` | `allow`: requests continue, checked against the in-memory counters; ledger writes are buffered and replayed. `block`: requests fail with 503 | `allow` |

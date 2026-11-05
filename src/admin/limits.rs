@@ -24,7 +24,7 @@ use super::{
 use crate::{
     money::Micros,
     period::Period,
-    policy::{BudgetExhausted, StoreUnavailable, UnknownModel},
+    policy::{BudgetExhausted, Enforcement, StoreUnavailable, UnknownModel},
     pricing::{PriceOverride, Rates},
 };
 
@@ -347,6 +347,7 @@ pub struct NewPolicy {
     pub on_store_unavailable: Option<StoreUnavailable>,
     pub on_budget_exhausted: Option<BudgetExhausted>,
     pub on_unknown_model: Option<UnknownModel>,
+    pub enforcement: Option<Enforcement>,
     /// `None`: from the moment it is written.
     pub effective_from: Option<OffsetDateTime>,
 }
@@ -384,8 +385,8 @@ pub async fn set_policy(
     .await?;
     let after: Policy = sqlx::query_as(concat!(
         "INSERT INTO policies (org_id, team_id, on_store_unavailable, on_budget_exhausted,
-                               on_unknown_model, effective_from, created_by)
-         VALUES ($1, $2, $3, $4, $5, COALESCE($6, clock_timestamp()), $7)
+                               on_unknown_model, enforcement, effective_from, created_by)
+         VALUES ($1, $2, $3, $4, $5, $6, COALESCE($7, clock_timestamp()), $8)
          RETURNING ",
         policy_columns!()
     ))
@@ -394,6 +395,7 @@ pub async fn set_policy(
     .bind(new.on_store_unavailable.map(StoreUnavailable::as_str))
     .bind(new.on_budget_exhausted.map(BudgetExhausted::as_str))
     .bind(new.on_unknown_model.map(UnknownModel::as_str))
+    .bind(new.enforcement.map(Enforcement::as_str))
     .bind(new.effective_from)
     .bind(&ctx.actor)
     .fetch_one(&mut *tx)
@@ -415,6 +417,8 @@ pub async fn set_policy(
 #[derive(Debug, Clone)]
 pub struct NewPriceOverride {
     pub org_id: Uuid,
+    /// The provider whose models it prices, such as `anthropic`.
+    pub provider: String,
     pub model: Option<String>,
     /// `None`: from the moment it is written.
     pub effective_from: Option<OffsetDateTime>,
@@ -438,21 +442,26 @@ pub async fn create_price_override(
     const EVERY_MODEL: &str = concat!(
         "SELECT ",
         price_override_columns!(),
-        " FROM price_overrides WHERE org_id = $1 AND model IS NULL
+        " FROM price_overrides WHERE org_id = $1 AND provider = $2 AND model IS NULL
           ORDER BY effective_from DESC LIMIT 1"
     );
     const ONE_MODEL: &str = concat!(
         "SELECT ",
         price_override_columns!(),
-        " FROM price_overrides WHERE org_id = $1 AND model = $2
+        " FROM price_overrides WHERE org_id = $1 AND provider = $2 AND model = $3
           ORDER BY effective_from DESC LIMIT 1"
     );
     PriceOverride::check_terms(new.rates.as_ref(), new.discount_ppm)?;
     let mut tx = conn.begin().await?;
     lock_org_for_versions(&mut tx, new.org_id).await?;
     let before: Option<PriceOverrideVersion> = match &new.model {
-        None => sqlx::query_as(EVERY_MODEL).bind(new.org_id),
-        Some(model) => sqlx::query_as(ONE_MODEL).bind(new.org_id).bind(model),
+        None => sqlx::query_as(EVERY_MODEL)
+            .bind(new.org_id)
+            .bind(&new.provider),
+        Some(model) => sqlx::query_as(ONE_MODEL)
+            .bind(new.org_id)
+            .bind(&new.provider)
+            .bind(model),
     }
     .fetch_optional(&mut *tx)
     .await?;
@@ -460,10 +469,10 @@ pub async fn create_price_override(
     let after: PriceOverrideVersion = sqlx::query_as(concat!(
         "INSERT INTO price_overrides (org_id, model, version, effective_from, input_micros,
              output_micros, cache_write_5m_micros, cache_write_1h_micros, cache_read_micros,
-             discount_ppm, created_by)
+             discount_ppm, created_by, provider)
          VALUES ($1, $2,
                  (SELECT COALESCE(max(version), 0) + 1 FROM price_overrides WHERE org_id = $1),
-                 COALESCE($3, clock_timestamp()), $4, $5, $6, $7, $8, $9::integer, $10)
+                 COALESCE($3, clock_timestamp()), $4, $5, $6, $7, $8, $9::integer, $10, $11)
          RETURNING ",
         price_override_columns!()
     ))
@@ -477,6 +486,7 @@ pub async fn create_price_override(
     .bind(rate(|rates| rates.cache_read))
     .bind(new.discount_ppm)
     .bind(&ctx.actor)
+    .bind(&new.provider)
     .fetch_one(&mut *tx)
     .await?;
     let change = Change::updated(

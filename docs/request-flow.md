@@ -9,7 +9,7 @@ Sequence diagrams for `POST /v1/messages`. The participants are the same in ever
 | Auth | `auth::require_identity` middleware, using the `KeyStore` |
 | Handler | `proxy::messages` |
 | Recorder | `record::UsageRecorder`, the per-request guard |
-| Gate | `budget::BudgetGate`, which admits or refuses each request before it is sent (today `AllowAll`; the Postgres gate comes in Task 9) |
+| Gate | `budget::BudgetGate`, which admits or refuses each request before it is sent (`store::PgBudgetGate`: limits and policies from the in-memory snapshot, spend counters from Postgres) |
 | Anthropic | The upstream API, reached over HTTPS with the operator key |
 | Body | `metering::MeteredBody`, the response body wrapper |
 | Sink | `UsageSink`, today `LogUsageSink` |

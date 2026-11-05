@@ -10,6 +10,7 @@
 
 pub mod estimate;
 pub mod facts;
+pub mod rules;
 
 use std::sync::Arc;
 
@@ -61,11 +62,26 @@ pub struct Admission {
     /// Held against the budgets now: the estimated cost in strict mode,
     /// zero in loose mode.
     pub held: Micros,
+    /// The tokens held alongside it (the estimate's input and output),
+    /// for token budgets; zero in loose mode.
+    pub held_tokens: u64,
     /// The requested model is in the price catalog.
     pub model_listed: bool,
+    /// Admitted past a limit under the `alert` policy; the ledger flags it
+    /// `over_limit`.
+    pub over_limit: bool,
     /// The prices in force at admission, used again to price the response,
-    /// so settling never takes a lock or sees a later price change.
+    /// so settling never takes a lock or sees a later price change. Its
+    /// catalog names the provider.
     pub prices: Arc<PriceBook>,
+}
+
+impl Admission {
+    /// The provider the request was priced for, such as `anthropic`.
+    #[must_use]
+    pub fn provider(&self) -> &str {
+        self.prices.catalog().provider()
+    }
 }
 
 /// Leaves out the price book, which is large and the same for every ticket.
@@ -77,7 +93,9 @@ impl std::fmt::Debug for Admission {
             .field("estimate", &self.estimate)
             .field("estimated_cost", &self.estimated_cost)
             .field("held", &self.held)
+            .field("held_tokens", &self.held_tokens)
             .field("model_listed", &self.model_listed)
+            .field("over_limit", &self.over_limit)
             .finish_non_exhaustive()
     }
 }
@@ -90,7 +108,9 @@ impl PartialEq for Admission {
             && self.estimate == other.estimate
             && self.estimated_cost == other.estimated_cost
             && self.held == other.held
+            && self.held_tokens == other.held_tokens
             && self.model_listed == other.model_listed
+            && self.over_limit == other.over_limit
             && Arc::ptr_eq(&self.prices, &other.prices)
     }
 }
@@ -204,7 +224,9 @@ impl BudgetGate for AllowAll {
             estimate: costed.estimate,
             estimated_cost: costed.amount,
             held: Micros::ZERO,
+            held_tokens: 0,
             model_listed: costed.model_listed,
+            over_limit: false,
             prices: Arc::clone(&self.prices),
         })
         .map_err(|unpriced| {
@@ -249,7 +271,9 @@ pub(crate) mod test_support {
             },
             estimated_cost: Micros::new(500_000),
             held: Micros::new(500_000),
+            held_tokens: 164,
             model_listed: true,
+            over_limit: false,
             prices: Arc::new(PriceBook::new(
                 Arc::new(Catalog::built_in().expect("catalog")),
                 Vec::new(),

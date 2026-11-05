@@ -236,3 +236,36 @@ fn the_example_seed_file_loads() {
     // Assert
     assert_eq!((seed.orgs.len(), seed.budgets.len()), (1, 4));
 }
+
+#[test]
+fn policies_take_an_enforcement_and_overrides_a_provider() {
+    // Arrange
+    let source = format!(
+        "{ORG}[[policies]]\norg = \"acme\"\nteam = \"payments\"\nenforcement = \"loose\"\n\
+         [[price_overrides]]\norg = \"acme\"\ndiscount_ppm = 1\n\
+         [[price_overrides]]\norg = \"acme\"\nprovider = \"bedrock\"\ndiscount_ppm = 2\n"
+    );
+
+    // Act
+    let seed = Seed::parse(&source).expect("valid");
+
+    // Assert
+    assert_eq!(seed.policies[0].enforcement, Some(Enforcement::Loose));
+    assert_eq!(seed.price_overrides[0].provider, "anthropic", "the default");
+    assert_eq!(seed.price_overrides[1].provider, "bedrock");
+}
+
+#[test]
+fn an_override_provider_must_be_a_provider_name() {
+    // Arrange
+    let source = format!("{ORG}[[price_overrides]]\norg = \"acme\"\nprovider = \"Bed Rock\"\n");
+
+    // Act
+    let message = problem(&source);
+
+    // Assert
+    assert!(
+        message.ends_with("provider \"Bed Rock\" is not a valid provider name"),
+        "{message}"
+    );
+}

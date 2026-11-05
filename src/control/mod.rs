@@ -13,7 +13,12 @@ use std::{
 use futures_util::future::BoxFuture;
 use time::OffsetDateTime;
 
-use crate::identity::{Identity, KeyStore, KeyStoreError, hash_key};
+use uuid::Uuid;
+
+use crate::{
+    budget::rules::OrgRules,
+    identity::{Identity, KeyStore, KeyStoreError, hash_key},
+};
 
 /// One usable key: active, and its membership, team, developer and org all
 /// live when the snapshot was loaded.
@@ -31,6 +36,8 @@ pub struct KeyRecord {
 #[derive(Debug, Default)]
 pub struct ControlSnapshot {
     keys: HashMap<[u8; 32], KeyRecord>,
+    /// Budgets, policies and prices, for orgs that have any.
+    rules: HashMap<Uuid, Arc<OrgRules>>,
 }
 
 impl ControlSnapshot {
@@ -41,7 +48,22 @@ impl ControlSnapshot {
             .into_iter()
             .map(|record| (record.key_sha256, record))
             .collect();
-        Self { keys }
+        Self {
+            keys,
+            rules: HashMap::new(),
+        }
+    }
+
+    /// The same snapshot, with each org's budgets, policies and prices.
+    #[must_use]
+    pub fn with_rules(self, rules: HashMap<Uuid, Arc<OrgRules>>) -> Self {
+        Self { rules, ..self }
+    }
+
+    /// An org's rules; `None` if it has no budgets, policies or overrides.
+    #[must_use]
+    pub fn rules(&self, org_id: Uuid) -> Option<&Arc<OrgRules>> {
+        self.rules.get(&org_id)
     }
 
     #[must_use]
@@ -118,7 +140,6 @@ impl KeyStore for ControlCache {
 #[cfg(test)]
 mod tests {
     use time::{Duration, macros::datetime};
-    use uuid::Uuid;
 
     use super::*;
     use crate::identity::test_support::{ALICE_KEY, alice};

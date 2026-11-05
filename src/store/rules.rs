@@ -1,0 +1,250 @@
+//! Loads each org's budgets, policies and price overrides into the control
+//! snapshot, as `budget::rules::OrgRules`.
+
+use std::{collections::HashMap, sync::Arc};
+
+use sqlx::PgConnection;
+use time::{OffsetDateTime, UtcDateTime};
+use uuid::Uuid;
+
+use crate::{
+    budget::rules::{BudgetVersion, OrgRules, PolicyVersion, Target},
+    money::Micros,
+    period::Period,
+    policy::{BudgetExhausted, Enforcement, StoreUnavailable, UnknownModel},
+    pricing::{Catalog, PriceBook, PriceOverride, Rates},
+};
+
+/// Every version of every budget of a live org. Old versions are few, and
+/// the one in force is picked per request.
+const BUDGETS: &str = "
+    SELECT b.org_id, b.scope, b.team_id, b.membership_id, b.period,
+           b.limit_micros, b.limit_tokens, b.enabled, b.effective_from
+    FROM budgets b JOIN orgs o ON o.id = b.org_id
+    WHERE o.archived_at IS NULL";
+
+const POLICIES: &str = "
+    SELECT p.org_id, p.team_id, p.on_store_unavailable, p.on_budget_exhausted,
+           p.on_unknown_model, p.enforcement, p.effective_from
+    FROM policies p JOIN orgs o ON o.id = p.org_id
+    WHERE o.archived_at IS NULL";
+
+/// Every live org gets an entry, even with no rows: admission refuses a key
+/// whose org has none, rather than guess.
+const ORGS: &str = "SELECT id FROM orgs WHERE archived_at IS NULL";
+
+/// One provider's overrides: a `PriceBook` prices one provider's models.
+const OVERRIDES: &str = "
+    SELECT p.org_id, p.version, p.model, p.effective_from, p.input_micros,
+           p.output_micros, p.cache_write_5m_micros, p.cache_write_1h_micros,
+           p.cache_read_micros, p.discount_ppm
+    FROM price_overrides p JOIN orgs o ON o.id = p.org_id
+    WHERE o.archived_at IS NULL AND p.provider = $1";
+
+#[derive(sqlx::FromRow)]
+struct BudgetRow {
+    org_id: Uuid,
+    scope: String,
+    team_id: Option<Uuid>,
+    membership_id: Option<Uuid>,
+    period: String,
+    limit_micros: Option<i64>,
+    limit_tokens: Option<i64>,
+    enabled: bool,
+    effective_from: OffsetDateTime,
+}
+
+#[derive(sqlx::FromRow)]
+struct PolicyRow {
+    org_id: Uuid,
+    team_id: Option<Uuid>,
+    on_store_unavailable: Option<String>,
+    on_budget_exhausted: Option<String>,
+    on_unknown_model: Option<String>,
+    enforcement: Option<String>,
+    effective_from: OffsetDateTime,
+}
+
+#[derive(sqlx::FromRow)]
+struct OverrideRow {
+    org_id: Uuid,
+    version: i64,
+    model: Option<String>,
+    effective_from: OffsetDateTime,
+    input_micros: Option<i64>,
+    output_micros: Option<i64>,
+    cache_write_5m_micros: Option<i64>,
+    cache_write_1h_micros: Option<i64>,
+    cache_read_micros: Option<i64>,
+    discount_ppm: i32,
+}
+
+/// A row the schema should have refused: the reload fails, and the gateway
+/// keeps its last snapshot.
+fn undecodable(what: &'static str) -> sqlx::Error {
+    sqlx::Error::Decode(what.into())
+}
+
+/// A stored setting, decoded; `None` stays `None`.
+fn setting<T>(
+    value: Option<String>,
+    parse: fn(&str) -> Option<T>,
+    what: &'static str,
+) -> Result<Option<T>, sqlx::Error> {
+    value
+        .map(|value| parse(&value).ok_or_else(|| undecodable(what)))
+        .transpose()
+}
+
+impl TryFrom<BudgetRow> for BudgetVersion {
+    type Error = sqlx::Error;
+
+    fn try_from(row: BudgetRow) -> Result<Self, Self::Error> {
+        let target = match (row.scope.as_str(), row.team_id, row.membership_id) {
+            ("org", None, None) => Target::Org,
+            ("team", Some(team), None) => Target::Team(team),
+            ("team_default_developer", Some(team), None) => Target::TeamDefaultDeveloper(team),
+            ("developer", Some(_), Some(membership)) => Target::Developer(membership),
+            _ => return Err(undecodable("a budget's scope doesn't match its target")),
+        };
+        let tokens = row
+            .limit_tokens
+            .map(u64::try_from)
+            .transpose()
+            .map_err(|_| undecodable("a negative token limit"))?;
+        Ok(Self {
+            target,
+            period: Period::from_stored(&row.period)
+                .ok_or_else(|| undecodable("an unknown budget period"))?,
+            limit_micros: row.limit_micros.map(Micros::new),
+            limit_tokens: tokens,
+            enabled: row.enabled,
+            effective_from: utc(row.effective_from),
+        })
+    }
+}
+
+impl TryFrom<PolicyRow> for PolicyVersion {
+    type Error = sqlx::Error;
+
+    fn try_from(row: PolicyRow) -> Result<Self, Self::Error> {
+        Ok(Self {
+            team_id: row.team_id,
+            on_store_unavailable: setting(
+                row.on_store_unavailable,
+                StoreUnavailable::from_stored,
+                "an unknown on_store_unavailable",
+            )?,
+            on_budget_exhausted: setting(
+                row.on_budget_exhausted,
+                BudgetExhausted::from_stored,
+                "an unknown on_budget_exhausted",
+            )?,
+            on_unknown_model: setting(
+                row.on_unknown_model,
+                UnknownModel::from_stored,
+                "an unknown on_unknown_model",
+            )?,
+            enforcement: setting(
+                row.enforcement,
+                Enforcement::from_stored,
+                "an unknown enforcement",
+            )?,
+            effective_from: utc(row.effective_from),
+        })
+    }
+}
+
+impl TryFrom<OverrideRow> for PriceOverride {
+    type Error = sqlx::Error;
+
+    fn try_from(row: OverrideRow) -> Result<Self, Self::Error> {
+        let rates = match (
+            row.input_micros,
+            row.output_micros,
+            row.cache_write_5m_micros,
+            row.cache_write_1h_micros,
+            row.cache_read_micros,
+        ) {
+            (Some(input), Some(output), Some(write_5m), Some(write_1h), Some(read)) => {
+                Some(Rates {
+                    input: Micros::new(input),
+                    output: Micros::new(output),
+                    cache_write_5m: Micros::new(write_5m),
+                    cache_write_1h: Micros::new(write_1h),
+                    cache_read: Micros::new(read),
+                })
+            }
+            (None, None, None, None, None) => None,
+            _ => return Err(undecodable("an override with only some rates")),
+        };
+        Self::new(
+            row.version,
+            row.model,
+            utc(row.effective_from),
+            rates,
+            i64::from(row.discount_ppm),
+        )
+        .map_err(|_| undecodable("an override with unsound prices"))
+    }
+}
+
+/// Stored times are UTC instants.
+fn utc(at: OffsetDateTime) -> UtcDateTime {
+    at.to_utc()
+}
+
+/// Each live org's rules; an org with no rows gets catalog prices, no
+/// budgets and the default policies.
+pub(super) async fn load(
+    conn: &mut PgConnection,
+    catalog: &Arc<Catalog>,
+) -> Result<HashMap<Uuid, Arc<OrgRules>>, sqlx::Error> {
+    let budgets: Vec<BudgetRow> = sqlx::query_as(BUDGETS).fetch_all(&mut *conn).await?;
+    let policies: Vec<PolicyRow> = sqlx::query_as(POLICIES).fetch_all(&mut *conn).await?;
+    let overrides: Vec<OverrideRow> = sqlx::query_as(OVERRIDES)
+        .bind(catalog.provider())
+        .fetch_all(&mut *conn)
+        .await?;
+
+    let orgs: Vec<Uuid> = sqlx::query_scalar(ORGS).fetch_all(&mut *conn).await?;
+    let mut parts: HashMap<Uuid, Parts> = orgs
+        .into_iter()
+        .map(|org| (org, Parts::default()))
+        .collect();
+    for row in budgets {
+        let org = row.org_id;
+        parts.entry(org).or_default().budgets.push(row.try_into()?);
+    }
+    for row in policies {
+        let org = row.org_id;
+        parts.entry(org).or_default().policies.push(row.try_into()?);
+    }
+    for row in overrides {
+        let org = row.org_id;
+        parts
+            .entry(org)
+            .or_default()
+            .overrides
+            .push(row.try_into()?);
+    }
+    Ok(parts
+        .into_iter()
+        .map(|(org, parts)| {
+            let rules = OrgRules {
+                budgets: parts.budgets,
+                policies: parts.policies,
+                prices: Arc::new(PriceBook::new(Arc::clone(catalog), parts.overrides)),
+            };
+            (org, Arc::new(rules))
+        })
+        .collect())
+}
+
+/// One org's rows, gathered before its `OrgRules` is built.
+#[derive(Default)]
+struct Parts {
+    budgets: Vec<BudgetVersion>,
+    policies: Vec<PolicyVersion>,
+    overrides: Vec<PriceOverride>,
+}

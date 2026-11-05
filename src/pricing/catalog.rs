@@ -66,6 +66,8 @@ impl ModelPrice {
 /// A validated price catalog.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Catalog {
+    /// The provider these prices are for, such as `anthropic`.
+    pub(super) provider: String,
     pub(super) version: String,
     /// Micro-USD per 1,000 web searches.
     pub(super) web_search_per_thousand: Micros,
@@ -94,6 +96,12 @@ impl Catalog {
     #[must_use]
     pub fn version(&self) -> &str {
         &self.version
+    }
+
+    /// The provider these prices are for.
+    #[must_use]
+    pub fn provider(&self) -> &str {
+        &self.provider
     }
 
     /// The catalog built into this release.
@@ -162,6 +170,7 @@ fn invalid(model: &ModelPrice, problem: &'static str) -> CatalogError {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct RawCatalog {
+    provider: String,
     version: String,
     web_search_per_thousand: String,
     web_fetch_per_thousand: String,
@@ -207,6 +216,11 @@ impl RawCatalog {
         if self.version.trim().is_empty() {
             return Err(CatalogError::Invalid("version is empty"));
         }
+        if !crate::provider::is_valid(&self.provider) {
+            return Err(CatalogError::Invalid(
+                "provider is not a valid provider name",
+            ));
+        }
         let per_search = |text: &str| {
             Micros::parse_usd(text)
                 .map_err(|_| CatalogError::Invalid("server tool price is invalid"))
@@ -229,6 +243,7 @@ impl RawCatalog {
                 .map(RawModel::validate)
                 .collect::<Result<_, _>>()?,
             version: self.version,
+            provider: self.provider,
         })
     }
 }
@@ -349,6 +364,7 @@ mod tests {
 
     /// A small valid catalog; tests change one line to break it.
     const MINIMAL: &str = r#"
+provider = "anthropic"
 version = "test-1"
 web_search_per_thousand = "10"
 web_fetch_per_thousand = "0"
@@ -430,6 +446,7 @@ cache_read = "0.10"
         // Arrange: (replace, with) on the minimal catalog.
         let cases = [
             (r#"version = "test-1""#, r#"version = """#),
+            (r#"provider = "anthropic""#, r#"provider = "Anthropic""#),
             (r#"input = "1""#, r#"input = "0""#),
             (r#"input = "1""#, r#"input = "-1""#),
             (r#"input = "1""#, r#"input = "1.0000001""#),

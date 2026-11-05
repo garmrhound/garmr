@@ -74,18 +74,24 @@ developer = "alice"
 period = "daily"
 limit_usd = "100.00"
 
-# What to do when the budget store is down (allow | block), a budget is
-# exhausted (block | alert) or a model has no price (charge_reservation |
-# block). Omit a setting to inherit it: team, then org, then the default.
+# How budgets are enforced: strict (hold each request's estimated cost
+# before sending; the default) or loose (refuse only once a budget is used
+# up; spend is counted after the response). And what to do when the budget
+# store is down (allow | block), a budget is exhausted (block | alert) or a
+# model has no price (charge_reservation | block). Omit a setting to inherit
+# it: from the org, then the default. A team's settings can only make its
+# own budgets stricter than the org's, never the org cap looser.
 [[policies]]
 org = "acme"
+enforcement = "strict"
 on_store_unavailable = "block"
 on_budget_exhausted = "block"
 on_unknown_model = "charge_reservation"
 
 # Negotiated prices: a discount in parts per million (100000 = 10%) and/or
 # rates replacing the catalog's, in dollars per million tokens. Omit model to
-# apply to every model.
+# apply to every model of the provider (default "anthropic", the only one
+# so far).
 [[price_overrides]]
 org = "acme"
 discount_ppm = 100000

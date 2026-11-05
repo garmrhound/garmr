@@ -31,7 +31,7 @@ use tokio::{
 };
 
 use super::PgStore;
-use crate::control::ControlCache;
+use crate::{control::ControlCache, pricing::Catalog};
 
 /// The channel the control tables' triggers notify (`migrations/`).
 const CONTROL_CHANNEL: &str = "garmr_control";
@@ -65,7 +65,12 @@ impl Refresher {
     /// `cache` should already hold a fresh snapshot; the first subscription
     /// triggers one more reload, to cover changes made before the listener
     /// was ready.
-    pub fn spawn(store: PgStore, cache: Arc<ControlCache>, interval: Duration) -> Self {
+    pub fn spawn(
+        store: PgStore,
+        cache: Arc<ControlCache>,
+        catalog: Arc<Catalog>,
+        interval: Duration,
+    ) -> Self {
         let interval = interval.max(Duration::from_secs(1));
         let wanted = Arc::new(Notify::new());
         let listener = tokio::spawn(supervise("listener", {
@@ -77,6 +82,7 @@ impl Refresher {
             reload(
                 store.clone(),
                 Arc::clone(&cache),
+                Arc::clone(&catalog),
                 Arc::clone(&wanted),
                 interval,
             )
@@ -172,7 +178,13 @@ async fn forward_notices(listener: &mut PgListener, wanted: &Notify) -> Result<(
     }
 }
 
-async fn reload(store: PgStore, cache: Arc<ControlCache>, wanted: Arc<Notify>, every: Duration) {
+async fn reload(
+    store: PgStore,
+    cache: Arc<ControlCache>,
+    catalog: Arc<Catalog>,
+    wanted: Arc<Notify>,
+    every: Duration,
+) {
     let mut timer = tokio::time::interval_at(Instant::now() + every, every);
     timer.set_missed_tick_behavior(MissedTickBehavior::Delay);
     let mut retry: Option<Duration> = None;
@@ -198,7 +210,8 @@ async fn reload(store: PgStore, cache: Arc<ControlCache>, wanted: Arc<Notify>, e
         }
         last_start = Some(Instant::now());
 
-        let failure = match tokio::time::timeout(LOAD_TIMEOUT, store.load_snapshot()).await {
+        let failure = match tokio::time::timeout(LOAD_TIMEOUT, store.load_snapshot(&catalog)).await
+        {
             Ok(Ok(snapshot)) => {
                 tracing::debug!(keys = snapshot.key_count(), "control snapshot reloaded");
                 cache.replace(snapshot);

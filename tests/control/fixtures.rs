@@ -25,6 +25,11 @@ pub struct Tenant {
     pub key: Uuid,
 }
 
+/// The built-in price catalog, as the gateway loads it.
+pub fn catalog() -> std::sync::Arc<garmr::pricing::Catalog> {
+    std::sync::Arc::new(garmr::pricing::Catalog::built_in().expect("catalog"))
+}
+
 pub fn ctx() -> ChangeContext {
     ChangeContext::new("test-admin", None)
 }

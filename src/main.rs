@@ -12,16 +12,15 @@ use anyhow::Context;
 use garmr::{
     AppState,
     admin::seed::{Seed, SeedOutcome},
-    budget::AllowAll,
     build_app,
     cli::{Command, USAGE, parse_args},
     config::{Config, DatabaseConfig},
     control::ControlCache,
     keygen::{GeneratedKey, keygen_output},
     logging::log_filter,
-    pricing::{Catalog, PriceBook},
+    pricing::Catalog,
     proxy::{Upstream, is_cleartext_remote},
-    store::{self, PgStore, PoolSettings, Refresher},
+    store::{self, PgBudgetGate, PgStore, PoolSettings, Refresher},
 };
 use tokio::sync::Notify;
 use tracing_subscriber::{EnvFilter, fmt};
@@ -102,12 +101,19 @@ async fn run(config_path: &Path) -> anyhow::Result<()> {
         );
     }
 
+    let catalog = Arc::new(Catalog::built_in().context("the built-in price catalog is invalid")?);
+    tracing::info!(
+        provider = catalog.provider(),
+        catalog = catalog.version(),
+        "price catalog loaded"
+    );
+
     // Any failure here exits non-zero: never serve with an unknown key set.
     let store = open_store(&config.database).await?;
     let snapshot = store
-        .load_snapshot()
+        .load_snapshot(&catalog)
         .await
-        .context("failed to load gateway keys from the database")?;
+        .context("failed to load gateway keys and budgets from the database")?;
     let keys = snapshot.key_count();
     if keys == 0 {
         tracing::warn!("no usable gateway keys in the database: every request will be rejected");
@@ -117,9 +123,18 @@ async fn run(config_path: &Path) -> anyhow::Result<()> {
     let _refresher = Refresher::spawn(
         store.clone(),
         Arc::clone(&cache),
+        Arc::clone(&catalog),
         config.database.refresh_interval,
     );
-    tracing::warn!("budgets are not enforced yet: every valid key can spend without limit");
+    let budget = Arc::new(PgBudgetGate::new(
+        store.clone(),
+        Arc::clone(&cache),
+        config.budget.default_server_tool_uses,
+        config.database.reserve_timeout,
+    ));
+    tracing::warn!(
+        "spend is not yet settled after responses: strict holds stay at the estimate, and loose mode counts nothing yet"
+    );
 
     let listener = tokio::net::TcpListener::bind(config.listen_addr)
         .await
@@ -127,14 +142,6 @@ async fn run(config_path: &Path) -> anyhow::Result<()> {
     tracing::info!(addr = %config.listen_addr, keys, "gateway listening");
 
     let upstream = Arc::new(Upstream::new(&config.upstream).context("failed to set up upstream")?);
-    let catalog = Catalog::built_in().context("the built-in price catalog is invalid")?;
-    tracing::info!(catalog = catalog.version(), "price catalog loaded");
-    let prices = Arc::new(PriceBook::new(Arc::new(catalog), Vec::new()));
-    // Admits everything until the Postgres gate lands; warned about above.
-    let budget = Arc::new(AllowAll::new(
-        prices,
-        config.budget.default_server_tool_uses,
-    ));
     let state = AppState::new(cache, upstream, budget);
     let stop_accepting = Arc::new(Notify::new());
     let app = build_app(state).into_make_service_with_connect_info::<SocketAddr>();

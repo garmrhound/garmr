@@ -306,6 +306,7 @@ impl Seed {
                 on_store_unavailable: policy.on_store_unavailable,
                 on_budget_exhausted: policy.on_budget_exhausted,
                 on_unknown_model: policy.on_unknown_model,
+                enforcement: policy.enforcement,
                 effective_from: policy.effective_from,
             };
             super::set_policy(conn, ctx, new).await.map_err(at(entry))?;
@@ -322,6 +323,7 @@ impl Seed {
         for price in &self.price_overrides {
             let new = NewPriceOverride {
                 org_id: created.org(&price.entry, &price.org)?,
+                provider: price.provider.clone(),
                 model: price.model.clone(),
                 effective_from: price.effective_from,
                 rates: price.rates,

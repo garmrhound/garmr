@@ -34,6 +34,9 @@ listen_addr = "127.0.0.1:8080"
 # worst case for a revocation to land if a notice is missed.
 # refresh_interval_secs = 30
 # migrate_on_start = true
+# How long a request's budget check may take (10 to 10000 ms) before the
+# budget store counts as unavailable.
+# reserve_timeout_ms = 250
 #
 # Applied once, at startup, while the database has no orgs. Create its
 # [[keys]] entries with `garmr keygen`. See config/seed.example.toml.

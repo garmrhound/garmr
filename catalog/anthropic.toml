@@ -11,6 +11,7 @@
 # the model has no price for, a prompt beyond the context window) is never
 # charged $0: it is charged its reservation and flagged.
 
+provider = "anthropic"
 version = "2026-11-05"
 
 # Server tools, USD per 1,000 uses.

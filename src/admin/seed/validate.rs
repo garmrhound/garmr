@@ -15,7 +15,7 @@ use crate::{
     admin::{BudgetLimit, LimitError, NewDeveloper},
     money::Micros,
     period::Period,
-    policy::{BudgetExhausted, StoreUnavailable, UnknownModel},
+    policy::{BudgetExhausted, Enforcement, StoreUnavailable, UnknownModel},
     pricing::{PriceOverride, Rates},
 };
 
@@ -108,6 +108,7 @@ pub(super) struct PolicyEntry {
     pub(super) on_store_unavailable: Option<StoreUnavailable>,
     pub(super) on_budget_exhausted: Option<BudgetExhausted>,
     pub(super) on_unknown_model: Option<UnknownModel>,
+    pub(super) enforcement: Option<Enforcement>,
     pub(super) effective_from: Option<OffsetDateTime>,
 }
 
@@ -115,6 +116,7 @@ pub(super) struct PolicyEntry {
 pub(super) struct OverrideEntry {
     pub(super) entry: String,
     pub(super) org: String,
+    pub(super) provider: String,
     pub(super) model: Option<String>,
     pub(super) rates: Option<Rates>,
     pub(super) discount_ppm: i64,
@@ -512,6 +514,7 @@ pub(super) fn validate_policy(
         on_store_unavailable: policy.on_store_unavailable,
         on_budget_exhausted: policy.on_budget_exhausted,
         on_unknown_model: policy.on_unknown_model,
+        enforcement: policy.enforcement,
     })
 }
 
@@ -526,6 +529,15 @@ pub(super) fn validate_override(
         raw.model.as_deref().unwrap_or("every model")
     );
     known.org(&entry, &raw.org)?;
+    let provider = raw
+        .provider
+        .unwrap_or_else(|| crate::provider::ANTHROPIC.to_owned());
+    if !crate::provider::is_valid(&provider) {
+        return Err(invalid(
+            &entry,
+            format!("provider \"{provider}\" is not a valid provider name"),
+        ));
+    }
     let rates = raw
         .rates_usd_per_mtok
         .map(|rates| parse_rates(&entry, &rates))
@@ -539,6 +551,7 @@ pub(super) fn validate_override(
             .transpose()?,
         entry,
         org: raw.org,
+        provider,
         model: raw.model,
         rates,
         discount_ppm: raw.discount_ppm,

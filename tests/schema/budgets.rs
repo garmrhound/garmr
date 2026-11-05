@@ -398,7 +398,7 @@ async fn price_override_versions_and_starts_are_unique_per_org(pool: PgPool) {
         (
             "org-wide twice at one start",
             insert("NULL", 2, "2026-11-01T00:00:00Z"),
-            "price_overrides_one_version_per_start",
+            "price_overrides_one_version_per_provider_start",
         ),
     ];
 
