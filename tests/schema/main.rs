@@ -1,0 +1,12 @@
+//! The control-plane and ledger schema: rules Postgres enforces on its own,
+//! whoever writes (the gateway, the admin API, a seed, or someone in psql).
+//!
+//! Each `#[sqlx::test]` gets a fresh database with every migration applied.
+//! Needs the compose Postgres (`docker compose up -d postgres`).
+
+mod append_only;
+mod budgets;
+mod control;
+mod fixtures;
+mod ledger;
+mod notify;

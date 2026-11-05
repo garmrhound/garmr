@@ -11,6 +11,11 @@ use sqlx::{
     postgres::{PgConnectOptions, PgPoolOptions},
 };
 
+/// SQLSTATE raised when the schema refuses a change: an UPDATE, DELETE or
+/// TRUNCATE of a history row, a change to a column that must not change, or
+/// un-revoking a key. Raised by the triggers in `migrations/`.
+pub const FORBIDDEN_CHANGE_SQLSTATE: &str = "GR001";
+
 /// Upper bound on open connections. The request path reads from memory, so
 /// the pool serves ledger writes, reservations and admin calls only.
 const MAX_CONNECTIONS: u32 = 16;

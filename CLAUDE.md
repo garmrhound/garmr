@@ -32,7 +32,7 @@ Diagrams of the architecture, request flows, usage accounting and operations are
 | `money` | `Micros`: integer micro-USD, exact `12.50` parsing, checked maths, `ceil_div` (the single round-up in pricing). |
 | `period` | `Period` (daily, ISO weekly, monthly, UTC) and `PeriodStarts` for one request's start time. |
 | `pricing` | The built-in catalog (`catalog/anthropic.toml`, validated at load) and `PriceBook`: `price()` from the reported model and usage, `reservation()` at the dearest rates, `limits()`. Anything it can't price is `Unpriced`, never $0. Catalog numbers come from Anthropic's pricing page, never from memory. |
-| `store` | `PgStore`: the Postgres pool and embedded migrations (`migrations/`, applied at startup). Errors never echo the database URL. |
+| `store` | `PgStore`: the Postgres pool and embedded migrations (`migrations/`, applied at startup). Errors never echo the database URL. The schema enforces its own rules (`docs/data-model.md`); a refused change raises `FORBIDDEN_CHANGE_SQLSTATE` (`GR001`). |
 | `request_id`, `logging`, `cli`, `keygen`, `error` | As named. |
 
 Accounting modules depend in one direction: `usage ← record ← metering ← proxy`. No module imports a module to its left. `record` also uses `identity`, `error` and `request_id`.
@@ -44,7 +44,7 @@ Accounting modules depend in one direction: `usage ← record ← metering ← p
 - **Exactly-once via ownership.** Anything that must happen once per request (usage records, budget settlement) is a guard holding an `Option<…>` that is taken on every exit path, with `Drop` as the fallback. Sinks run in `Drop`, so they must never block or panic.
 - **Never trust the client for accounting.** Choose the meter from upstream's response, not the request. Treat client-supplied fields (such as `model`) as labels only. When tokens might have been spent unseen, set `usage_uncertain` rather than reporting zero.
 - **Allowlists over denylists** for headers crossing the gateway, in both directions.
-- **Postgres.** Runtime `sqlx::query`/`query_as` with bind parameters only; no `query!` macros, so builds need no database. Every query is covered by a `#[sqlx::test]` against the compose Postgres. `DATABASE_URL` comes from `.cargo/config.toml` for local runs, or the environment. Migrations are append-only: never edit a committed one.
+- **Postgres.** Runtime `sqlx::query`/`query_as` with bind parameters only; no `query!` macros, so builds need no database. Every query is covered by a `#[sqlx::test]` against the compose Postgres. `DATABASE_URL` comes from `.cargo/config.toml` for local runs, or the environment. Migrations are append-only: never edit a committed one. Name every constraint, and assert the constraint name in schema tests (`tests/schema/`), not just the SQLSTATE.
 - **Tests.** Write them first (RED, then GREEN), in Arrange-Act-Assert form, with descriptive names. Unit tests sit beside the code. Integration tests in `tests/` drive the real router against a fake Anthropic: `wiremock`, or `tests/common` scripted TCP servers when timing matters. Tests never call the real API.
 - **Known gaps** (no budgets, rate limiting, revocation or durable records yet) are listed in the README under "Not there yet". Keep that list true as milestones land.
 - **Secrets.** Keys exist only as SHA-256 hashes in config. The Anthropic key comes only from env, wrapped in `Secret` (redacted `Debug`). Header values holding keys are `set_sensitive`. Usage records and logs never contain prompts, responses or keys.

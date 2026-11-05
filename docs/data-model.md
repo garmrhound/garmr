@@ -1,0 +1,147 @@
+# Data model
+
+Garmr keeps its control plane (who may call, and what they may spend) and its spend ledger in Postgres 15 or later. The schema lives in [`migrations/`](../migrations/), embedded in the binary and applied at startup. The design behind it is in [ADR 0002](adr/0002-spend-ledger-postgres.md) and [ADR 0003](adr/0003-control-plane-admin-api.md).
+
+## Tables
+
+```mermaid
+erDiagram
+    orgs ||--o{ teams : has
+    orgs ||--o{ developers : has
+    teams ||--o{ memberships : "has members"
+    developers ||--o{ memberships : "belongs via"
+    memberships ||--o{ keys : holds
+    orgs ||--o{ budgets : "versions of"
+    orgs ||--o{ policies : "versions of"
+    orgs ||--o{ price_overrides : "versions of"
+    memberships ||--o{ ledger_entries : charged
+    keys ||--o{ ledger_entries : "used by"
+    price_overrides ||--o{ ledger_entries : "priced with"
+
+    orgs {
+        uuid id PK
+        slug slug UK
+        name name
+        timestamptz archived_at
+    }
+    teams {
+        uuid id PK
+        uuid org_id FK
+        slug slug "unique per org"
+    }
+    developers {
+        uuid id PK
+        uuid org_id FK
+        text email "optional"
+    }
+    memberships {
+        uuid id PK
+        uuid org_id FK
+        uuid team_id FK
+        uuid developer_id FK
+        timestamptz removed_at
+    }
+    keys {
+        uuid id PK
+        uuid membership_id FK
+        bytea key_sha256 UK "32 bytes, never the key"
+        text status "active or revoked"
+        timestamptz expires_at
+    }
+    budgets {
+        uuid id PK
+        text scope "org, team, team_default_developer, developer"
+        text period "daily, weekly, monthly"
+        bigint limit_micros
+        bigint limit_tokens
+        timestamptz effective_from
+    }
+    policies {
+        uuid id PK
+        uuid team_id "null means org-wide"
+        text on_store_unavailable
+        text on_budget_exhausted
+        text on_unknown_model
+    }
+    price_overrides {
+        uuid id PK
+        text model "null means every model"
+        bigint version UK
+        bigint input_micros "and four more rates"
+        int discount_ppm
+    }
+    ledger_entries {
+        text request_id PK
+        text kind PK "reserve or settle"
+        timestamptz started_at
+        bigint amount_micros
+        bigint tokens
+    }
+    spend_counters {
+        text subject_kind PK "org, team, membership"
+        uuid subject_id PK
+        text period PK
+        date period_start PK
+        bigint spent_micros
+        bigint spent_tokens
+    }
+    admin_audit {
+        bigint id PK
+        text actor
+        text action
+        jsonb before
+        jsonb after
+    }
+```
+
+- **The team charged is the key's team.** A key belongs to a membership (one developer in one team), so a developer in two teams has a key per team and a developer budget per team.
+- **Every link carries the org.** Foreign keys such as `memberships (org_id, team_id) → teams (org_id, id)` make a cross-org link impossible: a membership, budget, policy or ledger entry always points at rows of a single org.
+- **Limits are separate from spend.** `budgets` hold limits; `spend_counters` hold what was spent, keyed by subject and period, never by budget version. A new limit never resets spend.
+- **Versions, not edits.** A budget, policy or price override is changed by inserting a row with a later `effective_from`. The one in force at an instant is the latest at or before it.
+- **Money** is integer micro-USD (`Micros`), rates are micro-USD per million tokens, and discounts are parts per million.
+
+## A request in the ledger
+
+```mermaid
+sequenceDiagram
+    participant G as Gateway
+    participant L as ledger_entries
+    participant C as spend_counters
+    G->>L: insert reserve (request_id, started_at, amount held)
+    G->>C: add the amount to 9 counters (org, team, membership × day, week, month)
+    Note over G: request runs
+    G->>L: insert settle (same ids and started_at, final charge, usage)
+    G->>C: add final − reserved to the same 9 counters
+```
+
+Both inserts are idempotent: `(request_id, kind)` is the primary key, so a replayed settle is ignored and its counter change skipped. Spend is charged to the periods the request **started** in.
+
+## Rules the database enforces
+
+These hold whoever writes: the gateway, the admin API, the seed or someone in `psql`. They guard against bugs and mistakes, not against the tables' owner, who can drop a trigger; restricted grants for the runtime role are the next layer (a plan follow-up).
+
+| Rule | Enforced by | Error |
+|---|---|---|
+| No row is ever deleted or truncated | `BEFORE DELETE` / `BEFORE TRUNCATE` triggers on every table | `GR001` |
+| The ledger, audit log, budgets, policies and price overrides are never updated | `BEFORE UPDATE` triggers | `GR001` |
+| Orgs, teams, developers, memberships and keys change only in listed columns (names, `archived_at`, `removed_at`, key `status`/`expires_at`/`revoked_at`) | `garmr_allow_changes_to(...)` allow-list triggers | `GR001` |
+| A revoked key stays revoked | `keys_stay_revoked` | `GR001` |
+| A spend counter keeps its subject and period | `spend_counters_keep_identity` (`UPDATE OF`, so the hot path never fires it) | `GR001` |
+| No cross-org or cross-team links | Composite foreign keys | 23503 |
+| A settle matches its reserve (same org, team, membership, key, start time) | `ledger_entries_settle_matches_reserve` trigger | 23503 |
+| A key hash is 32 bytes and unique | `keys_sha256_length`, `keys_sha256_unique` | 23514, 23505 |
+| A budget's target matches its scope | `budgets_target_matches_scope` | 23514 |
+| Amounts, token counts and limits are 0 to 10^15; spend never goes negative | Range CHECKs | 23514 |
+| Weekly counters start on a Monday, monthly ones on the 1st | `spend_counters_period_start_aligned` | 23514 |
+| Names, labels and actors are safe to display: no control, invisible, bidi or line-separator characters, no edge spaces | `garmr_is_display_text()` | 23514 |
+| Audit documents never contain a key hash and stay under 16 KiB | `admin_audit_no_key_hashes`, `admin_audit_documents_size` | 23514 |
+
+`GR001` is `store::FORBIDDEN_CHANGE_SQLSTATE`. Every constraint is named, so an error says which rule refused.
+
+## Change notices
+
+A statement-level trigger on each control table runs `pg_notify('garmr_control', <table name>)`. Postgres delivers it only when the transaction commits, and folds repeats in one transaction into one. Each gateway listens and reloads its in-memory snapshot of keys, budgets, policies and overrides, so authentication never reads the database. Notices are lost while a listener is disconnected, so the gateway also reloads on reconnect and on a timer. The ledger, counters and audit log never notify: they are written on the request path.
+
+## Changing the schema
+
+Migrations are append-only and expand-only (see [`migrations/README.md`](../migrations/README.md)): a new migration only adds tables, nullable or defaulted columns and indexes, or swaps a named constraint for a looser one. Never edit a committed migration.

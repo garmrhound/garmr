@@ -373,6 +373,71 @@ Each task is test-first: RED, then GREEN, with Arrange-Act-Assert tests. 🔒 ma
   - UPDATE or DELETE on the append-only tables raises an error;
   - the budget scope CHECKs hold;
   - NOTIFY fires.
+- **Done (2026-11-05)**:
+  - `migrations/0001_control_plane.sql` (orgs, teams, developers, memberships, keys, budgets, policies, price_overrides) and `0002_ledger.sql` (spend_counters, ledger_entries, admin_audit). Diagram and rules in `docs/data-model.md`.
+  - Deviations from the sketch:
+    - price-override rates are five typed columns (all or none), not `jsonb`;
+    - `spend_counters.subject_kind` is `org | team | membership`;
+    - the ledger also records `web_fetch_requests`, `inference_geo` and `speed`.
+  - Every refused change raises SQLSTATE `GR001` (`store::FORBIDDEN_CHANGE_SQLSTATE`). Task 6 maps it, plus 23505 → 409 and 23503 → 422. Constraints are named, so later migrations can replace them and errors can name the rule.
+  - Beyond the sketch:
+    - no row is ever deleted or truncated, including spend counters;
+    - control tables change only through per-table column allow-lists;
+    - a revoked key stays revoked;
+    - spend-counter identity columns are frozen by an `UPDATE OF` trigger, which the hot path never fires.
+  - Review fixes. No CRITICAL findings; four from security and two from the database review were rated HIGH, all fixed:
+    - **A settle must match its reserve:** same org, team, membership, key and `started_at`, enforced by a trigger raising 23503 `ledger_entries_settle_matches_reserve`.
+    - **Locale-independent text rule:** `garmr_is_display_text()` refuses control, invisible, bidi and line-separator characters and leading or trailing spaces. Slugs can't be UUID-shaped.
+    - **Audit documents can't hold a field named like a hash,** and are capped at 16 KiB.
+    - **Amounts, tokens and limits are capped at 10^15,** so no sum overflows a bigint.
+    - **Reserve rows carry no settle-only fields; settles need an `outcome`.**
+    - **`override_version` must name an override of the same org.**
+    - The flags check is per element.
+    - Effective dates and ledger times must be finite.
+    - Plain CHECKs, not domains, on the ledger and audit tables, so a later rule change never rescans the ledger.
+    - A second round verified these. It caught three more problems, now fixed and tested:
+      - the key-hash check gave up silently on any document with a scalar before the field (now `garmr_has_hash_field()`, objects only);
+      - the size cap measured compressed size (now the text length);
+      - weekly and monthly counters accepted `infinity`.
+
+      It also widened the text rule (space lookalikes, fillers, tags, private use, variation selectors).
+  - **Review follow-ups (deferred):**
+    - Task 7/14 🔒 **Database roles.** Triggers stop bugs, not the tables' owner. They can be dropped, or skipped with `session_replication_role = replica`. Document and test two roles:
+      - a migration/owner role, used to apply migrations;
+      - a runtime role with `SELECT, INSERT` on all tables, `UPDATE` only on `spend_counters` and, column-level, on the allow-listed control columns, and no `DELETE`, `TRUNCATE`, `TRIGGER`, `REFERENCES` or ownership.
+
+      Also `REVOKE CREATE ON SCHEMA public FROM PUBLIC`. `migrate_on_start` then needs the migration credentials, or migrations are run as a separate step.
+    - Task 10/14 **Counters vs ledger.** A spend counter can still be lowered by a plain UPDATE (refunds need that), and `subject_id` has no foreign key (it is polymorphic). Add a reconciliation query (counter = sum of the ledger per subject and period) with an alert. Run it in the Task 13 test.
+    - Task 9 🔒 **Reserve throughput.** All requests of one org serialise on its three org counter rows: about 1,240 tps at 8 clients, 6.5 ms average, on Docker for Mac. Measure in Task 13. Options:
+      - `SET LOCAL synchronous_commit = off` on the reserve transaction (loses at most the last few ms of reserves on a crash);
+      - leases (M4).
+
+      Reserve and settle must lock counters in the **same** order: `ORDER BY subject_kind, subject_id, period, period_start`. `membership < org < team` alphabetically, and settle batches must sort the same way.
+    - Task 9/10 🔒 **Error classes.**
+      - Only connection-class errors (08, 53, 57) and timeouts mean "store unavailable".
+      - `GR001` and integrity errors (class 23) are bugs and must reject. Under `on_store_unavailable = allow` they must never admit a request unmetered.
+      - The settle path updates counters (never upserts): the reserve made them, and an upsert's proposed negative row fails `spent_* >= 0`.
+      - The settle trigger runs before `ON CONFLICT`, so one settle without a matching reserve (lost reserve, overflowed outage buffer) raises 23503 and rolls back its whole batch. The writer must not let it block the others: use a savepoint per row, or `INSERT … SELECT … WHERE EXISTS (matching reserve)` and handle zero rows. Dead-letter and log the offender at error. Test a batch holding one orphan.
+      - In one multi-row INSERT, a reserve must come before its settle.
+    - Task 7 🔒 **Snapshot loading.**
+      - Read all control tables in one `REPEATABLE READ` transaction.
+      - Load the version in force plus future ones, not all history.
+      - Re-check `effective_from` on a timer: NOTIFY fires when a future version is inserted, not when it takes effect.
+      - The listener needs a direct connection (not transaction-pooled PgBouncer), and reloads on reconnect and on a timer.
+      - Debounce and cap reloads: any connected role can `NOTIFY garmr_control`.
+    - Task 6/7 🔒 **Archiving and removal.**
+      - `archived_at`/`removed_at` can be cleared (un-archive). That is deliberate for now; say so in ADR 0003.
+      - A key is valid only if the key, membership, developer, team and org are all active (Task 7 acceptance).
+      - Task 6 refuses new keys, budgets or memberships under archived or removed parents, and revokes a removed membership's keys.
+    - Task 6 **Audit serialisation.** The audit service writes before/after documents from an explicit field list, never `to_jsonb(row)`. The CHECK is the backstop.
+    - Task 6 **Text rule.** `garmr_is_display_text()` is a denylist by code point (control, space lookalikes, invisible, bidi, fillers, tags, private use). Combining marks are allowed (real scripts need them), so stacked "zalgo" text is possible within the length cap. The function can be replaced with `CREATE OR REPLACE` if a new character class needs blocking. Never write raw invisible characters into a migration: use `\x`, `\u` or `\U` escapes.
+    - Task 12 **Escaping.** The admin API and UI escape names and emails on output: the database refuses only control and invisible characters.
+    - Task 6/12 **Backdating.**
+      - Budget, policy and override versions may be backdated, for example a monthly budget created mid-month from the 1st. Settled charges are never re-priced, because the ledger records them.
+      - Overrides' `version` order is not tied to `effective_from` order. The admin service assigns versions.
+    - Later (reporting, cleanup job) **Ledger indexes and partitioning.**
+      - Add indexes such as `(org_id, started_at)` and `(started_at) WHERE kind = 'reserve'` when a reader needs them, using a `-- no-transaction` migration with `CREATE INDEX CONCURRENTLY`.
+      - The ledger stays one unpartitioned table, because idempotency needs `request_id` alone to be unique. Retention or archiving is a later design.
 
 ### Task 6: Admin service layer, audit log, seed
 - **Action**: `admin::service` mutations inside transactions, each writing exactly one audit row. `admin::seed`.

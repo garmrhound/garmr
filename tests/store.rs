@@ -66,6 +66,7 @@ async fn migrate_applies_every_migration_and_is_safe_to_rerun(pool: PgPool) {
     store.migrate().await.expect("second run");
 
     // Assert: every embedded migration is recorded as applied.
+    assert!(PgStore::migration_count() > 0, "no migrations embedded");
     let applied: i64 = sqlx::query_scalar("SELECT count(*) FROM _sqlx_migrations WHERE success")
         .fetch_one(store.pool())
         .await
