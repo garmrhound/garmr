@@ -2,7 +2,9 @@
 
 **Source PRD**: `.claude/prds/ai-gateway.prd.md` (row 2a)
 **Design**: ADR 0001–0004 in `docs/adr/` (accepted, not reopened here)
-**Complexity**: High. This is the first persistent state, the first second listener, and the first code that charges money. Most tasks get the security review.
+**Complexity**: High. This is the first persistent state, the first second listener, and the first code that decides whether a request may spend money. Most tasks get the security review.
+
+> **Terminology.** Anthropic does all the billing; Garmr only enforces budgets. Wherever this plan says a request is **charged** (or "charge the reservation"), it means the amount is **counted against the budget** in Garmr's own ledger and counters. Nothing is billed by Garmr. How Garmr's records are checked against what Anthropic actually billed is under "Provider reconciliation" below.
 **Status**: Ready. Open questions answered (see the end).
 
 ## Summary
@@ -19,7 +21,7 @@ When the response ends:
 2. A new `LedgerSink` prices the real usage, using the **model Anthropic reports in the response**.
 3. It hands the settlement to a background writer without blocking.
 
-Requests whose usage is uncertain, truncated or unpriceable are charged the full reservation (fail closed).
+Requests whose usage is uncertain, truncated or unpriceable count the full reservation against the budget (fail closed): Anthropic probably billed something Garmr couldn't see.
 
 Keys, budgets, policies and price overrides live in Postgres.
 - They are managed through an admin API on a separate port, protected by a bootstrap token.
@@ -142,15 +144,15 @@ An admin chooses, per org with an optional team override, how budgets are enforc
 |---|---|---|
 | Before forwarding | Reserve the estimate against all nine counters in one transaction. Refuse (403) if any budget can't fit it. | Read the nine counters. Refuse (403) only if a budget is already used up: `spent ≥ limit`, in dollars or tokens. Nothing is held. |
 | Ledger on the request path | A `reserve` entry (the estimate), before sending. | None. The writer later inserts a `reserve` entry with amount 0 and the `settle` entry in one transaction, keeping "every settle has a reserve" and request-ID idempotency. |
-| When the response ends | Settle: apply `final − reserved` to the counters. | Charge `final` to the counters. |
-| Usage unknown or cut short | `max(reservation, priced known part)` | `max(estimate, priced known part)`. The estimate is computed the same way as strict mode's, but only charged when real usage is missing. |
-| Overshoot | Within about 5% (Task 13 target): only input under-estimates. | Unbounded in principle: everything in flight when the budget runs out still completes and is charged. Task 13 measures it but doesn't gate on it. |
+| When the response ends | Settle: apply `final − reserved` to the counters. | Add `final` to the counters. |
+| Usage unknown or cut short | Count `max(reservation, priced known part)` against the budget. | Count `max(estimate, priced known part)` against the budget. The estimate is computed the same way as strict mode's, but only used when real usage is missing. |
+| Overshoot | Within about 5% (Task 13 target): only input under-estimates. | Unbounded in principle: everything in flight when the budget runs out still completes and counts against it. Task 13 measures it but doesn't gate on it. |
 | Added latency | One write transaction. | One read. |
 | Large `max_tokens` near the cap | Can be refused even if the real response would fit. | Never refused for that. |
 
 - **Which budgets apply** is the same in both: org cap, team, then the developer override or the team's default per-developer budget, for every period. The strategy is resolved for the key's team. The first scope and period that refuses is named in the 403, as in strict mode.
-- **`on_budget_exhausted = alert`** works with both: nothing is refused, and the over-limit charge is flagged `over_limit`.
-- **Outage (`on_store_unavailable = allow`)** works with both: the in-memory mirror is checked the same way (strict reserves in it, loose checks it), and the charge is replayed later.
+- **`on_budget_exhausted = alert`** works with both: nothing is refused, and spend past the limit is flagged `over_limit`.
+- **Outage (`on_store_unavailable = allow`)** works with both: the in-memory mirror is checked the same way (strict reserves in it, loose checks it), and the spend is replayed later.
 - **Changing the strategy** takes effect for requests that start after the change reaches the snapshot. A request settles under the strategy it started with, carried on its ticket.
 - **Schema:** a new migration (migrations are append-only) adds `policies.enforcement` (`strict` | `loose`, NULL inherits) with a named CHECK, and records each entry's strategy on `ledger_entries` (a column or a flag, decided in Task 9).
 
@@ -557,19 +559,21 @@ Each task is test-first: RED, then GREEN, with Arrange-Act-Assert tests. 🔒 ma
 - **Action**: `budget::{facts, estimate}`, the `BudgetGate` trait, the new error variants, `UsageRecorder::with_admission`, `UsageRecord.admission`, and the proxy step. Add a test-only in-memory `FakeGate` that supports both strategies.
   - `BudgetGate::admit(request) -> Result<Admission, AdmitError>`. An `Admission` (the ticket) carries the strategy, the estimate, the amount held (the estimate in strict mode, zero in loose), and the `Arc<PriceBook>` captured at admission.
   - `Enforcement { Strict, Loose }` joins the policy enums in `policy.rs`.
+  - **Anthropic's request ID.** The recorder keeps the upstream `request-id` response header as `UsageRecord.upstream_request_id`, validated (at most 128 characters of `[A-Za-z0-9_-]`, anything else becomes `invalid`), and the usage log line includes it. It lets a disputed request be raised with Anthropic support.
 - **Validate** (wiremock):
   - strict: a request that doesn't fit gets 403 with the exact message, and **zero** upstream calls;
   - loose: a request is forwarded while the budget has any room left, even one far bigger than the room, and gets 403 with zero upstream calls once the budget is used up;
   - an unavailable store in block mode gets 503;
   - missing `max_tokens` or a non-JSON body gets 400 with no admission;
   - the ticket, with its strategy, reaches the record on every exit path;
-  - the estimate is capped by the context window, and handles unknown models and `max_uses`.
+  - the estimate is capped by the context window, and handles unknown models and `max_uses`;
+  - Anthropic's `request-id` reaches the record (and a malformed one becomes `invalid`); a request that never reached Anthropic has none.
 
 ### Task 9: Postgres reserve transaction and policies 🔒
 - **Action**:
   - `budget::limits`: org cap, team, then developer override or team default; the latest `effective_from` at or before the start time; disabled versions.
   - Policy resolution: team, then org, then the default, including `enforcement`.
-  - Migration `0003`: `policies.enforcement`, and the strategy on `ledger_entries`. The seed file and `admin::set_policy` accept `enforcement`.
+  - Migration `0003`: `policies.enforcement`, the strategy on `ledger_entries`, and `ledger_entries.upstream_request_id` (nullable, with a named CHECK on length and characters). The seed file and `admin::set_policy` accept `enforcement`.
   - `PgBudgetGate::admit`: strict reserves in one transaction; loose reads the nine counters and refuses only a used-up budget. Both handle alert mode and `on_unknown_model = block`.
   - main switches to `PgBudgetGate`.
 - **Validate** (`#[sqlx::test]`):
@@ -585,9 +589,9 @@ Each task is test-first: RED, then GREEN, with Arrange-Act-Assert tests. 🔒 ma
   - 50 concurrent reservations across two teams cause no deadlock.
 
 ### Task 10: Settlement, LedgerSink, writer, shutdown flush 🔒
-- **Action**: `budget::settle::final_charge`, a pure function implementing this table:
+- **Action**: `budget::settle::budget_spend`, a pure function implementing this table (the amount counted against the budget; Anthropic's billing is untouched):
 
-  | Case | Charge |
+  | Case | Counted against the budget |
   |---|---|
   | No ticket | nothing |
   | Connection never established (not uncertain, no upstream status) | 0 (release the reservation) |
@@ -595,7 +599,9 @@ Each task is test-first: RED, then GREEN, with Arrange-Act-Assert tests. 🔒 ma
   | 2xx, usage known and certain, completed, model and every dimension known | the priced actual. It may exceed the reservation, flagged `exceeded_reservation` |
   | Anything else: uncertain, truncated, errored, client gone, upstream failed, no usage, unknown model or dimension | `max(reservation, priced known part)`, with flags |
 
-  The same table applies to loose tickets, with the **estimate** in place of the reservation. A loose ticket's writer inserts a zero `reserve` entry and the `settle` entry together, and charges `final` (not `final − reserved`) to the counters.
+  The `settle` entry stores the record's `upstream_request_id`.
+
+  The same table applies to loose tickets, with the **estimate** in place of the reservation. A loose ticket's writer inserts a zero `reserve` entry and the `settle` entry together, and adds `final` (not `final − reserved`) to the counters.
 
   Also `LedgerSink` (a full queue logs an error and leaves the reservation charged), `LedgerWriter`, and the main drain and flush.
 - **Validate**:
@@ -721,13 +727,43 @@ docker compose up --build && scripts/smoke-test.sh
 | sqlx's weight conflicts with the "lean" pitch | Medium | Dependency delta measured in Task 1; tokio-postgres fallback isolated in `store/` |
 | Catalog numbers wrong or stale | Medium | Sourced at implementation; consistency tests; overrides |
 
+## Provider reconciliation and provider cost (planned 2026-11-06; milestone 3)
+
+Garmr's ledger is its own record, kept to enforce budgets. Anthropic's bill is the truth. A report-only job compares the two, and the provider's figures are kept so a dashboard can show them beside Garmr's.
+
+**What Anthropic offers** (checked 2026-11-06, `platform.claude.com/docs/en/manage-claude/usage-cost-api`; re-check before building):
+- A usage report (`GET /v1/organizations/usage_report/messages`): tokens in 1-minute, 1-hour or 1-day buckets, grouped by `api_key_id`, `workspace_id`, `model`, `service_tier`, `inference_geo`, `speed`, `context_window`. Fields: uncached input, 5m and 1h cache writes, cache reads, output, web searches.
+- A cost report (`GET /v1/organizations/cost_report`): USD, **daily only**; the legacy endpoint groups by workspace, not key, and leaves out Priority Tier. The newer Analytics API (`/v1/organizations/analytics/usage` and `/analytics/cost`) is recommended for new integrations and can group cost by `api_key_id`. Prefer it.
+- Both need an **Admin API key** (`sk-ant-admin01-…`). Data usually lands within 5 minutes. There is **no per-request lookup**, and Anthropic sees only the operator's key, never which developer made a request.
+
+**Design:**
+- **Config:** an optional `[reconciliation]` section: `interval = "hourly" | "daily"` (required when the section is present), `drift_warn_percent` (default 2), and the Admin key from `ANTHROPIC_ADMIN_KEY` or `ANTHROPIC_ADMIN_KEY_FILE`, a `Secret`, read only by this job, never on the request path. Without the section the job is off. Startup warns that an Admin key is a powerful credential (it can manage the Anthropic org) and should be dedicated to this.
+- **Scope:** Garmr should have its own Anthropic key, or its own workspace, so the provider's totals cover exactly Garmr's traffic. The job filters by that key's `api_key_id` (configured, or looked up once).
+- **Each run** (on the hour, or at a set UTC hour daily, for the previous complete bucket plus a lag of at least 10 minutes for Anthropic's data to land, and re-checking the last few buckets, since late data can arrive):
+  1. Fetch the provider's usage (and, daily, cost) for the bucket, by model and pricing dimension.
+  2. Sum Garmr's settled ledger entries for the same bucket and dimensions.
+  3. Store both in a new `provider_reconciliation` table (bucket start and width, model, dimension, provider tokens and cost, Garmr tokens and cost, drift), append-only like the ledger; a re-check of a bucket adds a newer row, never edits one.
+  4. Log a warning when drift exceeds `drift_warn_percent`, in tokens (which isolates catalog-price errors from traffic differences) and, daily, in dollars.
+- **Hourly vs daily:** hourly compares **tokens** each hour, with the cost comparison still daily, since Anthropic's cost report is daily only. Daily compares both once a day.
+- **Never adjusts budgets.** Drift can't be traced to a developer. It is a signal for the operator: catalog prices out of date, traffic using Garmr's key directly, things Garmr can't meter (code-execution container time), or Garmr's deliberate over-counting of cut-short responses (Garmr's total should sit slightly *above* Anthropic's).
+- **Per-request disputes:** each ledger `settle` entry keeps Anthropic's `request-id` (Tasks 8–10), to quote to Anthropic support.
+
+**Dashboard:**
+- The admin API gains `GET /admin/v1/provider-costs` (read-only, paged): per bucket and model, the provider's tokens and USD beside Garmr's, and the drift. This gives the 2c web UI (and the 2b CLI and MCP server) one source.
+- The 2c UI shows it as a chart of provider cost over time against Garmr's recorded spend, with drift highlighted and a per-model breakdown. Per-team and per-developer views stay Garmr-only (the provider can't split them), labelled as Garmr's records.
+- M3's Prometheus metrics add the latest provider cost and drift as gauges.
+
+**Fits:** milestone 3 (budget visibility), building on the ledger from 2a. The `request-id` column lands in 2a now (Task 9).
+
 ## Decisions on enforcement strategies (2026-11-06)
 
 1. **The strategy is a policy**, set per org with an optional team override, unset inheriting.
 2. **The default is strict.**
-3. **Loose mode charges the estimate when usage is unknown or cut short**: `max(estimate, priced known part)`, like strict mode's fallback.
+3. **Loose mode counts the estimate against the budget when usage is unknown or cut short**: `max(estimate, priced known part)`, like strict mode's fallback.
 
 The admin "console" for this is the seed file now and the admin API (Task 12); the web UI is milestone 2c.
+
+Also decided: **Anthropic's `request-id` is stored** on every ledger entry; **provider reconciliation** is a report-only job, configurable as hourly or daily, with the provider's cost shown in the dashboard (milestone 3; see "Provider reconciliation"). The Admin key it needs is accepted as a cost: optional, dedicated, read only by that job.
 
 ## Decisions on the open questions (2026-11-05)
 
