@@ -36,6 +36,8 @@ codegen-units = 1
 strip = true
 
 [dev-dependencies]
+# Same crate as above; tests also need `date!`/`datetime!`.
+time = { version = "0.3.55", features = ["macros"] }
 http-body-util = "0.1.5"
 tokio = { version = "1.54.1", features = ["macros", "rt-multi-thread", "test-util"] }
 tower = "0.5.3"

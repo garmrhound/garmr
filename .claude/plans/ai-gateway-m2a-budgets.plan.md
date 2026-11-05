@@ -309,6 +309,14 @@ Each task is test-first: RED, then GREEN, with Arrange-Act-Assert tests. 🔒 ma
 ### Task 2: Money and periods (pure)
 - **Action**: `Micros` with exact decimal parsing (at most 6 decimal places; no negatives, exponents or overflow), checked operations and rounding up. `period_start` for UTC daily, ISO-week and monthly periods.
 - **Validate**: month, year and leap-year boundaries; Sunday to Monday; 23:59:59.999 vs 00:00; parsing round-trips.
+- **Done (2026-11-05)**: `src/money.rs`, `src/period.rs`, 16 tests. `time` gains the `macros` feature in dev-dependencies only (for `date!`/`datetime!` in tests). Periods take `time::UtcDateTime` (the gateway clock only), which cannot panic, unlike converting an `OffsetDateTime`.
+  - Review fixed: input length cap (`TooLong`); `Display` honours width; zero, large-`i128` and Unicode-digit tests.
+  - **Review follow-ups (deferred):**
+    - Task 4: one pricing helper (tokens × rate × multipliers → `ceil_div`) so the `i128` widening and the argument order live in one place.
+    - Task 3/5: decide where `Micros` converts to and from JSON and `BIGINT` (`serde` and `sqlx` impls on `Micros`, not `.get()` at call sites). Add `is_negative`/sum helpers when the budget gate needs them, not before.
+    - Task 5: `CHECK (… >= 0)` on limits, prices and reservations.
+    - Task 6/12: validated constructors at the admin boundary: a price must be above $0 and at most a named maximum; a budget limit at most a named maximum (so `spent + reservation` stays far from overflow). Zero limits are allowed (they block everything).
+    - Task 9: period starts come from the gateway's clock. Replicas with skewed clocks can disagree near a boundary by the skew; document this tolerance, or use the database's `now()` for both reserve and settle.
 
 ### Task 3: Usage parser extensions and response model 🔒
 - **Action**: as in "Parser changes". `BodyReport` and `UsageRecord` gain `response_model`, and the log sink logs the new fields.

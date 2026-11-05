@@ -28,6 +28,8 @@ Diagrams of the architecture, request flows, usage accounting and operations are
 | `usage` | The SSE and JSON usage parser: incremental, monotonic counts, flags uncertainty. |
 | `metering` | `MeteredBody`: meters chunks as they stream and reports once at end or drop. |
 | `record` | `UsageRecord`, the `UsageSink` trait, and the `UsageRecorder` guard (exactly one record per request). |
+| `money` | `Micros`: integer micro-USD, exact `12.50` parsing, checked maths, `ceil_div` (the single round-up in pricing). |
+| `period` | `Period` (daily, ISO weekly, monthly, UTC) and `PeriodStarts` for one request's start time. |
 | `store` | `PgStore`: the Postgres pool and embedded migrations (`migrations/`, applied at startup). Errors never echo the database URL. |
 | `request_id`, `logging`, `cli`, `keygen`, `error` | As named. |
 
