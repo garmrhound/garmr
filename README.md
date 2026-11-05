@@ -4,31 +4,43 @@ A lean LLM gateway, written in Rust, that will enforce **dollar and token budget
 
 Garmr sits between your developers and Anthropic. Each developer gets their own gateway key. Garmr checks the key, forwards the request with your real Anthropic key, streams the response back untouched, and writes one usage record per request saying who spent what.
 
-> **Status: milestone 1 (Anthropic passthrough).** Garmr authenticates, proxies and meters `POST /v1/messages`, streaming included. It does not enforce budgets yet: they arrive in milestone 2, built on the usage records described below.
+> **Status: milestone 2a in progress (budgets).** Garmr authenticates, proxies and meters `POST /v1/messages`, streaming included. Keys, orgs, teams and developers now live in Postgres, and a revoked key normally stops working within a second (at most `refresh_interval_secs`, 30 s by default, while Postgres is reachable). Budgets are not enforced yet: they are the rest of milestone 2a, built on the usage records described below.
 
 ## Quick start
 
-You need Rust (stable) and an Anthropic API key.
+You need Rust (stable), Docker (for Postgres) and an Anthropic API key.
 
 ```sh
 cargo build --release
+docker compose up -d --wait postgres   # local Postgres on 127.0.0.1:5432
 
 # 1. Create a gateway key for a developer.
 ./target/release/garmr keygen
 ```
 
-`keygen` prints the key (hand it to its owner; it is shown only once) and a `[[keys]]` entry holding the key's SHA-256. Run it on an operator workstation, not in CI, where the key would end up in build logs. Hand the key over through a secret channel.
+`keygen` prints the key (hand it to its owner; it is shown only once) and a seed-file `[[keys]]` entry holding the key's SHA-256. Run it on an operator workstation, not in CI, where the key would end up in build logs. Hand the key over through a secret channel.
 
 ```sh
-# 2. Make a config and paste the [[keys]] entry into it.
+# 2. Describe your org, teams and developers in a seed file, and paste the
+#    [[keys]] entry into it, filling in its org, team, developer and label.
+cp config/seed.example.toml config/seed.toml
+$EDITOR config/seed.toml
+
+# 3. Make a config that points at the seed file:
+#      [database]
+#      seed_file = "config/seed.toml"
 cp config/gateway.example.toml config/gateway.toml
 $EDITOR config/gateway.toml
 
-# 3. Run the gateway with your real Anthropic key (read it without echo,
-#    so it stays out of shell history).
+# 4. Run the gateway with your real Anthropic key (read it without echo,
+#    so it stays out of shell history). The URL is the local compose
+#    database's; its password is a throwaway for loopback only.
 read -rs ANTHROPIC_API_KEY && export ANTHROPIC_API_KEY
+export DATABASE_URL=postgres://garmr:garmr-dev-only@127.0.0.1:5432/garmr
 ./target/release/garmr
 ```
+
+On its first start Garmr creates its tables, applies the seed file (only while the database has no orgs), and loads the keys. It refuses to start if any of that fails.
 
 Developers then change only the base URL and the key:
 
@@ -64,14 +76,16 @@ docker run --rm -p 127.0.0.1:8080:8080 --stop-timeout 10 \
   --read-only --cap-drop ALL --security-opt no-new-privileges \
   --pids-limit 64 --memory 512m \
   -v "$PWD/config/gateway.toml:/etc/garmr/gateway.toml:ro" \
-  -e ANTHROPIC_API_KEY \
+  -e ANTHROPIC_API_KEY -e DATABASE_URL \
   garmr
 ```
 
-The hardening flags are optional, but Garmr runs fine with all of them. It only reads its config and listens on an unprivileged port.
+Inside the container, `127.0.0.1` is the container itself: point `DATABASE_URL` at a host the container can reach (with Docker Desktop and the compose Postgres, `host.docker.internal`). Don't publish Postgres beyond loopback, and use `sslmode=verify-full` for a remote one. A seed file needs its own read-only mount, at the path `seed_file` names.
+
+The hardening flags are optional, but Garmr runs fine with all of them. It only reads its config, talks to Postgres and Anthropic, and listens on an unprivileged port.
 
 - **Small and sparse.** The image is about 14 MB: the release binary on [distroless](https://github.com/GoogleContainerTools/distroless) `cc`, which holds glibc, CA certificates and a non-root user, and no shell or package manager. Base images are pinned by digest in the `Dockerfile`.
-- **Runs as `nonroot`** (uid 65532). The config is mounted read-only. `ANTHROPIC_API_KEY` is passed through from your environment (`-e ANTHROPIC_API_KEY` with no value), so it never appears in the command line. It is still visible to anyone who can run `docker inspect` or reach the Docker socket, so treat Docker access on the host as access to the key. (Support for reading the key from a secrets file is planned.)
+- **Runs as `nonroot`** (uid 65532). The config is mounted read-only. `ANTHROPIC_API_KEY` and `DATABASE_URL` are passed through from your environment (`-e NAME` with no value), so they never appear in the command line. They are still visible to anyone who can run `docker inspect` or reach the Docker socket. To avoid that, mount them as files and set `ANTHROPIC_API_KEY_FILE` and `DATABASE_URL_FILE` to their paths instead, as Docker and Kubernetes secrets do.
 - **`docker stop` is graceful.** On SIGTERM, Garmr stops accepting connections and gives open requests, streams included, up to 8 seconds to finish. Streams still open after that are cut, but still get a usage record. Give the container more than 8 seconds before SIGKILL: `--stop-timeout 10` as above. Docker Desktop was seen killing after about 3 seconds without it, which loses those records.
 - **Health check:** `GET /healthz` (no key needed). The image has no shell, so point your orchestrator's HTTP probe at it.
 - **Still needs TLS in front.** Inside the container Garmr listens on `0.0.0.0`, so the `127.0.0.1:` in `-p 127.0.0.1:8080:8080` is what keeps it local. Drop it only when a TLS-terminating proxy or load balancer sits in front. Otherwise gateway keys cross the network in clear text.
@@ -86,11 +100,19 @@ Settings come from a TOML file. Its path is `GATEWAY_CONFIG`, defaulting to `con
 | `upstream.base_url` | `https://api.anthropic.com` | Where requests go. A path prefix is kept; a query or fragment is rejected. |
 | `upstream.connect_timeout_secs` | `10` | Time allowed to connect to upstream. |
 | `upstream.read_timeout_secs` | `600` | The longest silence allowed from upstream. This is not a total limit, so a stream that keeps sending can run as long as it needs. Both timeouts must be above 0, and the connect timeout must not exceed the read timeout. |
-| `[[keys]]` | none | One entry per gateway key: `id`, `key_sha256`, `developer`, `team`, `org`. |
+| `database.max_connections` | `16` | Postgres pool size, 4 to 1000. The change listener uses one more connection, of its own. |
+| `database.connect_timeout_secs` | `5` | How long to wait for a database connection, 1 to 300. |
+| `database.refresh_interval_secs` | `30` | How often keys are reloaded even without a change notice, 1 to 300. Changes normally arrive within a second through `LISTEN/NOTIFY`; this catches any notice missed while the listener reconnects, so it is the worst case for a revocation to land while Postgres is reachable. |
+| `database.migrate_on_start` | `true` | Create or update the tables at startup. Turn off if migrations run separately, with a more privileged role. |
+| `database.seed_file` | none | A seed file ([`config/seed.example.toml`](config/seed.example.toml)) applied at startup while the database has no orgs: orgs, teams, developers, memberships, keys (by hash), budgets, policies and price overrides. Checked in full before anything is written, then applied in one transaction. |
+
+Gateway keys are no longer listed in this file. A config that still has a `[[keys]]` table is refused, with a message saying to move the entries to the seed file.
 
 | Environment variable | Meaning |
 |---|---|
 | `ANTHROPIC_API_KEY` | Required. The Anthropic key Garmr uses upstream. |
+| `DATABASE_URL` | Required. The Postgres connection URL (Postgres 15 or later). It is never logged. For a server that isn't local, add `?sslmode=verify-full`; Garmr warns unless the server's certificate is verified (`verify-ca` or `verify-full`). |
+| `ANTHROPIC_API_KEY_FILE`, `DATABASE_URL_FILE` | Instead of the variable itself, the path of a file holding the value (trailing newline ignored). Setting both forms is an error. |
 | `GATEWAY_CONFIG` | Path to the config file. |
 | `RUST_LOG` | Log filter (default `info`). Usage records are always logged, whatever this says. |
 
@@ -103,7 +125,7 @@ Each authenticated request produces exactly one JSON log line with target `usage
 | Field | Meaning |
 |---|---|
 | `request_id` | The same value as the `x-garmr-request-id` response header. |
-| `org`, `team`, `developer`, `key_id` | Who made the request, from the key's config entry. |
+| `org`, `team`, `developer`, `key_id`, `key_label` | Who made the request: the slugs of the key's org, team and developer, and the key's id (a UUID) and label. |
 | `model` | The model named in the request: cut to 128 characters, and replaced by `invalid` if it contains anything but model-name characters. The client supplies it, so treat it as a label. |
 | `status`, `upstream_status` | What the client got, and what Anthropic returned (these differ when, for example, Anthropic rejects your key). |
 | `stream` | Whether the response was streamed (SSE). |
@@ -122,7 +144,8 @@ Records never contain prompts, responses or keys. Requests with a bad gateway ke
 ## Security notes
 
 - **Keys are generated, never chosen by hand.** `garmr keygen` uses 256 bits from the operating system's secure random generator. Garmr stores only a plain SHA-256 of each key, which is safe *because* the keys are high-entropy. A short hand-made key would be easy to brute-force from its hash, so they are not supported. The `sk-garmr-` prefix lets secret scanners (GitHub, gitleaks) spot leaked keys.
-- **The config file holds no usable secret.** Only key hashes go in it. The Anthropic key comes only from `ANTHROPIC_API_KEY`.
+- **Config and seed files hold no usable secret.** Only key hashes go in a seed file; Postgres stores only hashes too. The Anthropic key and the database URL come only from the environment, or from files it names.
+- **Authentication never waits for the database.** Each gateway keeps every usable key in memory and reloads on a change notice, on reconnect and every 30 seconds. While Postgres is down, keys it last loaded keep working, and nothing else does.
 - **Garmr speaks plain HTTP.** Keep `listen_addr` on loopback, or put a TLS-terminating proxy or load balancer in front of it. Otherwise gateway keys cross the network in clear text. Upstream traffic to Anthropic uses TLS, and Garmr warns at startup if `base_url` is plain `http` to a non-local host.
 - **Behind a load balancer**, the IP logged for rejected keys is the balancer's. Garmr deliberately ignores `X-Forwarded-For`, because any client can forge it.
 - **Your Anthropic key goes only to `upstream.base_url`, never to clients**, so point `base_url` only at a host you trust. Upstream request headers are built from an allowlist, so the gateway key, cookies and proxy headers are dropped. Redirects are never followed. Environment proxy variables are ignored. If Anthropic rejects your key (`401`/`403`), callers see `502`, so they don't blame their own key.
@@ -130,9 +153,10 @@ Records never contain prompts, responses or keys. Requests with a bad gateway ke
 
 ### Not there yet (know these before deploying)
 
-- **No budgets yet.** Until milestone 2, every valid gateway key can spend without limit on your Anthropic account.
+- **No budgets yet.** Until the rest of milestone 2a lands, every valid gateway key can spend without limit on your Anthropic account. Garmr logs a warning saying so at startup.
+- **No admin API yet.** The seed file only applies to an empty database. After the first start, add, revoke or expire keys with SQL (see [operations](docs/operations.md#issuing-a-gateway-key)); running gateways pick the change up within a second. SQL skips the admin service's rules: removing a membership by hand does not revoke its keys, so revoke them first.
 - **No rate limiting.** Neither leaked keys nor unauthenticated floods are throttled. Only the rejection *log line* is limited, to one per second.
-- **Revoking a key** means deleting its `[[keys]]` entry and restarting. There is no hot reload or expiry yet.
+- **A key revoked while Postgres is unreachable** keeps working on gateways that can't reach it, until the database is back. There is no maximum snapshot age yet, and `/healthz` doesn't report the snapshot's age; watch for the "cannot reload the control snapshot" warning.
 - **Code execution isn't billed by Garmr.** Anthropic charges the code execution tool by container time, which responses don't report per request. Budgets won't include it.
 - **Usage records are log lines, not durable accounting.** They can be lost to log rotation, dropped logs or a crash. Don't bill from them yet.
 
@@ -162,18 +186,18 @@ cargo llvm-cov --ignore-filename-regex 'src/main\.rs' --fail-under-lines 80
 cargo deny check   # advisories, licences, sources
 ```
 
-The database tests use `#[sqlx::test]`, which creates a fresh, throwaway database for each test. The tests never call the real API. They use `wiremock` and small scripted TCP servers as a fake Anthropic. To check against the real thing (this costs a few tokens):
+The database tests use `#[sqlx::test]`, which creates a fresh, throwaway database for each test. The tests never call the real API. They use `wiremock` and small scripted TCP servers as a fake Anthropic. To check against the real thing (this costs a few tokens), with the compose Postgres running:
 
 ```sh
 ANTHROPIC_API_KEY=sk-ant-... scripts/smoke-test.sh
 ```
 
-The script builds Garmr, creates a throwaway key and config, sends a normal and a streaming request, checks that a bad key gets `401` and that `SIGTERM` shuts down cleanly, and verifies that no key appears in the logs.
+The script builds Garmr, creates a throwaway database, key, seed file and config, sends a normal and a streaming request, checks that a bad key gets `401`, that a key revoked in the database gets `401` a second later, and that `SIGTERM` shuts down cleanly, and verifies that no key appears in the logs. It drops the database afterwards.
 
 ## Roadmap
 
-1. Anthropic passthrough with usage records *(this milestone)*
-2. Dollar and token budgets per developer and team
+1. Anthropic passthrough with usage records *(done)*
+2. Dollar and token budgets per developer and team *(in progress)*
 3. Budget visibility, plus an OpenAI-compatible endpoint
 4. Multiple gateway instances sharing budgets
 5. Configurable actions when a budget runs out

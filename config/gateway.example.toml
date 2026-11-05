@@ -1,5 +1,6 @@
 # Example garmr config. Copy to config/gateway.toml (git-ignored) and edit.
-# The Anthropic API key is never stored here: set ANTHROPIC_API_KEY instead.
+# Secrets are never stored here: set ANTHROPIC_API_KEY and DATABASE_URL (or
+# their *_FILE variants) instead.
 
 [server]
 # Plain HTTP. Keep it on loopback, or put a TLS-terminating proxy in front.
@@ -15,13 +16,20 @@ listen_addr = "127.0.0.1:8080"
 # keep sending may run as long as they need).
 # read_timeout_secs = 600
 
-# One [[keys]] entry per gateway key. Create keys with `garmr keygen`; it
-# prints the key (give it to its owner) and the entry to paste here.
-# Only the SHA-256 of a key is stored, so this file holds no usable secret.
-[[keys]]
-id = "alice-laptop"
-# Placeholder: no real key hashes to this. Replace it with keygen output.
-key_sha256 = "0000000000000000000000000000000000000000000000000000000000000000"
-developer = "alice"
-team = "payments"
-org = "acme"
+[database]
+# Postgres holds the keys, budgets and ledger. The connection URL is a
+# secret, so it is never in this file: set DATABASE_URL (or DATABASE_URL_FILE,
+# naming a file that holds it). For a non-local server, add
+# ?sslmode=verify-full to the URL; Garmr warns unless the certificate is
+# verified.
+# All optional; these are the defaults.
+# max_connections = 16          # 4 to 1000, plus one for the change listener
+# connect_timeout_secs = 5
+# How often keys are reloaded even without a change notice (1 to 300): the
+# worst case for a revocation to land if a notice is missed.
+# refresh_interval_secs = 30
+# migrate_on_start = true
+#
+# Applied once, at startup, while the database has no orgs. Create its
+# [[keys]] entries with `garmr keygen`. See config/seed.example.toml.
+# seed_file = "config/seed.toml"

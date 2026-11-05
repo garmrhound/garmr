@@ -3,7 +3,7 @@
 //! Needs the compose Postgres (`docker compose up -d postgres`). `DATABASE_URL`
 //! comes from `.cargo/config.toml` unless set in the environment.
 
-use garmr::store::{PgStore, StoreInitError};
+use garmr::store::{PgStore, PoolSettings, StoreInitError};
 use sqlx::PgPool;
 
 const PASSWORD: &str = "hunter2-do-not-echo";
@@ -18,7 +18,9 @@ async fn connect_rejects_a_malformed_url_without_echoing_it() {
     let url = format!("postgres://garmr:{PASSWORD}@localhost:not-a-port/garmr");
 
     // Act
-    let error = PgStore::connect(&url).await.expect_err("must fail");
+    let error = PgStore::connect(&url, PoolSettings::default())
+        .await
+        .expect_err("must fail");
 
     // Assert
     assert!(matches!(error, StoreInitError::InvalidUrl));
@@ -31,7 +33,9 @@ async fn connect_reports_an_unreachable_server_without_echoing_the_password() {
     let url = format!("postgres://garmr:{PASSWORD}@127.0.0.1:1/garmr");
 
     // Act
-    let error = PgStore::connect(&url).await.expect_err("must fail");
+    let error = PgStore::connect(&url, PoolSettings::default())
+        .await
+        .expect_err("must fail");
 
     // Assert
     assert!(matches!(error, StoreInitError::Connect(_)));
@@ -46,7 +50,9 @@ async fn connect_opens_a_working_pool() {
     let url = database_url();
 
     // Act
-    let store = PgStore::connect(&url).await.expect("connect");
+    let store = PgStore::connect(&url, PoolSettings::default())
+        .await
+        .expect("connect");
     let one: i32 = sqlx::query_scalar("SELECT 1")
         .fetch_one(store.pool())
         .await
@@ -105,7 +111,9 @@ async fn connect_reports_a_wrong_password_without_echoing_it() {
     url.set_password(Some(PASSWORD)).expect("set password");
 
     // Act
-    let error = PgStore::connect(url.as_str()).await.expect_err("must fail");
+    let error = PgStore::connect(url.as_str(), PoolSettings::default())
+        .await
+        .expect_err("must fail");
 
     // Assert
     assert!(matches!(error, StoreInitError::Connect(_)));

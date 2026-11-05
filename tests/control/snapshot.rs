@@ -1,0 +1,136 @@
+//! `PgStore::load_snapshot`: every usable key, and nothing else.
+
+use garmr::{
+    admin::{self, DeveloperUpdate, NameUpdate},
+    identity::{Identity, hash_key},
+    store::PgStore,
+};
+use sqlx::PgPool;
+use time::{Duration, OffsetDateTime};
+
+use crate::fixtures::{ALICE_KEY, conn, ctx, tenant};
+
+#[sqlx::test]
+async fn a_live_key_loads_with_its_ids_and_slugs(pool: PgPool) {
+    // Arrange
+    let mut conn = conn(&pool).await;
+    let alice = tenant(&mut conn, "acme", ALICE_KEY).await;
+
+    // Act
+    let snapshot = PgStore::from_pool(pool.clone())
+        .load_snapshot()
+        .await
+        .expect("load");
+
+    // Assert
+    let identity = snapshot
+        .lookup(&hash_key(ALICE_KEY), OffsetDateTime::now_utc())
+        .expect("alice's key loads");
+    let expected = Identity {
+        key_id: alice.key,
+        key_label: "laptop".into(),
+        membership_id: alice.membership,
+        org_id: alice.org,
+        org: "acme".into(),
+        team_id: alice.team,
+        team: "payments".into(),
+        developer_id: alice.developer,
+        developer: "alice".into(),
+    };
+    assert_eq!(*identity, expected);
+    assert_eq!(snapshot.key_count(), 1);
+}
+
+#[sqlx::test]
+async fn an_empty_control_plane_loads_no_keys(pool: PgPool) {
+    // Act
+    let snapshot = PgStore::from_pool(pool)
+        .load_snapshot()
+        .await
+        .expect("load");
+
+    // Assert
+    assert_eq!(snapshot.key_count(), 0);
+}
+
+#[sqlx::test]
+async fn keys_that_cannot_be_used_are_left_out(pool: PgPool) {
+    // Arrange: one tenant per reason, plus one live key.
+    let mut conn = conn(&pool).await;
+    let live = tenant(&mut conn, "live", "sk-garmr-live").await;
+
+    let revoked = tenant(&mut conn, "revoked", "sk-garmr-revoked").await;
+    admin::revoke_key(&mut conn, &ctx(), revoked.key)
+        .await
+        .expect("revoke");
+
+    let expired = tenant(&mut conn, "expired", "sk-garmr-expired").await;
+    let past = OffsetDateTime::now_utc() - Duration::minutes(1);
+    admin::set_key_expiry(&mut conn, &ctx(), expired.key, Some(past))
+        .await
+        .expect("expire");
+
+    // Directly, because removing through the service also revokes the key,
+    // and this checks the membership on its own.
+    let removed = tenant(&mut conn, "removed", "sk-garmr-removed").await;
+    sqlx::query("UPDATE memberships SET removed_at = now() WHERE id = $1")
+        .bind(removed.membership)
+        .execute(&mut *conn)
+        .await
+        .expect("remove membership");
+
+    let archive = NameUpdate {
+        archived: Some(true),
+        ..NameUpdate::default()
+    };
+    let team = tenant(&mut conn, "team-archived", "sk-garmr-team").await;
+    admin::update_team(&mut conn, &ctx(), team.team, archive.clone())
+        .await
+        .expect("archive team");
+    let org = tenant(&mut conn, "org-archived", "sk-garmr-org").await;
+    admin::update_org(&mut conn, &ctx(), org.org, archive)
+        .await
+        .expect("archive org");
+    let developer = tenant(&mut conn, "dev-archived", "sk-garmr-dev").await;
+    let archive_developer = DeveloperUpdate {
+        archived: Some(true),
+        ..DeveloperUpdate::default()
+    };
+    admin::update_developer(&mut conn, &ctx(), developer.developer, archive_developer)
+        .await
+        .expect("archive developer");
+
+    // Act
+    let snapshot = PgStore::from_pool(pool.clone())
+        .load_snapshot()
+        .await
+        .expect("load");
+
+    // Assert
+    let now = OffsetDateTime::now_utc();
+    let loaded = snapshot.lookup(&hash_key("sk-garmr-live"), now);
+    assert_eq!(loaded.map(|identity| identity.key_id), Some(live.key));
+    assert_eq!(snapshot.key_count(), 1, "every other key is left out");
+}
+
+#[sqlx::test]
+async fn a_key_expiring_later_loads_and_stops_at_its_expiry(pool: PgPool) {
+    // Arrange
+    let mut conn = conn(&pool).await;
+    let alice = tenant(&mut conn, "acme", ALICE_KEY).await;
+    let expires_at = OffsetDateTime::now_utc() + Duration::hours(1);
+    admin::set_key_expiry(&mut conn, &ctx(), alice.key, Some(expires_at))
+        .await
+        .expect("set expiry");
+
+    // Act
+    let snapshot = PgStore::from_pool(pool.clone())
+        .load_snapshot()
+        .await
+        .expect("load");
+
+    // Assert
+    let hash = hash_key(ALICE_KEY);
+    assert!(snapshot.lookup(&hash, OffsetDateTime::now_utc()).is_some());
+    assert!(snapshot.lookup(&hash, expires_at).is_none());
+}

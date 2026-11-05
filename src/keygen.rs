@@ -1,4 +1,4 @@
-//! `garmr keygen`: creates a gateway key and the config entry for it.
+//! `garmr keygen`: creates a gateway key and the seed-file entry for it.
 //!
 //! Keys carry 256 bits from the operating system's CSPRNG. That entropy is
 //! what makes storing a plain (unsalted, fast) SHA-256 safe: there is nothing
@@ -11,7 +11,7 @@ use crate::identity::{KEY_PREFIX, hash_key};
 /// Random bytes per key: 256 bits.
 const KEY_RANDOM_BYTES: usize = 32;
 
-/// A freshly generated gateway key. Only the hash goes into the config.
+/// A freshly generated gateway key. Only its hash is ever stored.
 pub struct GeneratedKey {
     key: String,
     sha256: [u8; 32],
@@ -46,7 +46,7 @@ impl GeneratedKey {
         self.sha256
     }
 
-    /// What goes into `key_sha256` in the config.
+    /// What goes into `key_sha256` in the seed file.
     #[must_use]
     pub fn sha256_hex(&self) -> &str {
         &self.sha256_hex
@@ -68,14 +68,15 @@ pub fn keygen_output(key: &GeneratedKey) -> String {
 
     {key}
 
-Add this entry to the gateway config, replacing the CHANGE-ME labels:
+Add this entry to the seed file, replacing the CHANGE-ME values with the
+slugs of an org, team and developer in the seed, and a label for the key:
 
 [[keys]]
-id = "CHANGE-ME"         # unique name for this key, e.g. "alice-laptop"
-key_sha256 = "{hash}"
-developer = "CHANGE-ME"
-team = "CHANGE-ME"
 org = "CHANGE-ME"
+team = "CHANGE-ME"
+developer = "CHANGE-ME"
+label = "CHANGE-ME"         # e.g. "laptop"
+key_sha256 = "{hash}"
 "#,
         key = key.key(),
         hash = key.sha256_hex(),
@@ -88,8 +89,8 @@ mod tests {
 
     use super::*;
     use crate::{
+        admin::seed::Seed,
         auth::presented_key,
-        config::{ANTHROPIC_API_KEY_ENV, Config},
         identity::{KEY_PREFIX, hash_key},
     };
 
@@ -135,21 +136,29 @@ mod tests {
     }
 
     #[test]
-    fn output_shows_the_key_and_a_config_entry_that_parses() {
+    fn output_shows_the_key_and_a_seed_entry_that_parses() {
+        // Arrange
         let key = GeneratedKey::generate().unwrap();
+        let tenant = "[[orgs]]\nslug = \"acme\"\nname = \"Acme\"\n\
+                      [[teams]]\norg = \"acme\"\nslug = \"payments\"\nname = \"Payments\"\n\
+                      [[developers]]\norg = \"acme\"\nslug = \"alice\"\ndisplay_name = \"Alice\"\n\
+                      [[memberships]]\norg = \"acme\"\nteam = \"payments\"\ndeveloper = \"alice\"\n";
 
+        // Act
         let output = keygen_output(&key);
 
+        // Assert
         assert!(output.contains(key.key()));
-        let entry_start = output.find("[[keys]]").unwrap();
-        let config = format!(
-            "[server]\nlisten_addr = \"127.0.0.1:8080\"\n{}",
-            &output[entry_start..]
-        );
-        let parsed = Config::parse(&config, |name| {
-            (name == ANTHROPIC_API_KEY_ENV).then(|| "sk-ant-test".to_string())
-        })
-        .unwrap();
-        assert_eq!(parsed.keys[0].key_sha256, hash_key(key.key()));
+        let entry = &output[output.find("[[keys]]").unwrap()..];
+        assert!(entry.contains(&format!(
+            "key_sha256 = \"{}\"",
+            hex::encode(hash_key(key.key()))
+        )));
+        let filled = ["acme", "payments", "alice", "laptop"]
+            .into_iter()
+            .fold(entry.to_string(), |text, value| {
+                text.replacen("CHANGE-ME", value, 1)
+            });
+        Seed::parse(&format!("{tenant}{filled}")).expect("the entry is a valid seed key");
     }
 }

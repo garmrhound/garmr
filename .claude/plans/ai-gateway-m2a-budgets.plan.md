@@ -481,8 +481,8 @@ Each task is test-first: RED, then GREEN, with Arrange-Act-Assert tests. 🔒 ma
       - `shown()` escapes the schema's full character list and caps the escaped length.
       - Expired-but-unrevoked keys count towards the 100-key cap, because a removal revokes them too. Revoke them to make room.
   - **Review follow-ups (deferred):**
-    - Task 7 🔒 `config.rs` has the same parse-error leak: `ConfigError::Parse(#[from] toml::de::Error)` carries the source line in its chain. Redact it like `SeedError::Parse` when Task 7 reworks config.
-    - Task 7: the seed runs before the gateway or admin listener serves: it is one long transaction with a savepoint per change. More than 64 savepoints overflow Postgres's per-backend subtransaction cache while it runs.
+    - ~~Task 7 🔒 `config.rs` has the same parse-error leak~~ (done in Task 7): `ConfigError::Parse(#[from] toml::de::Error)` carries the source line in its chain. Redact it like `SeedError::Parse` when Task 7 reworks config.
+    - ~~Task 7: the seed runs before the gateway or admin listener serves~~ (done in Task 7): it is one long transaction with a savepoint per change. More than 64 savepoints overflow Postgres's per-backend subtransaction cache while it runs.
     - Task 12 🔒 **Admin API.**
       - The actor comes from the server, never from the request. `ChangeContext` isn't validated beyond the audit CHECK, so an invalid actor would surface as a 422.
       - Scope every call to the caller's org once roles arrive (2b), and answer cross-org lookups with a uniform 404, so errors don't reveal other orgs' entities. Collapse `keys_sha256_unique` to a generic conflict.
@@ -507,6 +507,29 @@ Each task is test-first: RED, then GREEN, with Arrange-Act-Assert tests. 🔒 ma
   - a missed NOTIFY is caught by the periodic refresh;
   - config tests pass;
   - the smoke test runs against compose.
+
+- **Done (2026-11-05)**:
+  - `src/control/`: `ControlSnapshot` (usable keys by SHA-256; expiry checked on every lookup) and `ControlCache` (`RwLock<Arc<…>>`, swapped whole, the old snapshot freed outside the lock), the gateway's only `KeyStore`. `ConfigKeyStore` and `KeyEntry` are gone; tests build a cache from a snapshot.
+  - `Identity` carries the key, membership, org, team and developer ids, plus slugs and the key label. Usage records log `key_id` (UUID) and `key_label`.
+  - `src/store/snapshot.rs`: one read-only statement (8 s statement and 2 s lock timeout) loads every active, unexpired key whose membership, team, developer and org are live.
+  - `src/store/refresh.rs`: `Refresher`, two supervised tasks (restarted after a panic):
+    - the listener: `LISTEN garmr_control`; reload on every notice and (re)connect; reconnect with backoff, reset only after 30 s up; reconnect after 5 min of silence (half-open connections);
+    - the reloader: on request (50 ms debounce), timer, or retry; at least 250 ms apart; a failure keeps the last snapshot and retries after 1 s, doubling to 30 s.
+  - Config: `[database]` (`max_connections` 4–1000, `connect_timeout_secs`, `refresh_interval_secs` 1–300, `migrate_on_start`, `seed_file`); `DATABASE_URL`; `*_FILE` for both secrets (regular file, at most 64 KiB, not both forms); `[[keys]]` refused with a pointer to the seed file; parse errors redacted through `toml_error::RedactedParseError`, now shared with the seed (the Task 6 follow-up).
+  - `main`: connect, migrate, seed, load; any failure exits 1. Warns when `DATABASE_URL` reaches a remote server without a verified certificate, when no keys are usable, and that budgets aren't enforced yet. The seed runs before either listener serves (the Task 6 follow-up).
+  - `keygen` prints a seed-file `[[keys]]` entry. The smoke test runs on a throwaway database in the compose Postgres and checks that a revoked key gets 401 a second later.
+  - Verified with the real binary (fake upstream, nothing sent to Anthropic): a bad URL exits 1 without the password; an old `[[keys]]` config exits 1 with the move message; seed applied, then skipped on restart; a key revoked in psql got 401 after 0.07 s.
+  - Review (Rust, security, database in parallel). No CRITICAL; one HIGH (Rust): a failed reload waited for the timer, up to a day. Fixed with retries, plus a test that fails without them. Also fixed: task supervision, half-open listener, backoff reset, dealloc under the write lock, refresh interval capped at 300 s, pool minimum 4, `sslmode=require` now warned about (no certificate check), `*_FILE` must be a regular file, at least 250 ms between reloads, server-side reload timeouts, docs now give the real worst case for revocation, test margins and the listener lookup.
+  - A second review round verified the fixes and found two problems they introduced. Both are fixed:
+    - **The listener now subscribes on a one-connection pool of its own**, outside the main pool. Dropping a listener whose connection died silently sends `UNLISTEN` first and can block for minutes, so idle reconnects could pile up held pool slots.
+    - **A restarted reloader loads straight away.** A panic mid-reload would otherwise lose that request until the next tick.
+  - **Review follow-ups (deferred):**
+    - **Maximum snapshot age** (security, database MEDIUM): during an outage, a key revoked meanwhile works until Postgres is back. Options: an optional `max_snapshot_age` after which `resolve` answers 503 (fails closed but turns an outage into a full outage), and/or `/healthz` (or a readiness endpoint) reporting the snapshot's age. A design decision for the user; M3 (observability) at the latest.
+    - **Raw SQL membership removal** (security MEDIUM): the service revokes keys when it removes a membership; a hand-written `UPDATE memberships SET removed_at` doesn't, and clearing `removed_at` later revives the keys. Documented ("revoke them first"). Task 12, or a new migration: a trigger that revokes a membership's keys when `removed_at` is set.
+    - Narrow notices to the tables the snapshot reads (budgets, policies and overrides also notify; Task 9 will read them, so revisit then). Statement triggers fire on zero-row updates too.
+    - Warn above some key count (each reload reads every key; 130 ms at 100k keys, measured).
+    - `localhost.` and `*.localhost` count as remote in the TLS warning (harmless false positive).
+    - The smoke test assumes the compose Postgres on port 5432.
 
 ### Task 8: Request facts, estimate, `BudgetGate`, reservation in the recorder 🔒
 - **Action**: `budget::{facts, estimate}`, the `BudgetGate` trait, `Reservation`, `ReserveError`, the new error variants, `UsageRecorder::with_reservation`, `UsageRecord.reservation`, and the proxy step. Add a test-only in-memory `FakeGate`.
@@ -651,7 +674,7 @@ docker compose up --build && scripts/smoke-test.sh
 | `anthropic-beta` allowlist | Deferred to M3. Pricing keys off response usage, and an unknown dimension charges the reservation |
 | Upstream billing errors reaching clients; `anthropic-ratelimit-*` passthrough | Deferred to M3 |
 | Flush on shutdown | Ledger flush added |
-| `ANTHROPIC_API_KEY_FILE` | Done for all three secrets (Task 7) |
+| `ANTHROPIC_API_KEY_FILE` | Done for `ANTHROPIC_API_KEY` and `DATABASE_URL` (Task 7); `GARMR_ADMIN_TOKEN_FILE` comes with the admin API (Task 12) |
 | Rest of M1 Task 11, CI, Renovate, per-IP 401 throttling, HMAC pepper | Still deferred; listed in the README |
 
 ## Risks

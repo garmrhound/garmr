@@ -9,8 +9,9 @@ use std::{
 use axum::Router;
 use garmr::{
     AppState, build_app,
-    config::{ANTHROPIC_API_KEY_ENV, Config},
-    identity::{ConfigKeyStore, hash_key},
+    config::{ANTHROPIC_API_KEY_ENV, Config, DATABASE_URL_ENV},
+    control::{ControlCache, ControlSnapshot, KeyRecord},
+    identity::{Identity, hash_key},
     proxy::Upstream,
     record::{UsageRecord, UsageSink},
 };
@@ -46,24 +47,42 @@ listen_addr = "127.0.0.1:0"
 [upstream]
 base_url = "{base_url}"
 {upstream_extra}
-
-[[keys]]
-id = "alice-laptop"
-key_sha256 = "{hash}"
-developer = "alice"
-team = "payments"
-org = "acme"
-"#,
-        hash = hex::encode(hash_key(ALICE_KEY)),
+"#
     );
-    let config = Config::parse(&source, |name| {
-        (name == ANTHROPIC_API_KEY_ENV).then(|| REAL_ANTHROPIC_KEY.to_string())
+    let config = Config::parse(&source, |name| match name {
+        ANTHROPIC_API_KEY_ENV => Some(REAL_ANTHROPIC_KEY.to_string()),
+        DATABASE_URL_ENV => Some("postgres://unused/garmr".to_string()),
+        _ => None,
     })
     .expect("test config is valid");
 
-    let keys = Arc::new(ConfigKeyStore::new(&config.keys));
+    let keys = Arc::new(alice_store());
     let upstream = Arc::new(Upstream::new(&config.upstream).expect("upstream builds"));
     AppState::new(keys, upstream)
+}
+
+/// Alice's laptop key in Payments at Acme, with fixed ids.
+pub fn alice() -> Identity {
+    Identity {
+        key_id: uuid::Uuid::from_u128(0xa1),
+        key_label: "laptop".to_string(),
+        membership_id: uuid::Uuid::from_u128(0xa2),
+        org_id: uuid::Uuid::from_u128(0xa3),
+        org: "acme".to_string(),
+        team_id: uuid::Uuid::from_u128(0xa4),
+        team: "payments".to_string(),
+        developer_id: uuid::Uuid::from_u128(0xa5),
+        developer: "alice".to_string(),
+    }
+}
+
+/// A key store that knows only [`ALICE_KEY`].
+pub fn alice_store() -> ControlCache {
+    ControlCache::new(ControlSnapshot::new([KeyRecord {
+        key_sha256: hash_key(ALICE_KEY),
+        identity: Arc::new(alice()),
+        expires_at: None,
+    }]))
 }
 
 /// Keeps every usage report so tests can inspect them.

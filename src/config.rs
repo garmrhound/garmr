@@ -1,8 +1,9 @@
-//! Gateway configuration: a TOML file for settings, environment variables for secrets.
+//! Gateway configuration: a TOML file for settings, environment variables
+//! (or files they name) for secrets.
 
 use std::{
-    collections::HashSet,
     fmt,
+    io::Read,
     net::SocketAddr,
     path::{Path, PathBuf},
     time::Duration,
@@ -11,13 +12,36 @@ use std::{
 use serde::Deserialize;
 use url::Url;
 
+use crate::toml_error::RedactedParseError;
+
 pub const ANTHROPIC_API_KEY_ENV: &str = "ANTHROPIC_API_KEY";
+pub const DATABASE_URL_ENV: &str = "DATABASE_URL";
+/// Appended to a secret's variable name to name a file holding it instead,
+/// as Docker and Kubernetes secrets mount them.
+const FILE_SUFFIX: &str = "_FILE";
+/// Secrets are short; a bigger file is a mistake (or `/dev/zero`).
+const MAX_SECRET_FILE_BYTES: u64 = 64 * 1024;
+
 const DEFAULT_UPSTREAM_BASE_URL: &str = "https://api.anthropic.com";
 const DEFAULT_CONNECT_TIMEOUT_SECS: u64 = 10;
 /// Longest silence allowed from upstream. Long, because a non-streaming
 /// response from a large model sends nothing until it is fully generated.
 const DEFAULT_READ_TIMEOUT_SECS: u64 = 600;
-const SHA256_HEX_LEN: usize = 64;
+
+/// Reloads, the ledger and admin calls share the pool and mustn't starve
+/// each other. (The change listener has a connection of its own.)
+const DATABASE_CONNECTIONS: std::ops::RangeInclusive<u32> = 4..=1000;
+const DEFAULT_DATABASE_CONNECTIONS: u32 = 16;
+const DATABASE_CONNECT_TIMEOUT_SECS: std::ops::RangeInclusive<u64> = 1..=300;
+const DEFAULT_DATABASE_CONNECT_TIMEOUT_SECS: u64 = 5;
+/// The timer is the backstop for a missed notice, so it bounds how long a
+/// revocation can take while the listener is reconnecting.
+const REFRESH_INTERVAL_SECS: std::ops::RangeInclusive<u64> = 1..=300;
+const DEFAULT_REFRESH_INTERVAL_SECS: u64 = 30;
+
+const KEYS_MOVED: &str = "[[keys]] is no longer read from the gateway config: keys live in \
+     the database. Move each entry to the seed file ([database] seed_file; see \
+     config/seed.example.toml), giving it a label and naming its org, team and developer";
 
 /// Underlying causes are exposed via `source()`, not repeated in the message,
 /// so printing the chain with `{:#}` shows each cause once.
@@ -29,10 +53,20 @@ pub enum ConfigError {
         #[source]
         source: std::io::Error,
     },
-    #[error("invalid config file")]
-    Parse(#[from] toml::de::Error),
-    #[error("environment variable {0} is missing or empty")]
+    /// Malformed TOML or an unknown field. Only the line and a message with
+    /// quoted values removed are kept: the parser's own error quotes the
+    /// source line, which could hold a pasted secret.
+    #[error("invalid config file at line {line}: {message}")]
+    Parse { line: usize, message: String },
+    #[error("environment variable {0} (or {0}_FILE) is missing or empty")]
     MissingEnv(&'static str),
+    #[error("cannot read the file named by {var}_FILE ({})", path.display())]
+    SecretFile {
+        var: &'static str,
+        path: PathBuf,
+        #[source]
+        source: std::io::Error,
+    },
     #[error("invalid config: {0}")]
     Invalid(String),
 }
@@ -44,13 +78,13 @@ pub struct Secret(String);
 
 impl Secret {
     #[must_use]
-    pub fn expose(&self) -> &str {
-        &self.0
+    pub fn new(value: impl Into<String>) -> Self {
+        Self(value.into())
     }
 
-    #[cfg(test)]
-    pub(crate) fn for_tests(value: &str) -> Self {
-        Self(value.to_string())
+    #[must_use]
+    pub fn expose(&self) -> &str {
+        &self.0
     }
 }
 
@@ -65,7 +99,7 @@ impl fmt::Debug for Secret {
 pub struct Config {
     pub listen_addr: SocketAddr,
     pub upstream: UpstreamConfig,
-    pub keys: Vec<KeyEntry>,
+    pub database: DatabaseConfig,
 }
 
 #[derive(Debug, Clone)]
@@ -78,14 +112,20 @@ pub struct UpstreamConfig {
     pub read_timeout: Duration,
 }
 
-/// A gateway-issued key. Only its SHA-256 hash is stored.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct KeyEntry {
-    pub id: String,
-    pub key_sha256: [u8; 32],
-    pub developer: String,
-    pub team: String,
-    pub org: String,
+/// Postgres: the control plane and the ledger.
+#[derive(Debug, Clone)]
+pub struct DatabaseConfig {
+    /// Holds the database password: never log or display it.
+    pub url: Secret,
+    pub max_connections: u32,
+    /// How long to wait for a connection before giving up.
+    pub connect_timeout: Duration,
+    /// How often the control snapshot is reloaded even without a change
+    /// notice, to catch any notice lost while the listener was reconnecting.
+    pub refresh_interval: Duration,
+    pub migrate_on_start: bool,
+    /// Applied at startup while the database has no orgs.
+    pub seed_file: Option<PathBuf>,
 }
 
 // ---- Raw file shape (before validation) ----
@@ -97,7 +137,9 @@ struct FileConfig {
     #[serde(default)]
     upstream: FileUpstream,
     #[serde(default)]
-    keys: Vec<FileKey>,
+    database: FileDatabase,
+    /// Only so an old config gets a helpful error instead of "unknown field".
+    keys: Option<toml::Value>,
 }
 
 #[derive(Deserialize)]
@@ -114,14 +156,14 @@ struct FileUpstream {
     read_timeout_secs: Option<u64>,
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Default)]
 #[serde(deny_unknown_fields)]
-struct FileKey {
-    id: String,
-    key_sha256: String,
-    developer: String,
-    team: String,
-    org: String,
+struct FileDatabase {
+    max_connections: Option<u32>,
+    connect_timeout_secs: Option<u64>,
+    refresh_interval_secs: Option<u64>,
+    migrate_on_start: Option<bool>,
+    seed_file: Option<PathBuf>,
 }
 
 impl Config {
@@ -135,20 +177,74 @@ impl Config {
     }
 
     /// Parses and validates config text. `env` looks up environment variables,
-    /// injected so tests don't touch the real process environment.
+    /// injected so tests don't touch the real process environment. A secret
+    /// may instead be in the file that `<NAME>_FILE` names.
     pub fn parse(source: &str, env: impl Fn(&str) -> Option<String>) -> Result<Self, ConfigError> {
-        let file: FileConfig = toml::from_str(source)?;
-        let api_key = env(ANTHROPIC_API_KEY_ENV)
-            .map(|value| value.trim().to_string())
-            .filter(|value| !value.is_empty())
-            .ok_or(ConfigError::MissingEnv(ANTHROPIC_API_KEY_ENV))?;
+        let file: FileConfig = toml::from_str(source).map_err(|error| {
+            let RedactedParseError { line, message } = RedactedParseError::new(source, &error);
+            ConfigError::Parse { line, message }
+        })?;
+        if file.keys.is_some() {
+            return Err(ConfigError::Invalid(KEYS_MOVED.to_string()));
+        }
+        let api_key = secret(&env, ANTHROPIC_API_KEY_ENV)?;
+        let database_url = secret(&env, DATABASE_URL_ENV)?;
 
         Ok(Self {
             listen_addr: file.server.listen_addr,
-            upstream: validate_upstream(file.upstream, Secret(api_key))?,
-            keys: validate_keys(file.keys)?,
+            upstream: validate_upstream(file.upstream, api_key)?,
+            database: validate_database(file.database, database_url)?,
         })
     }
+}
+
+/// The secret in `name`, or in the file `<name>_FILE` names; never both.
+/// Trimmed, because secret mounts often end in a newline.
+fn secret(
+    env: &impl Fn(&str) -> Option<String>,
+    name: &'static str,
+) -> Result<Secret, ConfigError> {
+    let file_var = format!("{name}{FILE_SUFFIX}");
+    let value = match (env(name), env(&file_var)) {
+        (Some(_), Some(_)) => {
+            return Err(ConfigError::Invalid(format!(
+                "set {name} or {file_var}, not both"
+            )));
+        }
+        (Some(value), None) => value,
+        (None, Some(path)) => read_secret_file(name, Path::new(&path))?,
+        (None, None) => return Err(ConfigError::MissingEnv(name)),
+    };
+    let value = value.trim();
+    if value.is_empty() {
+        return Err(ConfigError::MissingEnv(name));
+    }
+    Ok(Secret(value.to_string()))
+}
+
+fn read_secret_file(var: &'static str, path: &Path) -> Result<String, ConfigError> {
+    let failed = |source| ConfigError::SecretFile {
+        var,
+        path: path.to_path_buf(),
+        source,
+    };
+    let file = std::fs::File::open(path).map_err(failed)?;
+    // A FIFO or device would block startup or never end.
+    if !file.metadata().map_err(failed)?.is_file() {
+        return Err(ConfigError::Invalid(format!(
+            "{var}{FILE_SUFFIX} must name a regular file"
+        )));
+    }
+    let mut value = String::new();
+    file.take(MAX_SECRET_FILE_BYTES + 1)
+        .read_to_string(&mut value)
+        .map_err(failed)?;
+    if value.len() as u64 > MAX_SECRET_FILE_BYTES {
+        return Err(ConfigError::Invalid(format!(
+            "the file named by {var}{FILE_SUFFIX} is over {MAX_SECRET_FILE_BYTES} bytes"
+        )));
+    }
+    Ok(value)
 }
 
 fn validate_upstream(raw: FileUpstream, api_key: Secret) -> Result<UpstreamConfig, ConfigError> {
@@ -185,104 +281,111 @@ fn validate_upstream(raw: FileUpstream, api_key: Secret) -> Result<UpstreamConfi
     })
 }
 
-fn validate_keys(raw_keys: Vec<FileKey>) -> Result<Vec<KeyEntry>, ConfigError> {
-    let keys = raw_keys
-        .into_iter()
-        .map(validate_key)
-        .collect::<Result<Vec<_>, _>>()?;
-
-    let mut seen_ids = HashSet::new();
-    let mut seen_hashes = HashSet::new();
-    for key in &keys {
-        if !seen_ids.insert(key.id.as_str()) {
-            return Err(ConfigError::Invalid(format!(
-                "duplicate key id {:?}",
-                key.id
-            )));
-        }
-        if !seen_hashes.insert(key.key_sha256) {
-            return Err(ConfigError::Invalid(format!(
-                "key {:?} reuses another key's hash",
-                key.id
-            )));
-        }
+fn validate_database(raw: FileDatabase, url: Secret) -> Result<DatabaseConfig, ConfigError> {
+    let max_connections = in_range(
+        "database.max_connections",
+        raw.max_connections.unwrap_or(DEFAULT_DATABASE_CONNECTIONS),
+        DATABASE_CONNECTIONS,
+    )?;
+    let connect_secs = in_range(
+        "database.connect_timeout_secs",
+        raw.connect_timeout_secs
+            .unwrap_or(DEFAULT_DATABASE_CONNECT_TIMEOUT_SECS),
+        DATABASE_CONNECT_TIMEOUT_SECS,
+    )?;
+    let refresh_secs = in_range(
+        "database.refresh_interval_secs",
+        raw.refresh_interval_secs
+            .unwrap_or(DEFAULT_REFRESH_INTERVAL_SECS),
+        REFRESH_INTERVAL_SECS,
+    )?;
+    if raw
+        .seed_file
+        .as_ref()
+        .is_some_and(|path| path.as_os_str().is_empty())
+    {
+        return Err(ConfigError::Invalid(
+            "database.seed_file must not be empty".to_string(),
+        ));
     }
-    Ok(keys)
+    Ok(DatabaseConfig {
+        url,
+        max_connections,
+        connect_timeout: Duration::from_secs(connect_secs),
+        refresh_interval: Duration::from_secs(refresh_secs),
+        migrate_on_start: raw.migrate_on_start.unwrap_or(true),
+        seed_file: raw.seed_file,
+    })
 }
 
-fn validate_key(raw: FileKey) -> Result<KeyEntry, ConfigError> {
-    for (field, value) in [
-        ("id", &raw.id),
-        ("developer", &raw.developer),
-        ("team", &raw.team),
-        ("org", &raw.org),
-    ] {
-        // Labels become budget buckets, so "alice" and "alice " must not both exist.
-        let malformed = value.trim().is_empty()
-            || value.trim() != value.as_str()
-            || value.chars().any(char::is_control);
-        if malformed {
-            return Err(ConfigError::Invalid(format!(
-                "key {:?}: {field} must not be blank, have surrounding whitespace or contain control characters",
-                raw.id
-            )));
-        }
+fn in_range<T: PartialOrd + fmt::Display>(
+    field: &str,
+    value: T,
+    range: std::ops::RangeInclusive<T>,
+) -> Result<T, ConfigError> {
+    if range.contains(&value) {
+        Ok(value)
+    } else {
+        Err(ConfigError::Invalid(format!(
+            "{field} must be from {} to {}",
+            range.start(),
+            range.end()
+        )))
     }
-
-    let invalid_hash = || {
-        ConfigError::Invalid(format!(
-            "key {:?}: key_sha256 must be {SHA256_HEX_LEN} hex characters",
-            raw.id
-        ))
-    };
-    if raw.key_sha256.len() != SHA256_HEX_LEN {
-        return Err(invalid_hash());
-    }
-    let mut key_sha256 = [0u8; 32];
-    hex::decode_to_slice(&raw.key_sha256, &mut key_sha256).map_err(|_| invalid_hash())?;
-
-    Ok(KeyEntry {
-        id: raw.id,
-        key_sha256,
-        developer: raw.developer,
-        team: raw.team,
-        org: raw.org,
-    })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    const ALICE_HASH: &str = "ad77f83d5d5b9a3b738cfc75982ec0460450b94aa1bac0f16451a1142c89c4c8";
-    const BOB_HASH: &str = "9c854c32c3e1e4018e592ff35ce24355578613133dd3cf727cedd43fe7f89564";
+    const DB_URL: &str = "postgres://garmr:pw@db.internal/garmr";
 
-    fn env_with_key(name: &str) -> Option<String> {
-        (name == ANTHROPIC_API_KEY_ENV).then(|| "sk-ant-test".to_string())
-    }
-
-    fn key_toml(id: &str, hash: &str, developer: &str) -> String {
-        format!(
-            r#"
-[[keys]]
-id = "{id}"
-key_sha256 = "{hash}"
-developer = "{developer}"
-team = "payments"
-org = "acme"
-"#
-        )
+    /// Both required secrets, set directly.
+    fn env_with_secrets(name: &str) -> Option<String> {
+        match name {
+            ANTHROPIC_API_KEY_ENV => Some("sk-ant-test".to_string()),
+            DATABASE_URL_ENV => Some(DB_URL.to_string()),
+            _ => None,
+        }
     }
 
     fn config_toml(extra: &str) -> String {
         format!("[server]\nlisten_addr = \"127.0.0.1:8080\"\n{extra}")
     }
 
+    fn assert_invalid(source: &str) -> String {
+        let result = Config::parse(source, env_with_secrets);
+        match result {
+            Err(error @ ConfigError::Invalid(_)) => error.to_string(),
+            other => panic!("expected Invalid, got {other:?}"),
+        }
+    }
+
+    /// A file in the scratch directory for this test, removed on drop.
+    struct TempFile(PathBuf);
+
+    impl TempFile {
+        fn with(name: &str, contents: &[u8]) -> Self {
+            let path = std::env::temp_dir()
+                .join(format!("garmr-config-test-{}-{name}", std::process::id()));
+            std::fs::write(&path, contents).unwrap();
+            Self(path)
+        }
+
+        fn path(&self) -> String {
+            self.0.to_str().unwrap().to_string()
+        }
+    }
+
+    impl Drop for TempFile {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_file(&self.0);
+        }
+    }
+
     #[test]
     fn parses_valid_config_with_defaults() {
-        let source = config_toml(&key_toml("alice-laptop", ALICE_HASH, "alice"));
-
-        let config = Config::parse(&source, env_with_key).unwrap();
+        let config = Config::parse(&config_toml(""), env_with_secrets).unwrap();
 
         assert_eq!(config.listen_addr, "127.0.0.1:8080".parse().unwrap());
         assert_eq!(
@@ -291,9 +394,76 @@ org = "acme"
         );
         assert_eq!(config.upstream.api_key.expose(), "sk-ant-test");
         assert_eq!(config.upstream.read_timeout, Duration::from_secs(600));
-        assert_eq!(config.keys.len(), 1);
-        assert_eq!(config.keys[0].developer, "alice");
-        assert_eq!(hex::encode(config.keys[0].key_sha256), ALICE_HASH);
+        let database = &config.database;
+        assert_eq!(database.url.expose(), DB_URL);
+        assert_eq!(database.max_connections, 16);
+        assert_eq!(database.connect_timeout, Duration::from_secs(5));
+        assert_eq!(database.refresh_interval, Duration::from_secs(30));
+        assert!(database.migrate_on_start);
+        assert_eq!(database.seed_file, None);
+    }
+
+    #[test]
+    fn database_settings_override_defaults() {
+        let source = config_toml(
+            "[database]\nmax_connections = 4\nconnect_timeout_secs = 2\n\
+             refresh_interval_secs = 7\nmigrate_on_start = false\n\
+             seed_file = \"config/seed.toml\"\n",
+        );
+
+        let database = Config::parse(&source, env_with_secrets).unwrap().database;
+
+        assert_eq!(database.max_connections, 4);
+        assert_eq!(database.connect_timeout, Duration::from_secs(2));
+        assert_eq!(database.refresh_interval, Duration::from_secs(7));
+        assert!(!database.migrate_on_start);
+        assert_eq!(database.seed_file, Some(PathBuf::from("config/seed.toml")));
+    }
+
+    #[test]
+    fn database_settings_out_of_range_are_rejected() {
+        let cases = [
+            (
+                "max_connections = 3",
+                "database.max_connections must be from 4 to 1000",
+            ),
+            (
+                "max_connections = 1001",
+                "database.max_connections must be from 4 to 1000",
+            ),
+            (
+                "connect_timeout_secs = 0",
+                "database.connect_timeout_secs must be from 1 to 300",
+            ),
+            (
+                "refresh_interval_secs = 0",
+                "database.refresh_interval_secs must be from 1 to 300",
+            ),
+            (
+                "refresh_interval_secs = 301",
+                "database.refresh_interval_secs must be from 1 to 300",
+            ),
+            ("seed_file = \"\"", "database.seed_file must not be empty"),
+        ];
+
+        for (setting, expected) in cases {
+            let message = assert_invalid(&config_toml(&format!("[database]\n{setting}\n")));
+
+            assert_eq!(message, format!("invalid config: {expected}"), "{setting}");
+        }
+    }
+
+    #[test]
+    fn keys_in_the_config_file_get_a_pointer_to_the_seed_file() {
+        let source = config_toml(
+            "[[keys]]\nid = \"alice-laptop\"\nkey_sha256 = \"00\"\n\
+             developer = \"alice\"\nteam = \"payments\"\norg = \"acme\"\n",
+        );
+
+        let message = assert_invalid(&source);
+
+        assert!(message.contains("seed_file"), "{message}");
+        assert!(message.contains("config/seed.example.toml"), "{message}");
     }
 
     #[test]
@@ -303,7 +473,7 @@ org = "acme"
              connect_timeout_secs = 2\nread_timeout_secs = 5\n",
         );
 
-        let config = Config::parse(&source, env_with_key).unwrap();
+        let config = Config::parse(&source, env_with_secrets).unwrap();
 
         assert_eq!(config.upstream.base_url.as_str(), "http://localhost:9999/");
         assert_eq!(config.upstream.connect_timeout, Duration::from_secs(2));
@@ -311,69 +481,134 @@ org = "acme"
     }
 
     #[test]
-    fn missing_api_key_env_is_rejected() {
-        let result = Config::parse(&config_toml(""), |_| None);
+    fn each_missing_secret_is_named() {
+        for missing in [ANTHROPIC_API_KEY_ENV, DATABASE_URL_ENV] {
+            let env = |name: &str| (name != missing).then(|| env_with_secrets(name)).flatten();
 
-        assert!(matches!(
-            result,
-            Err(ConfigError::MissingEnv(ANTHROPIC_API_KEY_ENV))
-        ));
+            let result = Config::parse(&config_toml(""), env);
+
+            assert!(
+                matches!(result, Err(ConfigError::MissingEnv(name)) if name == missing),
+                "{missing}: {result:?}"
+            );
+        }
     }
 
     #[test]
-    fn empty_api_key_env_is_rejected() {
-        let result = Config::parse(&config_toml(""), |_| Some(String::new()));
+    fn empty_secret_env_is_rejected() {
+        let env = |name: &str| (!name.ends_with(FILE_SUFFIX)).then(|| "  \n".to_string());
+
+        let result = Config::parse(&config_toml(""), env);
 
         assert!(matches!(result, Err(ConfigError::MissingEnv(_))));
     }
 
     #[test]
-    fn malformed_key_hash_is_rejected() {
-        let source = config_toml(&key_toml("alice", "not-a-hash", "alice"));
+    fn secret_from_env_is_trimmed() {
+        // Secret-manager mounts often add a trailing newline.
+        let env = |name: &str| env_with_secrets(name).map(|value| format!("{value}\n"));
 
-        assert!(matches!(
-            Config::parse(&source, env_with_key),
-            Err(ConfigError::Invalid(_))
-        ));
+        let config = Config::parse(&config_toml(""), env).unwrap();
+
+        assert_eq!(config.upstream.api_key.expose(), "sk-ant-test");
+        assert_eq!(config.database.url.expose(), DB_URL);
     }
 
     #[test]
-    fn duplicate_key_hash_is_rejected() {
-        let keys = key_toml("a", ALICE_HASH, "alice") + &key_toml("b", ALICE_HASH, "bob");
+    fn secrets_can_come_from_files() {
+        // Arrange
+        let api_key = TempFile::with("api-key", b"sk-ant-from-file\n");
+        let database_url = TempFile::with("db-url", b"postgres://from-file/garmr\n");
+        let env = |name: &str| match name {
+            "ANTHROPIC_API_KEY_FILE" => Some(api_key.path()),
+            "DATABASE_URL_FILE" => Some(database_url.path()),
+            _ => None,
+        };
 
-        assert!(matches!(
-            Config::parse(&config_toml(&keys), env_with_key),
-            Err(ConfigError::Invalid(_))
-        ));
+        // Act
+        let config = Config::parse(&config_toml(""), env).unwrap();
+
+        // Assert
+        assert_eq!(config.upstream.api_key.expose(), "sk-ant-from-file");
+        assert_eq!(config.database.url.expose(), "postgres://from-file/garmr");
     }
 
     #[test]
-    fn duplicate_key_id_is_rejected() {
-        let keys = key_toml("same", ALICE_HASH, "alice") + &key_toml("same", BOB_HASH, "bob");
+    fn a_secret_set_both_ways_is_rejected() {
+        let file = TempFile::with("both", b"sk-ant-file");
+        let env = |name: &str| match name {
+            "ANTHROPIC_API_KEY_FILE" => Some(file.path()),
+            other => env_with_secrets(other),
+        };
 
-        assert!(matches!(
-            Config::parse(&config_toml(&keys), env_with_key),
-            Err(ConfigError::Invalid(_))
-        ));
+        let error = Config::parse(&config_toml(""), env).unwrap_err();
+
+        assert_eq!(
+            error.to_string(),
+            "invalid config: set ANTHROPIC_API_KEY or ANTHROPIC_API_KEY_FILE, not both"
+        );
     }
 
     #[test]
-    fn blank_developer_is_rejected() {
-        let source = config_toml(&key_toml("alice", ALICE_HASH, "  "));
+    fn an_unreadable_secret_file_names_the_variable_not_the_contents() {
+        let env = |name: &str| match name {
+            "DATABASE_URL_FILE" => Some("/nonexistent/garmr/db-url".to_string()),
+            DATABASE_URL_ENV => None,
+            other => env_with_secrets(other),
+        };
 
-        assert!(matches!(
-            Config::parse(&source, env_with_key),
-            Err(ConfigError::Invalid(_))
-        ));
+        let error = Config::parse(&config_toml(""), env).unwrap_err();
+
+        assert!(
+            matches!(
+                error,
+                ConfigError::SecretFile {
+                    var: DATABASE_URL_ENV,
+                    ..
+                }
+            ),
+            "{error:?}"
+        );
+        assert_eq!(
+            error.to_string(),
+            "cannot read the file named by DATABASE_URL_FILE (/nonexistent/garmr/db-url)"
+        );
+    }
+
+    #[test]
+    fn an_oversized_secret_file_is_rejected() {
+        let big = TempFile::with("big", &vec![b'a'; 64 * 1024 + 1]);
+        let env = |name: &str| match name {
+            "ANTHROPIC_API_KEY_FILE" => Some(big.path()),
+            ANTHROPIC_API_KEY_ENV => None,
+            other => env_with_secrets(other),
+        };
+
+        let error = Config::parse(&config_toml(""), env).unwrap_err();
+
+        assert!(matches!(error, ConfigError::Invalid(_)), "{error:?}");
+    }
+
+    #[test]
+    fn a_secret_file_must_be_a_regular_file() {
+        let env = |name: &str| match name {
+            "DATABASE_URL_FILE" => Some(std::env::temp_dir().to_str().unwrap().to_string()),
+            DATABASE_URL_ENV => None,
+            other => env_with_secrets(other),
+        };
+
+        let error = Config::parse(&config_toml(""), env).unwrap_err();
+
+        assert_eq!(
+            error.to_string(),
+            "invalid config: DATABASE_URL_FILE must name a regular file"
+        );
     }
 
     #[test]
     fn non_http_base_url_is_rejected() {
-        let source = config_toml("[upstream]\nbase_url = \"ftp://example.com\"\n");
-
-        assert!(matches!(
-            Config::parse(&source, env_with_key),
-            Err(ConfigError::Invalid(_))
+        assert_invalid(&config_toml(
+            "[upstream]\nbase_url = \"ftp://example.com\"\n",
         ));
     }
 
@@ -381,26 +616,27 @@ org = "acme"
     fn unknown_field_is_rejected_to_catch_typos() {
         let source = config_toml("[upstream]\nbase_ur = \"http://x\"\n");
 
-        assert!(matches!(
-            Config::parse(&source, env_with_key),
-            Err(ConfigError::Parse(_))
-        ));
-    }
+        let error = Config::parse(&source, env_with_secrets).unwrap_err();
 
-    fn assert_invalid(source: &str) {
-        let result = Config::parse(source, env_with_key);
         assert!(
-            matches!(result, Err(ConfigError::Invalid(_))),
-            "expected Invalid, got {result:?}"
+            matches!(error, ConfigError::Parse { line: 4, .. }),
+            "{error:?}"
         );
     }
 
     #[test]
-    fn api_key_from_env_is_trimmed() {
-        // Secret-manager mounts often add a trailing newline.
-        let config = Config::parse(&config_toml(""), |_| Some("sk-ant-test\n".into())).unwrap();
+    fn a_parse_error_names_the_line_but_not_the_text() {
+        // Arrange: a secret pasted where a number belongs.
+        let source = config_toml("[database]\nmax_connections = \"sk-ant-pasted\"\n");
 
-        assert_eq!(config.upstream.api_key.expose(), "sk-ant-test");
+        // Act
+        let error = Config::parse(&source, env_with_secrets).unwrap_err();
+
+        // Assert
+        let shown = format!("{error} {error:?}");
+        let shown = format!("{shown} {:#}", anyhow::Error::from(error));
+        assert!(!shown.contains("sk-ant-pasted"), "{shown}");
+        assert!(shown.contains("at line 4"), "{shown}");
     }
 
     #[test]
@@ -421,30 +657,22 @@ org = "acme"
     }
 
     #[test]
-    fn identity_label_with_surrounding_whitespace_is_rejected() {
-        // "alice " and "alice" would otherwise become separate budget buckets.
-        assert_invalid(&config_toml(&key_toml("alice", ALICE_HASH, "alice ")));
-    }
-
-    #[test]
-    fn identity_label_with_control_characters_is_rejected() {
-        // Labels are written to logs and later to budget storage.
-        assert_invalid(&config_toml(&key_toml("alice", ALICE_HASH, "ali\\u0007ce")));
-    }
-
-    #[test]
     fn base_url_error_does_not_echo_credentials() {
         let source = config_toml("[upstream]\nbase_url = \"ftp://user:hunter2@example.com\"\n");
 
-        let error = Config::parse(&source, env_with_key).unwrap_err();
+        let error = Config::parse(&source, env_with_secrets).unwrap_err();
 
         assert!(!error.to_string().contains("hunter2"), "leaked: {error}");
     }
 
     #[test]
-    fn secret_debug_output_is_redacted() {
-        let secret = Secret("sk-ant-real".to_string());
+    fn secrets_are_redacted_from_debug_output() {
+        let config = Config::parse(&config_toml(""), env_with_secrets).unwrap();
 
-        assert_eq!(format!("{secret:?}"), "Secret(***)");
+        let debug = format!("{config:?}");
+
+        assert!(!debug.contains("sk-ant-test"), "{debug}");
+        assert!(!debug.contains(":pw@"), "{debug}");
+        assert!(debug.contains("Secret(***)"), "{debug}");
     }
 }

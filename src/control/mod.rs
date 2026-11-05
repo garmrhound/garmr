@@ -1,0 +1,218 @@
+//! The gateway's in-memory view of the control plane.
+//!
+//! Authentication reads only this, never the database: a request costs one
+//! SHA-256 and one hash-map lookup, and keeps working while Postgres is down.
+//! `store::refresh` swaps in a whole new [`ControlSnapshot`] when the control
+//! plane changes (`NOTIFY garmr_control`), after a reconnect, and on a timer.
+
+use std::{
+    collections::HashMap,
+    sync::{Arc, PoisonError, RwLock},
+};
+
+use futures_util::future::BoxFuture;
+use time::OffsetDateTime;
+
+use crate::identity::{Identity, KeyStore, KeyStoreError, hash_key};
+
+/// One usable key: active, and its membership, team, developer and org all
+/// live when the snapshot was loaded.
+#[derive(Debug, Clone)]
+pub struct KeyRecord {
+    pub key_sha256: [u8; 32],
+    pub identity: Arc<Identity>,
+    /// Checked on every lookup, so a key stops working the moment it
+    /// expires, not at the next reload.
+    pub expires_at: Option<OffsetDateTime>,
+}
+
+/// Everything the request path needs from the control plane, loaded at one
+/// moment. Never changed after it is built: a change means a new snapshot.
+#[derive(Debug, Default)]
+pub struct ControlSnapshot {
+    keys: HashMap<[u8; 32], KeyRecord>,
+}
+
+impl ControlSnapshot {
+    /// Indexes `keys` by hash. The database keeps hashes unique; if two
+    /// records did share one, the later would win.
+    pub fn new(keys: impl IntoIterator<Item = KeyRecord>) -> Self {
+        let keys = keys
+            .into_iter()
+            .map(|record| (record.key_sha256, record))
+            .collect();
+        Self { keys }
+    }
+
+    #[must_use]
+    pub fn key_count(&self) -> usize {
+        self.keys.len()
+    }
+
+    /// The identity behind a key hash, if the key is known and not expired
+    /// at `now`.
+    #[must_use]
+    pub fn lookup(&self, key_sha256: &[u8; 32], now: OffsetDateTime) -> Option<Arc<Identity>> {
+        let record = self.keys.get(key_sha256)?;
+        let expired = record
+            .expires_at
+            .is_some_and(|expires_at| expires_at <= now);
+        (!expired).then(|| Arc::clone(&record.identity))
+    }
+}
+
+/// The current [`ControlSnapshot`], replaced whole on reload.
+///
+/// Readers clone an `Arc` under a read lock and never wait for a reload: the
+/// new snapshot is built first, then swapped in.
+#[derive(Debug)]
+pub struct ControlCache {
+    current: RwLock<Arc<ControlSnapshot>>,
+}
+
+impl ControlCache {
+    #[must_use]
+    pub fn new(snapshot: ControlSnapshot) -> Self {
+        Self {
+            current: RwLock::new(Arc::new(snapshot)),
+        }
+    }
+
+    /// The snapshot in use now.
+    #[must_use]
+    pub fn snapshot(&self) -> Arc<ControlSnapshot> {
+        // A poisoned lock still holds a whole snapshot: the only write is
+        // one pointer swap, which can't be left half done.
+        let current = self.current.read().unwrap_or_else(PoisonError::into_inner);
+        Arc::clone(&current)
+    }
+
+    /// Makes `snapshot` current. Requests already holding the old one finish
+    /// with it.
+    pub fn replace(&self, snapshot: ControlSnapshot) {
+        let snapshot = Arc::new(snapshot);
+        let old = {
+            let mut current = self.current.write().unwrap_or_else(PoisonError::into_inner);
+            std::mem::replace(&mut *current, snapshot)
+        };
+        // Freed (if this was the last reference) after the lock is released,
+        // so readers never wait for a large map to be deallocated.
+        drop(old);
+    }
+}
+
+impl KeyStore for ControlCache {
+    /// Never fails: the cache always holds a snapshot, so an unknown or
+    /// expired key is a definite no.
+    fn resolve<'a>(
+        &'a self,
+        presented_key: &'a str,
+    ) -> BoxFuture<'a, Result<Option<Arc<Identity>>, KeyStoreError>> {
+        let identity = self
+            .snapshot()
+            .lookup(&hash_key(presented_key), OffsetDateTime::now_utc());
+        Box::pin(std::future::ready(Ok(identity)))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use time::{Duration, macros::datetime};
+    use uuid::Uuid;
+
+    use super::*;
+    use crate::identity::test_support::{ALICE_KEY, alice};
+
+    const NOW: OffsetDateTime = datetime!(2026-11-05 12:00 UTC);
+
+    fn record(key: &str, expires_at: Option<OffsetDateTime>) -> KeyRecord {
+        KeyRecord {
+            key_sha256: hash_key(key),
+            identity: Arc::new(alice()),
+            expires_at,
+        }
+    }
+
+    #[test]
+    fn a_known_key_finds_its_identity() {
+        // Arrange
+        let snapshot = ControlSnapshot::new([record(ALICE_KEY, None)]);
+
+        // Act
+        let identity = snapshot.lookup(&hash_key(ALICE_KEY), NOW);
+
+        // Assert
+        assert_eq!(identity.as_deref(), Some(&alice()));
+        assert_eq!(snapshot.key_count(), 1);
+    }
+
+    #[test]
+    fn an_unknown_key_finds_nothing() {
+        // Arrange
+        let snapshot = ControlSnapshot::new([record(ALICE_KEY, None)]);
+
+        // Act + Assert
+        assert_eq!(snapshot.lookup(&hash_key("sk-garmr-mallory"), NOW), None);
+        assert_eq!(
+            ControlSnapshot::default().lookup(&hash_key(ALICE_KEY), NOW),
+            None
+        );
+    }
+
+    #[test]
+    fn a_key_stops_working_at_its_expiry() {
+        // Arrange
+        let snapshot = ControlSnapshot::new([record(ALICE_KEY, Some(NOW))]);
+        let hash = hash_key(ALICE_KEY);
+
+        // Act
+        let just_before = snapshot.lookup(&hash, NOW - Duration::nanoseconds(1));
+        let at_expiry = snapshot.lookup(&hash, NOW);
+
+        // Assert
+        assert!(just_before.is_some());
+        assert_eq!(at_expiry, None);
+    }
+
+    #[tokio::test]
+    async fn the_cache_serves_the_snapshot_it_was_last_given() {
+        // Arrange
+        let cache = ControlCache::new(ControlSnapshot::new([record(ALICE_KEY, None)]));
+        let bob = KeyRecord {
+            identity: Arc::new(Identity {
+                key_id: Uuid::from_u128(0xb0b),
+                developer: "bob".to_string(),
+                ..alice()
+            }),
+            ..record("sk-garmr-bob", None)
+        };
+
+        // Act
+        let before = cache.resolve("sk-garmr-bob").await.unwrap();
+        cache.replace(ControlSnapshot::new([bob]));
+        let bob_after = cache.resolve("sk-garmr-bob").await.unwrap();
+        let alice_after = cache.resolve(ALICE_KEY).await.unwrap();
+
+        // Assert
+        assert_eq!(before, None);
+        assert_eq!(bob_after.unwrap().developer, "bob");
+        assert_eq!(
+            alice_after, None,
+            "a key missing from the new snapshot is gone"
+        );
+        assert_eq!(cache.snapshot().key_count(), 1);
+    }
+
+    #[tokio::test]
+    async fn the_cache_rejects_an_expired_key() {
+        // Arrange
+        let expired = OffsetDateTime::now_utc() - Duration::seconds(1);
+        let cache = ControlCache::new(ControlSnapshot::new([record(ALICE_KEY, Some(expired))]));
+
+        // Act
+        let result = cache.resolve(ALICE_KEY).await;
+
+        // Assert
+        assert_eq!(result.unwrap(), None);
+    }
+}

@@ -74,7 +74,7 @@ async fn record_carries_identity_model_request_id_and_latency() {
     let record = &records[0];
     assert_eq!(record.request_id, request_id);
     assert!(record.request_id.starts_with("req_garmr_"));
-    assert_eq!(record.identity.key_id, "alice-laptop");
+    assert_eq!(record.identity.key_label, "laptop");
     assert_eq!(record.identity.developer, "alice");
     assert_eq!(record.identity.team, "payments");
     assert_eq!(record.identity.org, "acme");

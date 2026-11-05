@@ -268,15 +268,17 @@ pub(crate) mod test_support {
     use std::sync::Arc;
 
     use super::Upstream;
-    use crate::config::{ANTHROPIC_API_KEY_ENV, Config};
+    use crate::config::{ANTHROPIC_API_KEY_ENV, Config, DATABASE_URL_ENV};
 
     /// Config for an upstream at `base_url`, with a fake operator key.
     pub fn upstream_config(base_url: &str) -> crate::config::UpstreamConfig {
         let source = format!(
             "[server]\nlisten_addr = \"127.0.0.1:0\"\n[upstream]\nbase_url = \"{base_url}\""
         );
-        Config::parse(&source, |name| {
-            (name == ANTHROPIC_API_KEY_ENV).then(|| "sk-ant-test".to_string())
+        Config::parse(&source, |name| match name {
+            ANTHROPIC_API_KEY_ENV => Some("sk-ant-test".to_string()),
+            DATABASE_URL_ENV => Some("postgres://unused/garmr".to_string()),
+            _ => None,
         })
         .unwrap()
         .upstream
@@ -404,7 +406,7 @@ mod tests {
     #[test]
     fn api_key_with_newline_is_rejected_at_startup() {
         let mut config = upstream_config("https://api.anthropic.com");
-        config.api_key = crate::config::Secret::for_tests("sk-ant\nx");
+        config.api_key = crate::config::Secret::new("sk-ant\nx");
 
         assert!(matches!(
             Upstream::new(&config),

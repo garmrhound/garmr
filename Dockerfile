@@ -5,7 +5,7 @@
 #   docker build -t garmr .
 #   docker run --rm -p 127.0.0.1:8080:8080 \
 #     -v "$PWD/config/gateway.toml:/etc/garmr/gateway.toml:ro" \
-#     -e ANTHROPIC_API_KEY garmr
+#     -e ANTHROPIC_API_KEY -e DATABASE_URL garmr
 #
 # The config must listen on 0.0.0.0:8080 inside the container. Keep the
 # gateway behind TLS: it speaks plain HTTP.

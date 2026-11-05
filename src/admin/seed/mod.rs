@@ -20,6 +20,8 @@ use std::{collections::HashMap, path::PathBuf};
 use sqlx::{PgConnection, PgPool};
 use uuid::Uuid;
 
+use crate::toml_error::RedactedParseError;
+
 use super::{AdminError, BudgetTarget, ChangeContext, NewBudget, NewPolicy, NewPriceOverride};
 
 /// Advisory lock taken while seeding ("garmrsed").
@@ -29,28 +31,9 @@ const SEED_LOCK_TIMEOUT: &str = "SET LOCAL lock_timeout = '60s'";
 
 impl SeedError {
     fn parse(source: &str, error: &toml::de::Error) -> Self {
-        let line = error.span().map_or(0, |span| {
-            source[..span.start.min(source.len())].matches('\n').count() + 1
-        });
-        Self::Parse {
-            line,
-            message: redact(error.message()),
-        }
+        let RedactedParseError { line, message } = RedactedParseError::new(source, error);
+        Self::Parse { line, message }
     }
-}
-
-/// `message` without anything taken from the seed text: the part before
-/// the first quote or backtick, then `…`, then the parser's own list of what
-/// it expected (from the schema, so safe), if any. Quotes aren't paired:
-/// a value can contain quotes of its own.
-fn redact(message: &str) -> String {
-    let Some(start) = message.find(['`', '"']) else {
-        return message.to_owned();
-    };
-    let expected = message[start..]
-        .rfind(", expected ")
-        .map_or("", |at| &message[start + at..]);
-    format!("{}…{expected}", &message[..start])
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -355,36 +338,6 @@ impl Seed {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn parse_errors_drop_every_value_from_the_seed() {
-        // Arrange: values may hold quotes of their own.
-        let cases = [
-            (
-                "unknown field `owner`, expected `slug` or `name`",
-                "unknown field …, expected `slug` or `name`",
-            ),
-            (
-                "invalid type: string \"sk-garmr-abc\", expected u64",
-                "invalid type: string …, expected u64",
-            ),
-            (
-                "invalid type: string \"AAA\\\"leak\", expected u64",
-                "invalid type: string …, expected u64",
-            ),
-            (
-                "unknown variant `AAA`leak`, expected `daily`",
-                "unknown variant …, expected `daily`",
-            ),
-            ("unknown variant `hunter`", "unknown variant …"),
-            ("no quotes at all", "no quotes at all"),
-        ];
-
-        for (message, expected) in cases {
-            // Act + Assert
-            assert_eq!(redact(message), expected, "{message}");
-        }
-    }
 
     #[test]
     fn a_parse_error_names_the_line_but_not_the_text() {

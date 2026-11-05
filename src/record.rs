@@ -132,7 +132,8 @@ macro_rules! log_usage_record {
             org = record.identity.org.as_str(),
             team = record.identity.team.as_str(),
             developer = record.identity.developer.as_str(),
-            key_id = record.identity.key_id.as_str(),
+            key_id = %record.identity.key_id,
+            key_label = record.identity.key_label.as_str(),
             model = record.model.as_deref(),
             response_model = record.response_model.as_deref(),
             status = record.status.map(|status| status.as_u16()),
@@ -312,12 +313,7 @@ pub(crate) mod test_support {
     }
 
     pub fn alice() -> Arc<Identity> {
-        Arc::new(Identity {
-            key_id: "alice-laptop".to_string(),
-            developer: "alice".to_string(),
-            team: "payments".to_string(),
-            org: "acme".to_string(),
-        })
+        Arc::new(crate::identity::test_support::alice())
     }
 
     pub fn recorder_into(sink: &Arc<Recorder>) -> UsageRecorder {
@@ -445,7 +441,11 @@ mod tests {
             ("org", serde_json::json!("acme")),
             ("team", serde_json::json!("payments")),
             ("developer", serde_json::json!("alice")),
-            ("key_id", serde_json::json!("alice-laptop")),
+            (
+                "key_id",
+                serde_json::json!("00000000-0000-0000-0000-0000000000a1"),
+            ),
+            ("key_label", serde_json::json!("laptop")),
             ("model", serde_json::json!("claude-sonnet-5-5")),
             ("status", serde_json::json!(200)),
             ("stream", serde_json::json!(true)),

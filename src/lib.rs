@@ -4,6 +4,7 @@ pub mod admin;
 pub mod auth;
 pub mod cli;
 pub mod config;
+pub mod control;
 pub mod error;
 pub mod identity;
 pub mod keygen;
@@ -18,6 +19,7 @@ pub mod proxy;
 pub mod record;
 pub mod request_id;
 pub mod store;
+pub mod toml_error;
 pub mod usage;
 
 use std::sync::Arc;

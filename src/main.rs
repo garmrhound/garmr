@@ -10,13 +10,16 @@ use std::{
 
 use anyhow::Context;
 use garmr::{
-    AppState, build_app,
+    AppState,
+    admin::seed::{Seed, SeedOutcome},
+    build_app,
     cli::{Command, USAGE, parse_args},
-    config::Config,
-    identity::ConfigKeyStore,
+    config::{Config, DatabaseConfig},
+    control::ControlCache,
     keygen::{GeneratedKey, keygen_output},
     logging::log_filter,
     proxy::{Upstream, is_cleartext_remote},
+    store::{self, PgStore, PoolSettings, Refresher},
 };
 use tokio::sync::Notify;
 use tracing_subscriber::{EnvFilter, fmt};
@@ -91,23 +94,38 @@ async fn serve() -> ExitCode {
 
 async fn run(config_path: &Path) -> anyhow::Result<()> {
     let config = Config::load(config_path).context("failed to load configuration")?;
-    if config.keys.is_empty() {
-        tracing::warn!("no gateway keys configured: every request will be rejected");
-    }
-
     if is_cleartext_remote(&config.upstream.base_url) {
         tracing::warn!(
             "upstream.base_url uses plain http to a non-local host: the Anthropic key is sent unencrypted"
         );
     }
 
+    // Any failure here exits non-zero: never serve with an unknown key set.
+    let store = open_store(&config.database).await?;
+    let snapshot = store
+        .load_snapshot()
+        .await
+        .context("failed to load gateway keys from the database")?;
+    let keys = snapshot.key_count();
+    if keys == 0 {
+        tracing::warn!("no usable gateway keys in the database: every request will be rejected");
+    }
+    let cache = Arc::new(ControlCache::new(snapshot));
+    // Kept until `run` returns, so revocations still land while draining.
+    let _refresher = Refresher::spawn(
+        store.clone(),
+        Arc::clone(&cache),
+        config.database.refresh_interval,
+    );
+    tracing::warn!("budgets are not enforced yet: every valid key can spend without limit");
+
     let listener = tokio::net::TcpListener::bind(config.listen_addr)
         .await
         .with_context(|| format!("failed to bind {}", config.listen_addr))?;
-    tracing::info!(addr = %config.listen_addr, keys = config.keys.len(), "gateway listening");
+    tracing::info!(addr = %config.listen_addr, keys, "gateway listening");
 
     let upstream = Arc::new(Upstream::new(&config.upstream).context("failed to set up upstream")?);
-    let state = AppState::new(Arc::new(ConfigKeyStore::new(&config.keys)), upstream);
+    let state = AppState::new(cache, upstream);
     let stop_accepting = Arc::new(Notify::new());
     let app = build_app(state).into_make_service_with_connect_info::<SocketAddr>();
     let server = axum::serve(listener, app).with_graceful_shutdown({
@@ -130,6 +148,58 @@ async fn run(config_path: &Path) -> anyhow::Result<()> {
             Ok(())
         }
     }
+}
+
+/// Connects, migrates (unless turned off) and applies the seed file, if any.
+async fn open_store(database: &DatabaseConfig) -> anyhow::Result<PgStore> {
+    let url = database.url.expose();
+    if store::is_cleartext_remote(url) {
+        tracing::warn!(
+            "DATABASE_URL reaches a non-local server without requiring TLS: add sslmode=verify-full"
+        );
+    }
+    let settings = PoolSettings {
+        max_connections: database.max_connections,
+        acquire_timeout: database.connect_timeout,
+    };
+    let store = PgStore::connect(url, settings)
+        .await
+        .context("failed to connect to the database")?;
+    if database.migrate_on_start {
+        store
+            .migrate()
+            .await
+            .context("failed to migrate the database")?;
+    }
+    if let Some(path) = &database.seed_file {
+        apply_seed(&store, path).await?;
+    }
+    Ok(store)
+}
+
+async fn apply_seed(store: &PgStore, path: &Path) -> anyhow::Result<()> {
+    let seed = Seed::load(path).context("failed to load the seed file")?;
+    match seed
+        .apply(store.pool())
+        .await
+        .context("failed to apply the seed file")?
+    {
+        SeedOutcome::Applied(summary) => tracing::info!(
+            orgs = summary.orgs,
+            teams = summary.teams,
+            developers = summary.developers,
+            memberships = summary.memberships,
+            keys = summary.keys,
+            budgets = summary.budgets,
+            policies = summary.policies,
+            price_overrides = summary.price_overrides,
+            "seed file applied"
+        ),
+        SeedOutcome::Skipped => {
+            tracing::info!("seed file skipped: the database already has orgs");
+        }
+    }
+    Ok(())
 }
 
 /// Resolves on Ctrl-C (local runs) or SIGTERM (Cloud Run, Kubernetes, Docker).

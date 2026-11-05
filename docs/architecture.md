@@ -17,17 +17,21 @@ flowchart LR
     end
 
     Anthropic["Anthropic API<br/>api.anthropic.com"]
+    PG[("Postgres<br/>keys, org/team/developer,<br/>audit log")]
 
     subgraph Operator["Operator"]
-        Config["gateway.toml<br/>key hashes + labels"]
-        Env["ANTHROPIC_API_KEY<br/>(environment)"]
+        Config["gateway.toml<br/>settings, no secrets"]
+        Seed["seed file<br/>first start only"]
+        Env["ANTHROPIC_API_KEY, DATABASE_URL<br/>(environment or *_FILE)"]
         Logs["Log pipeline<br/>JSON lines on stdout"]
     end
 
     SDK -- "HTTPS<br/>x-api-key or Bearer" --> TLS
     TLS -- "HTTP" --> GW
     GW -- "HTTPS + operator key<br/>allowlisted headers only" --> Anthropic
+    GW <-- "key snapshot at startup,<br/>reload on NOTIFY + timer" --> PG
     Config -.->|"read at startup"| GW
+    Seed -.->|"applied while no orgs"| GW
     Env -.->|"read at startup"| GW
     GW -- "usage records<br/>+ operational logs" --> Logs
 ```
@@ -39,7 +43,8 @@ What crosses each boundary:
 | Client → Garmr | Any request. Only `POST /v1/messages` with a valid gateway key is forwarded. |
 | Garmr → Anthropic | The body unchanged. Headers from an allowlist only: `content-type`, `accept`, `anthropic-version`, `anthropic-beta`. Plus `x-api-key` set to the operator key. Redirects are never followed. |
 | Anthropic → client | Status and body unchanged, except that 401, 403 and 3xx become 502. Headers from an allowlist only: `content-type`, `content-encoding`, `retry-after`, `request-id`, `x-should-retry`, `anthropic-ratelimit-*`. |
-| Garmr → logs | One usage record per authenticated request, plus operational events. Never prompts, responses or keys. |
+| Garmr ↔ Postgres | Reads the key snapshot (hashes, ids, slugs) and listens on `garmr_control`. Applies migrations and the seed file at startup. Never touched by a request: authentication reads memory only. |
+| Garmr → logs | One usage record per authenticated request, plus operational events. Never prompts, responses, keys or the database URL. |
 
 ## Modules
 
@@ -47,21 +52,25 @@ What crosses each boundary:
 flowchart TB
     main["main.rs<br/>CLI dispatch, startup, shutdown"]
     cli["cli<br/>argument parsing"]
-    keygen["keygen<br/>new keys + config entry"]
+    keygen["keygen<br/>new keys + seed entry"]
     logging["logging<br/>log filter"]
     lib["lib.rs<br/>AppState, build_app"]
     config["config<br/>TOML + env → Config"]
     reqid["request_id<br/>ID per request"]
     auth["auth<br/>key extraction, middleware"]
     identity["identity<br/>Identity, KeyStore"]
+    control["control<br/>ControlSnapshot, ControlCache"]
+    store["store<br/>PgStore, snapshot load,<br/>Refresher"]
     proxy["proxy<br/>/v1/messages handler"]
     metering["metering<br/>Meter, MeteredBody"]
     record["record<br/>UsageRecord, UsageSink,<br/>UsageRecorder"]
     usage["usage<br/>JSON + SSE usage parser"]
     error["error<br/>GatewayError"]
 
-    main --> cli & keygen & logging & config & lib & identity & proxy
+    main --> cli & keygen & logging & config & lib & control & store & proxy
     keygen --> identity
+    control --> identity
+    store --> control
     lib --> reqid & auth & proxy & record & identity
     auth --> identity & error
     auth -.->|AppState| lib
@@ -69,17 +78,18 @@ flowchart TB
     proxy --> metering & record & config & error & identity & reqid
     metering --> record & usage
     record --> usage & identity & error & reqid
-    identity --> config
 ```
 
 Accounting modules depend in one direction: `usage ← record ← metering ← proxy`. `usage` is pure parsing, with no I/O and only `model_name` imported from the crate, so it is tested on byte fixtures alone.
 
-The dotted edges are the one deliberate cycle. `lib.rs` defines `AppState` and builds the router from `auth` and `proxy`, while those two modules take `AppState` as their axum state. Cycles between modules inside one crate are normal in Rust. `keygen`'s tests also use `auth` and `config`; that is not shown.
+The dotted edges are the one deliberate cycle. `lib.rs` defines `AppState` and builds the router from `auth` and `proxy`, while those two modules take `AppState` as their axum state. Cycles between modules inside one crate are normal in Rust. `keygen`'s tests also use `auth` and the seed parser, and `main` also uses `admin::seed`; those edges, and the `admin`, `pricing`, `money`, `period` and `policy` modules (not yet on the request path), are not shown.
 
 | Module | Responsibility |
 |---|---|
-| `config` | Parses the TOML file and env secrets into a validated `Config`. Unknown fields, duplicate keys and bad labels are errors. Errors never echo URLs or secrets. |
-| `identity` | `Identity` (key id, developer, team, org) and the `KeyStore` trait. `ConfigKeyStore` looks keys up by SHA-256 in a hash map. |
+| `config` | Parses the TOML file and secrets (from the environment, or files named by `*_FILE`) into a validated `Config`. Unknown fields, out-of-range settings and an old `[[keys]]` table are errors. Errors never echo URLs, secrets or text from the file. |
+| `identity` | `Identity` (the key, its membership, and the org, team and developer, each by id and slug) and the `KeyStore` trait. |
+| `control` | `ControlSnapshot`: every usable key, indexed by SHA-256, with its expiry checked on each lookup. `ControlCache` holds the current snapshot, swaps in a new one whole, and is the gateway's `KeyStore`. |
+| `store` | `PgStore`: pool, migrations, `load_snapshot`, and the `Refresher` that keeps the cache current. |
 | `auth` | Strict key extraction rules and the `require_identity` middleware. Rejected requests get a throttled warning. |
 | `proxy` | The `POST /v1/messages` handler: header allowlists, the fixed upstream URL, status mapping. |
 | `metering` | Picks a meter from the upstream response and wraps the body so every chunk is metered on its way out. |
@@ -122,8 +132,17 @@ classDiagram
         <<trait>>
         +resolve(presented_key) Result of Option of Identity
     }
-    class ConfigKeyStore {
-        -HashMap by_hash
+    class ControlCache {
+        -RwLock~Arc~ControlSnapshot~~ current
+        +replace(snapshot)
+    }
+    class ControlSnapshot {
+        -HashMap by_hash of KeyRecord
+        +lookup(hash, now) Option of Identity
+    }
+    class Refresher {
+        <<two tasks>>
+        listener, reloader
     }
     class UsageSink {
         <<trait>>
@@ -136,10 +155,9 @@ classDiagram
         -HeaderValue api_key
     }
     class Identity {
-        +String key_id
-        +String developer
-        +String team
-        +String org
+        +Uuid key_id, membership_id
+        +Uuid org_id, team_id, developer_id
+        +String key_label, org, team, developer
     }
     class UsageRecorder {
         <<guard>>
@@ -163,9 +181,11 @@ classDiagram
     AppState --> KeyStore
     AppState --> Upstream
     AppState --> UsageSink
-    KeyStore <|.. ConfigKeyStore
+    KeyStore <|.. ControlCache
     UsageSink <|.. LogUsageSink
-    ConfigKeyStore --> Identity
+    ControlCache --> ControlSnapshot
+    ControlSnapshot --> Identity
+    Refresher --> ControlCache : replaces snapshot
     MeteredBody --> UsageRecorder : owns on success
     UsageRecorder --> UsageSink : writes once
     UsageSink --> UsageRecord : receives
@@ -181,32 +201,72 @@ classDiagram
 | Never trust the client for accounting. | The meter is chosen from upstream's `Content-Type`; `model` is only a label |
 | Allowlists, not denylists, for headers in both directions. | `proxy.rs` |
 
+## Keeping the key snapshot current
+
+Authentication never reads the database. The gateway loads a snapshot of every usable key at startup (and refuses to start if it can't), then a `Refresher` keeps it current with two tasks that share a `Notify`:
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant Admin as Admin change<br/>(seed, psql, admin API)
+    participant PG as Postgres
+    participant L as listener task
+    participant R as reloader task
+    participant C as ControlCache
+    participant Req as request
+
+    L->>PG: LISTEN garmr_control (own connection)
+    L->>R: reload (covers changes before LISTEN)
+    Admin->>PG: COMMIT (statement trigger: pg_notify)
+    PG-->>L: notice "keys"
+    L->>R: reload
+    R->>R: wait 50 ms for the rest of a burst
+    R->>PG: SELECT usable keys (one statement)
+    R->>C: replace(new snapshot)
+    Req->>C: lookup(SHA-256 of key, now)
+    Note over Req,C: reads memory only, so it keeps<br/>working while Postgres is down
+    alt listener connection lost
+        L->>PG: reconnect (1 s, doubling to 30 s;<br/>also after 5 min of silence)
+        L->>R: reload (notices in between were lost)
+    end
+    loop every refresh_interval_secs (30)
+        R->>PG: SELECT usable keys
+    end
+    alt a reload fails
+        R->>R: warn with snapshot age, keep the last snapshot,<br/>retry after 1 s, doubling to 30 s
+    end
+```
+
+- **Revocation lands within about 0.1 s** of the commit, and a test holds it under a second. A missed notice is caught by the timer, so the worst case while Postgres is reachable is `refresh_interval_secs` (30 s by default, at most 300). A failed reload is retried after 1 s, doubling to 30 s, not left to the timer. A listener silent for 5 minutes reconnects, in case its connection died without a word. Reloads run read-only, with an 8 s statement and 2 s lock timeout, at least 250 ms apart. Both tasks restart if they panic.
+- **Expiry needs no reload:** each lookup compares the key's `expires_at` with the clock.
+- **While Postgres is down, existing keys keep working** on the last snapshot, and a warning says how old it is. No key that is not in the snapshot can work. A key revoked during the outage works until the database is back: there is no maximum snapshot age yet.
+
 ## Where milestone 2 plugs in
 
 ```mermaid
 flowchart LR
-    subgraph today["Milestone 1"]
-        CKS["ConfigKeyStore<br/>(TOML)"]
+    subgraph done["Done"]
+        Cache["ControlCache<br/>key snapshot from Postgres"]
         LUS["LogUsageSink<br/>(log lines)"]
+        Catalog["Price catalog<br/>built-in + org overrides"]
+        AdminSvc["Admin service + audit log,<br/>seed file"]
     end
-    subgraph m2["Milestone 2a"]
-        CacheKS["Cached KeyStore<br/>keys + identities from Postgres"]
+    subgraph next["Still to come in 2a"]
         Ledger["Ledger sink<br/>settle cost per record"]
         Reserve["Reserve before send<br/>developer + team budgets"]
-        Catalog["Price catalog<br/>built-in + org overrides"]
-        Admin["Admin API<br/>separate port, audit log"]
-        PG[("Postgres<br/>control plane + ledger")]
+        AdminAPI["Admin API<br/>separate port"]
     end
-    KeyStoreTrait{{"KeyStore trait"}} --> CKS
-    KeyStoreTrait -.-> CacheKS
+    PG[("Postgres<br/>control plane + ledger")]
+    KeyStoreTrait{{"KeyStore trait"}} --> Cache
     SinkTrait{{"UsageSink trait"}} --> LUS
     SinkTrait -.-> Ledger
     Recorder["UsageRecorder<br/>(proxy handler)"] -.-> Reserve
     Ledger -.-> Catalog
-    CacheKS -.-> PG
+    Cache --> PG
+    AdminSvc --> PG
     Reserve -.-> PG
     Ledger -.-> PG
-    Admin -.-> PG
+    AdminAPI -.-> AdminSvc
 ```
 
 The proxy, metering and parser stay as they are. Milestone 2a adds implementations behind the existing traits, a reservation step in the handler before the request is sent, and the admin API on its own listener. The decisions behind this are in [`adr/`](adr/README.md).

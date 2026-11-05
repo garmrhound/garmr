@@ -31,7 +31,7 @@ sequenceDiagram
     R->>R: generate req_garmr_…<br/>open tracing span
     R->>A: request
     A->>A: presented_key(): one header, sk-garmr- prefix, ≤ 256 bytes
-    A->>A: KeyStore.resolve(SHA-256 of key)
+    A->>A: KeyStore.resolve: SHA-256 of key → in-memory<br/>snapshot lookup, expiry checked (no database read)
     A->>A: mark credential headers sensitive<br/>put Identity in request extensions
     A->>H: request + identity + request ID
     Note over A,H: axum reads the body (≤ 32 MiB) before the handler runs
@@ -116,9 +116,9 @@ sequenceDiagram
         A-->>R: 401 authentication_error
     else header repeated, or two headers disagree
         A-->>R: 400 invalid_request_error
-    else KeyStore says unknown
+    else KeyStore says unknown, revoked, expired,<br/>or its membership/team/developer/org is gone
         A-->>R: 401 authentication_error
-    else KeyStore unavailable (M2 store down)
+    else KeyStore unavailable (not the ControlCache, which always answers)
         A-->>R: 503 api_error
     end
     A->>L: warn "rejected unauthenticated request"<br/>peer IP, reason (at most 1 per second,<br/>with a count of suppressed lines)

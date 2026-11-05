@@ -1,11 +1,11 @@
-//! Who is calling: maps a presented gateway key to a developer, team and org.
+//! Who is calling: maps a presented gateway key to a developer's membership
+//! of a team in an org.
 
-use std::{collections::HashMap, sync::Arc};
+use std::sync::Arc;
 
 use futures_util::future::BoxFuture;
 use sha2::{Digest, Sha256};
-
-use crate::config::KeyEntry;
+use uuid::Uuid;
 
 /// Every gateway key starts with this, so secret scanners (GitHub, gitleaks)
 /// can recognise leaked keys. Keys are generated, never chosen by hand.
@@ -13,14 +13,22 @@ pub const KEY_PREFIX: &str = "sk-garmr-";
 /// Longer keys are rejected before hashing.
 pub const MAX_KEY_LEN: usize = 256;
 
-/// The caller behind a gateway key. Budgets and usage are attributed to it.
+/// The caller behind a gateway key: one key of one membership. Budgets and
+/// usage are attributed by the ids; the slugs and label are for logs.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Identity {
-    /// Config id of the key, e.g. `alice-laptop`. One developer may hold several keys.
-    pub key_id: String,
-    pub developer: String,
-    pub team: String,
+    pub key_id: Uuid,
+    /// The key's label within its membership, such as `laptop`.
+    pub key_label: String,
+    /// The developer's membership of the team. A developer in two teams has
+    /// two memberships, each with its own keys and budget.
+    pub membership_id: Uuid,
+    pub org_id: Uuid,
     pub org: String,
+    pub team_id: Uuid,
+    pub team: String,
+    pub developer_id: Uuid,
+    pub developer: String,
 }
 
 /// The key store could not decide whether a key is valid, e.g. its backing
@@ -31,8 +39,8 @@ pub struct KeyStoreError;
 
 /// Looks up the identity behind a presented key.
 ///
-/// Async and object-safe (`Arc<dyn KeyStore>`) so the cache-plus-API store in
-/// milestone 2 can replace the config-file store without changing callers.
+/// Async and object-safe (`Arc<dyn KeyStore>`), so stores can be swapped
+/// without changing callers. The gateway uses `control::ControlCache`.
 pub trait KeyStore: Send + Sync {
     /// `presented_key` is the raw key from the request, not its hash; each
     /// store decides how it indexes keys.
@@ -52,67 +60,35 @@ pub fn hash_key(presented_key: &str) -> [u8; 32] {
     Sha256::digest(presented_key.as_bytes()).into()
 }
 
-/// Key store built from the `[[keys]]` entries in the config file.
-///
-/// Indexed by key hash, so each lookup is one hash plus one map access,
-/// regardless of how many keys exist. Lookup timing depends only on the
-/// SHA-256 of the attacker's input, which they cannot steer towards a stored
-/// hash, so no constant-time comparison is needed.
-pub struct ConfigKeyStore {
-    by_hash: HashMap<[u8; 32], Arc<Identity>>,
-}
-
-impl ConfigKeyStore {
-    /// Builds the index. Config validation already guarantees unique hashes.
-    pub fn new(entries: &[KeyEntry]) -> Self {
-        let by_hash = entries
-            .iter()
-            .map(|entry| {
-                let identity = Identity {
-                    key_id: entry.id.clone(),
-                    developer: entry.developer.clone(),
-                    team: entry.team.clone(),
-                    org: entry.org.clone(),
-                };
-                (entry.key_sha256, Arc::new(identity))
-            })
-            .collect();
-        Self { by_hash }
-    }
-
-    /// Synchronous lookup; this store can never fail.
-    pub fn lookup(&self, presented_key: &str) -> Option<Arc<Identity>> {
-        self.by_hash.get(&hash_key(presented_key)).cloned()
-    }
-}
-
-impl KeyStore for ConfigKeyStore {
-    fn resolve<'a>(
-        &'a self,
-        presented_key: &'a str,
-    ) -> BoxFuture<'a, Result<Option<Arc<Identity>>, KeyStoreError>> {
-        Box::pin(std::future::ready(Ok(self.lookup(presented_key))))
-    }
-}
-
 #[cfg(test)]
 pub(crate) mod test_support {
     use super::*;
+    use crate::control::{ControlCache, ControlSnapshot, KeyRecord};
 
     pub const ALICE_KEY: &str = "sk-garmr-test-alice";
 
-    pub fn alice_entry() -> KeyEntry {
-        KeyEntry {
-            id: "alice-laptop".to_string(),
-            key_sha256: hash_key(ALICE_KEY),
-            developer: "alice".to_string(),
-            team: "payments".to_string(),
+    /// Alice's laptop key in Payments at Acme, with fixed ids.
+    pub fn alice() -> Identity {
+        Identity {
+            key_id: Uuid::from_u128(0xa1),
+            key_label: "laptop".to_string(),
+            membership_id: Uuid::from_u128(0xa2),
+            org_id: Uuid::from_u128(0xa3),
             org: "acme".to_string(),
+            team_id: Uuid::from_u128(0xa4),
+            team: "payments".to_string(),
+            developer_id: Uuid::from_u128(0xa5),
+            developer: "alice".to_string(),
         }
     }
 
-    pub fn alice_store() -> ConfigKeyStore {
-        ConfigKeyStore::new(&[alice_entry()])
+    /// A store that knows only [`ALICE_KEY`], which never expires.
+    pub fn alice_store() -> ControlCache {
+        ControlCache::new(ControlSnapshot::new([KeyRecord {
+            key_sha256: hash_key(ALICE_KEY),
+            identity: Arc::new(alice()),
+            expires_at: None,
+        }]))
     }
 
     /// A store whose backend is always down.
@@ -140,33 +116,8 @@ mod tests {
         assert_eq!(hex::encode(hash_key(ALICE_KEY)), expected);
     }
 
-    #[test]
-    fn known_key_looks_up_its_identity() {
-        let identity = alice_store().lookup(ALICE_KEY).unwrap();
-
-        assert_eq!(identity.key_id, "alice-laptop");
-        assert_eq!(identity.developer, "alice");
-        assert_eq!(identity.team, "payments");
-        assert_eq!(identity.org, "acme");
-    }
-
-    #[test]
-    fn unknown_key_looks_up_nothing() {
-        assert_eq!(alice_store().lookup("sk-garmr-test-mallory"), None);
-    }
-
-    #[test]
-    fn empty_key_looks_up_nothing() {
-        assert_eq!(alice_store().lookup(""), None);
-    }
-
-    #[test]
-    fn store_with_no_keys_looks_up_nothing() {
-        assert_eq!(ConfigKeyStore::new(&[]).lookup(ALICE_KEY), None);
-    }
-
     #[tokio::test]
-    async fn resolve_never_fails_for_config_store() {
+    async fn resolve_finds_a_known_key() {
         let result = alice_store().resolve(ALICE_KEY).await;
 
         assert_eq!(result.unwrap().unwrap().developer, "alice");

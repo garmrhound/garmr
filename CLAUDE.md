@@ -11,7 +11,7 @@ cargo clippy --all-targets -- -D warnings
 cargo test
 cargo llvm-cov --ignore-filename-regex 'src/main\.rs' --fail-under-lines 80
 cargo deny check
-ANTHROPIC_API_KEY=... scripts/smoke-test.sh   # manual, real API, costs tokens
+ANTHROPIC_API_KEY=... scripts/smoke-test.sh   # manual, real API, costs tokens; needs compose Postgres
 docker build -t garmr .                       # ~14 MB distroless image, non-root
 ```
 
@@ -21,8 +21,9 @@ Diagrams of the architecture, request flows, usage accounting and operations are
 
 | Module | Responsibility |
 |---|---|
-| `config` | TOML file plus env secrets → validated `Config`. `deny_unknown_fields`; errors never echo URLs or secrets. |
-| `identity` | `Identity`, the `KeyStore` trait (async, object-safe), and `ConfigKeyStore` (lookup by SHA-256 hash). |
+| `config` | TOML file plus secrets (env, or the file `<NAME>_FILE` names) → validated `Config`, including `[database]`. `deny_unknown_fields`; an old `[[keys]]` table is refused with a pointer to the seed file. Errors never echo URLs, secrets or file text (`toml_error::RedactedParseError`, shared with the seed). |
+| `identity` | `Identity` (key, membership, org, team and developer, by UUID and slug) and the `KeyStore` trait (async, object-safe). |
+| `control` | `ControlSnapshot` (usable keys by SHA-256; expiry checked per lookup) and `ControlCache`, the gateway's `KeyStore`: the current snapshot behind `RwLock<Arc<…>>`, swapped whole. Authentication never reads the database. |
 | `auth` | Key extraction rules (strict: no fallback between headers) and the `require_identity` middleware. |
 | `proxy` | The `POST /v1/messages` handler, with header allowlists both ways and the fixed upstream URL. |
 | `usage` | The SSE (`sse.rs`) and JSON (`mod.rs`) usage parser: incremental, monotonic counts, pricing dimensions as enums (`dimension.rs`), the response model; flags uncertainty. |
@@ -32,24 +33,24 @@ Diagrams of the architecture, request flows, usage accounting and operations are
 | `money` | `Micros`: integer micro-USD, exact `12.50` parsing, checked maths, `ceil_div` (the single round-up in pricing). |
 | `period` | `Period` (daily, ISO weekly, monthly, UTC) and `PeriodStarts` for one request's start time. |
 | `pricing` | The built-in catalog (`catalog/anthropic.toml`, validated at load) and `PriceBook`: `price()` from the reported model and usage, `reservation()` at the dearest rates, `limits()`. Anything it can't price is `Unpriced`, never $0. Catalog numbers come from Anthropic's pricing page, never from memory. |
-| `store` | `PgStore`: the Postgres pool and embedded migrations (`migrations/`, applied at startup). Errors never echo the database URL. The schema enforces its own rules (`docs/data-model.md`); a refused change raises `FORBIDDEN_CHANGE_SQLSTATE` (`GR001`). |
+| `store` | `PgStore`: the Postgres pool and embedded migrations (`migrations/`, applied at startup). `load_snapshot` (one statement); `Refresher`: a listener task on `garmr_control` (reconnects with backoff) and a reloader task (on notice, reconnect and timer; a failed reload keeps the last snapshot). Errors never echo the database URL. The schema enforces its own rules (`docs/data-model.md`); a refused change raises `FORBIDDEN_CHANGE_SQLSTATE` (`GR001`). |
 | `admin` | The admin service: every control-plane change (orgs, teams, developers, memberships, keys, budgets, policies, price overrides) takes `&mut PgConnection`, runs in its own transaction or savepoint, and writes exactly one audit row from an explicit row struct (`Key` has no hash field). Database errors map to `AdminError` by SQLSTATE and constraint name. `admin::seed`: the seed file, validated before writing and applied once, atomically, as actor `seed`. |
 | `policy` | The outage, exhaustion and unknown-model policy enums (ADR 0004). |
-| `request_id`, `logging`, `cli`, `keygen`, `error` | As named. |
+| `request_id`, `logging`, `cli`, `keygen`, `error`, `toml_error` | As named. `keygen` prints a seed-file `[[keys]]` entry. |
 
 Accounting modules depend in one direction: `usage ← record ← metering ← proxy`. No module imports a module to its left. `record` also uses `identity`, `error` and `request_id`.
 
 ## Patterns to follow
 
 - **Errors.** `GatewayError` carries only static text and renders Anthropic's error shape. Log the real cause with `tracing` at the call site, then return a variant. No `unwrap`/`expect` outside tests.
-- **Storage behind traits.** `KeyStore` and `UsageSink` are `Arc<dyn …>` in `AppState`. Milestone 2's cache-plus-API store and budget sink plug in there without touching the proxy.
+- **Storage behind traits.** `KeyStore` and `UsageSink` are `Arc<dyn …>` in `AppState`. The key store is `ControlCache`; tests build one from a `ControlSnapshot` (no database). The budget sink plugs in the same way.
 - **Exactly-once via ownership.** Anything that must happen once per request (usage records, budget settlement) is a guard holding an `Option<…>` that is taken on every exit path, with `Drop` as the fallback. Sinks run in `Drop`, so they must never block or panic.
 - **Never trust the client for accounting.** Choose the meter from upstream's response, not the request. Treat client-supplied fields (such as `model`) as labels only. When tokens might have been spent unseen, set `usage_uncertain` rather than reporting zero.
 - **Allowlists over denylists** for headers crossing the gateway, in both directions.
 - **Postgres.** Runtime `sqlx::query`/`query_as` with bind parameters only; no `query!` macros, so builds need no database. Every query is covered by a `#[sqlx::test]` against the compose Postgres. `DATABASE_URL` comes from `.cargo/config.toml` for local runs, or the environment. Migrations are append-only: never edit a committed one. Name every constraint, and assert the constraint name in schema tests (`tests/schema/`), not just the SQLSTATE.
 - **Tests.** Write them first (RED, then GREEN), in Arrange-Act-Assert form, with descriptive names. Unit tests sit beside the code. Integration tests in `tests/` drive the real router against a fake Anthropic: `wiremock`, or `tests/common` scripted TCP servers when timing matters. Tests never call the real API.
 - **Known gaps** (no budgets, rate limiting, revocation or durable records yet) are listed in the README under "Not there yet". Keep that list true as milestones land.
-- **Secrets.** Keys exist only as SHA-256 hashes in config. The Anthropic key comes only from env, wrapped in `Secret` (redacted `Debug`). Header values holding keys are `set_sensitive`. Usage records and logs never contain prompts, responses or keys.
+- **Secrets.** Keys exist only as SHA-256 hashes, in Postgres and seed files. The Anthropic key and `DATABASE_URL` come only from env (or `*_FILE`), wrapped in `Secret` (redacted `Debug`). Header values holding keys are `set_sensitive`. Usage records and logs never contain prompts, responses or keys.
 
 ## Workflow
 
