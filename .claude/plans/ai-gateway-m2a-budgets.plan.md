@@ -37,6 +37,7 @@ Keys, budgets, policies and price overrides live in Postgres.
   - `on_store_unavailable`: allow | block
   - `on_budget_exhausted`: block | alert
   - `on_unknown_model`: charge_reservation | block
+  - `enforcement`: strict | loose (added 2026-11-06; see "Enforcement strategies")
 - Allow-mode outage path: an in-memory counter mirror, a bounded replay buffer, and a switch to block when the buffer is full.
 - Admin API (REST, JSON) on its own listener, with a bootstrap token and an audit log. A seed file applied on first start.
 - Compose file, docs and diagrams, README "Not there yet", and a concurrency/overshoot test.
@@ -62,7 +63,8 @@ Keys, budgets, policies and price overrides live in Postgres.
 | Money | `Micros(i64)`: integer micro-USD. Rates in µUSD per million tokens (i64). Multipliers in ppm. Cost is computed in `i128` and **rounded up once per request** | Published prices are exact at this precision. Rounding always overcharges, by at most $0.000001 per request |
 | Ledger shape | Append-only `ledger_entries(request_id, kind ∈ {reserve, settle})`, `UNIQUE(request_id, kind)` | Strictly append-only. Writing an entry twice is harmless. A later cleanup job just inserts the missing `settle` |
 | Spend vs limits | `spend_counters` keyed by (subject, period, period_start), never by budget row | ADR 0003: changing a limit never resets spend |
-| Counters in 2a | **The database is authoritative for each request**: one reserve transaction before send. The in-memory mirror is used **only** during an allow-mode outage | Matches ADR 0002 |
+| Counters in 2a | **The database is authoritative for each request**: in strict mode, one reserve transaction before send; in loose mode, one read of the counters before send and the charge written after. The in-memory mirror is used **only** during an allow-mode outage | Matches ADR 0002 |
+| Enforcement strategy | **`strict`** (default) or **`loose`**, a policy set per org with a team override, like the other three (2026-11-06) | Lets an admin trade exact caps for latency and for not blocking on large `max_tokens` |
 | Key cache | `ControlSnapshot` behind `RwLock<Arc<…>>`, swapped whole on reload | No new crate |
 | Exactly-once settle | The reservation ticket lives in `UsageRecorder`'s `Draft` and moves into `UsageRecord`. `ledger_entries` uniqueness is the backstop | Mirrors the existing guard and `Drop` pattern |
 | `[[keys]]` in gateway.toml | **Removed**, with a friendly startup error saying keys moved to the database and the seed file. `ConfigKeyStore` stays as a test stand-in | One source of truth |
@@ -131,6 +133,26 @@ The ticket carries the `Arc<PriceBook>` captured when the reservation was made. 
 | `BudgetUnavailable` | 503 | `api_error` | "budget service is temporarily unavailable" |
 | `ModelNotPriced` | 403 | `permission_error` | "model is not in the gateway price catalog" |
 | `BadRequest` | 400 | `invalid_request_error` | "request body is not valid JSON", "max_tokens is required" |
+
+### Enforcement strategies (2026-11-06)
+
+An admin chooses, per org with an optional team override, how budgets are enforced. Unset inherits (team, then org), and the default is **strict**.
+
+| | **strict** (default) | **loose** |
+|---|---|---|
+| Before forwarding | Reserve the estimate against all nine counters in one transaction. Refuse (403) if any budget can't fit it. | Read the nine counters. Refuse (403) only if a budget is already used up: `spent ≥ limit`, in dollars or tokens. Nothing is held. |
+| Ledger on the request path | A `reserve` entry (the estimate), before sending. | None. The writer later inserts a `reserve` entry with amount 0 and the `settle` entry in one transaction, keeping "every settle has a reserve" and request-ID idempotency. |
+| When the response ends | Settle: apply `final − reserved` to the counters. | Charge `final` to the counters. |
+| Usage unknown or cut short | `max(reservation, priced known part)` | `max(estimate, priced known part)`. The estimate is computed the same way as strict mode's, but only charged when real usage is missing. |
+| Overshoot | Within about 5% (Task 13 target): only input under-estimates. | Unbounded in principle: everything in flight when the budget runs out still completes and is charged. Task 13 measures it but doesn't gate on it. |
+| Added latency | One write transaction. | One read. |
+| Large `max_tokens` near the cap | Can be refused even if the real response would fit. | Never refused for that. |
+
+- **Which budgets apply** is the same in both: org cap, team, then the developer override or the team's default per-developer budget, for every period. The strategy is resolved for the key's team. The first scope and period that refuses is named in the 403, as in strict mode.
+- **`on_budget_exhausted = alert`** works with both: nothing is refused, and the over-limit charge is flagged `over_limit`.
+- **Outage (`on_store_unavailable = allow`)** works with both: the in-memory mirror is checked the same way (strict reserves in it, loose checks it), and the charge is replayed later.
+- **Changing the strategy** takes effect for requests that start after the change reaches the snapshot. A request settles under the strategy it started with, carried on its ticket.
+- **Schema:** a new migration (migrations are append-only) adds `policies.enforcement` (`strict` | `loose`, NULL inherits) with a named CHECK, and records each entry's strategy on `ledger_entries` (a column or a flag, decided in Task 9).
 
 ### Schema sketch
 
@@ -221,7 +243,7 @@ All nine counters are always kept up to date, even where no budget exists yet, s
     - create: a new key is returned **once**, and only its hash is stored. Alternatively, accept a `key_sha256` to migrate an existing key.
     - list (metadata only), revoke, set expiry.
   - budgets: create a version, disable, list.
-  - org and team policy: set, and get the policy in effect.
+  - org and team policy (including `enforcement`): set, and get the policy in effect.
   - price overrides; `GET /catalog`.
   - `GET /spend`: current counters, read-only.
   - `GET /audit`: id cursor, up to 500 per page.
@@ -531,23 +553,29 @@ Each task is test-first: RED, then GREEN, with Arrange-Act-Assert tests. 🔒 ma
     - `localhost.` and `*.localhost` count as remote in the TLS warning (harmless false positive).
     - The smoke test assumes the compose Postgres on port 5432.
 
-### Task 8: Request facts, estimate, `BudgetGate`, reservation in the recorder 🔒
-- **Action**: `budget::{facts, estimate}`, the `BudgetGate` trait, `Reservation`, `ReserveError`, the new error variants, `UsageRecorder::with_reservation`, `UsageRecord.reservation`, and the proxy step. Add a test-only in-memory `FakeGate`.
+### Task 8: Request facts, estimate, `BudgetGate`, admission in the recorder 🔒
+- **Action**: `budget::{facts, estimate}`, the `BudgetGate` trait, the new error variants, `UsageRecorder::with_admission`, `UsageRecord.admission`, and the proxy step. Add a test-only in-memory `FakeGate` that supports both strategies.
+  - `BudgetGate::admit(request) -> Result<Admission, AdmitError>`. An `Admission` (the ticket) carries the strategy, the estimate, the amount held (the estimate in strict mode, zero in loose), and the `Arc<PriceBook>` captured at admission.
+  - `Enforcement { Strict, Loose }` joins the policy enums in `policy.rs`.
 - **Validate** (wiremock):
-  - an exhausted budget gets 403 with the exact message, and **zero** upstream calls;
+  - strict: a request that doesn't fit gets 403 with the exact message, and **zero** upstream calls;
+  - loose: a request is forwarded while the budget has any room left, even one far bigger than the room, and gets 403 with zero upstream calls once the budget is used up;
   - an unavailable store in block mode gets 503;
-  - missing `max_tokens` or a non-JSON body gets 400 with no reservation;
-  - the ticket reaches the record on every exit path;
+  - missing `max_tokens` or a non-JSON body gets 400 with no admission;
+  - the ticket, with its strategy, reaches the record on every exit path;
   - the estimate is capped by the context window, and handles unknown models and `max_uses`.
 
 ### Task 9: Postgres reserve transaction and policies 🔒
 - **Action**:
   - `budget::limits`: org cap, team, then developer override or team default; the latest `effective_from` at or before the start time; disabled versions.
-  - Policy resolution: team, then org, then the default.
-  - `PgBudgetGate::reserve`, including alert mode and `on_unknown_model = block`.
+  - Policy resolution: team, then org, then the default, including `enforcement`.
+  - Migration `0003`: `policies.enforcement`, and the strategy on `ledger_entries`. The seed file and `admin::set_policy` accept `enforcement`.
+  - `PgBudgetGate::admit`: strict reserves in one transaction; loose reads the nine counters and refuses only a used-up budget. Both handle alert mode and `on_unknown_model = block`.
   - main switches to `PgBudgetGate`.
 - **Validate** (`#[sqlx::test]`):
-  - each layer refuses on its own, and the dollar and token limits each refuse on their own;
+  - each layer refuses on its own, and the dollar and token limits each refuse on their own, under both strategies;
+  - loose admits while `spent < limit` and refuses at `spent ≥ limit`; it writes nothing on admission;
+  - the team's strategy overrides the org's, and an unset one inherits; the default is strict;
   - the team default applies, and an override wins over it;
   - all three periods are enforced;
   - a repeated request ID is harmless;
@@ -567,6 +595,8 @@ Each task is test-first: RED, then GREEN, with Arrange-Act-Assert tests. 🔒 ma
   | 2xx, usage known and certain, completed, model and every dimension known | the priced actual. It may exceed the reservation, flagged `exceeded_reservation` |
   | Anything else: uncertain, truncated, errored, client gone, upstream failed, no usage, unknown model or dimension | `max(reservation, priced known part)`, with flags |
 
+  The same table applies to loose tickets, with the **estimate** in place of the reservation. A loose ticket's writer inserts a zero `reserve` entry and the `settle` entry together, and charges `final` (not `final − reserved`) to the counters.
+
   Also `LedgerSink` (a full queue logs an error and leaves the reservation charged), `LedgerWriter`, and the main drain and flush.
 - **Validate**:
   - a pure test for every row of the table;
@@ -576,14 +606,14 @@ Each task is test-first: RED, then GREEN, with Arrange-Act-Assert tests. 🔒 ma
     - a settle after a period rollover is charged to the start period;
     - an unknown response model is charged the reservation;
     - a full queue overcharges and never under-counts;
-  - end-to-end: a completed SSE stream writes reserve and settle rows, and a client leaving mid-stream is charged the reservation;
+  - end-to-end, for each strategy: a completed SSE stream writes reserve and settle rows, and a client leaving mid-stream is charged the reservation (strict) or the estimate (loose);
   - the flush runs on shutdown.
 - **Check before implementing**: confirm from Anthropic's docs that errored requests (4xx, 5xx, 529) are not billed.
 
 ### Task 11: Outage policy: allow or block, bounded buffer, replay 🔒
 - **Action**:
   - `StoreHealth`. A reserve timeout or connection error marks the store down until a probe (every 1 s) succeeds.
-  - **Allow mode**: check and increment the in-memory mirror. Flag the ticket `during_outage`, and buffer the reserve. A reserve is admitted only if there are **two free slots**, one for it and one for its later settle.
+  - **Allow mode**: check the in-memory mirror (strict reserves in it; loose checks `spent < limit`) and increment it. Flag the ticket `during_outage`, and buffer the reserve. A reserve is admitted only if there are **two free slots**, one for it and one for its later settle.
   - A full buffer switches to blocking: 503 until it drains, with an error log.
   - **Block mode**: 503.
   - Replay runs in order, flagged `during_outage`.
@@ -612,13 +642,14 @@ Each task is test-first: RED, then GREEN, with Arrange-Act-Assert tests. 🔒 ma
 - **Action**: `tests/overshoot.rs`.
   - Set a $1.00 developer cap plus a team cap, and send 200 concurrent requests.
   - Run three upstream scenarios: actual usage equal to the estimate, 120% of the input estimate, and uncertain or truncated.
+  - Run them under both strategies. The 1.05× bound below is for strict; for loose, record the overshoot and the number of requests in flight when the cap was reached, and assert only that nothing is admitted once `spent ≥ limit` is visible.
   - Assert:
     - the counters never exceed the cap;
-    - final settled spend is at most **1.05 ×** the cap in block mode;
+    - final settled spend is at most **1.05 ×** the cap in strict block mode;
     - accepted plus rejected equals 200, and rejections are 403;
     - alert mode lets everything through and flags the overrun;
     - the ledger sum equals the counters.
-  - Measure the added latency of the reserve transaction (p50 and p99) against local Postgres and record it in this plan. Not a CI gate.
+  - Measure the added latency (p50 and p99) of strict's reserve transaction and loose's counter read against local Postgres, and record both in this plan. Not a CI gate.
 - **Validate**: passes 10 runs in a row.
 
 ### Task 14: Compose, seed, image, docs, README, PRD
@@ -638,7 +669,7 @@ Each task is test-first: RED, then GREEN, with Arrange-Act-Assert tests. 🔒 ma
       - single instance only (M4);
       - one admin token, no roles (2b);
       - no remaining-budget headers (M3);
-      - full-`max_tokens` reservations can block near the cap;
+      - strict: full-`max_tokens` reservations can block near the cap; loose: spend can overshoot the cap by whatever is in flight;
       - a crash leaves reservations charged;
       - the outage buffer is lost if Garmr stops mid-outage;
       - catalog prices update only with releases;
@@ -689,6 +720,14 @@ docker compose up --build && scripts/smoke-test.sh
 | `DATABASE_URL` or the admin token leaks through logs | Medium | `Secret`, no `Display` of connect options, log-scan tests |
 | sqlx's weight conflicts with the "lean" pitch | Medium | Dependency delta measured in Task 1; tokio-postgres fallback isolated in `store/` |
 | Catalog numbers wrong or stale | Medium | Sourced at implementation; consistency tests; overrides |
+
+## Decisions on enforcement strategies (2026-11-06)
+
+1. **The strategy is a policy**, set per org with an optional team override, unset inheriting.
+2. **The default is strict.**
+3. **Loose mode charges the estimate when usage is unknown or cut short**: `max(estimate, priced known part)`, like strict mode's fallback.
+
+The admin "console" for this is the seed file now and the admin API (Task 12); the web UI is milestone 2c.
 
 ## Decisions on the open questions (2026-11-05)
 
