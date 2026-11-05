@@ -11,6 +11,7 @@ pub mod metering;
 pub mod model_name;
 pub mod money;
 pub mod period;
+pub mod pricing;
 pub mod proxy;
 pub mod record;
 pub mod request_id;

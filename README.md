@@ -133,6 +133,7 @@ Records never contain prompts, responses or keys. Requests with a bad gateway ke
 - **No budgets yet.** Until milestone 2, every valid gateway key can spend without limit on your Anthropic account.
 - **No rate limiting.** Neither leaked keys nor unauthenticated floods are throttled. Only the rejection *log line* is limited, to one per second.
 - **Revoking a key** means deleting its `[[keys]]` entry and restarting. There is no hot reload or expiry yet.
+- **Code execution isn't billed by Garmr.** Anthropic charges the code execution tool by container time, which responses don't report per request. Budgets won't include it.
 - **Usage records are log lines, not durable accounting.** They can be lost to log rotation, dropped logs or a crash. Don't bill from them yet.
 
 ## API surface

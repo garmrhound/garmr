@@ -85,6 +85,7 @@ The dotted edges are the one deliberate cycle. `lib.rs` defines `AppState` and b
 | `metering` | Picks a meter from the upstream response and wraps the body so every chunk is metered on its way out. |
 | `record` | The usage record, the sink trait, and the guard that writes exactly one record per request. |
 | `usage` | Reads token counts, pricing details and the response model from JSON bodies (`mod.rs`) and from SSE streams, incrementally (`sse.rs`). `dimension.rs` holds the tier, region and speed enums. |
+| `pricing` | The versioned price catalog and `PriceBook` (ADR 0001): costs from reported usage, reservations at the dearest rates, org overrides. Unpriced requests are flagged, never free. |
 | `model_name` | Cleans model names (requested and reported) into safe labels. |
 | `request_id` | Gives every response an `x-garmr-request-id` and opens a tracing span with it. |
 | `error` | `GatewayError`: static messages rendered in Anthropic's error shape. |

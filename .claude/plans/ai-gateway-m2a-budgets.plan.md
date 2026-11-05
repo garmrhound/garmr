@@ -331,7 +331,7 @@ Each task is test-first: RED, then GREEN, with Arrange-Act-Assert tests. 🔒 ma
   - `Usage::from_message_json` became `MessageSummary::from_json`, which also flags invalid counts in JSON bodies (previously only streams did). `Usage::ZERO` for struct literals.
   - Review fixed (both reviewers, no CRITICAL/HIGH): uncertain when usage lacks `input_tokens`/`output_tokens` or a valid response model, when a completed stream has no `message_delta`, on any `Unknown` dimension, on a cache breakdown that disagrees with the total, on a non-zero unknown key in `cache_creation`/`server_tool_use`, and on fractional counts (rounded up). A model that changes mid-response becomes `invalid`; an overlong response model is `invalid` (`model_name::exact_label`), not cut. `Usage::cache_writes()` puts unexplained cache writes at the 1-hour rate. Lean wire types (`usage/wire.rs`) skip unknown keys without building a `serde_json::Value` tree (the 8 MiB JSON cap could otherwise inflate to ~100 MB). One `Merger` per response, with `finish()` giving the verdict.
   - **Review follow-ups (deferred):**
-    - Task 4 🔒: one documented rule for dimensions: `Unknown` prices at the highest multiplier for the model; `None` (not reported) also prices conservatively unless the catalog says the dimension doesn't apply. Price only from `response_model`; `invalid` or an unlisted name takes the unknown-model path. Never fall back to the requested model.
+    - Task 4 🔒: one documented rule for dimensions. Price only from `response_model`; `invalid` or an unlisted name takes the unknown-model path. Never fall back to the requested model. (Done: see Task 4.)
     - Task 10 🔒: `usage_uncertain` means "charge the reservation, or the worst case if higher", never a cosmetic flag. A truncated stream, or a stream with no usage, is settled from the reservation (so the parser does not also mark it uncertain).
     - Task 10: `Usage` gains `Deserialize` if the ledger reads records back.
 
@@ -347,6 +347,24 @@ Each task is test-first: RED, then GREEN, with Arrange-Act-Assert tests. 🔒 ma
   - the right version is picked by effective date;
   - an unknown model is flagged and gets the ceiling price;
   - the catalog file is internally consistent (positive rates, 1h cache write ≥ 5m ≥ input, no duplicate aliases).
+- **Done (2026-11-05)**:
+  - `catalog/anthropic.toml`, version `2026-11-05`, from the pricing page, models overview and the Opus 4.5 / Sonnet 4.5 model pages, read that day. 16 models still served by the Claude API (dated snapshot IDs as aliases). Retired models and Mythos Preview (no published price) are left out, so they are unpriced.
+  - Pricing rules (module docs of `pricing`): price only the reported model; tier/region/speed multiply every token rate; batch 0.5×; `us` 1.1× and `fast` 2× only where the catalog lists them; Haiku 5.5 long-prompt rates over 100K prompt tokens; web search $10 per 1,000, web fetch free; unexplained cache writes at the 1h rate.
+  - **Unpriced, never $0** (charged the reservation in Task 10): unknown or `invalid` model, the priority tier (no published price; a negotiated commitment), `us`/`fast` on a model without it, an `Unknown` dimension, a prompt beyond the context window, overflow. This replaces the Task 3 note's "highest multiplier" idea with ADR 0001's own rule.
+  - An unreported dimension prices at its default (standard, global, standard speed): current responses always report all three.
+  - Multipliers scale the rates first, rounding each up to a whole µ$/MTok (exact for every published price), so the cost stays inside `i128`; the cost is still rounded up once.
+  - Overrides: a model-specific one wins over an org-wide one, never stacked; rates replace the catalog's at every prompt length; the discount applies to the whole cost, up to 99.9999%.
+  - Reservation: input at the dearest input-side rate, long-prompt rates past the threshold, `us` and `fast` multipliers; an unknown model gets the dearest rates and multipliers across the whole catalog.
+  - `catalog/` added to the Docker build context.
+  - Review fixed (no CRITICAL/HIGH; catalog numbers independently re-checked against the pricing page, no mismatches): an unreported region or speed prices at the dearest the model offers (an omission is never billed low; models without the option are unaffected); a reservation for an unlisted model ignores overrides (settlement may land on a different one); reservations use long-prompt rates from 75% of the threshold; `reservation()` returns `Result<_, Unpriced>`; `Priced::charge_or(reservation)` for settlement; `Estimate.web_fetches`; catalog fields `pub(super)`; rates capped at $1,000/MTok; tests pin `deny_unknown_fields` through `flatten` and one model per ID.
+  - **Review follow-ups (deferred):**
+    - Task 8 🔒: the estimate must be an upper bound. Count the tool-use system prompt (up to ~800 tokens), web search results (billed as input; allow per `max_uses`), and the newer tokenizer (~1.3× on 4.7+), not just `body_len / 3`. Reserve with the request's own `speed`/`inference_geo` when it sets them, instead of always the dearest (avoids false denials near a limit).
+    - Task 10 🔒: price settlement at the request's start time (the same `at` as the reservation), so an override or catalog change in between doesn't change the price. Use `Priced::charge_or`. If the settled amount exceeds the reservation, the overrun is still recorded (not lost).
+    - Task 10: `inference_geo` values other than `global`/`us` (e.g. a future `not_available` on models without the option) are `Unknown`, so charged the reservation: safe but costly; map them if Anthropic documents one.
+    - Task 6/12: an override may make a model nearly free ($0.000001/MTok and 99.9999% off); admins are trusted (ADR 0003), but the admin API should confirm very large discounts.
+    - Known gap (README): code execution container time is not billed by Garmr.
+    - Task 10: confirm streamed responses carry `inference_geo` and `speed` in `message_start`/`message_delta`; if they don't, unreported values price at the dearest (up to 2.2× on Opus 5.5), which over-charges. An unreported tier is assumed standard (priority reports itself when it applies).
+    - Task 10: a known-model reservation uses the requested model's override; settlement uses the reported model's. If they differ, the settled cost can exceed the reservation; the overrun is recorded.
 
 ### Task 5: Control-plane and ledger schema 🔒
 - **Action**: migrations as sketched, including the append-only and NOTIFY triggers.

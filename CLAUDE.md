@@ -31,6 +31,7 @@ Diagrams of the architecture, request flows, usage accounting and operations are
 | `record` | `UsageRecord`, the `UsageSink` trait, and the `UsageRecorder` guard (exactly one record per request). |
 | `money` | `Micros`: integer micro-USD, exact `12.50` parsing, checked maths, `ceil_div` (the single round-up in pricing). |
 | `period` | `Period` (daily, ISO weekly, monthly, UTC) and `PeriodStarts` for one request's start time. |
+| `pricing` | The built-in catalog (`catalog/anthropic.toml`, validated at load) and `PriceBook`: `price()` from the reported model and usage, `reservation()` at the dearest rates, `limits()`. Anything it can't price is `Unpriced`, never $0. Catalog numbers come from Anthropic's pricing page, never from memory. |
 | `store` | `PgStore`: the Postgres pool and embedded migrations (`migrations/`, applied at startup). Errors never echo the database URL. |
 | `request_id`, `logging`, `cli`, `keygen`, `error` | As named. |
 

@@ -1,0 +1,241 @@
+# Garmr's built-in Anthropic price catalog (ADR 0001, layer 1).
+#
+# Source: https://platform.claude.com/docs/en/about-claude/pricing, with
+# model IDs and limits from the models overview and model pages, all read on
+# 2026-11-05. Never edit a published entry: add a new entry for the same IDs
+# with a later `effective_from`, and bump `version`.
+#
+# Rates are USD per million tokens, as decimal strings (exact to $0.000001).
+# Multipliers are decimal strings applied to every token rate of the model.
+# A request the catalog can't price (unknown model, priority tier, a feature
+# the model has no price for, a prompt beyond the context window) is never
+# charged $0: it is charged its reservation and flagged.
+
+version = "2026-11-05"
+
+# Server tools, USD per 1,000 uses.
+web_search_per_thousand = "10"
+web_fetch_per_thousand = "0"
+
+# Batch tier: 50% on every token category. The priority tier has no
+# published price (it is a negotiated commitment), so it is unpriced.
+batch_multiplier = "0.5"
+
+[[models]]
+name = "Claude Fable 5.1"
+ids = ["claude-fable-5-1"]
+effective_from = 2026-11-05
+context_window = 1_000_000
+max_output = 128_000
+input = "10"
+output = "50"
+cache_write_5m = "12.50"
+cache_write_1h = "20"
+cache_read = "0.25"
+us_multiplier = "1.1"
+
+[[models]]
+name = "Claude Mythos 5.1"
+ids = ["claude-mythos-5-1"]
+effective_from = 2026-11-05
+context_window = 1_000_000
+max_output = 128_000
+input = "10"
+output = "50"
+cache_write_5m = "12.50"
+cache_write_1h = "20"
+cache_read = "0.25"
+us_multiplier = "1.1"
+
+[[models]]
+name = "Claude Fable 5"
+ids = ["claude-fable-5"]
+effective_from = 2026-11-05
+context_window = 1_000_000
+max_output = 128_000
+input = "10"
+output = "50"
+cache_write_5m = "12.50"
+cache_write_1h = "20"
+cache_read = "1"
+us_multiplier = "1.1"
+
+[[models]]
+name = "Claude Mythos 5"
+ids = ["claude-mythos-5"]
+effective_from = 2026-11-05
+context_window = 1_000_000
+max_output = 128_000
+input = "10"
+output = "50"
+cache_write_5m = "12.50"
+cache_write_1h = "20"
+cache_read = "1"
+us_multiplier = "1.1"
+
+[[models]]
+name = "Claude Opus 5.5"
+ids = ["claude-opus-5-5"]
+effective_from = 2026-11-05
+context_window = 1_000_000
+max_output = 128_000
+input = "4"
+output = "20"
+cache_write_5m = "5"
+cache_write_1h = "8"
+cache_read = "0.20"
+us_multiplier = "1.1"
+# Fast mode: $8 / $40, exactly 2x; cache multipliers apply on top.
+fast_multiplier = "2"
+
+[[models]]
+name = "Claude Opus 5"
+ids = ["claude-opus-5"]
+effective_from = 2026-11-05
+context_window = 1_000_000
+max_output = 128_000
+input = "5"
+output = "25"
+cache_write_5m = "6.25"
+cache_write_1h = "10"
+cache_read = "0.50"
+us_multiplier = "1.1"
+fast_multiplier = "2"
+
+[[models]]
+name = "Claude Opus 4.8"
+ids = ["claude-opus-4-8"]
+effective_from = 2026-11-05
+context_window = 1_000_000
+max_output = 128_000
+input = "5"
+output = "25"
+cache_write_5m = "6.25"
+cache_write_1h = "10"
+cache_read = "0.50"
+us_multiplier = "1.1"
+fast_multiplier = "2"
+
+[[models]]
+name = "Claude Opus 4.7"
+ids = ["claude-opus-4-7"]
+effective_from = 2026-11-05
+context_window = 1_000_000
+max_output = 128_000
+input = "5"
+output = "25"
+cache_write_5m = "6.25"
+cache_write_1h = "10"
+cache_read = "0.50"
+us_multiplier = "1.1"
+
+[[models]]
+name = "Claude Opus 4.6"
+ids = ["claude-opus-4-6"]
+effective_from = 2026-11-05
+context_window = 1_000_000
+max_output = 128_000
+input = "5"
+output = "25"
+cache_write_5m = "6.25"
+cache_write_1h = "10"
+cache_read = "0.50"
+us_multiplier = "1.1"
+
+[[models]]
+name = "Claude Opus 4.5"
+ids = ["claude-opus-4-5", "claude-opus-4-5-20251101"]
+effective_from = 2026-11-05
+context_window = 200_000
+max_output = 64_000
+input = "5"
+output = "25"
+cache_write_5m = "6.25"
+cache_write_1h = "10"
+cache_read = "0.50"
+
+[[models]]
+name = "Claude Sonnet 5.5"
+ids = ["claude-sonnet-5-5"]
+effective_from = 2026-11-05
+context_window = 1_000_000
+max_output = 128_000
+input = "2"
+output = "10"
+cache_write_5m = "2.50"
+cache_write_1h = "4"
+cache_read = "0.10"
+us_multiplier = "1.1"
+
+[[models]]
+name = "Claude Sonnet 5"
+ids = ["claude-sonnet-5"]
+effective_from = 2026-11-05
+context_window = 1_000_000
+max_output = 128_000
+input = "2"
+output = "10"
+cache_write_5m = "2.50"
+cache_write_1h = "4"
+cache_read = "0.20"
+us_multiplier = "1.1"
+
+[[models]]
+name = "Claude Sonnet 4.6"
+ids = ["claude-sonnet-4-6"]
+effective_from = 2026-11-05
+context_window = 1_000_000
+max_output = 128_000
+input = "3"
+output = "15"
+cache_write_5m = "3.75"
+cache_write_1h = "6"
+cache_read = "0.30"
+us_multiplier = "1.1"
+
+[[models]]
+# Deprecated; retires 2026-11-30. Prompts beyond 200K are unpriced.
+name = "Claude Sonnet 4.5"
+ids = ["claude-sonnet-4-5", "claude-sonnet-4-5-20250929"]
+effective_from = 2026-11-05
+context_window = 200_000
+max_output = 64_000
+input = "3"
+output = "15"
+cache_write_5m = "3.75"
+cache_write_1h = "6"
+cache_read = "0.30"
+
+[[models]]
+name = "Claude Haiku 5.5"
+ids = ["claude-haiku-5-5"]
+effective_from = 2026-11-05
+context_window = 1_000_000
+max_output = 128_000
+input = "0.10"
+output = "0.50"
+cache_write_5m = "0.125"
+cache_write_1h = "0.20"
+cache_read = "0.01"
+us_multiplier = "1.1"
+
+# A prompt (input + cache reads + cache writes) over 100,000 tokens pays these.
+[models.long_prompt]
+above_tokens = 100_000
+input = "0.50"
+output = "2.50"
+cache_write_5m = "0.625"
+cache_write_1h = "1"
+cache_read = "0.05"
+
+[[models]]
+name = "Claude Haiku 4.5"
+ids = ["claude-haiku-4-5", "claude-haiku-4-5-20251001"]
+effective_from = 2026-11-05
+context_window = 200_000
+max_output = 64_000
+input = "1"
+output = "5"
+cache_write_5m = "1.25"
+cache_write_1h = "2"
+cache_read = "0.10"

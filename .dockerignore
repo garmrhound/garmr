@@ -1,4 +1,4 @@
-# Only Cargo.toml, Cargo.lock, build.rs, src/ and migrations/ are needed to build the image.
+# Only Cargo.toml, Cargo.lock, build.rs, src/, migrations/ and catalog/ are needed to build the image.
 # Keeping everything else out makes the build context small and stops
 # local configs, notes or git history from ever reaching an image layer.
 *
@@ -7,6 +7,7 @@
 !src/
 !build.rs
 !migrations/
+!catalog/
 # rust-toolchain.toml is deliberately excluded: the builder image pins the
 # Rust version, and rustup would otherwise download a toolchain.
 # .cargo/ is excluded too: it holds the local development DATABASE_URL.

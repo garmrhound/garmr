@@ -23,6 +23,8 @@ COPY Cargo.toml Cargo.lock build.rs ./
 COPY src ./src
 # Embedded into the binary by `sqlx::migrate!`.
 COPY migrations ./migrations
+# The built-in price catalog, embedded with `include_str!`.
+COPY catalog ./catalog
 
 # Cache mounts keep the registry and build artefacts between builds;
 # the binary is copied out because cache mounts are not part of the layer.
