@@ -462,6 +462,11 @@ fn invalid_overrides_are_rejected() {
         PriceOverride::new(1, None, AT, Some(rates("0", "1")), 0),
         Err(OverrideError::Rate)
     );
+    assert_eq!(
+        PriceOverride::new(1, None, AT, Some(rates("1", "1000.000001")), 0),
+        Err(OverrideError::Rate)
+    );
+    assert!(PriceOverride::new(1, None, AT, Some(rates("1", "1000")), 0).is_ok());
 }
 
 // --- reservation and limits ---

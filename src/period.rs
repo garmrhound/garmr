@@ -1,10 +1,12 @@
 //! Budget periods. All are in UTC, and a request is charged to the periods it
 //! started in, even if it finishes after midnight (ADR 0002).
 
+use serde::Deserialize;
 use time::{Date, Duration, UtcDateTime};
 
 /// How often a budget resets.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum Period {
     /// Midnight to midnight, UTC.
     Daily,
@@ -17,6 +19,16 @@ pub enum Period {
 impl Period {
     /// Every period, in the fixed order used when locking spend counters.
     pub const ALL: [Self; 3] = [Self::Daily, Self::Weekly, Self::Monthly];
+
+    /// The value stored in the database (`budgets.period`, `spend_counters.period`).
+    #[must_use]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Daily => "daily",
+            Self::Weekly => "weekly",
+            Self::Monthly => "monthly",
+        }
+    }
 
     /// The first day of the period that contains `at`.
     ///
@@ -153,6 +165,14 @@ mod tests {
         assert_eq!(starts.get(Period::Daily), date!(2026 - 12 - 31));
         assert_eq!(starts.get(Period::Weekly), date!(2026 - 12 - 28));
         assert_eq!(starts.get(Period::Monthly), date!(2026 - 12 - 01));
+    }
+
+    #[test]
+    fn stored_names_are_lowercase() {
+        assert_eq!(
+            Period::ALL.map(Period::as_str),
+            ["daily", "weekly", "monthly"]
+        );
     }
 
     #[test]

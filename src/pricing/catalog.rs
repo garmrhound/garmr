@@ -15,7 +15,7 @@ pub(super) const ONE_X_PPM: i64 = 1_000_000;
 /// Largest multiplier the catalog accepts (10x), to catch typos.
 const MAX_MULTIPLIER_PPM: i64 = 10 * ONE_X_PPM;
 /// Largest rate the catalog accepts ($1,000 per million tokens), to catch typos.
-const MAX_RATE: Micros = Micros::new(1_000 * 1_000_000);
+pub(super) const MAX_RATE: Micros = Micros::new(1_000 * 1_000_000);
 
 /// Rates in micro-USD per million tokens.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

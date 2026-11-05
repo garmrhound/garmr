@@ -142,6 +142,12 @@ These hold whoever writes: the gateway, the admin API, the seed or someone in `p
 
 A statement-level trigger on each control table runs `pg_notify('garmr_control', <table name>)`. Postgres delivers it only when the transaction commits, and folds repeats in one transaction into one. Each gateway listens and reloads its in-memory snapshot of keys, budgets, policies and overrides, so authentication never reads the database. Notices are lost while a listener is disconnected, so the gateway also reloads on reconnect and on a timer. The ledger, counters and audit log never notify: they are written on the request path.
 
+## Changing the control plane
+
+Every change goes through the admin service (`src/admin/`): the admin API, the seed file and the 2b CLI all call it. Each change runs in one transaction (a savepoint inside a caller's transaction) and writes exactly one `admin_audit` row in it, built from an explicit list of fields, so the audit log can never hold a key hash. The service refuses to create anything under an archived org, team or developer or a removed membership, or to restore anything under an archived org. Removing a membership revokes its keys in the same change; adding the developer back restores the same membership (its spend carries on), not its keys. A membership holds at most 100 active keys. Version writes (budgets, policies, price overrides) run one at a time per org, and a version without an explicit start begins at the moment it is written.
+
+The seed file ([`config/seed.example.toml`](../config/seed.example.toml)) is checked in full before anything is written, then applied in one transaction, as actor `seed`, only while the database has no orgs. An advisory lock makes gateways that start together seed once.
+
 ## Changing the schema
 
 Migrations are append-only and expand-only (see [`migrations/README.md`](../migrations/README.md)): a new migration only adds tables, nullable or defaulted columns and indexes, or swaps a named constraint for a looser one. Never edit a committed migration.

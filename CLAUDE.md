@@ -33,6 +33,8 @@ Diagrams of the architecture, request flows, usage accounting and operations are
 | `period` | `Period` (daily, ISO weekly, monthly, UTC) and `PeriodStarts` for one request's start time. |
 | `pricing` | The built-in catalog (`catalog/anthropic.toml`, validated at load) and `PriceBook`: `price()` from the reported model and usage, `reservation()` at the dearest rates, `limits()`. Anything it can't price is `Unpriced`, never $0. Catalog numbers come from Anthropic's pricing page, never from memory. |
 | `store` | `PgStore`: the Postgres pool and embedded migrations (`migrations/`, applied at startup). Errors never echo the database URL. The schema enforces its own rules (`docs/data-model.md`); a refused change raises `FORBIDDEN_CHANGE_SQLSTATE` (`GR001`). |
+| `admin` | The admin service: every control-plane change (orgs, teams, developers, memberships, keys, budgets, policies, price overrides) takes `&mut PgConnection`, runs in its own transaction or savepoint, and writes exactly one audit row from an explicit row struct (`Key` has no hash field). Database errors map to `AdminError` by SQLSTATE and constraint name. `admin::seed`: the seed file, validated before writing and applied once, atomically, as actor `seed`. |
+| `policy` | The outage, exhaustion and unknown-model policy enums (ADR 0004). |
 | `request_id`, `logging`, `cli`, `keygen`, `error` | As named. |
 
 Accounting modules depend in one direction: `usage ← record ← metering ← proxy`. No module imports a module to its left. `record` also uses `identity`, `error` and `request_id`.

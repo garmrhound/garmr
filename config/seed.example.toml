@@ -1,0 +1,91 @@
+# Garmr seed file: the control plane a fresh install starts with.
+#
+# Applied once, at startup, only while the database has no orgs. Entries are
+# checked before anything is written, then applied in one transaction through
+# the admin service (each change is in the audit log, actor "seed"). Entries
+# refer to each other by slug. After the first start, change things through
+# the admin API instead.
+
+[[orgs]]
+slug = "acme"                 # lowercase letters, digits and inner hyphens
+name = "Acme Corp"
+
+[[teams]]
+org = "acme"
+slug = "payments"
+name = "Payments"
+
+[[teams]]
+org = "acme"
+slug = "search"
+name = "Search"
+
+[[developers]]
+org = "acme"
+slug = "alice"
+display_name = "Alice"
+email = "alice@example.com"   # optional
+
+[[memberships]]               # Alice works in Payments
+org = "acme"
+team = "payments"
+developer = "alice"
+
+# Keys are registered by their SHA-256 only: the seed never holds a key.
+# Run `garmr keygen`, give the key to its owner, and put the key_sha256 it
+# prints here. Uncomment to use (the all-zero placeholder is refused).
+# [[keys]]
+# org = "acme"
+# team = "payments"
+# developer = "alice"
+# label = "laptop"
+# key_sha256 = "0000000000000000000000000000000000000000000000000000000000000000"
+
+# Budgets: scope is org, team, team_default_developer (each developer in the
+# team without their own budget) or developer (needs team and developer).
+# period is daily, weekly (from Monday) or monthly, in UTC. Give limit_usd,
+# limit_tokens or both. effective_from (with a UTC offset) defaults to now.
+[[budgets]]
+org = "acme"
+scope = "org"
+period = "monthly"
+limit_usd = "10000.00"
+
+[[budgets]]
+org = "acme"
+scope = "team"
+team = "payments"
+period = "monthly"
+limit_usd = "2000.00"
+
+[[budgets]]
+org = "acme"
+scope = "team_default_developer"
+team = "payments"
+period = "daily"
+limit_usd = "50.00"
+limit_tokens = 20000000
+
+[[budgets]]
+org = "acme"
+scope = "developer"
+team = "payments"
+developer = "alice"
+period = "daily"
+limit_usd = "100.00"
+
+# What to do when the budget store is down (allow | block), a budget is
+# exhausted (block | alert) or a model has no price (charge_reservation |
+# block). Omit a setting to inherit it: team, then org, then the default.
+[[policies]]
+org = "acme"
+on_store_unavailable = "block"
+on_budget_exhausted = "block"
+on_unknown_model = "charge_reservation"
+
+# Negotiated prices: a discount in parts per million (100000 = 10%) and/or
+# rates replacing the catalog's, in dollars per million tokens. Omit model to
+# apply to every model.
+[[price_overrides]]
+org = "acme"
+discount_ppm = 100000

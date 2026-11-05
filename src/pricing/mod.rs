@@ -32,7 +32,7 @@ use time::UtcDateTime;
 
 pub use catalog::{Catalog, CatalogError, LongPrompt, ModelPrice, Rates};
 
-use catalog::ONE_X_PPM;
+use catalog::{MAX_RATE, ONE_X_PPM};
 use cost::{Tokens, ToolUses};
 
 use crate::{
@@ -61,7 +61,7 @@ pub struct PriceOverride {
 pub enum OverrideError {
     #[error("discount must be from 0 up to 99.9999%")]
     Discount,
-    #[error("every override rate must be above zero")]
+    #[error("every override rate must be above zero and at most $1,000 per million tokens")]
     Rate,
 }
 
@@ -70,7 +70,7 @@ impl PriceOverride {
     ///
     /// # Errors
     ///
-    /// A discount outside 0..=99.9999%, or a rate that is not above zero.
+    /// See [`PriceOverride::check_terms`].
     pub fn new(
         version: i64,
         model: Option<String>,
@@ -78,10 +78,28 @@ impl PriceOverride {
         rates: Option<Rates>,
         discount_ppm: i64,
     ) -> Result<Self, OverrideError> {
+        Self::check_terms(rates.as_ref(), discount_ppm)?;
+        Ok(Self {
+            version,
+            model,
+            effective_from,
+            rates,
+            discount_ppm,
+        })
+    }
+
+    /// Checks an override's prices, as the admin service does before storing
+    /// one.
+    ///
+    /// # Errors
+    ///
+    /// A discount outside 0..=99.9999%, or a rate that is not above zero or
+    /// is above the catalog's $1,000-per-million-tokens ceiling.
+    pub fn check_terms(rates: Option<&Rates>, discount_ppm: i64) -> Result<(), OverrideError> {
         if !(0..=MAX_DISCOUNT_PPM).contains(&discount_ppm) {
             return Err(OverrideError::Discount);
         }
-        let positive = |rates: &Rates| {
+        let in_range = |rates: &Rates| {
             [
                 rates.input,
                 rates.output,
@@ -90,18 +108,12 @@ impl PriceOverride {
                 rates.cache_read,
             ]
             .iter()
-            .all(|rate| *rate > Micros::ZERO)
+            .all(|rate| *rate > Micros::ZERO && *rate <= MAX_RATE)
         };
-        if rates.as_ref().is_some_and(|rates| !positive(rates)) {
+        if rates.is_some_and(|rates| !in_range(rates)) {
             return Err(OverrideError::Rate);
         }
-        Ok(Self {
-            version,
-            model,
-            effective_from,
-            rates,
-            discount_ppm,
-        })
+        Ok(())
     }
 
     #[must_use]

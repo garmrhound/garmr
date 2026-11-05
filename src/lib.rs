@@ -1,5 +1,6 @@
 //! Garmr: a lean LLM gateway with per-developer and per-team budgets.
 
+pub mod admin;
 pub mod auth;
 pub mod cli;
 pub mod config;
@@ -11,6 +12,7 @@ pub mod metering;
 pub mod model_name;
 pub mod money;
 pub mod period;
+pub mod policy;
 pub mod pricing;
 pub mod proxy;
 pub mod record;

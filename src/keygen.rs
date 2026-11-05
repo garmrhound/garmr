@@ -14,6 +14,7 @@ const KEY_RANDOM_BYTES: usize = 32;
 /// A freshly generated gateway key. Only the hash goes into the config.
 pub struct GeneratedKey {
     key: String,
+    sha256: [u8; 32],
     sha256_hex: String,
 }
 
@@ -24,14 +25,25 @@ impl GeneratedKey {
         let mut random = [0u8; KEY_RANDOM_BYTES];
         getrandom::fill(&mut random)?;
         let key = format!("{KEY_PREFIX}{}", hex::encode(random));
-        let sha256_hex = hex::encode(hash_key(&key));
-        Ok(Self { key, sha256_hex })
+        let sha256 = hash_key(&key);
+        let sha256_hex = hex::encode(sha256);
+        Ok(Self {
+            key,
+            sha256,
+            sha256_hex,
+        })
     }
 
     /// The key to hand to its owner. Shown once, never stored.
     #[must_use]
     pub fn key(&self) -> &str {
         &self.key
+    }
+
+    /// The key's SHA-256, as stored in the database.
+    #[must_use]
+    pub fn sha256(&self) -> [u8; 32] {
+        self.sha256
     }
 
     /// What goes into `key_sha256` in the config.

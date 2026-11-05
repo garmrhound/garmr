@@ -449,6 +449,49 @@ Each task is test-first: RED, then GREEN, with Arrange-Act-Assert tests. 🔒 ma
   - the seed applies once, and a bad seed fails startup with a clear message;
   - changing a limit leaves spend untouched.
 
+- **Done (2026-11-05)**:
+  - `src/admin/` (`directory`, `keys`, `limits`, `audit`, `model`): every control-plane change takes `&mut PgConnection` and runs in its own transaction (a savepoint inside a caller's). It writes exactly one `admin_audit` row from an explicit row struct; `Key` has no hash field.
+  - `AdminError` maps database errors:
+    - 23505 → `Conflict`, 23503 → `BadReference`;
+    - 23514 → `Invalid` with the constraint name, and 23502 or class 22 → `Invalid` with `not_null` or `malformed_value`;
+    - 40001/40P01 → `Busy`, `GR001` → `Forbidden`;
+    - anything else → `Store`.
+  - `src/admin/seed/` (`raw`, `validate`, `mod`): raw then validated, as `config.rs` does. Every reference, duplicate and value is checked before writing. It is applied once, atomically, as actor `seed`, under an advisory lock, at READ COMMITTED with a 60 s lock timeout. Example: `config/seed.example.toml`.
+  - `src/policy.rs` holds the policy enums. `Period::as_str`, `GeneratedKey::sha256`, and `PriceOverride::check_terms` (now also capping rates at $1,000/MTok, a Task 2 follow-up).
+  - Earlier follow-ups done:
+    - nothing is created under an archived or removed parent, and nothing is restored under an archived org;
+    - removing a membership revokes its keys in the same audited change;
+    - audit documents come from explicit fields;
+    - limits are validated (zero allowed; at most $1B or 10^15 tokens).
+  - Review fixes. No CRITICAL findings; the Rust and database reviews raised two HIGH each, and security found none. All HIGH and MEDIUM findings were fixed or recorded below:
+    - **Re-adding a removed developer restores the same membership** (`membership.restore`): spend carries on, so leaving and rejoining can't reset a developer budget mid-period. The old keys stay revoked.
+    - **Version lookups use `IS NULL` / `=`, not `IS NOT DISTINCT FROM`,** so the unique indexes answer them.
+    - **A defaulted `effective_from` is `clock_timestamp()`,** so a write that waited for a lock is never shadowed by one that started later. Versions written in one transaction get distinct starts.
+    - **Version writes lock their org row `FOR NO KEY UPDATE`,** so the audit `before` is exact and override version numbers never race. Every lock-then-update uses `FOR NO KEY UPDATE`, which doesn't block the ledger's foreign-key checks on keys and memberships.
+    - **At most 100 active keys per membership,** so a removal's audit row (which lists the revoked keys, sorted) always fits under the 16 KiB cap.
+    - **Seed parse errors keep the line and a redacted message,** never the TOML snippet, which could quote a pasted key. Seed text in errors has its control and bidi characters escaped. The all-zero example hash is refused.
+    - **Empty updates are refused (`NoChange`); a no-op update writes no audit row.**
+    - New tests:
+      - a failed change just before the caller's commit;
+      - a change whose audit insert fails rolls back;
+      - a NUL character in a name.
+    - A second review round verified these. It caught a lock-order inversion the key cap had introduced: key issuing locked membership then org, while developer budgets lock org then membership. Key issuing is now serialised by a per-membership advisory lock instead, and a test runs both concurrently.
+      - Restores now lock the org before the team or developer, the same order as version writes. Asking to restore anything under an archived org is refused.
+      - Seed parse errors keep only the text before the first quote plus the parser's "expected …" list, because values can contain quotes.
+      - `shown()` escapes the schema's full character list and caps the escaped length.
+      - Expired-but-unrevoked keys count towards the 100-key cap, because a removal revokes them too. Revoke them to make room.
+  - **Review follow-ups (deferred):**
+    - Task 7 🔒 `config.rs` has the same parse-error leak: `ConfigError::Parse(#[from] toml::de::Error)` carries the source line in its chain. Redact it like `SeedError::Parse` when Task 7 reworks config.
+    - Task 7: the seed runs before the gateway or admin listener serves: it is one long transaction with a savepoint per change. More than 64 savepoints overflow Postgres's per-backend subtransaction cache while it runs.
+    - Task 12 🔒 **Admin API.**
+      - The actor comes from the server, never from the request. `ChangeContext` isn't validated beyond the audit CHECK, so an invalid actor would surface as a 422.
+      - Scope every call to the caller's org once roles arrive (2b), and answer cross-org lookups with a uniform 404, so errors don't reveal other orgs' entities. Collapse `keys_sha256_unique` to a generic conflict.
+      - Map `AdminError` to statuses: 404, 409 (Conflict, Inactive, Busy → 503), 422, 500. Log `Store` with `Display` only.
+      - Add read/list functions.
+      - Consider typed enums in the row structs, and confirming very large discounts or tiny override rates (an admin can make a model nearly free).
+    - Task 12/ADR 0003: restoring an archived team, developer or org makes its unrevoked keys work again, without a row per key. Document it, or list the keys that come back in the restore's audit row.
+    - Later: `admin_audit (entity_kind, entity_id, id)` index when the per-entity history endpoint lands. An `effective_from` earlier than an existing future-dated version is accepted and is shadowed by it.
+
 ### Task 7: Snapshot key store, NOTIFY and refresh, main on Postgres 🔒
 - **Action**:
   - `ControlSnapshot` and `ControlCache` (implements `KeyStore`; checks status and expiry).
