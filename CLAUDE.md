@@ -25,7 +25,8 @@ Diagrams of the architecture, request flows, usage accounting and operations are
 | `identity` | `Identity`, the `KeyStore` trait (async, object-safe), and `ConfigKeyStore` (lookup by SHA-256 hash). |
 | `auth` | Key extraction rules (strict: no fallback between headers) and the `require_identity` middleware. |
 | `proxy` | The `POST /v1/messages` handler, with header allowlists both ways and the fixed upstream URL. |
-| `usage` | The SSE and JSON usage parser: incremental, monotonic counts, flags uncertainty. |
+| `usage` | The SSE (`sse.rs`) and JSON (`mod.rs`) usage parser: incremental, monotonic counts, pricing dimensions as enums (`dimension.rs`), the response model; flags uncertainty. |
+| `model_name` | `label()`: the one rule for turning a requested or reported model name into a safe label. |
 | `metering` | `MeteredBody`: meters chunks as they stream and reports once at end or drop. |
 | `record` | `UsageRecord`, the `UsageSink` trait, and the `UsageRecorder` guard (exactly one record per request). |
 | `money` | `Micros`: integer micro-USD, exact `12.50` parsing, checked maths, `ceil_div` (the single round-up in pricing). |

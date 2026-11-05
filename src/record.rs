@@ -62,6 +62,8 @@ pub struct BodyReport {
     /// The response was an SSE stream.
     pub stream: bool,
     pub usage: Option<Usage>,
+    /// The model Anthropic reports, as a [`crate::model_name::label`].
+    pub response_model: Option<String>,
     pub outcome: Option<StreamOutcome>,
     pub body_end: BodyEnd,
     /// Usage may be too low (unreadable, compressed or oversized response).
@@ -76,6 +78,7 @@ impl BodyReport {
             upstream_status: None,
             stream: false,
             usage: None,
+            response_model: None,
             outcome: None,
             body_end: BodyEnd::ClientGone,
             usage_uncertain: false,
@@ -90,6 +93,8 @@ pub struct UsageRecord {
     pub identity: Arc<Identity>,
     /// Model named in the request body (client-supplied, at most 128 bytes).
     pub model: Option<String>,
+    /// Model Anthropic reports in its response; the one that is priced.
+    pub response_model: Option<String>,
     /// Status sent to the client; `None` if it left before any response.
     pub status: Option<StatusCode>,
     /// Status Anthropic returned; `None` if it never answered.
@@ -129,6 +134,7 @@ macro_rules! log_usage_record {
             developer = record.identity.developer.as_str(),
             key_id = record.identity.key_id.as_str(),
             model = record.model.as_deref(),
+            response_model = record.response_model.as_deref(),
             status = record.status.map(|status| status.as_u16()),
             upstream_status = record.upstream_status.map(|status| status.as_u16()),
             stream = record.stream,
@@ -140,6 +146,13 @@ macro_rules! log_usage_record {
             output_tokens = usage.output_tokens,
             cache_creation_input_tokens = usage.cache_creation_input_tokens,
             cache_read_input_tokens = usage.cache_read_input_tokens,
+            cache_creation_5m_input_tokens = usage.cache_creation_5m_input_tokens,
+            cache_creation_1h_input_tokens = usage.cache_creation_1h_input_tokens,
+            web_search_requests = usage.web_search_requests,
+            web_fetch_requests = usage.web_fetch_requests,
+            service_tier = usage.service_tier.map($crate::usage::ServiceTier::as_str),
+            inference_geo = usage.inference_geo.map($crate::usage::InferenceGeo::as_str),
+            speed = usage.speed.map($crate::usage::Speed::as_str),
             latency_ms = u64::try_from(record.latency.as_millis()).unwrap_or(u64::MAX),
             "usage"
         )
@@ -267,6 +280,7 @@ impl Draft {
             usage: body.as_ref().and_then(|body| body.usage),
             outcome: body.as_ref().and_then(|body| body.outcome),
             body_end: body.as_ref().map(|body| body.body_end),
+            response_model: body.and_then(|body| body.response_model),
             usage_uncertain,
             latency: self.start.elapsed(),
         };
@@ -319,6 +333,7 @@ mod tests {
     };
 
     use super::{test_support::*, *};
+    use crate::usage::{InferenceGeo, ServiceTier, Speed};
 
     #[test]
     fn dropped_recorder_writes_one_client_gone_record() {
@@ -394,14 +409,22 @@ mod tests {
             request_id: "req_garmr_1".to_string(),
             identity: alice(),
             model: Some("claude-sonnet-5-5".to_string()),
+            response_model: Some("claude-sonnet-5-5-20261001".to_string()),
             status: Some(StatusCode::OK),
             upstream_status: Some(StatusCode::OK),
             stream: true,
             usage: Some(Usage {
                 input_tokens: 25,
                 output_tokens: 15,
-                cache_creation_input_tokens: 0,
+                cache_creation_input_tokens: 7,
                 cache_read_input_tokens: 10,
+                cache_creation_5m_input_tokens: 2,
+                cache_creation_1h_input_tokens: 5,
+                web_search_requests: 3,
+                web_fetch_requests: 1,
+                service_tier: Some(ServiceTier::Priority),
+                inference_geo: Some(InferenceGeo::Us),
+                speed: Some(Speed::Fast),
             }),
             outcome: Some(StreamOutcome::Completed),
             body_end: Some(BodyEnd::Complete),
@@ -430,8 +453,19 @@ mod tests {
             ("body_end", serde_json::json!("complete")),
             ("input_tokens", serde_json::json!(25)),
             ("output_tokens", serde_json::json!(15)),
-            ("cache_creation_input_tokens", serde_json::json!(0)),
+            (
+                "response_model",
+                serde_json::json!("claude-sonnet-5-5-20261001"),
+            ),
+            ("cache_creation_input_tokens", serde_json::json!(7)),
             ("cache_read_input_tokens", serde_json::json!(10)),
+            ("cache_creation_5m_input_tokens", serde_json::json!(2)),
+            ("cache_creation_1h_input_tokens", serde_json::json!(5)),
+            ("web_search_requests", serde_json::json!(3)),
+            ("web_fetch_requests", serde_json::json!(1)),
+            ("service_tier", serde_json::json!("priority")),
+            ("inference_geo", serde_json::json!("us")),
+            ("speed", serde_json::json!("fast")),
             ("latency_ms", serde_json::json!(1234)),
             ("upstream_status", serde_json::json!(200)),
             ("usage_known", serde_json::json!(true)),

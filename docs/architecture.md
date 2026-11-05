@@ -72,7 +72,7 @@ flowchart TB
     identity --> config
 ```
 
-Accounting modules depend in one direction: `usage ← record ← metering ← proxy`. `usage` is pure parsing, with no I/O and no imports from the crate, so it is tested on byte fixtures alone.
+Accounting modules depend in one direction: `usage ← record ← metering ← proxy`. `usage` is pure parsing, with no I/O and only `model_name` imported from the crate, so it is tested on byte fixtures alone.
 
 The dotted edges are the one deliberate cycle. `lib.rs` defines `AppState` and builds the router from `auth` and `proxy`, while those two modules take `AppState` as their axum state. Cycles between modules inside one crate are normal in Rust. `keygen`'s tests also use `auth` and `config`; that is not shown.
 
@@ -84,7 +84,8 @@ The dotted edges are the one deliberate cycle. `lib.rs` defines `AppState` and b
 | `proxy` | The `POST /v1/messages` handler: header allowlists, the fixed upstream URL, status mapping. |
 | `metering` | Picks a meter from the upstream response and wraps the body so every chunk is metered on its way out. |
 | `record` | The usage record, the sink trait, and the guard that writes exactly one record per request. |
-| `usage` | Reads token counts from JSON bodies and from SSE streams, incrementally. |
+| `usage` | Reads token counts, pricing details and the response model from JSON bodies (`mod.rs`) and from SSE streams, incrementally (`sse.rs`). `dimension.rs` holds the tier, region and speed enums. |
+| `model_name` | Cleans model names (requested and reported) into safe labels. |
 | `request_id` | Gives every response an `x-garmr-request-id` and opens a tracing span with it. |
 | `error` | `GatewayError`: static messages rendered in Anthropic's error shape. |
 | `cli`, `keygen`, `logging` | Command-line parsing, key generation, and a log filter that always keeps usage records. |
@@ -152,7 +153,7 @@ classDiagram
         -Option~PendingReport~ pending
     }
     class UsageRecord {
-        +request_id, identity, model
+        +request_id, identity, model, response_model
         +status, upstream_status
         +stream, usage, outcome, body_end
         +usage_uncertain, latency

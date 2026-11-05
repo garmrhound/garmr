@@ -2,14 +2,21 @@
 
 mod common;
 
-use std::time::Duration;
+use std::{
+    io,
+    sync::{Arc, Mutex},
+    time::Duration,
+};
 
 use axum::{
     body::Body,
     http::{Request, StatusCode, header},
 };
 use common::{ALICE_KEY, closing_upstream, gateway_with_sink, silent_upstream};
-use garmr::{record::BodyEnd, usage::StreamOutcome};
+use garmr::{
+    record::{BodyEnd, LogUsageSink, UsageRecord, UsageSink},
+    usage::{InferenceGeo, ServiceTier, Speed, StreamOutcome},
+};
 use http_body_util::BodyExt;
 use serde_json::json;
 use tower::ServiceExt;
@@ -31,6 +38,7 @@ async fn ok_upstream() -> MockServer {
     Mock::given(method("POST"))
         .respond_with(ResponseTemplate::new(200).set_body_json(json!({
             "type": "message",
+            "model": "claude-sonnet-5-5",
             "usage": {"input_tokens": 3, "output_tokens": 2},
         })))
         .mount(&upstream)
@@ -311,4 +319,139 @@ async fn method_not_allowed_still_carries_a_request_id() {
 
     assert_eq!(response.status(), StatusCode::METHOD_NOT_ALLOWED);
     assert!(response.headers().contains_key(REQUEST_ID_HEADER));
+}
+
+/// Collects what a tracing subscriber writes.
+#[derive(Clone, Default)]
+struct Captured(Arc<Mutex<Vec<u8>>>);
+
+impl io::Write for Captured {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        self.0.lock().unwrap().extend_from_slice(bytes);
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+/// The log line `LogUsageSink` writes for `record`.
+fn logged(record: UsageRecord) -> String {
+    let captured = Captured::default();
+    let writer = captured.clone();
+    let subscriber = tracing_subscriber::fmt()
+        .json()
+        .with_writer(move || writer.clone())
+        .finish();
+    tracing::subscriber::with_default(subscriber, || LogUsageSink.record(record));
+    String::from_utf8(captured.0.lock().unwrap().clone()).unwrap()
+}
+
+#[tokio::test]
+async fn full_stream_record_carries_pricing_details_and_the_response_model() {
+    // Arrange
+    let upstream = MockServer::start().await;
+    Mock::given(method("POST"))
+        .respond_with(ResponseTemplate::new(200).set_body_raw(
+            include_str!("fixtures/stream_full_usage.sse"),
+            "text/event-stream",
+        ))
+        .mount(&upstream)
+        .await;
+    let (app, sink) = gateway_with_sink(&upstream.uri(), "");
+
+    // Act
+    let response = app
+        .oneshot(messages_request("claude-sonnet-5-5"))
+        .await
+        .unwrap();
+    response.into_body().collect().await.unwrap();
+
+    // Assert
+    let record = &sink.reports()[0];
+    assert_eq!(record.model.as_deref(), Some("claude-sonnet-5-5"));
+    assert_eq!(record.response_model.as_deref(), Some("claude-opus-5-5"));
+    let usage = record.usage.unwrap();
+    assert_eq!(usage.cache_creation_1h_input_tokens, 2000);
+    assert_eq!(usage.web_search_requests, 2);
+    assert_eq!(usage.service_tier, Some(ServiceTier::Standard));
+    assert_eq!(usage.inference_geo, Some(InferenceGeo::Us));
+    assert_eq!(usage.speed, Some(Speed::Fast));
+    assert!(!record.usage_uncertain);
+}
+
+#[tokio::test]
+async fn json_record_carries_the_response_model_and_flags_invalid_counts() {
+    // Arrange
+    let upstream = MockServer::start().await;
+    Mock::given(method("POST"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "type": "message",
+            "model": "claude-haiku-5-5",
+            "usage": {"input_tokens": 3, "output_tokens": "many"},
+        })))
+        .mount(&upstream)
+        .await;
+    let (app, sink) = gateway_with_sink(&upstream.uri(), "");
+
+    // Act
+    let response = app
+        .oneshot(messages_request("claude-sonnet-5-5"))
+        .await
+        .unwrap();
+    response.into_body().collect().await.unwrap();
+
+    // Assert
+    let record = &sink.reports()[0];
+    assert_eq!(record.response_model.as_deref(), Some("claude-haiku-5-5"));
+    assert_eq!(record.usage.unwrap().input_tokens, 3);
+    assert!(record.usage_uncertain);
+}
+
+#[tokio::test]
+async fn logged_record_never_contains_prompt_or_response_text() {
+    // Arrange
+    let upstream = MockServer::start().await;
+    Mock::given(method("POST"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "type": "message",
+            "model": "claude-opus-5-5",
+            "content": [{"type": "text", "text": "RESPONSE-CANARY-9124"}],
+            "usage": {"input_tokens": 3, "output_tokens": 2, "service_tier": "standard"},
+        })))
+        .mount(&upstream)
+        .await;
+    let (app, sink) = gateway_with_sink(&upstream.uri(), "");
+    let body = json!({
+        "model": "claude-opus-5-5",
+        "max_tokens": 64,
+        "system": "SYSTEM-CANARY-5170",
+        "messages": [{"role": "user", "content": "PROMPT-CANARY-7731"}],
+    });
+    let request = Request::post("/v1/messages")
+        .header("x-api-key", ALICE_KEY)
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from(body.to_string()))
+        .unwrap();
+
+    // Act
+    let response = app.oneshot(request).await.unwrap();
+    response.into_body().collect().await.unwrap();
+    let line = logged(sink.reports()[0].clone());
+
+    // Assert
+    assert!(
+        line.contains("\"response_model\":\"claude-opus-5-5\""),
+        "{line}"
+    );
+    assert!(line.contains("\"service_tier\":\"standard\""), "{line}");
+    for canary in [
+        "PROMPT-CANARY",
+        "RESPONSE-CANARY",
+        "SYSTEM-CANARY",
+        ALICE_KEY,
+    ] {
+        assert!(!line.contains(canary), "log line leaks {canary}");
+    }
 }

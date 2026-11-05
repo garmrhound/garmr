@@ -8,6 +8,7 @@ pub mod identity;
 pub mod keygen;
 pub mod logging;
 pub mod metering;
+pub mod model_name;
 pub mod money;
 pub mod period;
 pub mod proxy;

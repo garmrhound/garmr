@@ -25,6 +25,7 @@ const COMPLETE_USAGE: Usage = Usage {
     output_tokens: 15,
     cache_creation_input_tokens: 0,
     cache_read_input_tokens: 10,
+    ..Usage::ZERO
 };
 /// How long a test waits for something that should happen at once.
 const PROMPTLY: Duration = Duration::from_secs(5);
@@ -56,6 +57,7 @@ async fn non_streaming_response_reports_usage_once() {
     Mock::given(method("POST"))
         .respond_with(ResponseTemplate::new(200).set_body_json(json!({
             "type": "message",
+            "model": "claude-sonnet-5-5",
             "usage": {"input_tokens": 3, "output_tokens": 2},
         })))
         .mount(&upstream)

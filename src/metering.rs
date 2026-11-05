@@ -17,7 +17,7 @@ use futures_util::Stream;
 
 use crate::{
     record::{BodyEnd, BodyReport, UsageRecorder},
-    usage::{SseUsageParser, StreamOutcome, Usage},
+    usage::{MessageSummary, SseUsageParser, StreamOutcome},
 };
 
 /// Largest non-streaming response body kept for reading usage. Larger bodies
@@ -83,23 +83,28 @@ impl Meter {
         } else {
             StreamOutcome::Truncated
         };
-        let (stream, usage, outcome, usage_uncertain) = match self {
+        let (stream, usage, response_model, outcome, usage_uncertain) = match self {
             Self::Sse(parser) => {
                 let summary = parser.finish();
                 (
                     true,
                     summary.usage,
+                    summary.response_model,
                     summary.outcome,
                     summary.usage_uncertain,
                 )
             }
             Self::Json { body, overflowed } => {
-                let usage = (!overflowed && body_complete)
-                    .then(|| Usage::from_message_json(&body))
-                    .flatten();
-                (false, usage, ended, usage.is_none())
+                let summary =
+                    (!overflowed && body_complete).then(|| MessageSummary::from_json(&body));
+                let usage = summary.as_ref().and_then(|summary| summary.usage);
+                let uncertain = summary
+                    .as_ref()
+                    .is_none_or(|summary| summary.usage_uncertain || summary.usage.is_none());
+                let response_model = summary.and_then(|summary| summary.response_model);
+                (false, usage, response_model, ended, uncertain)
             }
-            Self::Unmetered { uncertain } => (false, None, ended, uncertain),
+            Self::Unmetered { uncertain } => (false, None, None, ended, uncertain),
         };
         BodyReport {
             // A metered body is relayed with upstream's status unchanged.
@@ -107,6 +112,7 @@ impl Meter {
             upstream_status: Some(status),
             stream,
             usage,
+            response_model,
             outcome: Some(outcome),
             body_end,
             usage_uncertain,

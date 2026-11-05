@@ -325,6 +325,15 @@ Each task is test-first: RED, then GREEN, with Arrange-Act-Assert tests. 🔒 ma
   - invalid values are flagged, and the response model is sanitised;
   - the existing split-chunk tests still pass;
   - no prompt text appears in logs.
+- **Done (2026-11-05)**:
+  - Field names and values checked against the live API reference: `service_tier` is `standard`/`priority`/`batch`, `speed` is `standard`/`fast`. `inference_geo` is a free string in the schema; the pricing page names `global` and `us` (1.1×), so it is an enum with `Unknown` for anything else.
+  - `usage.rs` split into `usage/{mod,dimension,sse}.rs` first (no behaviour change), and the model-name rule moved from `proxy` into `model_name`.
+  - `Usage::from_message_json` became `MessageSummary::from_json`, which also flags invalid counts in JSON bodies (previously only streams did). `Usage::ZERO` for struct literals.
+  - Review fixed (both reviewers, no CRITICAL/HIGH): uncertain when usage lacks `input_tokens`/`output_tokens` or a valid response model, when a completed stream has no `message_delta`, on any `Unknown` dimension, on a cache breakdown that disagrees with the total, on a non-zero unknown key in `cache_creation`/`server_tool_use`, and on fractional counts (rounded up). A model that changes mid-response becomes `invalid`; an overlong response model is `invalid` (`model_name::exact_label`), not cut. `Usage::cache_writes()` puts unexplained cache writes at the 1-hour rate. Lean wire types (`usage/wire.rs`) skip unknown keys without building a `serde_json::Value` tree (the 8 MiB JSON cap could otherwise inflate to ~100 MB). One `Merger` per response, with `finish()` giving the verdict.
+  - **Review follow-ups (deferred):**
+    - Task 4 🔒: one documented rule for dimensions: `Unknown` prices at the highest multiplier for the model; `None` (not reported) also prices conservatively unless the catalog says the dimension doesn't apply. Price only from `response_model`; `invalid` or an unlisted name takes the unknown-model path. Never fall back to the requested model.
+    - Task 10 🔒: `usage_uncertain` means "charge the reservation, or the worst case if higher", never a cosmetic flag. A truncated stream, or a stream with no usage, is settled from the reservation (so the parser does not also mark it uncertain).
+    - Task 10: `Usage` gains `Deserialize` if the ledger reads records back.
 
 ### Task 4: Built-in price catalog and pricing 🔒
 - **Action**:

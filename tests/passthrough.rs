@@ -32,6 +32,7 @@ fn message_response() -> Value {
         "id": "msg_01",
         "type": "message",
         "role": "assistant",
+        "model": "claude-sonnet-5-5",
         "content": [{"type": "text", "text": "hello"}],
         "usage": {"input_tokens": 3, "output_tokens": 2},
     })

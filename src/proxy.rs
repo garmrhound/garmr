@@ -28,6 +28,7 @@ use crate::{
     error::GatewayError,
     identity::Identity,
     metering::{Meter, MeteredBody},
+    model_name,
     record::UsageRecorder,
     request_id::RequestId,
 };
@@ -36,10 +37,6 @@ use crate::{
 /// PDFs make requests far bigger than axum's 2 MB default.
 pub const MAX_REQUEST_BODY_BYTES: usize = 32 * 1024 * 1024;
 
-/// Longest model name kept in the usage record.
-const MAX_MODEL_LEN: usize = 128;
-/// Usage-record label for a `model` that is not a plausible model name.
-const INVALID_MODEL_LABEL: &str = "invalid";
 const USER_AGENT: &str = concat!("garmr/", env!("CARGO_PKG_VERSION"));
 const MESSAGES_PATH: &str = "v1/messages";
 const X_API_KEY: HeaderName = HeaderName::from_static("x-api-key");
@@ -190,9 +187,8 @@ pub async fn messages(
     client_response
 }
 
-/// The `model` named in the request body, cut to [`MAX_MODEL_LEN`] bytes, or
-/// [`INVALID_MODEL_LABEL`] if it holds anything but model-name characters.
-/// Client-supplied: only a label. M2 prices from the model Anthropic reports.
+/// The `model` named in the request body, as a [`model_name::label`].
+/// Client-supplied: only a label. Pricing uses the model Anthropic reports.
 fn requested_model(body: &[u8]) -> Option<String> {
     #[derive(Deserialize)]
     struct MessagesRequest<'a> {
@@ -200,18 +196,7 @@ fn requested_model(body: &[u8]) -> Option<String> {
         model: Option<Cow<'a, str>>,
     }
     let request: MessagesRequest = serde_json::from_slice(body).ok()?;
-    let model = request.model?;
-    let is_model_name = !model.is_empty() && model.bytes().all(is_model_name_byte);
-    if !is_model_name {
-        return Some(INVALID_MODEL_LABEL.to_string());
-    }
-    // ASCII only, so any byte index is a char boundary.
-    Some(model[..model.len().min(MAX_MODEL_LEN)].to_string())
-}
-
-/// Characters seen in Anthropic, Bedrock and Vertex model IDs.
-fn is_model_name_byte(byte: u8) -> bool {
-    byte.is_ascii_alphanumeric() || b"._:@/-".contains(&byte)
+    request.model.map(|model| model_name::label(&model))
 }
 
 fn upstream_request_headers(client_headers: &HeaderMap, api_key: &HeaderValue) -> HeaderMap {
@@ -306,6 +291,7 @@ pub(crate) mod test_support {
 #[cfg(test)]
 mod tests {
     use super::{test_support::upstream_config, *};
+    use crate::model_name::{INVALID_MODEL_LABEL, MAX_MODEL_LEN};
 
     fn url(s: &str) -> Url {
         Url::parse(s).unwrap()

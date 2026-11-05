@@ -61,7 +61,7 @@ Counting rules:
 - **Cumulative, never summed.** `message_delta` carries running totals, so a new value is compared with the stored one rather than added to it.
 - **Monotonic.** Each field takes the larger of the stored and the new value, so a repeated `message_start` or a smaller delta can never erase tokens already counted.
 - **Lenient per field.** A count that is a float (`5.0`) is accepted. A count that is a string or negative is ignored and sets `uncertain`; the rest of the event still counts.
-- **`finish()` is consuming.** It also dispatches a final event that arrived without a trailing blank line. It returns `StreamSummary { usage, outcome, usage_uncertain }`, where `outcome` is `errored` if an `error` event arrived, `completed` if `message_stop` arrived, and `truncated` otherwise.
+- **`finish()` is consuming.** It also dispatches a final event that arrived without a trailing blank line. It returns `StreamSummary { usage, response_model, outcome, usage_uncertain }`, where `outcome` is `errored` if an `error` event arrived, `completed` if `message_stop` arrived, and `truncated` otherwise.
 
 ### Worked example
 
@@ -109,9 +109,30 @@ Because the recorder is *moved* (not shared) from the handler into the body, the
 | Client left mid-body (JSON) | none | **true** | can't parse an unfinished body |
 | Compressed, unknown type, or JSON over 8 MiB | none | **true** | unreadable |
 | Unparsable or oversized SSE event, invalid count | partial | **true** | something may be missing |
+| Invalid count in a JSON body | the valid counts | **true** | something may be missing |
+| Usage missing a required count, the model, or the final `message_delta` | the counts seen | **true** | the price could be too low |
+| A pricing dimension or the response model contradicts an earlier event | counts, dimension `unknown` | **true** | the price is unclear |
 
 Uncertain records are logged at `warn`. Milestone 2 will charge a reservation, the input estimate plus `max_tokens`, for any record that is uncertain, `truncated` or has no usage. Garmr fails closed, never open.
 
-## What the record does not hold yet
+## Pricing details in the record
 
-The real API also reports these, and milestone 2 pricing needs them: cache write duration (`cache_creation.ephemeral_5m/1h_input_tokens`), `output_tokens_details.thinking_tokens`, `service_tier`, `inference_geo` and `speed`. The record's `model` is the client's label; pricing will use the model Anthropic reports instead.
+Besides the four token meters, the parser reads what changes the price:
+
+| Wire field | Record field | Rule |
+|---|---|---|
+| `usage.cache_creation.ephemeral_5m_input_tokens` / `ephemeral_1h_input_tokens` | `cache_creation_5m_input_tokens` / `cache_creation_1h_input_tokens` | Counts, like the meters. They are a breakdown of `cache_creation_input_tokens`, not extra tokens. A breakdown that doesn't add up to the total sets `uncertain`. `Usage::cache_writes()` gives pricing the split, with anything unexplained at the dearer 1-hour rate. |
+| `usage.server_tool_use.web_search_requests` / `web_fetch_requests` | `web_search_requests` / `web_fetch_requests` | Counts, cumulative in `message_delta`. |
+| `usage.service_tier`, `usage.inference_geo`, `usage.speed` | the same names | Small enums. An unrecognised value, a wrong type, or a value that changes between events is `Unknown` and sets `uncertain`. Raw values are never stored or logged. |
+| `message.model` (JSON body) or `message_start.message.model` (stream) | `response_model` | Same character rule as the requested model, but a name over 128 bytes is `invalid` rather than cut (a cut name could match a cheaper model). A different model later in the same response makes it `invalid` and sets `uncertain`. |
+
+Also `uncertain`, because the price could otherwise come out too low:
+
+- usage without `input_tokens` or `output_tokens` (the schema requires both), or without a valid `response_model`;
+- a completed stream that never sent `message_delta`, which carries the final output count;
+- a nested object that is not an object (`"cache_creation": "5m"`), or that holds a non-zero count under a key Garmr doesn't know (a new server tool, say);
+- a fractional count, which is rounded up.
+
+The other counts in the event still count. Nested objects are read with purpose-built types that skip unknown keys without storing them, so a large response can't inflate into a large in-memory tree. `output_tokens_details.thinking_tokens` is not read: it is already included in `output_tokens`.
+
+The record's `model` is the client's label. Pricing (milestone 2) uses `response_model`.

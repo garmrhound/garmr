@@ -107,9 +107,13 @@ Each authenticated request produces exactly one JSON log line with target `usage
 | `model` | The model named in the request: cut to 128 characters, and replaced by `invalid` if it contains anything but model-name characters. The client supplies it, so treat it as a label. |
 | `status`, `upstream_status` | What the client got, and what Anthropic returned (these differ when, for example, Anthropic rejects your key). |
 | `stream` | Whether the response was streamed (SSE). |
+| `response_model` | The model Anthropic says it used, cleaned the same way as `model`. This is the model that will be priced. |
 | `input_tokens`, `output_tokens`, `cache_creation_input_tokens`, `cache_read_input_tokens` | Tokens as reported by Anthropic. |
+| `cache_creation_5m_input_tokens`, `cache_creation_1h_input_tokens` | How the cache writes split between the 5-minute and 1-hour cache. |
+| `web_search_requests`, `web_fetch_requests` | Server-side web searches and fetches, which are billed per use. |
+| `service_tier`, `inference_geo`, `speed` | Settings that change the price: `standard` / `priority` / `batch`, `global` / `us`, `standard` / `fast`. Any other value, or one that contradicts an earlier one in the same stream, is logged as `unknown` (never the raw text) and makes the record uncertain. |
 | `usage_known` | Whether Anthropic reported usage at all. |
-| `usage_uncertain` | Tokens may have been spent that Garmr could not see: a client disconnected, a connection dropped after sending, or a response was unreadable. These records are logged at `warn`. |
+| `usage_uncertain` | The counts or price may be too low: a client disconnected, a connection dropped after sending, a response was unreadable, or it lacked a required count or model. These records are logged at `warn`. |
 | `outcome`, `body_end` | How the response ended: `completed` / `errored` / `truncated`, and `complete` / `upstream_failed` / `client_gone`. |
 | `latency_ms` | Time from the start of the request until the record was written. |
 

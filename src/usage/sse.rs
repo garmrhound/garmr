@@ -1,22 +1,8 @@
-//! Token usage reported by Anthropic, from JSON bodies and SSE streams.
-//!
-//! Budgets are charged from these counts, so the parser is built to never
-//! under-count silently:
-//! - `message_start` carries the input and cache counts; `message_delta`
-//!   carries *cumulative* counts. Each field keeps the largest value seen:
-//!   counts are never summed and never go down.
-//! - Lines may end in `\n`, `\r\n` or `\r`, split across chunks anywhere.
-//! - Anything that could hide tokens (an oversized or unparsable event, a
-//!   count that is not a number) sets [`StreamSummary::usage_uncertain`].
-//! - Events named as irrelevant (`event: content_block_delta`, …) are skipped
-//!   without being copied or parsed, which keeps the hot path cheap.
+//! The incremental SSE parser for streamed responses.
 
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
 
-/// Longest line or event kept in memory; longer ones are skipped and flagged.
-/// Usage events are a few hundred bytes, so this is generous.
-pub const MAX_EVENT_BYTES: usize = 64 * 1024;
+use super::{MAX_EVENT_BYTES, Merger, RawUsage, Usage, wire::Scalar};
 
 const UTF8_BOM: &[u8] = b"\xEF\xBB\xBF";
 /// Events whose payload can matter for usage or for the stream's outcome.
@@ -26,33 +12,6 @@ const RELEVANT_EVENTS: [&[u8]; 4] = [
     b"message_stop",
     b"error",
 ];
-
-/// Token counts for one request. Missing or `null` fields count as 0.
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize)]
-pub struct Usage {
-    /// Uncached input tokens.
-    pub input_tokens: u64,
-    /// Generated tokens.
-    pub output_tokens: u64,
-    /// Input tokens written to the prompt cache.
-    pub cache_creation_input_tokens: u64,
-    /// Input tokens read from the prompt cache.
-    pub cache_read_input_tokens: u64,
-}
-
-impl Usage {
-    /// Reads `usage` from a non-streaming Messages API response body.
-    /// `None` if the body is not JSON or carries no usage.
-    #[must_use]
-    pub fn from_message_json(body: &[u8]) -> Option<Usage> {
-        #[derive(Deserialize)]
-        struct MessageBody {
-            usage: Option<RawUsage>,
-        }
-        let body: MessageBody = serde_json::from_slice(body).ok()?;
-        body.usage.map(|raw| raw.merge_into(Usage::default()).usage)
-    }
-}
 
 /// How a stream ended, as far as the parser could tell.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -78,82 +37,15 @@ impl StreamOutcome {
 }
 
 /// What a stream used, produced by [`SseUsageParser::finish`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StreamSummary {
     /// `None` if no usage-bearing event arrived.
     pub usage: Option<Usage>,
+    /// The model named in `message_start`, as a [`crate::model_name::label`].
+    pub response_model: Option<String>,
     pub outcome: StreamOutcome,
     /// Something was skipped or unreadable, so `usage` may be too low.
     pub usage_uncertain: bool,
-}
-
-/// `usage` as it appears on the wire. Counts are read leniently: a field
-/// that is not a non-negative number is flagged rather than failing the event.
-#[derive(Deserialize)]
-struct RawUsage {
-    input_tokens: Option<Value>,
-    output_tokens: Option<Value>,
-    cache_creation_input_tokens: Option<Value>,
-    cache_read_input_tokens: Option<Value>,
-}
-
-struct Merged {
-    usage: Usage,
-    had_invalid_count: bool,
-}
-
-enum Count {
-    Missing,
-    Valid(u64),
-    Invalid,
-}
-
-fn read_count(value: Option<&Value>) -> Count {
-    match value {
-        None | Some(Value::Null) => Count::Missing,
-        Some(Value::Number(number)) => number
-            .as_u64()
-            .or_else(|| {
-                // `as` saturates, so huge floats cannot wrap.
-                number
-                    .as_f64()
-                    .filter(|f| f.is_finite() && *f >= 0.0)
-                    .map(|f| f as u64)
-            })
-            .map_or(Count::Invalid, Count::Valid),
-        Some(_) => Count::Invalid,
-    }
-}
-
-impl RawUsage {
-    /// `base` updated with every valid count here; each field keeps its maximum.
-    fn merge_into(&self, base: Usage) -> Merged {
-        let mut had_invalid_count = false;
-        let mut field = |value: &Option<Value>, current: u64| match read_count(value.as_ref()) {
-            Count::Valid(count) => current.max(count),
-            Count::Missing => current,
-            Count::Invalid => {
-                had_invalid_count = true;
-                current
-            }
-        };
-        let usage = Usage {
-            input_tokens: field(&self.input_tokens, base.input_tokens),
-            output_tokens: field(&self.output_tokens, base.output_tokens),
-            cache_creation_input_tokens: field(
-                &self.cache_creation_input_tokens,
-                base.cache_creation_input_tokens,
-            ),
-            cache_read_input_tokens: field(
-                &self.cache_read_input_tokens,
-                base.cache_read_input_tokens,
-            ),
-        };
-        Merged {
-            usage,
-            had_invalid_count,
-        }
-    }
 }
 
 #[derive(Deserialize)]
@@ -177,6 +69,7 @@ struct StreamEvent {
 
 #[derive(Deserialize)]
 struct StartMessage {
+    model: Option<Scalar>,
     usage: Option<RawUsage>,
 }
 
@@ -198,6 +91,10 @@ pub struct SseUsageParser {
     /// The current event is named as irrelevant; drop it quietly.
     ignoring_event: bool,
     usage: Option<Usage>,
+    response_model: Option<String>,
+    /// Merges usage across every event of this stream.
+    merger: Merger,
+    saw_delta: bool,
     completed: bool,
     saw_error: bool,
     uncertain: bool,
@@ -249,10 +146,28 @@ impl SseUsageParser {
         } else {
             StreamOutcome::Truncated
         };
+        let usage_uncertain = self.uncertain || self.usage_is_incomplete(outcome);
         StreamSummary {
             usage: self.usage,
+            response_model: self.response_model,
             outcome,
-            usage_uncertain: self.uncertain,
+            usage_uncertain,
+        }
+    }
+
+    /// Usage that is present but incomplete (see [`Merger::finish`]), or a
+    /// stream that claims to be complete without the final counts.
+    /// A stream with no usage at all is only suspect if it completed:
+    /// errored and truncated streams are settled from their reservation.
+    fn usage_is_incomplete(&self, outcome: StreamOutcome) -> bool {
+        let completed = outcome == StreamOutcome::Completed;
+        match self.usage.as_ref() {
+            None => completed,
+            Some(usage) => {
+                self.merger
+                    .finish(Some(usage), self.response_model.as_deref())
+                    || (completed && !self.saw_delta)
+            }
         }
     }
 
@@ -335,24 +250,30 @@ impl SseUsageParser {
     }
 
     fn apply(&mut self, event: StreamEvent) {
-        let raw = match event.kind {
-            EventType::MessageStart => event.message.and_then(|message| message.usage),
-            EventType::MessageDelta => event.usage,
+        let (model, raw) = match event.kind {
+            EventType::MessageStart => event
+                .message
+                .map_or((None, None), |message| (message.model, message.usage)),
+            EventType::MessageDelta => {
+                self.saw_delta = true;
+                (None, event.usage)
+            }
             EventType::MessageStop => {
                 self.completed = true;
-                None
+                (None, None)
             }
             EventType::Error => {
                 self.saw_error = true;
-                None
+                (None, None)
             }
-            EventType::Other => None,
+            EventType::Other => (None, None),
         };
         if let Some(raw) = raw {
-            let merged = raw.merge_into(self.usage.unwrap_or_default());
-            self.usage = Some(merged.usage);
-            self.uncertain |= merged.had_invalid_count;
+            self.usage = Some(self.merger.usage(&raw, self.usage.unwrap_or_default()));
         }
+        self.response_model = self
+            .merger
+            .model(self.response_model.take(), model.as_ref());
     }
 }
 
@@ -363,16 +284,20 @@ fn strip_leading_space(value: &[u8]) -> &[u8] {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::usage::{InferenceGeo, ServiceTier, Speed};
 
-    const COMPLETE: &str = include_str!("../tests/fixtures/stream_complete.sse");
-    const ERROR_MIDWAY: &str = include_str!("../tests/fixtures/stream_error_midway.sse");
-    const NO_USAGE: &str = include_str!("../tests/fixtures/stream_no_usage.sse");
+    const COMPLETE: &str = include_str!("../../tests/fixtures/stream_complete.sse");
+    const ERROR_MIDWAY: &str = include_str!("../../tests/fixtures/stream_error_midway.sse");
+    const NO_USAGE: &str = include_str!("../../tests/fixtures/stream_no_usage.sse");
+
+    const FULL: &str = include_str!("../../tests/fixtures/stream_full_usage.sse");
 
     const COMPLETE_USAGE: Usage = Usage {
         input_tokens: 25,
         output_tokens: 15,
         cache_creation_input_tokens: 0,
         cache_read_input_tokens: 10,
+        ..Usage::ZERO
     };
 
     fn summarize(chunks: &[&[u8]]) -> StreamSummary {
@@ -405,55 +330,6 @@ mod tests {
 
     fn event(json: &str) -> String {
         format!("data: {json}\n\n")
-    }
-
-    // --- JSON (non-streaming) ---
-
-    #[test]
-    fn json_usage_reads_all_four_counts() {
-        let body = br#"{"id":"msg_01","usage":{"input_tokens":3,"output_tokens":2,
-            "cache_creation_input_tokens":5,"cache_read_input_tokens":7}}"#;
-
-        let usage = Usage::from_message_json(body).unwrap();
-
-        assert_eq!(
-            usage,
-            Usage {
-                input_tokens: 3,
-                output_tokens: 2,
-                cache_creation_input_tokens: 5,
-                cache_read_input_tokens: 7,
-            }
-        );
-    }
-
-    #[test]
-    fn json_usage_treats_missing_and_null_cache_counts_as_zero() {
-        let body =
-            br#"{"usage":{"input_tokens":3,"output_tokens":2,"cache_read_input_tokens":null}}"#;
-
-        let usage = Usage::from_message_json(body).unwrap();
-
-        assert_eq!(usage.cache_creation_input_tokens, 0);
-        assert_eq!(usage.cache_read_input_tokens, 0);
-    }
-
-    #[test]
-    fn json_without_usage_gives_none() {
-        for body in [
-            &br#"{"type":"error"}"#[..],
-            br#"{"usage":null}"#,
-            b"not json",
-        ] {
-            assert_eq!(Usage::from_message_json(body), None);
-        }
-    }
-
-    #[test]
-    fn json_float_counts_are_still_counted() {
-        let usage = Usage::from_message_json(br#"{"usage":{"input_tokens":5.0}}"#).unwrap();
-
-        assert_eq!(usage.input_tokens, 5);
     }
 
     // --- SSE: framing ---
@@ -649,5 +525,163 @@ mod tests {
 
         assert_eq!(summary.usage, Some(COMPLETE_USAGE));
         assert!(!summary.usage_uncertain);
+    }
+
+    // --- SSE: pricing details and the response model ---
+
+    #[test]
+    fn full_stream_reads_every_pricing_detail_under_any_split() {
+        // Arrange
+        let expected = Usage {
+            input_tokens: 2095,
+            output_tokens: 503,
+            cache_creation_input_tokens: 2051,
+            cache_read_input_tokens: 1800,
+            cache_creation_5m_input_tokens: 51,
+            cache_creation_1h_input_tokens: 2000,
+            // Cumulative in message_delta: 2 searches, 1 fetch.
+            web_search_requests: 2,
+            web_fetch_requests: 1,
+            service_tier: Some(ServiceTier::Standard),
+            inference_geo: Some(InferenceGeo::Us),
+            speed: Some(Speed::Fast),
+        };
+        let bytes = FULL.as_bytes();
+
+        for split in 0..=bytes.len() {
+            // Act
+            let summary = summarize(&[&bytes[..split], &bytes[split..]]);
+
+            // Assert
+            assert_eq!(summary.usage, Some(expected), "split at {split}");
+            assert_eq!(
+                summary.response_model.as_deref(),
+                Some("claude-opus-5-5"),
+                "split at {split}"
+            );
+            assert!(!summary.usage_uncertain, "split at {split}");
+        }
+    }
+
+    #[test]
+    fn dimension_that_changes_between_events_becomes_unknown_and_flagged() {
+        // Arrange
+        let stream = [
+            event(r#"{"type":"message_start","message":{"usage":{"input_tokens":5,"service_tier":"standard"}}}"#),
+            event(r#"{"type":"message_delta","usage":{"output_tokens":4,"service_tier":"priority"}}"#),
+        ]
+        .concat();
+
+        // Act
+        let summary = summarize_str(&stream);
+
+        // Assert
+        assert_eq!(
+            summary.usage.unwrap().service_tier,
+            Some(ServiceTier::Unknown)
+        );
+        assert!(summary.usage_uncertain);
+    }
+
+    #[test]
+    fn repeated_dimension_with_the_same_value_is_not_flagged() {
+        // Arrange
+        let stream = [
+            event(
+                r#"{"type":"message_start","message":{"model":"m","usage":{"input_tokens":5,"speed":"fast"}}}"#,
+            ),
+            event(r#"{"type":"message_delta","usage":{"output_tokens":4,"speed":"fast"}}"#),
+        ]
+        .concat();
+
+        // Act
+        let summary = summarize_str(&stream);
+
+        // Assert
+        assert_eq!(summary.usage.unwrap().speed, Some(Speed::Fast));
+        assert!(!summary.usage_uncertain);
+    }
+
+    #[test]
+    fn server_tool_counts_never_go_down() {
+        // Arrange
+        let stream = [
+            event(
+                r#"{"type":"message_delta","usage":{"server_tool_use":{"web_search_requests":3}}}"#,
+            ),
+            event(
+                r#"{"type":"message_delta","usage":{"server_tool_use":{"web_search_requests":1}}}"#,
+            ),
+        ]
+        .concat();
+
+        // Act
+        let usage = summarize_str(&stream).usage.unwrap();
+
+        // Assert
+        assert_eq!(usage.web_search_requests, 3);
+    }
+
+    #[test]
+    fn response_model_from_message_start_is_sanitised() {
+        // Arrange
+        let stream = event(
+            r#"{"type":"message_start","message":{"model":"bad model\n","usage":{"input_tokens":1}}}"#,
+        );
+
+        // Act
+        let summary = summarize_str(&stream);
+
+        // Assert
+        assert_eq!(summary.response_model.as_deref(), Some("invalid"));
+    }
+
+    #[test]
+    fn a_second_different_response_model_is_flagged_and_invalid() {
+        // Arrange
+        let stream = [
+            event(r#"{"type":"message_start","message":{"model":"claude-haiku-5-5","usage":{"input_tokens":1}}}"#),
+            event(r#"{"type":"message_start","message":{"model":"claude-opus-5-5","usage":{"input_tokens":1}}}"#),
+        ]
+        .concat();
+
+        // Act
+        let summary = summarize_str(&stream);
+
+        // Assert
+        // Neither model can be trusted, so pricing takes the unknown-model path.
+        assert_eq!(summary.response_model.as_deref(), Some("invalid"));
+        assert!(summary.usage_uncertain);
+    }
+
+    #[test]
+    fn completed_stream_without_message_delta_is_flagged() {
+        // Arrange: output_tokens is only final in message_delta.
+        let stream = [
+            event(r#"{"type":"message_start","message":{"model":"m","usage":{"input_tokens":5,"output_tokens":1}}}"#),
+            event(r#"{"type":"message_stop"}"#),
+        ]
+        .concat();
+
+        // Act
+        let summary = summarize_str(&stream);
+
+        // Assert
+        assert_eq!(summary.outcome, StreamOutcome::Completed);
+        assert!(summary.usage_uncertain);
+    }
+
+    #[test]
+    fn stream_without_response_model_is_flagged() {
+        // Arrange
+        let stream = [
+            event(r#"{"type":"message_start","message":{"usage":{"input_tokens":5,"output_tokens":1}}}"#),
+            event(r#"{"type":"message_delta","usage":{"output_tokens":4}}"#),
+            event(r#"{"type":"message_stop"}"#),
+        ]
+        .concat();
+
+        // Act + Assert
+        assert!(summarize_str(&stream).usage_uncertain);
     }
 }
