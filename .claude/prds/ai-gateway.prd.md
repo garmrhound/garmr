@@ -56,12 +56,18 @@ We'll know we're right when **3 design partners from the author's customer conve
   - **Default**: fast, best-effort. Simultaneous requests may overshoot slightly, within the target above.
   - **Strict**: optional, with zero overshoot. Not the default.
 - Budget limits must hold when several copies of the container run at once.
-- Budget data is read from a cache. On a cache miss it is loaded from a backing API.
+- Organisations, teams, developers, keys and budgets are managed through Garmr's own **admin API** and stored in Postgres. Each gateway keeps them in an in-memory cache. See ADR 0003.
+- Two policies are selectable per organisation, with team overrides (ADR 0004):
+  - when the spend store is unavailable: allow (default) or block;
+  - when a budget is exhausted: block (default) or alert (soft limit).
+- Authentication never fails open, whatever the policy.
 
 ### Pricing
 - Cost is calculated per request from a **per-model price list**. It covers input, output, cached-read and cached-write tokens, plus reasoning and batch tiers where the provider has them.
-- In the MVP, prices come from a **separate pricing API**, built by the author, that tracks providers' current published prices and returns costs.
+- Cost is computed **inside the gateway** from a versioned **price catalog** (ADR 0001): a catalog built into each release, a signed catalog later fetched from the **pricing API** built by the author, and organisation overrides on top.
+- The pricing API publishes catalogs. It never computes costs per request, so pricing adds no latency and has no outage mode.
 - An organisation can override prices with its own negotiated rates.
+- The model priced is the one Anthropic reports in its response. An unknown model or pricing dimension is never charged $0.
 
 ### Visibility
 - Every response tells the caller how much of their budget is left, through response headers.
@@ -69,9 +75,9 @@ We'll know we're right when **3 design partners from the author's customer conve
 - Usage logs and metrics are recorded per developer, per team and per model.
 
 ### Deployment
-- Ships as a **single small container image** that runs with plain `docker run`. Platform-specific targets like Cloud Run or Kubernetes come later.
-- The gateway holds no state of its own; shared state lives in the cache and backing API.
-- Configured through config files.
+- Ships as a **single small container image** plus **Postgres**, the only persistent dependency (no Redis). Development starts both with `docker compose up` and a seed file. Platform-specific targets like Cloud Run or Kubernetes come later.
+- The gateway holds no state of its own; shared state lives in Postgres: an append-only spend ledger, with in-memory counters in each instance (ADR 0002).
+- Gateway settings come from config files; organisations, budgets and keys from the admin API.
 
 ### Provider API
 - The MVP supports **Anthropic models only**, including streaming responses.
@@ -105,7 +111,8 @@ We'll know we're right when **3 design partners from the author's customer conve
 | # | Milestone | Outcome | Status | Plan |
 |---|---|---|---|---|
 | 1 | Anthropic passthrough | A developer calls Claude through the gateway with a gateway-issued key, including streaming. Usage is logged per developer and team. | complete | `.claude/plans/ai-gateway-m1-anthropic-passthrough.plan.md` |
-| 2 | Dollar & token budgets | Budgets per developer and team are enforced, with reset periods. Requests are blocked when a budget is used up. Costs come from the pricing API. | pending | — |
+| 2a | Dollar & token budgets | Budgets per developer and team are enforced, with reset periods, from a Postgres ledger. Costs come from the built-in price catalog with org overrides. Admin API with a bootstrap token and an audit log. Outage and exhaustion policies are selectable. | pending | — |
+| 2b | Admin access & tooling | Single sign-on and roles for admins (org admin, team manager, finance). `garmr admin` command line. Budget import as code. | pending | — |
 | 3 | Budget visibility | Remaining budget appears in response headers and from the "my budget" endpoint. Prometheus metrics. | pending | — |
 | 3b | OpenAI-compatible endpoint | OpenAI SDK clients call Claude through `/v1/chat/completions`, streaming included. Budgets apply the same way. | pending | — |
 | 4 | Multiple instances | Budgets stay consistent across several running containers. Image published. | pending | — |
@@ -117,10 +124,13 @@ We'll know we're right when **3 design partners from the author's customer conve
 - [x] **One company per deployment, or many?** Decided: one company per deployment, with an organisation level in the data model.
 - [x] **License**: Decided: Apache-2.0. Paid enterprise features may later ship separately under another license (open core).
 - [x] **Request format**: Decided: both Anthropic native and OpenAI-compatible.
-- [ ] Where does **spend** live? Budget *definitions* come from cache plus the backing API. Shared running spend across instances needs a home, and that decides how much default mode can overshoot.
-- [ ] What happens if the pricing API is unavailable? Fail open (allow requests), fail closed (block), or use the last-known prices?
+- [x] Where does **spend** live? Decided: an append-only ledger in Postgres with in-memory counters; leases across instances in milestone 4 (ADR 0002).
+- [x] Where are budgets defined? Decided: an admin API backed by Postgres (ADR 0003).
+- [x] What happens if the pricing API is unavailable? Decided: nothing. Costs are computed locally from the catalog; a fetched catalog keeps its last good copy (ADR 0001).
+- [x] Should an outage or an exhausted budget block developers? Decided: both are selectable policies (ADR 0004).
 - [ ] Which model does "switch to a cheaper model" pick, and who configures it?
-- [ ] Do developers belong to exactly one team, or can they be in several?
+- [ ] Do developers belong to exactly one team, or can they be in several? Proposed in ADR 0003: the team charged is the key's team, so a developer in several teams holds one key per team.
+- [ ] When does the admin UI land? It was out of scope for the MVP, but ADR 0004's policies are meant to be set from a control-plane UI.
 - [ ] Should budgets also apply at organisation level and per project or app, or only per developer and per team?
 
 ## Risks
@@ -134,4 +144,4 @@ We'll know we're right when **3 design partners from the author's customer conve
 | Solo-maintainer bandwidth | High | Medium | Narrow scope; recruit contributors after the OSS release |
 
 ---
-*Status: DRAFT. Requirements only; implementation planning pending via /plan.*
+*Status: DRAFT. Milestone 1 complete. Milestone 2 design decisions are in `docs/adr/`; planning for 2a next via /plan.*

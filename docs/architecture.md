@@ -187,16 +187,24 @@ flowchart LR
         CKS["ConfigKeyStore<br/>(TOML)"]
         LUS["LogUsageSink<br/>(log lines)"]
     end
-    subgraph m2["Milestone 2"]
-        CacheKS["Cache + API KeyStore<br/>identity + budget lookup"]
-        BudgetSink["Budget sink<br/>settle cost per record"]
-        Reserve["Reservation before send<br/>(fail closed when uncertain)"]
+    subgraph m2["Milestone 2a"]
+        CacheKS["Cached KeyStore<br/>keys + identities from Postgres"]
+        Ledger["Ledger sink<br/>settle cost per record"]
+        Reserve["Reserve before send<br/>developer + team budgets"]
+        Catalog["Price catalog<br/>built-in + org overrides"]
+        Admin["Admin API<br/>separate port, audit log"]
+        PG[("Postgres<br/>control plane + ledger")]
     end
     KeyStoreTrait{{"KeyStore trait"}} --> CKS
     KeyStoreTrait -.-> CacheKS
     SinkTrait{{"UsageSink trait"}} --> LUS
-    SinkTrait -.-> BudgetSink
+    SinkTrait -.-> Ledger
     Recorder["UsageRecorder<br/>(proxy handler)"] -.-> Reserve
+    Ledger -.-> Catalog
+    CacheKS -.-> PG
+    Reserve -.-> PG
+    Ledger -.-> PG
+    Admin -.-> PG
 ```
 
-The proxy, metering and parser stay as they are. Milestone 2 adds implementations behind the existing traits, plus a reservation step in the handler before the request is sent.
+The proxy, metering and parser stay as they are. Milestone 2a adds implementations behind the existing traits, a reservation step in the handler before the request is sent, and the admin API on its own listener. The decisions behind this are in [`adr/`](adr/README.md).

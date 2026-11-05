@@ -1,0 +1,10 @@
+# Architecture decision records
+
+Each record explains one decision: the context, what was decided, the consequences and the alternatives turned down. Records are not edited after acceptance. A changed decision gets a new record that supersedes the old one.
+
+| # | Decision | Status |
+|---|---|---|
+| [0001](0001-price-catalog.md) | Prices come from a versioned catalog, and Garmr computes cost itself | Accepted |
+| [0002](0002-spend-ledger-postgres.md) | Spend is an append-only ledger in Postgres, with an in-memory cache | Accepted |
+| [0003](0003-control-plane-admin-api.md) | Organisations, keys and budgets are managed through an admin API backed by Postgres | Accepted |
+| [0004](0004-failure-and-exhaustion-policy.md) | What happens on an outage and on an exhausted budget are separate, selectable policies | Accepted |

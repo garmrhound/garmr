@@ -1,0 +1,38 @@
+# ADR 0004: What happens on an outage and on an exhausted budget are separate, selectable policies
+
+- **Status:** Accepted
+- **Date:** 2026-11-05
+- **Milestone:** 2a
+
+## Context
+
+Two different situations get mixed up as "should developers be blocked?":
+
+1. **An outage.** Postgres is unavailable, so spend can't be recorded or checked durably.
+2. **An exhausted budget.** Accounting works, and the developer or team has spent its limit.
+
+Organisations answer these differently. Some never want an infrastructure fault to stop developers. Others want budgets to be hard limits at all times. Some want budgets to warn rather than block.
+
+## Decision
+
+Two independent settings, managed through the control plane ([ADR 0003](0003-control-plane-admin-api.md)). Each is set per organisation, and a team can override it.
+
+| Setting | Values | Default |
+|---|---|---|
+| `on_store_unavailable` | `allow`: requests continue, checked against the in-memory counters; ledger writes are buffered and replayed. `block`: requests fail with 503 | `allow` |
+| `on_budget_exhausted` | `block`: the request fails with 403 and a clear message, so SDKs don't retry. `alert`: the request goes through, and the overrun is logged and flagged (the PRD's soft limit) | `block` |
+
+**Rules that no setting changes:**
+
+- **Authentication never fails open.** All active keys are cached in memory and kept current. During an outage only keys created during it are rejected.
+- **Every request is recorded.** With `allow` during an outage, ledger writes go to a bounded buffer and are replayed when Postgres returns. If the buffer fills, Garmr logs an error and switches to `block` for the rest of the outage, so spend is never silently lost.
+- **An outage is loud.** It produces an error log, a metric (milestone 3) and a flag on the records written during it.
+- Overshoot during an `allow` outage can exceed the 5% target. The replayed ledger shows exactly how much.
+
+The other exhaustion actions (switch to a cheaper model, approval workflows) and strict zero-overshoot enforcement remain in milestone 5.
+
+## Consequences
+
+- An organisation can say "never block developers" (`allow`, `alert`), "hard limits always" (`block`, `block`), or anything between.
+- `alert` brings the PRD's soft limit forward from milestone 5 into milestone 2a. It costs little, since it's the same accounting without the rejection.
+- The bounded buffer is a new component that needs a size limit and tests for replay.
