@@ -39,7 +39,7 @@ A **control plane**, made of an admin API and Postgres, holds organisations, tea
 |---|---|---|
 | Admin login | A bootstrap admin token from the environment | Single sign-on (OIDC) for admins |
 | Permissions | One admin role | Roles: org admin, team manager (can top up their own team), read-only finance |
-| Tooling | The API, plus a seed file applied on first start | `garmr admin …` command line, budget import as code, later a Terraform provider and a UI |
+| Tooling | The API, plus a seed file applied on first start | 2b: `garmr admin …` command line and budget import as code. 2c: a web UI. Later: a Terraform provider |
 | Audit | Every change recorded | Export |
 
 ## Consequences

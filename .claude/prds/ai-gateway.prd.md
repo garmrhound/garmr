@@ -95,7 +95,7 @@ We'll know we're right when **3 design partners from the author's customer conve
 **MVP**: an Anthropic-only gateway in a single container, with gateway-issued keys mapped to developer and team. It enforces dollar and token budgets per developer and team, with reset periods and block-on-exhaustion. Costs come from the pricing API. Remaining budget is reported in response headers and through an endpoint, with usage logs and metrics.
 
 **Out of scope (MVP)**
-- Admin UI. Configuration is via files and API.
+- Admin UI in the first budget release (2a). It follows as milestone 2c, after admin sign-on and roles (2b).
 - Semantic or exact caching of LLM responses. It's a different value proposition, deferred.
 - PII and prompt guardrails. Deferred, since vendors like Apigee's Model Armor cover this.
 - MCP / A2A proxying. Table stakes for agent gateways, but not core to the budget problem.
@@ -113,6 +113,7 @@ We'll know we're right when **3 design partners from the author's customer conve
 | 1 | Anthropic passthrough | A developer calls Claude through the gateway with a gateway-issued key, including streaming. Usage is logged per developer and team. | complete | `.claude/plans/ai-gateway-m1-anthropic-passthrough.plan.md` |
 | 2a | Dollar & token budgets | Budgets per developer and team are enforced, with reset periods, from a Postgres ledger. Costs come from the built-in price catalog with org overrides. Admin API with a bootstrap token and an audit log. Outage and exhaustion policies are selectable. | pending | — |
 | 2b | Admin access & tooling | Single sign-on and roles for admins (org admin, team manager, finance). `garmr admin` command line. Budget import as code. | pending | — |
+| 2c | Control-plane UI | A web UI over the admin API: organisations, teams, developers, keys, budgets, price overrides, outage and exhaustion policies, and the audit log. | pending | — |
 | 3 | Budget visibility | Remaining budget appears in response headers and from the "my budget" endpoint. Prometheus metrics. | pending | — |
 | 3b | OpenAI-compatible endpoint | OpenAI SDK clients call Claude through `/v1/chat/completions`, streaming included. Budgets apply the same way. | pending | — |
 | 4 | Multiple instances | Budgets stay consistent across several running containers. Image published. | pending | — |
@@ -129,8 +130,8 @@ We'll know we're right when **3 design partners from the author's customer conve
 - [x] What happens if the pricing API is unavailable? Decided: nothing. Costs are computed locally from the catalog; a fetched catalog keeps its last good copy (ADR 0001).
 - [x] Should an outage or an exhausted budget block developers? Decided: both are selectable policies (ADR 0004).
 - [ ] Which model does "switch to a cheaper model" pick, and who configures it?
-- [ ] Do developers belong to exactly one team, or can they be in several? Proposed in ADR 0003: the team charged is the key's team, so a developer in several teams holds one key per team.
-- [ ] When does the admin UI land? It was out of scope for the MVP, but ADR 0004's policies are meant to be set from a control-plane UI.
+- [x] Do developers belong to exactly one team, or can they be in several? Decided: a developer can be in several teams, with one key per team. The team charged is the key's team (ADR 0003).
+- [x] When does the admin UI land? Decided: milestone 2c, after 2b. It manages everything the admin API does, including ADR 0004's policies.
 - [ ] Should budgets also apply at organisation level and per project or app, or only per developer and per team?
 
 ## Risks
