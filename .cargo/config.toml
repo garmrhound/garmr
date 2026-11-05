@@ -1,0 +1,4 @@
+# Points `cargo test` and `cargo run` at the compose Postgres (see compose.yaml).
+# A DATABASE_URL already in the environment wins.
+[env]
+DATABASE_URL = "postgres://garmr:garmr-dev-only@127.0.0.1:5432/garmr"

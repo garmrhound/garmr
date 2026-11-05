@@ -146,7 +146,10 @@ Architecture and sequence diagrams are in [`docs/`](docs/README.md): the request
 
 ## Development
 
+Some tests need Postgres. Start the local one first (Docker required); `.cargo/config.toml` points `cargo test` and `cargo run` at it, unless `DATABASE_URL` is already set:
+
 ```sh
+docker compose up -d --wait postgres
 cargo fmt --check
 cargo clippy --all-targets -- -D warnings
 cargo test
@@ -154,7 +157,7 @@ cargo llvm-cov --ignore-filename-regex 'src/main\.rs' --fail-under-lines 80
 cargo deny check   # advisories, licences, sources
 ```
 
-The tests never call the real API. They use `wiremock` and small scripted TCP servers as a fake Anthropic. To check against the real thing (this costs a few tokens):
+The database tests use `#[sqlx::test]`, which creates a fresh, throwaway database for each test. The tests never call the real API. They use `wiremock` and small scripted TCP servers as a fake Anthropic. To check against the real thing (this costs a few tokens):
 
 ```sh
 ANTHROPIC_API_KEY=sk-ant-... scripts/smoke-test.sh

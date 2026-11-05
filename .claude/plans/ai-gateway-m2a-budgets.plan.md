@@ -293,6 +293,18 @@ Each task is test-first: RED, then GREEN, with Arrange-Act-Assert tests. 🔒 ma
   - Record the change in dependency count (`cargo tree -e normal --prefix none | sort -u | wc -l`, before and after).
 - **Mirror**: `Upstream::new`: fallible setup with a typed error that echoes nothing.
 - **Validate**: `#[sqlx::test]` applies migrations and runs `SELECT 1`; `cargo deny check` passes; the Docker build still works.
+- **Done (2026-11-05)**:
+  - sqlx 0.9.0 (MSRV 1.94) with `tls-rustls-aws-lc-rs`, the same TLS backend reqwest already uses; time 0.3.55. `rust-version` 1.85 → 1.94, which also enabled clippy's `collapsible_if` for let-chains (one fix in `usage.rs`).
+  - Dependencies: 182 → 268 crates (`-e normal`); 161 → 225 compiled into the binary (`-e normal,no-proc-macro`). Swapping `macros` for `derive` does not reduce it. `cargo deny` passes; new duplicate-version warnings only (`sha2`, `digest`, `base64`, `hashbrown`, `syn`).
+  - Image unchanged at 14.3 MB: nothing calls the store yet, so sqlx is not linked in. Expect growth at Task 7.
+  - `build.rs` reruns the build when `migrations/` changes. `.cargo/config.toml` sets the dev `DATABASE_URL`; `.dockerignore` keeps it out of the image.
+  - The unreachable-server test takes 5 s (sqlx retries until `ACQUIRE_TIMEOUT`).
+  - Review fixed: older replicas tolerate newer migrations (`ignore_missing`, expand-only rule in `migrations/README.md`); wrong-password leak test; `PgConnectOptions` Debug warning; doc comments.
+  - **Review follow-ups (deferred):**
+    - Task 7 🔒: reject any `sslmode` weaker than `verify-full` after parsing (this also catches `PGSSLMODE` from the environment), with a static `StoreInitError::InsecureTransport`. Allow plaintext only through an explicit config flag for local development, never inferred from the host. Support a private CA (`sslrootcert`). Test that `prefer` and a missing `sslmode` are rejected.
+    - Task 7: `main` reads `DATABASE_URL` (or `DATABASE_URL_FILE`) as required, with no default. Never use `env!`/`option_env!` for it: the `.cargo/config.toml` value is for local runs only.
+    - Task 7: consider `disable_statement_logging()` once queries carry sensitive SQL text.
+    - Task 5: the migration test asserts `migration_count() > 0` once the first schema lands (today it passes with 0 migrations).
 
 ### Task 2: Money and periods (pure)
 - **Action**: `Micros` with exact decimal parsing (at most 6 decimal places; no negatives, exponents or overflow), checked operations and rounding up. `period_start` for UTC daily, ISO-week and monthly periods.

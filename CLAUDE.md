@@ -5,6 +5,7 @@ Garmr is a lean Rust LLM gateway (axum 0.8, reqwest 0.13 with rustls, tokio). Pr
 ## Commands
 
 ```sh
+docker compose up -d --wait postgres          # needed by the database tests
 cargo fmt --check
 cargo clippy --all-targets -- -D warnings
 cargo test
@@ -27,6 +28,7 @@ Diagrams of the architecture, request flows, usage accounting and operations are
 | `usage` | The SSE and JSON usage parser: incremental, monotonic counts, flags uncertainty. |
 | `metering` | `MeteredBody`: meters chunks as they stream and reports once at end or drop. |
 | `record` | `UsageRecord`, the `UsageSink` trait, and the `UsageRecorder` guard (exactly one record per request). |
+| `store` | `PgStore`: the Postgres pool and embedded migrations (`migrations/`, applied at startup). Errors never echo the database URL. |
 | `request_id`, `logging`, `cli`, `keygen`, `error` | As named. |
 
 Accounting modules depend in one direction: `usage ← record ← metering ← proxy`. No module imports a module to its left. `record` also uses `identity`, `error` and `request_id`.
@@ -38,6 +40,7 @@ Accounting modules depend in one direction: `usage ← record ← metering ← p
 - **Exactly-once via ownership.** Anything that must happen once per request (usage records, budget settlement) is a guard holding an `Option<…>` that is taken on every exit path, with `Drop` as the fallback. Sinks run in `Drop`, so they must never block or panic.
 - **Never trust the client for accounting.** Choose the meter from upstream's response, not the request. Treat client-supplied fields (such as `model`) as labels only. When tokens might have been spent unseen, set `usage_uncertain` rather than reporting zero.
 - **Allowlists over denylists** for headers crossing the gateway, in both directions.
+- **Postgres.** Runtime `sqlx::query`/`query_as` with bind parameters only; no `query!` macros, so builds need no database. Every query is covered by a `#[sqlx::test]` against the compose Postgres. `DATABASE_URL` comes from `.cargo/config.toml` for local runs, or the environment. Migrations are append-only: never edit a committed one.
 - **Tests.** Write them first (RED, then GREEN), in Arrange-Act-Assert form, with descriptive names. Unit tests sit beside the code. Integration tests in `tests/` drive the real router against a fake Anthropic: `wiremock`, or `tests/common` scripted TCP servers when timing matters. Tests never call the real API.
 - **Known gaps** (no budgets, rate limiting, revocation or durable records yet) are listed in the README under "Not there yet". Keep that list true as milestones land.
 - **Secrets.** Keys exist only as SHA-256 hashes in config. The Anthropic key comes only from env, wrapped in `Secret` (redacted `Debug`). Header values holding keys are `set_sensitive`. Usage records and logs never contain prompts, responses or keys.

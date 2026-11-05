@@ -291,11 +291,11 @@ impl SseUsageParser {
             self.dispatch_event();
         } else if let Some(value) = line.strip_prefix(b"data:") {
             self.append_data(strip_leading_space(value));
-        } else if let Some(name) = line.strip_prefix(b"event:") {
-            if !RELEVANT_EVENTS.contains(&strip_leading_space(name)) {
-                self.ignoring_event = true;
-                self.data.clear();
-            }
+        } else if let Some(name) = line.strip_prefix(b"event:")
+            && !RELEVANT_EVENTS.contains(&strip_leading_space(name))
+        {
+            self.ignoring_event = true;
+            self.data.clear();
         }
         // `id:`, `retry:` and comments are not needed.
     }

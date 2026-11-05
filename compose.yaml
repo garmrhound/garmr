@@ -1,0 +1,23 @@
+# Local development only. Start Postgres with `docker compose up -d postgres`.
+# The password below is a throwaway for a database bound to loopback; never
+# reuse it anywhere else.
+services:
+  postgres:
+    # Digest-pinned so every developer gets the same image.
+    image: postgres:17-alpine@sha256:266d3c257594e195b309ae9d1805e54c788f1d7b375f56bf6c367aac6c917e7b
+    environment:
+      POSTGRES_USER: garmr
+      POSTGRES_PASSWORD: garmr-dev-only
+      POSTGRES_DB: garmr
+    ports:
+      - "127.0.0.1:5432:5432"
+    volumes:
+      - garmr-pg:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U garmr -d garmr"]
+      interval: 2s
+      timeout: 3s
+      retries: 15
+
+volumes:
+  garmr-pg:

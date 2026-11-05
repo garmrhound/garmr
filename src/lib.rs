@@ -11,6 +11,7 @@ pub mod metering;
 pub mod proxy;
 pub mod record;
 pub mod request_id;
+pub mod store;
 pub mod usage;
 
 use std::sync::Arc;

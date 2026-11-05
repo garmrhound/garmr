@@ -19,8 +19,10 @@
 FROM rust:1.99.1-slim-trixie@sha256:ea0999ff67355d958b8799b6751c879a6d770076d26047dca66f6e51e77930d3 AS build
 WORKDIR /src
 
-COPY Cargo.toml Cargo.lock ./
+COPY Cargo.toml Cargo.lock build.rs ./
 COPY src ./src
+# Embedded into the binary by `sqlx::migrate!`.
+COPY migrations ./migrations
 
 # Cache mounts keep the registry and build artefacts between builds;
 # the binary is copied out because cache mounts are not part of the layer.
