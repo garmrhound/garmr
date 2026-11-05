@@ -740,6 +740,26 @@ Each task is test-first: RED, then GREEN, with Arrange-Act-Assert tests. 🔒 ma
   - every mutation adds one audit row, and audit pagination works;
   - a test checks that every admin route appears in the OpenAPI spec, and that the spec lists no route the router lacks;
   - logs never contain the admin token, a key or `DATABASE_URL`.
+- **Done (2026-11-06)**:
+  - `admin_api`: its own router (`build_admin_app`) under `/admin/v1`, served by `main` on `[admin] listen_addr` (default `127.0.0.1:8081`; same port as the gateway is a config error; non-loopback warns). One signal stops both servers; they drain together (7 s), then the ledger flushes (2 s). If either server fails, both stop.
+  - Login: one `Authorization: Bearer` header; `GARMR_ADMIN_TOKEN` (or `_FILE`, at least 32 bytes) kept as its SHA-256, compared in constant time. Gateway keys never work. 401 logged at most once a second, never the token. Actor `bootstrap-admin`; the request ID goes into every audit row.
+  - 28 routes over the admin service (orgs, teams, developers, memberships, keys, budgets with disable, policies, price overrides) and new reads in `admin::queries` (paged lists, current spend in one repeatable-read snapshot, the audit log), plus the policies in effect from the gateway's own snapshot and today's catalog.
+  - `ApiError`: `{"error": {"type", "message"}}` with stable types; static messages (the admin service's, naming schema rules); parser and database text never echoed; 503 carries `Retry-After`. Bodies at most 64 KiB (413, not the 400 the Validate list said: more accurate), unknown fields refused.
+  - `docs/admin-api.openapi.yaml` (OpenAPI 3.1), kept equal to the route table by a test, plus a test that every table route answers 401 without the token.
+  - Tests: 30 in `tests/admin_api` (written straight after the handlers, then mutation-checked: breaking the token check, the spec or the body limit each fails them), 6 config unit tests (test-first), key-hash and token unit tests. Validate items all covered; a new key is accepted by the snapshot within 1 s.
+  - **Found while testing:** the log-capture test was flaky two ways: `sqlx::test`'s multi-threaded runtime moves the task off a thread-local subscriber (fixed with `WithSubscriber`), and the only routine admin log line is throttled process-wide (the test now also triggers an unthrottled error line).
+  - Review (Rust, security, database in parallel). No CRITICAL. Fixed:
+    - **Admin calls shared the gateway's pool, without limits** (database HIGH; security and Rust MEDIUM): a burst, or a slow page, could starve admission and settlement. The admin API now has its own pool (`PgStore::admin_pool`: 4 connections, `statement_timeout` 5 s, `lock_timeout` 2 s, idle-in-transaction 5 s), at most 8 requests in flight (more get 503 `busy`), 10 s per request including the body.
+    - **`$n IS NULL OR id > $n` paging degraded to a scan under generic plans** (database HIGH; 125 ms at 1.9M audit rows, measured). Cursors now `id > COALESCE($n, nil)`, an index condition.
+    - Spend read in one repeatable-read statement, with every counter key bound (cursor inside each union branch); `try_join` so one server's failure stops both; a JSON 405 (after the token check, so methods aren't revealed); a miswired path parameter is a 500, not "bad UUID".
+  - **Review follow-ups (deferred):**
+    - One all-powerful token: no per-admin identity in the audit log, no rotation without a restart, no brute-force throttling beyond the token's length (32+ bytes). SSO and per-org admins are milestone 2b.
+    - Slow-header (slowloris) protection on both listeners: axum's `serve` doesn't expose hyper's header timeout. Same as M1 Task 11's deferral; the admin port should stay on loopback or behind the TLS proxy.
+    - Tokens of low entropy pass (only length is checked).
+    - Indexes for paging: `memberships (team_id, id)`; `(org_id, id)` on budgets, policies and price overrides if their versions grow. Later migration.
+    - A full page always yields a `next_after`, so a client may fetch one empty page (fetch `limit + 1` to avoid it).
+    - A key whose create response is lost after commit has no known secret; revoke and reissue (documented in operations).
+    - The 401 line logs the request path (escaped, throttled); consider dropping it.
 
 ### Task 13: Concurrency, overshoot and latency (PRD targets)
 - **Action**: `tests/overshoot.rs`.

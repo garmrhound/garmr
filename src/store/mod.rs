@@ -32,11 +32,19 @@ pub use writer::LedgerWriter;
 /// un-revoking a key. Raised by the triggers in `migrations/`.
 pub const FORBIDDEN_CHANGE_SQLSTATE: &str = "GR001";
 
+/// Connections in the admin API's own pool ([`PgStore::admin_pool`]).
+pub const ADMIN_CONNECTIONS: u32 = 4;
+const ADMIN_ACQUIRE_TIMEOUT: Duration = Duration::from_secs(2);
+/// Longest any admin statement may run, as a Postgres interval.
+pub const ADMIN_STATEMENT_TIMEOUT: &str = "5s";
+const ADMIN_LOCK_TIMEOUT: &str = "2s";
+
 /// How big the pool is, and how long to wait for a connection.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PoolSettings {
     /// Upper bound on open connections. Authentication reads from memory, so
-    /// the pool serves reloads, ledger writes, reservations and admin calls.
+    /// the pool serves reloads, ledger writes and reservations. (The admin
+    /// API has a pool of its own.)
     /// The change listener has one more connection of its own.
     pub max_connections: u32,
     /// How long to wait for a free connection (or the first connect) before
@@ -113,6 +121,26 @@ impl PgStore {
         Self { pool }
     }
 
+    /// A small pool of its own for the admin API, on the same database: a
+    /// busy or abusive admin client can't take connections the gateway
+    /// needs. Every statement on it is bounded by [`ADMIN_STATEMENT_TIMEOUT`]
+    /// and every lock wait by [`ADMIN_LOCK_TIMEOUT`]. Connects lazily.
+    #[must_use]
+    pub fn admin_pool(&self) -> PgPool {
+        let options = (*self.pool.connect_options()).clone().options([
+            ("statement_timeout", ADMIN_STATEMENT_TIMEOUT),
+            ("lock_timeout", ADMIN_LOCK_TIMEOUT),
+            (
+                "idle_in_transaction_session_timeout",
+                ADMIN_STATEMENT_TIMEOUT,
+            ),
+        ]);
+        PgPoolOptions::new()
+            .max_connections(ADMIN_CONNECTIONS)
+            .acquire_timeout(ADMIN_ACQUIRE_TIMEOUT)
+            .connect_lazy_with(options)
+    }
+
     /// Applies any migrations not yet applied. sqlx holds a Postgres advisory
     /// lock while it runs, so replicas starting together don't race.
     ///
@@ -180,6 +208,14 @@ fn fault(error: &sqlx::Error) -> Fault {
         },
         _ => Fault::Other,
     }
+}
+
+/// Whether `error` means the database is down or overloaded, so the same
+/// request may work later (the admin API answers 503), rather than a
+/// request it will always refuse.
+#[must_use]
+pub fn is_unavailable(error: &sqlx::Error) -> bool {
+    fault(error) != Fault::Other
 }
 
 /// Whether Postgres answers a trivial query on a new connection within
@@ -261,6 +297,11 @@ mod tests {
         // Act + Assert
         for (error, expected) in &cases {
             assert_eq!(fault(error), *expected, "{error:?}");
+            assert_eq!(
+                is_unavailable(error),
+                *expected != Fault::Other,
+                "{error:?}"
+            );
         }
     }
 

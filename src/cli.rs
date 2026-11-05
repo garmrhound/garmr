@@ -22,7 +22,11 @@ Usage:
 Environment:
   GATEWAY_CONFIG     Config file path (default: config/gateway.toml)
   ANTHROPIC_API_KEY  The Anthropic API key the gateway uses upstream (required to serve)
+  DATABASE_URL       Postgres for keys, budgets and spend (required to serve)
+  GARMR_ADMIN_TOKEN  Bearer token for the admin API (required when [admin] is set)
   RUST_LOG           Log filter (default: info); usage records are always logged
+
+Each secret may instead be read from the file that <NAME>_FILE names.
 ";
 
 /// Parses the arguments after the program name.

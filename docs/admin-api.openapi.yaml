@@ -1,0 +1,920 @@
+openapi: 3.1.0
+info:
+  title: Garmr admin API
+  version: 1.0.0
+  description: |
+    Manage Garmr's control plane: orgs, teams, developers, memberships,
+    gateway keys, budgets, policies and price overrides, plus read-only
+    views of spend, prices and the audit log.
+
+    - Served on its own listener (`[admin] listen_addr`, default
+      `127.0.0.1:8081`), never on the gateway port.
+    - Every request needs `Authorization: Bearer <GARMR_ADMIN_TOKEN>`.
+      Gateway keys are never accepted.
+    - Bodies are JSON, at most 64 KiB; unknown fields are refused (400).
+    - Every change writes one audit row (actor `bootstrap-admin`, with the
+      response's `x-garmr-request-id`).
+    - Money is sent as decimal dollar strings (`"12.50"`) and returned as
+      integer micro-dollars (`*_micros`). Times are RFC 3339.
+    - A version (budget, policy, price override) without `effective_from`
+      starts when it is written. Spend is kept per subject and period, so a
+      new limit never resets it.
+    - Lists return `{"data": [...], "next_after": <cursor or null>}`; pass
+      `next_after` back as `after` for the next page.
+servers:
+  - url: http://127.0.0.1:8081
+security:
+  - adminToken: []
+paths:
+  /admin/v1/orgs:
+    get:
+      operationId: listOrgs
+      summary: List orgs, archived ones included
+      parameters:
+        - $ref: '#/components/parameters/AfterId'
+        - $ref: '#/components/parameters/Limit'
+      responses:
+        '200':
+          description: One page of orgs
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/OrgList' }
+        default: { $ref: '#/components/responses/Error' }
+    post:
+      operationId: createOrg
+      summary: Create an org
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/NewNamed' }
+      responses:
+        '201':
+          description: The new org
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Org' }
+        default: { $ref: '#/components/responses/Error' }
+  /admin/v1/orgs/{id}:
+    patch:
+      operationId: updateOrg
+      summary: Rename, archive or restore an org
+      parameters:
+        - $ref: '#/components/parameters/Id'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/NameChange' }
+      responses:
+        '200':
+          description: The org after the change
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Org' }
+        default: { $ref: '#/components/responses/Error' }
+  /admin/v1/orgs/{id}/teams:
+    get:
+      operationId: listTeams
+      summary: List an org's teams
+      parameters:
+        - $ref: '#/components/parameters/Id'
+        - $ref: '#/components/parameters/AfterId'
+        - $ref: '#/components/parameters/Limit'
+      responses:
+        '200':
+          description: One page of teams
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/TeamList' }
+        default: { $ref: '#/components/responses/Error' }
+    post:
+      operationId: createTeam
+      summary: Create a team in an active org
+      parameters:
+        - $ref: '#/components/parameters/Id'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/NewNamed' }
+      responses:
+        '201':
+          description: The new team
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Team' }
+        default: { $ref: '#/components/responses/Error' }
+  /admin/v1/teams/{id}:
+    patch:
+      operationId: updateTeam
+      summary: Rename, archive or restore a team
+      parameters:
+        - $ref: '#/components/parameters/Id'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/NameChange' }
+      responses:
+        '200':
+          description: The team after the change
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Team' }
+        default: { $ref: '#/components/responses/Error' }
+  /admin/v1/orgs/{id}/developers:
+    get:
+      operationId: listDevelopers
+      summary: List an org's developers
+      parameters:
+        - $ref: '#/components/parameters/Id'
+        - $ref: '#/components/parameters/AfterId'
+        - $ref: '#/components/parameters/Limit'
+      responses:
+        '200':
+          description: One page of developers
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/DeveloperList' }
+        default: { $ref: '#/components/responses/Error' }
+    post:
+      operationId: createDeveloper
+      summary: Create a developer in an active org
+      parameters:
+        - $ref: '#/components/parameters/Id'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/NewDeveloper' }
+      responses:
+        '201':
+          description: The new developer
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Developer' }
+        default: { $ref: '#/components/responses/Error' }
+  /admin/v1/developers/{id}:
+    patch:
+      operationId: updateDeveloper
+      summary: Change, archive or restore a developer
+      parameters:
+        - $ref: '#/components/parameters/Id'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/DeveloperChange' }
+      responses:
+        '200':
+          description: The developer after the change
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Developer' }
+        default: { $ref: '#/components/responses/Error' }
+  /admin/v1/teams/{id}/memberships:
+    get:
+      operationId: listMemberships
+      summary: List a team's memberships, removed ones included
+      parameters:
+        - $ref: '#/components/parameters/Id'
+        - $ref: '#/components/parameters/AfterId'
+        - $ref: '#/components/parameters/Limit'
+      responses:
+        '200':
+          description: One page of memberships
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/MembershipList' }
+        default: { $ref: '#/components/responses/Error' }
+    post:
+      operationId: addMembership
+      summary: Add a developer to a team
+      description: Re-adding a removed developer restores the same membership (and its spend), not its keys.
+      parameters:
+        - $ref: '#/components/parameters/Id'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/NewMembership' }
+      responses:
+        '201':
+          description: The membership
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Membership' }
+        default: { $ref: '#/components/responses/Error' }
+  /admin/v1/memberships/{id}:
+    delete:
+      operationId: removeMembership
+      summary: Remove a membership (soft) and revoke its keys
+      parameters:
+        - $ref: '#/components/parameters/Id'
+      responses:
+        '200':
+          description: The membership, marked removed
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Membership' }
+        default: { $ref: '#/components/responses/Error' }
+  /admin/v1/memberships/{id}/keys:
+    get:
+      operationId: listKeys
+      summary: List a membership's keys (metadata only, never secrets or hashes)
+      parameters:
+        - $ref: '#/components/parameters/Id'
+        - $ref: '#/components/parameters/AfterId'
+        - $ref: '#/components/parameters/Limit'
+      responses:
+        '200':
+          description: One page of keys
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/KeyList' }
+        default: { $ref: '#/components/responses/Error' }
+    post:
+      operationId: createKey
+      summary: Issue a key, or register an existing one by its SHA-256
+      description: |
+        Without `key_sha256`, a new key is generated and returned once in
+        `secret` (with `Cache-Control: no-store`); only its hash is stored.
+        The gateway accepts it within about a second. With `key_sha256`,
+        the key is registered by hash and no secret is returned. After a
+        503 or a lost response, list the membership's keys before retrying:
+        the key may exist without anyone holding its secret.
+      parameters:
+        - $ref: '#/components/parameters/Id'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/NewKey' }
+      responses:
+        '201':
+          description: The key, and its secret if one was generated
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/IssuedKey' }
+        default: { $ref: '#/components/responses/Error' }
+  /admin/v1/keys/{id}:
+    patch:
+      operationId: setKeyExpiry
+      summary: Set or clear an active key's expiry
+      parameters:
+        - $ref: '#/components/parameters/Id'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/KeyChange' }
+      responses:
+        '200':
+          description: The key after the change
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Key' }
+        default: { $ref: '#/components/responses/Error' }
+  /admin/v1/keys/{id}/revoke:
+    post:
+      operationId: revokeKey
+      summary: Revoke a key for good
+      parameters:
+        - $ref: '#/components/parameters/Id'
+      responses:
+        '200':
+          description: The revoked key
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Key' }
+        default: { $ref: '#/components/responses/Error' }
+  /admin/v1/orgs/{id}/budgets:
+    get:
+      operationId: listBudgets
+      summary: List every budget version of an org
+      parameters:
+        - $ref: '#/components/parameters/Id'
+        - $ref: '#/components/parameters/AfterId'
+        - $ref: '#/components/parameters/Limit'
+      responses:
+        '200':
+          description: One page of budget versions
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/BudgetList' }
+        default: { $ref: '#/components/responses/Error' }
+    post:
+      operationId: createBudget
+      summary: Add a budget version
+      parameters:
+        - $ref: '#/components/parameters/Id'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/NewBudget' }
+      responses:
+        '201':
+          description: The new version
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Budget' }
+        default: { $ref: '#/components/responses/Error' }
+  /admin/v1/orgs/{id}/budgets/disable:
+    post:
+      operationId: disableBudget
+      summary: Add a disabled version, removing a target's limit for one period
+      parameters:
+        - $ref: '#/components/parameters/Id'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/DisableBudget' }
+      responses:
+        '201':
+          description: The disabled version
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Budget' }
+        default: { $ref: '#/components/responses/Error' }
+  /admin/v1/orgs/{id}/policies:
+    get:
+      operationId: listPolicies
+      summary: List every policy version of an org and its teams
+      parameters:
+        - $ref: '#/components/parameters/Id'
+        - $ref: '#/components/parameters/AfterId'
+        - $ref: '#/components/parameters/Limit'
+      responses:
+        '200':
+          description: One page of policy versions
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/PolicyList' }
+        default: { $ref: '#/components/responses/Error' }
+    post:
+      operationId: setPolicy
+      summary: Add a policy version for the org, or for one team
+      description: A setting left out inherits (a team from its org, the org from the defaults). A team can only tighten its org's policies.
+      parameters:
+        - $ref: '#/components/parameters/Id'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/NewPolicy' }
+      responses:
+        '201':
+          description: The new version
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Policy' }
+        default: { $ref: '#/components/responses/Error' }
+  /admin/v1/orgs/{id}/policy:
+    get:
+      operationId: getOrgPolicy
+      summary: The org's policies in effect, as the gateway enforces them now
+      description: Read from the gateway's snapshot, which follows a change within about a second. An archived org is a 404.
+      parameters:
+        - $ref: '#/components/parameters/Id'
+      responses:
+        '200':
+          description: The policies in effect
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/PoliciesInEffect' }
+        default: { $ref: '#/components/responses/Error' }
+  /admin/v1/teams/{id}/policy:
+    get:
+      operationId: getTeamPolicy
+      summary: A team's policies in effect (the stricter of its org's and its own)
+      parameters:
+        - $ref: '#/components/parameters/Id'
+      responses:
+        '200':
+          description: The policies in effect
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/PoliciesInEffect' }
+        default: { $ref: '#/components/responses/Error' }
+  /admin/v1/orgs/{id}/price-overrides:
+    get:
+      operationId: listPriceOverrides
+      summary: List every price override version of an org
+      parameters:
+        - $ref: '#/components/parameters/Id'
+        - $ref: '#/components/parameters/AfterId'
+        - $ref: '#/components/parameters/Limit'
+      responses:
+        '200':
+          description: One page of override versions
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/PriceOverrideList' }
+        default: { $ref: '#/components/responses/Error' }
+    post:
+      operationId: createPriceOverride
+      summary: Add a price override version (rates, a discount, or both)
+      parameters:
+        - $ref: '#/components/parameters/Id'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/NewPriceOverride' }
+      responses:
+        '201':
+          description: The new version
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/PriceOverride' }
+        default: { $ref: '#/components/responses/Error' }
+  /admin/v1/orgs/{id}/spend:
+    get:
+      operationId: getOrgSpend
+      summary: Current spend of the org, its teams and its memberships
+      description: Each subject's counters for the current daily, weekly (ISO, from Monday) and monthly periods, UTC. Paged by subject id.
+      parameters:
+        - $ref: '#/components/parameters/Id'
+        - $ref: '#/components/parameters/AfterId'
+        - $ref: '#/components/parameters/Limit'
+      responses:
+        '200':
+          description: One page of subjects
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/SpendList' }
+        default: { $ref: '#/components/responses/Error' }
+  /admin/v1/catalog:
+    get:
+      operationId: getCatalog
+      summary: The built-in prices in force today, before any org's overrides
+      responses:
+        '200':
+          description: The catalog
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Catalog' }
+        default: { $ref: '#/components/responses/Error' }
+  /admin/v1/audit:
+    get:
+      operationId: listAudit
+      summary: The audit log, oldest first
+      parameters:
+        - name: after
+          in: query
+          description: The last audit id of the previous page.
+          schema: { type: integer, format: int64 }
+        - $ref: '#/components/parameters/Limit'
+      responses:
+        '200':
+          description: One page of audit entries
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/AuditList' }
+        default: { $ref: '#/components/responses/Error' }
+components:
+  securitySchemes:
+    adminToken:
+      type: http
+      scheme: bearer
+      description: The value of GARMR_ADMIN_TOKEN (at least 32 bytes).
+  parameters:
+    Id:
+      name: id
+      in: path
+      required: true
+      description: The id of the org, team, developer, membership or key the path names.
+      schema: { type: string, format: uuid }
+    AfterId:
+      name: after
+      in: query
+      description: The last id of the previous page (its `next_after`).
+      schema: { type: string, format: uuid }
+    Limit:
+      name: limit
+      in: query
+      description: Page size.
+      schema: { type: integer, minimum: 1, maximum: 500, default: 100 }
+  responses:
+    Error:
+      description: |
+        An error. `type` is stable:
+        `invalid_request` (400), `authentication_error` (401),
+        `not_found` (404), `method_not_allowed` (405), `conflict`,
+        `inactive`, `limit_reached` or `forbidden_change` (409),
+        `request_too_large` (413), `invalid_reference` (422), `internal`
+        (500), `busy` or `unavailable` (503, with `Retry-After`: retry).
+        At most 8 admin requests run at once and each gets 10 s; past
+        either, `busy` or `unavailable`.
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/Error' }
+  schemas:
+    Error:
+      type: object
+      required: [error]
+      properties:
+        error:
+          type: object
+          required: [type, message]
+          properties:
+            type:
+              type: string
+              enum: [invalid_request, authentication_error, not_found, method_not_allowed,
+                     conflict, inactive,
+                     limit_reached, forbidden_change, request_too_large, invalid_reference,
+                     internal, busy, unavailable]
+            message: { type: string }
+    Slug:
+      type: string
+      description: Lowercase letters, digits and hyphens, starting with a letter.
+    Usd:
+      type: string
+      description: A non-negative dollar amount with up to 6 decimal places, such as "12.50".
+      examples: ['12.50']
+    Timestamp: { type: string, format: date-time }
+    NullableTimestamp:
+      type: [string, 'null']
+      format: date-time
+    Period:
+      type: string
+      enum: [daily, weekly, monthly]
+    NewNamed:
+      type: object
+      additionalProperties: false
+      required: [slug, name]
+      properties:
+        slug: { $ref: '#/components/schemas/Slug' }
+        name: { type: string }
+    NameChange:
+      type: object
+      additionalProperties: false
+      description: At least one field. `archived` false restores.
+      properties:
+        name: { type: string }
+        archived: { type: boolean }
+    Org:
+      type: object
+      required: [id, slug, name, created_at, archived_at]
+      properties:
+        id: { type: string, format: uuid }
+        slug: { type: string }
+        name: { type: string }
+        created_at: { $ref: '#/components/schemas/Timestamp' }
+        archived_at: { $ref: '#/components/schemas/NullableTimestamp' }
+    Team:
+      type: object
+      required: [id, org_id, slug, name, created_at, archived_at]
+      properties:
+        id: { type: string, format: uuid }
+        org_id: { type: string, format: uuid }
+        slug: { type: string }
+        name: { type: string }
+        created_at: { $ref: '#/components/schemas/Timestamp' }
+        archived_at: { $ref: '#/components/schemas/NullableTimestamp' }
+    NewDeveloper:
+      type: object
+      additionalProperties: false
+      required: [slug, display_name]
+      properties:
+        slug: { $ref: '#/components/schemas/Slug' }
+        display_name: { type: string }
+        email: { type: [string, 'null'] }
+    DeveloperChange:
+      type: object
+      additionalProperties: false
+      description: At least one field. `email` null clears it; `archived` false restores.
+      properties:
+        display_name: { type: string }
+        email: { type: [string, 'null'] }
+        archived: { type: boolean }
+    Developer:
+      type: object
+      required: [id, org_id, slug, display_name, email, created_at, archived_at]
+      properties:
+        id: { type: string, format: uuid }
+        org_id: { type: string, format: uuid }
+        slug: { type: string }
+        display_name: { type: string }
+        email: { type: [string, 'null'] }
+        created_at: { $ref: '#/components/schemas/Timestamp' }
+        archived_at: { $ref: '#/components/schemas/NullableTimestamp' }
+    NewMembership:
+      type: object
+      additionalProperties: false
+      required: [developer_id]
+      properties:
+        developer_id: { type: string, format: uuid }
+    Membership:
+      type: object
+      required: [id, org_id, team_id, developer_id, created_at, removed_at]
+      properties:
+        id: { type: string, format: uuid }
+        org_id: { type: string, format: uuid }
+        team_id: { type: string, format: uuid }
+        developer_id: { type: string, format: uuid }
+        created_at: { $ref: '#/components/schemas/Timestamp' }
+        removed_at: { $ref: '#/components/schemas/NullableTimestamp' }
+    NewKey:
+      type: object
+      additionalProperties: false
+      required: [label]
+      properties:
+        label: { type: string }
+        key_sha256:
+          type: string
+          pattern: '^[0-9a-fA-F]{64}$'
+          description: Registers an existing key by its SHA-256 (from `garmr keygen`) instead of issuing one.
+    KeyChange:
+      type: object
+      additionalProperties: false
+      required: [expires_at]
+      properties:
+        expires_at: { $ref: '#/components/schemas/NullableTimestamp' }
+    Key:
+      type: object
+      required: [id, membership_id, label, status, expires_at, created_at, revoked_at]
+      properties:
+        id: { type: string, format: uuid }
+        membership_id: { type: string, format: uuid }
+        label: { type: string }
+        status: { type: string, enum: [active, revoked] }
+        expires_at: { $ref: '#/components/schemas/NullableTimestamp' }
+        created_at: { $ref: '#/components/schemas/Timestamp' }
+        revoked_at: { $ref: '#/components/schemas/NullableTimestamp' }
+    IssuedKey:
+      type: object
+      required: [key]
+      properties:
+        key: { $ref: '#/components/schemas/Key' }
+        secret:
+          type: string
+          description: The new key, shown this once. Absent for an imported key.
+    BudgetScope:
+      type: string
+      enum: [org, team, team_default_developer, developer]
+      description: |
+        `org` takes no ids; `team` (the team's total) and
+        `team_default_developer` (each developer in the team without a
+        budget of their own) take `team_id`; `developer` takes
+        `membership_id`.
+    NewBudget:
+      type: object
+      additionalProperties: false
+      required: [scope, period]
+      description: Needs `limit_usd`, `limit_tokens` or both. Zero blocks all spending.
+      properties:
+        scope: { $ref: '#/components/schemas/BudgetScope' }
+        team_id: { type: string, format: uuid }
+        membership_id: { type: string, format: uuid }
+        period: { $ref: '#/components/schemas/Period' }
+        limit_usd: { $ref: '#/components/schemas/Usd' }
+        limit_tokens: { type: integer, minimum: 0, maximum: 1000000000000000 }
+        effective_from: { $ref: '#/components/schemas/Timestamp' }
+    DisableBudget:
+      type: object
+      additionalProperties: false
+      required: [scope, period]
+      properties:
+        scope: { $ref: '#/components/schemas/BudgetScope' }
+        team_id: { type: string, format: uuid }
+        membership_id: { type: string, format: uuid }
+        period: { $ref: '#/components/schemas/Period' }
+        effective_from: { $ref: '#/components/schemas/Timestamp' }
+    Budget:
+      type: object
+      required: [id, org_id, scope, team_id, membership_id, period, limit_micros, limit_tokens,
+                 enabled, effective_from, created_at, created_by]
+      properties:
+        id: { type: string, format: uuid }
+        org_id: { type: string, format: uuid }
+        scope: { $ref: '#/components/schemas/BudgetScope' }
+        team_id: { type: [string, 'null'], format: uuid }
+        membership_id: { type: [string, 'null'], format: uuid }
+        period: { $ref: '#/components/schemas/Period' }
+        limit_micros: { type: [integer, 'null'], format: int64 }
+        limit_tokens: { type: [integer, 'null'], format: int64 }
+        enabled: { type: boolean }
+        effective_from: { $ref: '#/components/schemas/Timestamp' }
+        created_at: { $ref: '#/components/schemas/Timestamp' }
+        created_by: { type: string }
+    StoreUnavailable: { type: string, enum: [allow, block] }
+    BudgetExhausted: { type: string, enum: [block, alert] }
+    UnknownModel: { type: string, enum: [charge_reservation, block] }
+    Enforcement: { type: string, enum: [strict, loose] }
+    NewPolicy:
+      type: object
+      additionalProperties: false
+      properties:
+        team_id:
+          type: string
+          format: uuid
+          description: Omit for the org's own policy.
+        on_store_unavailable: { $ref: '#/components/schemas/StoreUnavailable' }
+        on_budget_exhausted: { $ref: '#/components/schemas/BudgetExhausted' }
+        on_unknown_model: { $ref: '#/components/schemas/UnknownModel' }
+        enforcement: { $ref: '#/components/schemas/Enforcement' }
+        effective_from: { $ref: '#/components/schemas/Timestamp' }
+    Policy:
+      type: object
+      required: [id, org_id, team_id, on_store_unavailable, on_budget_exhausted, on_unknown_model,
+                 enforcement, effective_from, created_at, created_by]
+      description: A stored version; null settings inherit.
+      properties:
+        id: { type: string, format: uuid }
+        org_id: { type: string, format: uuid }
+        team_id: { type: [string, 'null'], format: uuid }
+        on_store_unavailable: { type: [string, 'null'], enum: [allow, block, null] }
+        on_budget_exhausted: { type: [string, 'null'], enum: [block, alert, null] }
+        on_unknown_model: { type: [string, 'null'], enum: [charge_reservation, block, null] }
+        enforcement: { type: [string, 'null'], enum: [strict, loose, null] }
+        effective_from: { $ref: '#/components/schemas/Timestamp' }
+        created_at: { $ref: '#/components/schemas/Timestamp' }
+        created_by: { type: string }
+    PoliciesInEffect:
+      type: object
+      required: [on_store_unavailable, on_budget_exhausted, on_unknown_model, enforcement]
+      properties:
+        on_store_unavailable: { $ref: '#/components/schemas/StoreUnavailable' }
+        on_budget_exhausted: { $ref: '#/components/schemas/BudgetExhausted' }
+        on_unknown_model: { $ref: '#/components/schemas/UnknownModel' }
+        enforcement: { $ref: '#/components/schemas/Enforcement' }
+    Rates:
+      type: object
+      additionalProperties: false
+      required: [input, output, cache_write_5m, cache_write_1h, cache_read]
+      description: Dollars per million tokens.
+      properties:
+        input: { $ref: '#/components/schemas/Usd' }
+        output: { $ref: '#/components/schemas/Usd' }
+        cache_write_5m: { $ref: '#/components/schemas/Usd' }
+        cache_write_1h: { $ref: '#/components/schemas/Usd' }
+        cache_read: { $ref: '#/components/schemas/Usd' }
+    NewPriceOverride:
+      type: object
+      additionalProperties: false
+      properties:
+        provider:
+          type: string
+          default: anthropic
+        model:
+          type: string
+          description: Omit to cover every model of the provider.
+        discount_ppm:
+          type: integer
+          minimum: 0
+          maximum: 999999
+          default: 0
+          description: Parts per million off; 100000 is 10%.
+        rates_usd_per_mtok: { $ref: '#/components/schemas/Rates' }
+        effective_from: { $ref: '#/components/schemas/Timestamp' }
+    PriceOverride:
+      type: object
+      required: [id, org_id, provider, model, version, effective_from, input_micros, output_micros,
+                 cache_write_5m_micros, cache_write_1h_micros, cache_read_micros, discount_ppm,
+                 created_at, created_by]
+      properties:
+        id: { type: string, format: uuid }
+        org_id: { type: string, format: uuid }
+        provider: { type: string }
+        model: { type: [string, 'null'] }
+        version: { type: integer, format: int64 }
+        effective_from: { $ref: '#/components/schemas/Timestamp' }
+        input_micros: { type: [integer, 'null'], format: int64 }
+        output_micros: { type: [integer, 'null'], format: int64 }
+        cache_write_5m_micros: { type: [integer, 'null'], format: int64 }
+        cache_write_1h_micros: { type: [integer, 'null'], format: int64 }
+        cache_read_micros: { type: [integer, 'null'], format: int64 }
+        discount_ppm: { type: integer }
+        created_at: { $ref: '#/components/schemas/Timestamp' }
+        created_by: { type: string }
+    SubjectSpend:
+      type: object
+      required: [subject_kind, subject_id, periods]
+      properties:
+        subject_kind: { type: string, enum: [org, team, membership] }
+        subject_id: { type: string, format: uuid }
+        periods:
+          type: array
+          description: Daily, weekly, then monthly; zero where nothing is counted yet.
+          items:
+            type: object
+            required: [period, period_start, spent_micros, spent_tokens]
+            properties:
+              period: { $ref: '#/components/schemas/Period' }
+              period_start: { type: string, format: date }
+              spent_micros: { type: integer, format: int64 }
+              spent_tokens: { type: integer, format: int64 }
+    RatesMicros:
+      type: object
+      required: [input, output, cache_write_5m, cache_write_1h, cache_read]
+      description: Micro-dollars per million tokens.
+      properties:
+        input: { type: integer, format: int64 }
+        output: { type: integer, format: int64 }
+        cache_write_5m: { type: integer, format: int64 }
+        cache_write_1h: { type: integer, format: int64 }
+        cache_read: { type: integer, format: int64 }
+    Catalog:
+      type: object
+      required: [provider, version, models]
+      properties:
+        provider: { type: string }
+        version: { type: string }
+        models:
+          type: array
+          items:
+            type: object
+            required: [name, ids, effective_from, context_window, max_output, rates_micros_per_mtok,
+                       long_prompt, us_multiplier_ppm, fast_multiplier_ppm]
+            properties:
+              name: { type: string }
+              ids: { type: array, items: { type: string } }
+              effective_from: { type: string, format: date }
+              context_window: { type: integer }
+              max_output: { type: integer }
+              rates_micros_per_mtok: { $ref: '#/components/schemas/RatesMicros' }
+              long_prompt:
+                type: [object, 'null']
+                properties:
+                  above_tokens: { type: integer }
+                  rates_micros_per_mtok: { $ref: '#/components/schemas/RatesMicros' }
+              us_multiplier_ppm: { type: [integer, 'null'] }
+              fast_multiplier_ppm: { type: [integer, 'null'] }
+    AuditEntry:
+      type: object
+      required: [id, at, actor, action, entity_kind, entity_id, before, after, request_id]
+      properties:
+        id: { type: integer, format: int64 }
+        at: { $ref: '#/components/schemas/Timestamp' }
+        actor: { type: string }
+        action: { type: string, examples: [key.revoke] }
+        entity_kind: { type: string }
+        entity_id: { type: string, format: uuid }
+        before: { type: [object, 'null'] }
+        after: { type: [object, 'null'] }
+        request_id: { type: [string, 'null'] }
+    UuidCursor: { type: [string, 'null'], format: uuid }
+    OrgList:
+      type: object
+      required: [data, next_after]
+      properties:
+        data: { type: array, items: { $ref: '#/components/schemas/Org' } }
+        next_after: { $ref: '#/components/schemas/UuidCursor' }
+    TeamList:
+      type: object
+      required: [data, next_after]
+      properties:
+        data: { type: array, items: { $ref: '#/components/schemas/Team' } }
+        next_after: { $ref: '#/components/schemas/UuidCursor' }
+    DeveloperList:
+      type: object
+      required: [data, next_after]
+      properties:
+        data: { type: array, items: { $ref: '#/components/schemas/Developer' } }
+        next_after: { $ref: '#/components/schemas/UuidCursor' }
+    MembershipList:
+      type: object
+      required: [data, next_after]
+      properties:
+        data: { type: array, items: { $ref: '#/components/schemas/Membership' } }
+        next_after: { $ref: '#/components/schemas/UuidCursor' }
+    KeyList:
+      type: object
+      required: [data, next_after]
+      properties:
+        data: { type: array, items: { $ref: '#/components/schemas/Key' } }
+        next_after: { $ref: '#/components/schemas/UuidCursor' }
+    BudgetList:
+      type: object
+      required: [data, next_after]
+      properties:
+        data: { type: array, items: { $ref: '#/components/schemas/Budget' } }
+        next_after: { $ref: '#/components/schemas/UuidCursor' }
+    PolicyList:
+      type: object
+      required: [data, next_after]
+      properties:
+        data: { type: array, items: { $ref: '#/components/schemas/Policy' } }
+        next_after: { $ref: '#/components/schemas/UuidCursor' }
+    PriceOverrideList:
+      type: object
+      required: [data, next_after]
+      properties:
+        data: { type: array, items: { $ref: '#/components/schemas/PriceOverride' } }
+        next_after: { $ref: '#/components/schemas/UuidCursor' }
+    SpendList:
+      type: object
+      required: [data, next_after]
+      properties:
+        data: { type: array, items: { $ref: '#/components/schemas/SubjectSpend' } }
+        next_after: { $ref: '#/components/schemas/UuidCursor' }
+    AuditList:
+      type: object
+      required: [data, next_after]
+      properties:
+        data: { type: array, items: { $ref: '#/components/schemas/AuditEntry' } }
+        next_after: { type: [integer, 'null'], format: int64 }

@@ -14,6 +14,7 @@ flowchart LR
 
     subgraph Garmr["Garmr (one container)"]
         GW["HTTP server<br/>:8080 plain HTTP"]
+        AdminAPI["Admin API<br/>:8081 loopback, plain HTTP"]
     end
 
     Anthropic["Anthropic API<br/>api.anthropic.com"]
@@ -22,7 +23,8 @@ flowchart LR
     subgraph Operator["Operator"]
         Config["gateway.toml<br/>settings, no secrets"]
         Seed["seed file<br/>first start only"]
-        Env["ANTHROPIC_API_KEY, DATABASE_URL<br/>(environment or *_FILE)"]
+        Env["ANTHROPIC_API_KEY, DATABASE_URL,<br/>GARMR_ADMIN_TOKEN<br/>(environment or *_FILE)"]
+        Admin["Admin (curl, later CLI / MCP)<br/>Bearer admin token"]
         Logs["Log pipeline<br/>JSON lines on stdout"]
     end
 
@@ -33,6 +35,8 @@ flowchart LR
     Config -.->|"read at startup"| GW
     Seed -.->|"applied while no orgs"| GW
     Env -.->|"read at startup"| GW
+    Admin -- "HTTP, private network" --> AdminAPI
+    AdminAPI -- "changes + audit row,<br/>reads" --> PG
     GW -- "usage records<br/>+ operational logs" --> Logs
 ```
 
@@ -43,6 +47,7 @@ What crosses each boundary:
 | Client → Garmr | Any request. Only `POST /v1/messages` with a valid gateway key is forwarded. |
 | Garmr → Anthropic | The body unchanged. Headers from an allowlist only: `content-type`, `accept`, `anthropic-version`, `anthropic-beta`. Plus `x-api-key` set to the operator key. Redirects are never followed. |
 | Anthropic → client | Status and body unchanged, except that 401, 403 and 3xx become 502. Headers from an allowlist only: `content-type`, `content-encoding`, `retry-after`, `request-id`, `x-should-retry`, `anthropic-ratelimit-*`. |
+| Operator → admin API | Only on the admin listener, only with the admin token. JSON bodies up to 64 KiB, unknown fields refused. Responses never include a key hash; a new key's secret only in its create response. |
 | Garmr ↔ Postgres | Reads the key snapshot (hashes, ids, slugs) and listens on `garmr_control`. Applies migrations and the seed file at startup. Never touched by a request: authentication reads memory only. |
 | Garmr → logs | One usage record per authenticated request, plus operational events. Never prompts, responses, keys or the database URL. |
 
@@ -87,7 +92,7 @@ flowchart TB
 
 Accounting modules depend in one direction: `usage ← pricing ← budget ← record ← metering ← proxy` (`record` uses only the `Admission` type from `budget`). `usage` is pure parsing, with no I/O and only `model_name` imported from the crate, so it is tested on byte fixtures alone.
 
-The dotted edges are the one deliberate cycle. `lib.rs` defines `AppState` and builds the router from `auth` and `proxy`, while those two modules take `AppState` as their axum state. Cycles between modules inside one crate are normal in Rust. `keygen`'s tests also use `auth` and the seed parser, and `main` also uses `admin::seed`; those edges, and the `admin`, `money`, `period` and `policy` modules, are not shown.
+The dotted edges are the one deliberate cycle. `lib.rs` defines `AppState` and builds the router from `auth` and `proxy`, while those two modules take `AppState` as their axum state. Cycles between modules inside one crate are normal in Rust. `keygen`'s tests also use `auth` and the seed parser, and `main` also uses `admin::seed` and `admin_api` (the admin listener's router, over `admin`, `control` and `pricing`); those edges, and the `admin`, `admin_api`, `money`, `period` and `policy` modules, are not shown.
 
 | Module | Responsibility |
 |---|---|
@@ -123,6 +128,20 @@ flowchart TB
     authmw["auth::require_identity<br/>(route layer on /v1)<br/>401 / 400 / 503 on failure"]
     authmw --> limit["DefaultBodyLimit<br/>32 MiB"]
     limit --> handler["proxy::messages<br/>owns the UsageRecorder"]
+```
+
+The admin API is a separate router (`admin_api::build_admin_app`) on its own listener, so neither router can serve the other's routes:
+
+```mermaid
+flowchart TB
+    req(["Incoming admin request"]) --> rid["request_id::assign_request_id<br/>(every route)"]
+    rid --> route{"Route under /admin/v1?"}
+    route -- "no" --> notfound["404 not_found"]
+    route -- "known path, wrong method" --> notallowed["405"]
+    route -- "yes" --> token["admin_api::auth::require_admin<br/>(route layer)<br/>one Bearer header, SHA-256 digest<br/>compared in constant time → else 401"]
+    token --> limit["DefaultBodyLimit<br/>64 KiB → 413"]
+    limit --> extract["Body / Id / Params extractors<br/>bad JSON, unknown field, bad id or page → 400"]
+    extract --> handler["handler → admin service or admin::queries<br/>AdminError → status + stable type"]
 ```
 
 ## Core types
@@ -260,9 +279,7 @@ flowchart LR
         AdminSvc["Admin service + audit log,<br/>seed file"]
         Reserve["PgBudgetGate<br/>strict reserve / loose check"]
         Outage["Outage state<br/>in-memory counters + buffer + replay"]
-    end
-    subgraph next["Still to come in 2a"]
-        AdminAPI["Admin API<br/>separate port"]
+        AdminAPI["Admin API<br/>separate port, bearer token"]
     end
     PG[("Postgres<br/>control plane + ledger")]
     KeyStoreTrait{{"KeyStore trait"}} --> Cache
@@ -275,7 +292,8 @@ flowchart LR
     Reserve --> Outage
     Ledger --> Outage
     Ledger --> PG
-    AdminAPI -.-> AdminSvc
+    AdminAPI --> AdminSvc
+    AdminAPI --> Cache
 ```
 
-The proxy, metering and parser stay as they are. Milestone 2a adds implementations behind the existing traits, a reservation step in the handler before the request is sent, and the admin API on its own listener. The decisions behind this are in [`adr/`](adr/README.md).
+The proxy, metering and parser stay as they are. The admin API reads policies in effect from the same snapshot the gateway enforces. Milestone 2a adds implementations behind the existing traits, a reservation step in the handler before the request is sent, and the admin API on its own listener. The decisions behind this are in [`adr/`](adr/README.md).

@@ -12,9 +12,10 @@ use anyhow::Context;
 use garmr::{
     AppState,
     admin::seed::{Seed, SeedOutcome},
+    admin_api::{AdminState, build_admin_app},
     build_app,
     cli::{Command, USAGE, parse_args},
-    config::{Config, DatabaseConfig},
+    config::{AdminConfig, Config, DatabaseConfig},
     control::ControlCache,
     keygen::{GeneratedKey, keygen_output},
     logging::log_filter,
@@ -22,7 +23,7 @@ use garmr::{
     proxy::{Upstream, is_cleartext_remote},
     store::{self, Outage, PgBudgetGate, PgStore, PoolSettings, Refresher, ledger},
 };
-use tokio::sync::Notify;
+use tokio::{net::TcpListener, sync::watch};
 use tracing_subscriber::{EnvFilter, fmt};
 
 const CONFIG_PATH_ENV: &str = "GATEWAY_CONFIG";
@@ -140,44 +141,102 @@ async fn run(config_path: &Path) -> anyhow::Result<()> {
         Arc::clone(&outage),
     ));
 
-    let listener = tokio::net::TcpListener::bind(config.listen_addr)
+    let listener = TcpListener::bind(config.listen_addr)
         .await
         .with_context(|| format!("failed to bind {}", config.listen_addr))?;
+    let admin = match &config.admin {
+        Some(admin) => Some(admin_listener(admin).await?),
+        None => None,
+    };
     tracing::info!(addr = %config.listen_addr, keys, "gateway listening");
 
     let upstream = Arc::new(Upstream::new(&config.upstream).context("failed to set up upstream")?);
     let (sink, writer) = ledger(store.clone(), config.database.settle_queue_entries, outage);
-    let state = AppState::new(cache, upstream, budget).with_usage_sink(Arc::new(sink));
-    let stop_accepting = Arc::new(Notify::new());
-    let app = build_app(state).into_make_service_with_connect_info::<SocketAddr>();
-    let server = axum::serve(listener, app).with_graceful_shutdown({
-        let stop_accepting = Arc::clone(&stop_accepting);
-        async move { stop_accepting.notified().await }
+    let admin_app = config.admin.as_ref().map(|admin| {
+        let state = AdminState::new(
+            store.admin_pool(),
+            &admin.token,
+            Arc::clone(&cache),
+            Arc::clone(&catalog),
+        );
+        build_admin_app(state)
     });
-    // Boxed, so it can be dropped (with the router and every sink) before
-    // the settlement queue is flushed.
-    let mut server = Box::pin(server.into_future());
+    let state = AppState::new(cache, upstream, budget).with_usage_sink(Arc::new(sink));
+    let gateway_app = build_app(state);
+    let served = serve_until_stopped(listener, gateway_app, admin.zip(admin_app)).await;
+    // The writer stops taking settlements, then drains what is queued.
+    // Connection tasks the drain cut short may still hold a sink; anything
+    // they record from now on is refused and logged for replay.
+    writer.finish(SETTLE_FLUSH_TIMEOUT).await;
+    served
+}
 
-    let served = tokio::select! {
-        result = &mut server => result.context("server error"),
+/// Serves the gateway, and the admin API if configured, until a shutdown
+/// signal; then both drain for up to [`SHUTDOWN_DRAIN_TIMEOUT`]. Returns
+/// once both servers (with their routers and every sink) are dropped, so
+/// the caller can flush the settlement queue.
+async fn serve_until_stopped(
+    listener: TcpListener,
+    gateway: axum::Router,
+    admin: Option<(TcpListener, axum::Router)>,
+) -> anyhow::Result<()> {
+    let (stop, stopping) = watch::channel(false);
+    let stopped = |mut stopping: watch::Receiver<bool>| async move {
+        let _ = stopping.wait_for(|stop| *stop).await;
+    };
+    let with_peers = |app: axum::Router| app.into_make_service_with_connect_info::<SocketAddr>();
+    let gateway = axum::serve(listener, with_peers(gateway))
+        .with_graceful_shutdown(stopped(stopping.clone()))
+        .into_future();
+    let admin = admin.map(|(listener, app)| {
+        axum::serve(listener, with_peers(app))
+            .with_graceful_shutdown(stopped(stopping))
+            .into_future()
+    });
+    // If either server fails, the other is dropped with it and the error
+    // ends the process; otherwise both run until the signal.
+    let mut servers = Box::pin(async move {
+        let admin = async {
+            match admin {
+                Some(admin) => admin.await.context("admin server error"),
+                None => Ok(()),
+            }
+        };
+        let gateway = async { gateway.await.context("server error") };
+        tokio::try_join!(gateway, admin).map(|_| ())
+    });
+
+    tokio::select! {
+        result = &mut servers => result,
         () = shutdown_signal() => {
             tracing::info!(timeout = ?SHUTDOWN_DRAIN_TIMEOUT, "shutdown signal received, draining");
-            stop_accepting.notify_one();
-            match tokio::time::timeout(SHUTDOWN_DRAIN_TIMEOUT, &mut server).await {
-                Ok(result) => result.context("server error during shutdown"),
+            let _ = stop.send(true);
+            match tokio::time::timeout(SHUTDOWN_DRAIN_TIMEOUT, &mut servers).await {
+                Ok(result) => result.context("error during shutdown"),
                 Err(_) => {
                     tracing::warn!("drain timed out, closing remaining connections");
                     Ok(())
                 }
             }
         }
-    };
-    // The writer stops taking settlements, then drains what is queued.
-    // Connection tasks the drain cut short may still hold a sink; anything
-    // they record from now on is refused and logged for replay.
-    drop(server);
-    writer.finish(SETTLE_FLUSH_TIMEOUT).await;
-    served
+    }
+}
+
+/// Binds the admin API's listener. Anything but loopback is reachable from
+/// the network, so it gets a warning: put it behind a private network or a
+/// proxy with TLS.
+async fn admin_listener(admin: &AdminConfig) -> anyhow::Result<TcpListener> {
+    let listener = TcpListener::bind(admin.listen_addr)
+        .await
+        .with_context(|| format!("failed to bind the admin API to {}", admin.listen_addr))?;
+    if !admin.listen_addr.ip().is_loopback() {
+        tracing::warn!(
+            addr = %admin.listen_addr,
+            "the admin API listens beyond loopback: keep it on a private network, behind TLS"
+        );
+    }
+    tracing::info!(addr = %admin.listen_addr, "admin API listening");
+    Ok(listener)
 }
 
 /// Connects, migrates (unless turned off) and applies the seed file, if any.

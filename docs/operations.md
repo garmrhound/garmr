@@ -27,15 +27,43 @@ sequenceDiagram
     G->>G: SHA-256(presented key) → snapshot lookup → Identity
 ```
 
-The seed file only applies to an empty database. Until the admin API arrives (milestone 2a, Task 12), add or change keys after the first start with SQL, which the change triggers pick up like any other change.
+The seed file only applies to an empty database. After the first start, issue, revoke and expire keys through the [admin API](#admin-api). Running gateways pick up every change within about a second.
 
 **Revoking a key** takes effect in every running gateway without a restart: within about a tenth of a second normally, and at most `refresh_interval_secs` (30 s by default) if a gateway's listener is reconnecting:
 
-```sql
-UPDATE keys SET status = 'revoked', revoked_at = now() WHERE id = '<key id>';
+```sh
+curl -X POST -H "Authorization: Bearer $GARMR_ADMIN_TOKEN" \
+  http://127.0.0.1:8081/admin/v1/keys/<key id>/revoke
 ```
 
-Revocation is permanent: the database refuses to un-revoke a key. SQL bypasses the admin service, so it doesn't apply its rules: removing a membership by hand (`removed_at`) leaves its keys active, and clearing `removed_at` again would bring them back. Revoke the keys first. A key also stops working when it expires (`expires_at`), or when its membership is removed or its team, developer or org is archived.
+Revocation is permanent: the database refuses to un-revoke a key. Prefer the admin API to SQL: SQL bypasses the admin service's rules and audit log. Removing a membership by hand (`removed_at`) leaves its keys active, and clearing `removed_at` again would bring them back. A key also stops working when it expires (`expires_at`), or when its membership is removed or its team, developer or org is archived.
+
+## Admin API
+
+Off unless the config has an `[admin]` section. It listens on its own port (`[admin] listen_addr`, default `127.0.0.1:8081`), never the gateway's, and every request needs the admin token:
+
+```sh
+export GARMR_ADMIN_TOKEN="$(openssl rand -hex 32)"   # set it for Garmr too
+A="http://127.0.0.1:8081/admin/v1"
+H="Authorization: Bearer $GARMR_ADMIN_TOKEN"
+curl -s -H "$H" -H 'content-type: application/json' \
+  -d '{"slug":"acme","name":"Acme"}' "$A/orgs"                      # → {"id": …}
+curl -s -H "$H" -H 'content-type: application/json' \
+  -d '{"label":"laptop"}' "$A/memberships/<membership id>/keys"     # → {"key": …, "secret": "sk-garmr-…"}
+curl -s -H "$H" "$A/orgs/<org id>/spend"
+```
+
+Every route, body and error is in [`admin-api.openapi.yaml`](admin-api.openapi.yaml). The essentials:
+
+- **Every change goes through the admin service**, so it follows the same rules as the seed and writes one audit row (actor `bootstrap-admin`, with the response's `x-garmr-request-id`). `GET /admin/v1/audit` pages through the log.
+- **A new key's secret is in the create response only** (`Cache-Control: no-store`); Garmr keeps its SHA-256. To move an existing key, send its `key_sha256` instead. Gateways accept a new key within about a second.
+- **Money in, dollars as strings** (`"limit_usd": "12.50"`); **money out, integer micro-dollars** (`limit_micros`).
+- **Errors** are `{"error": {"type", "message"}}`, with a stable `type`: `invalid_request` 400 (including unknown fields), `authentication_error` 401, `not_found` 404, `conflict`/`inactive`/`limit_reached`/`forbidden_change` 409, `request_too_large` 413 (over 64 KiB), `invalid_reference` 422, `busy`/`unavailable` 503 (with `Retry-After: 1`). Messages never echo the request or the database.
+- **The admin API can't starve the gateway.** It has its own pool of 4 database connections (every statement limited to 5 s, lock waits to 2 s), handles at most 8 requests at once, and gives each 10 s, body included.
+- **If the create response is lost** (the client disconnects, or gets a 503 timeout, after the key is committed), the key exists but nobody has its secret. Before retrying, list the membership's keys; revoke the stray one and issue another.
+- **Behind PgBouncer** in transaction mode, set `ignore_startup_parameters = options`: the admin pool sets its timeouts as startup options.
+- **The token is all-powerful.** Treat it like the database password. Keep the port on loopback or a private network, behind TLS; Garmr warns at startup otherwise. Gateway keys never open it, and a wrong token is logged (at most once a second), never the token itself.
+- **Policies in effect** (`GET …/orgs/{id}/policy`, `…/teams/{id}/policy`) come from the gateway's own snapshot, so they show exactly what is enforced; a change appears within about a second.
 
 ## Startup
 
@@ -67,13 +95,13 @@ sequenceDiagram
     end
     M->>M: warn if no usable keys; warn that budgets are not enforced yet
     M->>M: spawn Refresher (LISTEN + timer)
-    M->>N: bind listen_addr
-    M->>M: info "gateway listening" with the key count
+    M->>N: bind listen_addr, and [admin] listen_addr if set<br/>(warn if the admin address isn't loopback)
+    M->>M: info "admin API listening", "gateway listening" with the key count
     M->>U: build client: no redirects, no env proxy,<br/>connect + read timeouts, key marked sensitive
     alt key not a valid header value, or base_url has query/fragment
         U-->>M: error → exit 1
     end
-    M->>S: serve(build_app(state)) with peer addresses
+    M->>S: serve build_app(state), and build_admin_app(admin state),<br/>with peer addresses
 ```
 
 Exit codes: `0` after a clean shutdown, `1` for startup or server errors, `64` for bad command-line usage.
@@ -85,19 +113,19 @@ sequenceDiagram
     autonumber
     participant O as Orchestrator
     participant M as main
-    participant S as axum server
+    participant S as axum servers<br/>(gateway, admin API)
     participant R as in-flight requests
     participant Sink as UsageSink
 
     O->>M: SIGTERM (docker stop, Kubernetes)<br/>or Ctrl-C
     M->>M: info "shutdown signal received, draining"
-    M->>S: stop accepting new connections
+    M->>S: both stop accepting new connections
     par drain (up to 7 s)
         R-->>R: streams keep flowing to clients
         R->>Sink: each finishing request writes its record
     end
     alt all requests done within 7 s
-        S-->>M: server finished
+        S-->>M: both servers finished
     else 7 s elapsed
         M->>M: warn "drain timed out"
         M->>Sink: dropped bodies write their records<br/>(outcome truncated, body_end client_gone)

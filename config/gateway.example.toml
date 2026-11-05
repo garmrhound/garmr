@@ -1,6 +1,6 @@
 # Example garmr config. Copy to config/gateway.toml (git-ignored) and edit.
-# Secrets are never stored here: set ANTHROPIC_API_KEY and DATABASE_URL (or
-# their *_FILE variants) instead.
+# Secrets are never stored here: set ANTHROPIC_API_KEY, DATABASE_URL and
+# GARMR_ADMIN_TOKEN (or their *_FILE variants) instead.
 
 [server]
 # Plain HTTP. Keep it on loopback, or put a TLS-terminating proxy in front.
@@ -15,6 +15,15 @@ listen_addr = "127.0.0.1:8080"
 # Longest silence allowed from Anthropic (not a total limit: streams that
 # keep sending may run as long as they need).
 # read_timeout_secs = 600
+
+# The admin API (docs/admin-api.openapi.yaml): orgs, teams, developers,
+# keys, budgets, policies and price overrides, plus spend and the audit log.
+# Off unless this section is present. Its own port, never the gateway's.
+# Every request needs `Authorization: Bearer <GARMR_ADMIN_TOKEN>`: at least
+# 32 bytes, such as the output of `openssl rand -hex 32`. Plain HTTP: keep it
+# on loopback or a private network, behind TLS (Garmr warns otherwise).
+# [admin]
+# listen_addr = "127.0.0.1:8081"
 
 [budget]
 # Web searches or fetches assumed when estimating a request whose tool sets
@@ -42,8 +51,8 @@ listen_addr = "127.0.0.1:8080"
 # settle_queue_entries = 4096
 # Ledger writes buffered while Postgres is down, under the `allow` outage
 # policy (2 to 200000; about 1-2 KB each). Each request admitted during an
-# outage keeps room
-# for its writes; when none is left, requests get 503 until it drains.
+# outage keeps room for its writes; when none is left, requests get 503
+# until it drains.
 # The buffer is lost if Garmr stops before then (each entry is logged).
 # outage_buffer_entries = 50000
 #

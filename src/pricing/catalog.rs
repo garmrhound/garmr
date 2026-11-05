@@ -53,6 +53,50 @@ pub struct ModelPrice {
 }
 
 impl ModelPrice {
+    #[must_use]
+    pub fn name(&self) -> &str {
+        &self.name
+    }
+
+    /// Every ID the API may report for this model.
+    #[must_use]
+    pub fn ids(&self) -> &[String] {
+        &self.ids
+    }
+
+    #[must_use]
+    pub fn effective_from(&self) -> Date {
+        self.effective_from
+    }
+
+    #[must_use]
+    pub fn context_window(&self) -> u64 {
+        self.context_window
+    }
+
+    #[must_use]
+    pub fn max_output(&self) -> u64 {
+        self.max_output
+    }
+
+    /// The standard rates (below any long-prompt threshold).
+    #[must_use]
+    pub fn rates(&self) -> Rates {
+        self.rates
+    }
+
+    /// The multiplier for `inference_geo: "us"`, in parts per million.
+    #[must_use]
+    pub fn us_multiplier_ppm(&self) -> Option<i64> {
+        self.us_multiplier_ppm
+    }
+
+    /// The multiplier for `speed: "fast"`, in parts per million.
+    #[must_use]
+    pub fn fast_multiplier_ppm(&self) -> Option<i64> {
+        self.fast_multiplier_ppm
+    }
+
     /// The rates for a prompt of `prompt_tokens`: the long-prompt ones above
     /// the threshold, if the model has them.
     #[must_use]

@@ -1,0 +1,456 @@
+use super::*;
+
+const DB_URL: &str = "postgres://garmr:pw@db.internal/garmr";
+
+/// Both required secrets, set directly.
+fn env_with_secrets(name: &str) -> Option<String> {
+    match name {
+        ANTHROPIC_API_KEY_ENV => Some("sk-ant-test".to_string()),
+        DATABASE_URL_ENV => Some(DB_URL.to_string()),
+        _ => None,
+    }
+}
+
+fn config_toml(extra: &str) -> String {
+    format!("[server]\nlisten_addr = \"127.0.0.1:8080\"\n{extra}")
+}
+
+fn assert_invalid(source: &str) -> String {
+    let result = Config::parse(source, env_with_secrets);
+    match result {
+        Err(error @ ConfigError::Invalid(_)) => error.to_string(),
+        other => panic!("expected Invalid, got {other:?}"),
+    }
+}
+
+/// A file in the scratch directory for this test, removed on drop.
+struct TempFile(PathBuf);
+
+impl TempFile {
+    fn with(name: &str, contents: &[u8]) -> Self {
+        let path =
+            std::env::temp_dir().join(format!("garmr-config-test-{}-{name}", std::process::id()));
+        std::fs::write(&path, contents).unwrap();
+        Self(path)
+    }
+
+    fn path(&self) -> String {
+        self.0.to_str().unwrap().to_string()
+    }
+}
+
+impl Drop for TempFile {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
+#[test]
+fn parses_valid_config_with_defaults() {
+    let config = Config::parse(&config_toml(""), env_with_secrets).unwrap();
+
+    assert_eq!(config.listen_addr, "127.0.0.1:8080".parse().unwrap());
+    assert_eq!(
+        config.upstream.base_url.as_str(),
+        "https://api.anthropic.com/"
+    );
+    assert_eq!(config.upstream.api_key.expose(), "sk-ant-test");
+    assert_eq!(config.upstream.read_timeout, Duration::from_secs(600));
+    let database = &config.database;
+    assert_eq!(database.url.expose(), DB_URL);
+    assert_eq!(database.max_connections, 16);
+    assert_eq!(database.connect_timeout, Duration::from_secs(5));
+    assert_eq!(database.refresh_interval, Duration::from_secs(30));
+    assert!(database.migrate_on_start);
+    assert_eq!(database.reserve_timeout, Duration::from_millis(250));
+    assert_eq!(database.settle_queue_entries, 4096);
+    assert_eq!(database.outage_buffer_entries, 50_000);
+    assert_eq!(database.seed_file, None);
+    assert_eq!(config.budget.default_server_tool_uses, 10);
+}
+
+#[test]
+fn the_default_server_tool_uses_can_be_set_within_range() {
+    let set = config_toml("[budget]\ndefault_server_tool_uses = 25\n");
+
+    let config = Config::parse(&set, env_with_secrets).unwrap();
+    let message = assert_invalid(&config_toml("[budget]\ndefault_server_tool_uses = 1001\n"));
+
+    assert_eq!(config.budget.default_server_tool_uses, 25);
+    assert_eq!(
+        message,
+        "invalid config: budget.default_server_tool_uses must be from 0 to 1000"
+    );
+}
+
+#[test]
+fn database_settings_override_defaults() {
+    let source = config_toml(
+        "[database]\nmax_connections = 4\nconnect_timeout_secs = 2\n\
+         refresh_interval_secs = 7\nmigrate_on_start = false\n\
+         seed_file = \"config/seed.toml\"\n",
+    );
+
+    let database = Config::parse(&source, env_with_secrets).unwrap().database;
+
+    assert_eq!(database.max_connections, 4);
+    assert_eq!(database.connect_timeout, Duration::from_secs(2));
+    assert_eq!(database.refresh_interval, Duration::from_secs(7));
+    assert!(!database.migrate_on_start);
+    assert_eq!(database.seed_file, Some(PathBuf::from("config/seed.toml")));
+}
+
+#[test]
+fn database_settings_out_of_range_are_rejected() {
+    let cases = [
+        (
+            "max_connections = 3",
+            "database.max_connections must be from 4 to 1000",
+        ),
+        (
+            "max_connections = 1001",
+            "database.max_connections must be from 4 to 1000",
+        ),
+        (
+            "connect_timeout_secs = 0",
+            "database.connect_timeout_secs must be from 1 to 300",
+        ),
+        (
+            "refresh_interval_secs = 0",
+            "database.refresh_interval_secs must be from 1 to 300",
+        ),
+        (
+            "refresh_interval_secs = 301",
+            "database.refresh_interval_secs must be from 1 to 300",
+        ),
+        (
+            "reserve_timeout_ms = 5",
+            "database.reserve_timeout_ms must be from 10 to 10000",
+        ),
+        (
+            "outage_buffer_entries = 1",
+            "database.outage_buffer_entries must be from 2 to 200000",
+        ),
+        ("seed_file = \"\"", "database.seed_file must not be empty"),
+    ];
+
+    for (setting, expected) in cases {
+        let message = assert_invalid(&config_toml(&format!("[database]\n{setting}\n")));
+
+        assert_eq!(message, format!("invalid config: {expected}"), "{setting}");
+    }
+}
+
+#[test]
+fn keys_in_the_config_file_get_a_pointer_to_the_seed_file() {
+    let source = config_toml(
+        "[[keys]]\nid = \"alice-laptop\"\nkey_sha256 = \"00\"\n\
+         developer = \"alice\"\nteam = \"payments\"\norg = \"acme\"\n",
+    );
+
+    let message = assert_invalid(&source);
+
+    assert!(message.contains("seed_file"), "{message}");
+    assert!(message.contains("config/seed.example.toml"), "{message}");
+}
+
+#[test]
+fn upstream_settings_override_defaults() {
+    let source = config_toml(
+        "[upstream]\nbase_url = \"http://localhost:9999\"\n\
+         connect_timeout_secs = 2\nread_timeout_secs = 5\n",
+    );
+
+    let config = Config::parse(&source, env_with_secrets).unwrap();
+
+    assert_eq!(config.upstream.base_url.as_str(), "http://localhost:9999/");
+    assert_eq!(config.upstream.connect_timeout, Duration::from_secs(2));
+    assert_eq!(config.upstream.read_timeout, Duration::from_secs(5));
+}
+
+#[test]
+fn each_missing_secret_is_named() {
+    for missing in [ANTHROPIC_API_KEY_ENV, DATABASE_URL_ENV] {
+        let env = |name: &str| (name != missing).then(|| env_with_secrets(name)).flatten();
+
+        let result = Config::parse(&config_toml(""), env);
+
+        assert!(
+            matches!(result, Err(ConfigError::MissingEnv(name)) if name == missing),
+            "{missing}: {result:?}"
+        );
+    }
+}
+
+#[test]
+fn empty_secret_env_is_rejected() {
+    let env = |name: &str| (!name.ends_with(FILE_SUFFIX)).then(|| "  \n".to_string());
+
+    let result = Config::parse(&config_toml(""), env);
+
+    assert!(matches!(result, Err(ConfigError::MissingEnv(_))));
+}
+
+#[test]
+fn secret_from_env_is_trimmed() {
+    // Secret-manager mounts often add a trailing newline.
+    let env = |name: &str| env_with_secrets(name).map(|value| format!("{value}\n"));
+
+    let config = Config::parse(&config_toml(""), env).unwrap();
+
+    assert_eq!(config.upstream.api_key.expose(), "sk-ant-test");
+    assert_eq!(config.database.url.expose(), DB_URL);
+}
+
+#[test]
+fn secrets_can_come_from_files() {
+    // Arrange
+    let api_key = TempFile::with("api-key", b"sk-ant-from-file\n");
+    let database_url = TempFile::with("db-url", b"postgres://from-file/garmr\n");
+    let env = |name: &str| match name {
+        "ANTHROPIC_API_KEY_FILE" => Some(api_key.path()),
+        "DATABASE_URL_FILE" => Some(database_url.path()),
+        _ => None,
+    };
+
+    // Act
+    let config = Config::parse(&config_toml(""), env).unwrap();
+
+    // Assert
+    assert_eq!(config.upstream.api_key.expose(), "sk-ant-from-file");
+    assert_eq!(config.database.url.expose(), "postgres://from-file/garmr");
+}
+
+#[test]
+fn a_secret_set_both_ways_is_rejected() {
+    let file = TempFile::with("both", b"sk-ant-file");
+    let env = |name: &str| match name {
+        "ANTHROPIC_API_KEY_FILE" => Some(file.path()),
+        other => env_with_secrets(other),
+    };
+
+    let error = Config::parse(&config_toml(""), env).unwrap_err();
+
+    assert_eq!(
+        error.to_string(),
+        "invalid config: set ANTHROPIC_API_KEY or ANTHROPIC_API_KEY_FILE, not both"
+    );
+}
+
+#[test]
+fn an_unreadable_secret_file_names_the_variable_not_the_contents() {
+    let env = |name: &str| match name {
+        "DATABASE_URL_FILE" => Some("/nonexistent/garmr/db-url".to_string()),
+        DATABASE_URL_ENV => None,
+        other => env_with_secrets(other),
+    };
+
+    let error = Config::parse(&config_toml(""), env).unwrap_err();
+
+    assert!(
+        matches!(
+            error,
+            ConfigError::SecretFile {
+                var: DATABASE_URL_ENV,
+                ..
+            }
+        ),
+        "{error:?}"
+    );
+    assert_eq!(
+        error.to_string(),
+        "cannot read the file named by DATABASE_URL_FILE (/nonexistent/garmr/db-url)"
+    );
+}
+
+#[test]
+fn an_oversized_secret_file_is_rejected() {
+    let big = TempFile::with("big", &vec![b'a'; 64 * 1024 + 1]);
+    let env = |name: &str| match name {
+        "ANTHROPIC_API_KEY_FILE" => Some(big.path()),
+        ANTHROPIC_API_KEY_ENV => None,
+        other => env_with_secrets(other),
+    };
+
+    let error = Config::parse(&config_toml(""), env).unwrap_err();
+
+    assert!(matches!(error, ConfigError::Invalid(_)), "{error:?}");
+}
+
+#[test]
+fn a_secret_file_must_be_a_regular_file() {
+    let env = |name: &str| match name {
+        "DATABASE_URL_FILE" => Some(std::env::temp_dir().to_str().unwrap().to_string()),
+        DATABASE_URL_ENV => None,
+        other => env_with_secrets(other),
+    };
+
+    let error = Config::parse(&config_toml(""), env).unwrap_err();
+
+    assert_eq!(
+        error.to_string(),
+        "invalid config: DATABASE_URL_FILE must name a regular file"
+    );
+}
+
+#[test]
+fn non_http_base_url_is_rejected() {
+    assert_invalid(&config_toml(
+        "[upstream]\nbase_url = \"ftp://example.com\"\n",
+    ));
+}
+
+#[test]
+fn unknown_field_is_rejected_to_catch_typos() {
+    let source = config_toml("[upstream]\nbase_ur = \"http://x\"\n");
+
+    let error = Config::parse(&source, env_with_secrets).unwrap_err();
+
+    assert!(
+        matches!(error, ConfigError::Parse { line: 4, .. }),
+        "{error:?}"
+    );
+}
+
+#[test]
+fn a_parse_error_names_the_line_but_not_the_text() {
+    // Arrange: a secret pasted where a number belongs.
+    let source = config_toml("[database]\nmax_connections = \"sk-ant-pasted\"\n");
+
+    // Act
+    let error = Config::parse(&source, env_with_secrets).unwrap_err();
+
+    // Assert
+    let shown = format!("{error} {error:?}");
+    let shown = format!("{shown} {:#}", anyhow::Error::from(error));
+    assert!(!shown.contains("sk-ant-pasted"), "{shown}");
+    assert!(shown.contains("at line 4"), "{shown}");
+}
+
+#[test]
+fn zero_read_timeout_is_rejected() {
+    assert_invalid(&config_toml("[upstream]\nread_timeout_secs = 0\n"));
+}
+
+#[test]
+fn zero_connect_timeout_is_rejected() {
+    assert_invalid(&config_toml("[upstream]\nconnect_timeout_secs = 0\n"));
+}
+
+#[test]
+fn connect_timeout_longer_than_read_timeout_is_rejected() {
+    assert_invalid(&config_toml(
+        "[upstream]\nconnect_timeout_secs = 30\nread_timeout_secs = 5\n",
+    ));
+}
+
+#[test]
+fn base_url_error_does_not_echo_credentials() {
+    let source = config_toml("[upstream]\nbase_url = \"ftp://user:hunter2@example.com\"\n");
+
+    let error = Config::parse(&source, env_with_secrets).unwrap_err();
+
+    assert!(!error.to_string().contains("hunter2"), "leaked: {error}");
+}
+
+#[test]
+fn secrets_are_redacted_from_debug_output() {
+    let config = Config::parse(&config_toml(""), env_with_secrets).unwrap();
+
+    let debug = format!("{config:?}");
+
+    assert!(!debug.contains("sk-ant-test"), "{debug}");
+    assert!(!debug.contains(":pw@"), "{debug}");
+    assert!(debug.contains("Secret(***)"), "{debug}");
+}
+
+/// The required secrets plus an admin token.
+fn env_with_admin_token(name: &str) -> Option<String> {
+    match name {
+        ADMIN_TOKEN_ENV => Some("t".repeat(MIN_ADMIN_TOKEN_BYTES)),
+        other => env_with_secrets(other),
+    }
+}
+
+#[test]
+fn the_admin_api_is_off_without_an_admin_section() {
+    // Act
+    let config = Config::parse(&config_toml(""), env_with_secrets).unwrap();
+
+    // Assert
+    assert!(config.admin.is_none());
+}
+
+#[test]
+fn an_empty_admin_section_listens_on_loopback_with_the_token() {
+    // Act
+    let config = Config::parse(&config_toml("[admin]\n"), env_with_admin_token).unwrap();
+
+    // Assert
+    let admin = config.admin.unwrap();
+    assert_eq!(admin.listen_addr, "127.0.0.1:8081".parse().unwrap());
+    assert_eq!(admin.token.expose().len(), MIN_ADMIN_TOKEN_BYTES);
+}
+
+#[test]
+fn the_admin_api_needs_a_token() {
+    // Act
+    let error = Config::parse(&config_toml("[admin]\n"), env_with_secrets).unwrap_err();
+
+    // Assert
+    assert!(
+        matches!(error, ConfigError::MissingEnv(ADMIN_TOKEN_ENV)),
+        "{error}"
+    );
+}
+
+#[test]
+fn a_short_admin_token_is_refused_without_echoing_it() {
+    // Arrange
+    let env = |name: &str| match name {
+        ADMIN_TOKEN_ENV => Some("short-secret-token".to_string()),
+        other => env_with_secrets(other),
+    };
+
+    // Act
+    let error = Config::parse(&config_toml("[admin]\n"), env).unwrap_err();
+
+    // Assert
+    assert_eq!(
+        error.to_string(),
+        "invalid config: GARMR_ADMIN_TOKEN must be at least 32 bytes"
+    );
+}
+
+#[test]
+fn the_admin_api_cannot_share_the_gateway_address() {
+    let cases = [
+        "listen_addr = \"127.0.0.1:8080\"",
+        "listen_addr = \"0.0.0.0:8080\"",
+    ];
+    for case in cases {
+        // Act
+        let source = config_toml(&format!("[admin]\n{case}\n"));
+        let error = Config::parse(&source, env_with_admin_token).unwrap_err();
+
+        // Assert
+        assert_eq!(
+            error.to_string(),
+            "invalid config: admin.listen_addr must differ from server.listen_addr",
+            "{case}"
+        );
+    }
+}
+
+#[test]
+fn the_admin_token_is_redacted_from_debug_output() {
+    // Act
+    let config = Config::parse(&config_toml("[admin]\n"), env_with_admin_token).unwrap();
+
+    // Assert
+    let debug = format!("{config:?}");
+    assert!(
+        !debug.contains(&"t".repeat(MIN_ADMIN_TOKEN_BYTES)),
+        "{debug}"
+    );
+}

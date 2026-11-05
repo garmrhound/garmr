@@ -36,6 +36,7 @@ mod directory;
 mod keys;
 mod limits;
 mod model;
+pub mod queries;
 pub mod seed;
 
 use std::fmt;

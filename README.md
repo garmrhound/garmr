@@ -108,6 +108,7 @@ Settings come from a TOML file. Its path is `GATEWAY_CONFIG`, defaulting to `con
 | `database.settle_queue_entries` | `4096` | Settlements (finished requests' real cost) waiting to be written, 64 to 1000000. |
 | `database.outage_buffer_entries` | `50000` | Ledger writes buffered while Postgres is down (under `on_store_unavailable = allow`), 2 to 200000, about 1–2 KB each. When full, requests get `503` until it drains. |
 | `database.migrate_on_start` | `true` | Create or update the tables at startup. Turn off if migrations run separately, with a more privileged role. |
+| `admin.listen_addr` | `127.0.0.1:8081` | The admin API's own address. The API is off unless the file has an `[admin]` section. It may not share the gateway's port; anything but loopback logs a warning. |
 | `database.seed_file` | none | A seed file ([`config/seed.example.toml`](config/seed.example.toml)) applied at startup while the database has no orgs: orgs, teams, developers, memberships, keys (by hash), budgets, policies and price overrides. Checked in full before anything is written, then applied in one transaction. |
 
 Gateway keys are no longer listed in this file. A config that still has a `[[keys]]` table is refused, with a message saying to move the entries to the seed file.
@@ -116,7 +117,8 @@ Gateway keys are no longer listed in this file. A config that still has a `[[key
 |---|---|
 | `ANTHROPIC_API_KEY` | Required. The Anthropic key Garmr uses upstream. |
 | `DATABASE_URL` | Required. The Postgres connection URL (Postgres 15 or later). It is never logged. For a server that isn't local, add `?sslmode=verify-full`; Garmr warns unless the server's certificate is verified (`verify-ca` or `verify-full`). |
-| `ANTHROPIC_API_KEY_FILE`, `DATABASE_URL_FILE` | Instead of the variable itself, the path of a file holding the value (trailing newline ignored). Setting both forms is an error. |
+| `GARMR_ADMIN_TOKEN` | Required when `[admin]` is set. The admin API's bearer token, at least 32 bytes (`openssl rand -hex 32`). Never logged. |
+| `ANTHROPIC_API_KEY_FILE`, `DATABASE_URL_FILE`, `GARMR_ADMIN_TOKEN_FILE` | Instead of the variable itself, the path of a file holding the value (trailing newline ignored). Setting both forms is an error. |
 | `GATEWAY_CONFIG` | Path to the config file. |
 | `RUST_LOG` | Log filter (default `info`). Usage records are always logged, whatever this says. |
 
@@ -163,7 +165,7 @@ Records never contain prompts, responses or keys. Requests with a bad gateway ke
 - **Whether Anthropic bills errored requests isn't documented.** Garmr counts nothing for a request Anthropic answers with an error status (flagged `upstream_error`), and the estimate for one cut short mid-stream. The reconciliation job planned for milestone 3 will check this against Anthropic's own reports.
 - **A crash between a strict request's admission and its settlement leaves its hold counted at the estimate.** A cleanup job is planned.
 - **The outage buffer lives in memory.** Under `on_store_unavailable = allow`, requests admitted while Postgres is down are checked against in-memory counters and their ledger writes buffered, then replayed when it is back. If Garmr stops first, those writes are lost; each is logged with its replay fields. Overshoot during an outage isn't bounded by the 5% target. The buffer is shared: one org sending many requests during an outage can fill it, and then every org under `allow` gets `503` until Postgres is back (no per-org share or rate limiting yet).
-- **No admin API yet.** The seed file only applies to an empty database. After the first start, add, revoke or expire keys with SQL (see [operations](docs/operations.md#issuing-a-gateway-key)); running gateways pick the change up within a second. SQL skips the admin service's rules: removing a membership by hand does not revoke its keys, so revoke them first.
+- **The admin API has one all-powerful token.** Anyone holding `GARMR_ADMIN_TOKEN` can issue keys and change every org's budgets; there are no per-org admins or SSO yet (milestone 2b), and no web console (2c). It speaks plain HTTP: keep it on loopback or a private network, behind TLS.
 - **No rate limiting.** Neither leaked keys nor unauthenticated floods are throttled. Only the rejection *log line* is limited, to one per second.
 - **A key revoked while Postgres is unreachable** keeps working on gateways that can't reach it, until the database is back. There is no maximum snapshot age yet, and `/healthz` doesn't report the snapshot's age; watch for the "cannot reload the control snapshot" warning.
 - **Code execution isn't billed by Garmr.** Anthropic charges the code execution tool by container time, which responses don't report per request. Budgets won't include it.
@@ -175,6 +177,7 @@ Records never contain prompts, responses or keys. Requests with a bad gateway ke
 |---|---|---|
 | `POST /v1/messages` | gateway key | Anthropic Messages API, streaming and non-streaming. |
 | `GET /healthz` | none | Returns `ok`. |
+| `/admin/v1/…` | admin token | Only on the admin listener (`[admin] listen_addr`). Orgs, teams, developers, memberships, keys, budgets, policies and price overrides; current spend, the price catalog and the audit log. Described in [`docs/admin-api.openapi.yaml`](docs/admin-api.openapi.yaml); see [operations](docs/operations.md#admin-api). |
 
 Errors use Anthropic's error shape (`{"type":"error","error":{"type":…,"message":…}}`), so SDKs handle them as usual. Every response carries `x-garmr-request-id`, and Anthropic's own `request-id` header is passed through.
 
