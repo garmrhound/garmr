@@ -111,7 +111,7 @@ We'll know we're right when **3 design partners from the author's customer conve
 | # | Milestone | Outcome | Status | Plan |
 |---|---|---|---|---|
 | 1 | Anthropic passthrough | A developer calls Claude through the gateway with a gateway-issued key, including streaming. Usage is logged per developer and team. | complete | `.claude/plans/ai-gateway-m1-anthropic-passthrough.plan.md` |
-| 2a | Dollar & token budgets | Budgets per developer and team are enforced, with reset periods, from a Postgres ledger. Costs come from the built-in price catalog with org overrides. Admin API with a bootstrap token and an audit log. Outage and exhaustion policies are selectable. | pending | — |
+| 2a | Dollar & token budgets | Budgets per developer and team are enforced, with reset periods, from a Postgres ledger. Costs come from the built-in price catalog with org overrides. Admin API with a bootstrap token and an audit log. Outage and exhaustion policies are selectable. | in-progress | `.claude/plans/ai-gateway-m2a-budgets.plan.md` |
 | 2b | Admin access & tooling | Single sign-on and roles for admins (org admin, team manager, finance). `garmr admin` command line. Budget import as code. | pending | — |
 | 2c | Control-plane UI | A web UI over the admin API: organisations, teams, developers, keys, budgets, price overrides, outage and exhaustion policies, and the audit log. | pending | — |
 | 3 | Budget visibility | Remaining budget appears in response headers and from the "my budget" endpoint. Prometheus metrics. | pending | — |

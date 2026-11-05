@@ -1,0 +1,524 @@
+# Plan: Milestone 2a: Dollar & token budgets
+
+**Source PRD**: `.claude/prds/ai-gateway.prd.md` (row 2a)
+**Design**: ADR 0001–0004 in `docs/adr/` (accepted, not reopened here)
+**Complexity**: High. This is the first persistent state, the first second listener, and the first code that charges money. Most tasks get the security review.
+**Status**: Ready. Open questions answered (see the end).
+
+## Summary
+
+Before forwarding each authenticated `/v1/messages` request, Garmr writes a durable **reservation** to Postgres. The reservation is the input estimate plus `max_tokens`, priced from the catalog. It is checked in one transaction against every budget that applies:
+- the org cap;
+- the team budget;
+- the developer's override, or else the team's default per-developer budget.
+
+Each of those is checked for every period: daily, weekly and monthly, in UTC.
+
+When the response ends:
+1. The existing `UsageRecorder` guard carries the reservation into the `UsageRecord`.
+2. A new `LedgerSink` prices the real usage, using the **model Anthropic reports in the response**.
+3. It hands the settlement to a background writer without blocking.
+
+Requests whose usage is uncertain, truncated or unpriceable are charged the full reservation (fail closed).
+
+Keys, budgets, policies and price overrides live in Postgres.
+- They are managed through an admin API on a separate port, protected by a bootstrap token.
+- Every change writes an audit row in the same transaction.
+- The gateway serves keys from an in-memory snapshot, kept current by `LISTEN/NOTIFY` plus a periodic refresh. Authentication therefore never touches the database on the request path, and never fails open.
+- `docker compose up` starts Garmr and Postgres. A seed file creates demo data.
+
+## Scope
+
+**In**
+- Postgres store, embedded migrations, and the full control-plane data model from ADR 0003.
+- Price catalog layer 1 (built in, versioned, effective-dated) and layer 3 (org overrides).
+- A reserve-then-settle ledger: dollar and token limits, three periods, charged to the period the request started in.
+- Policies, per org with team override:
+  - `on_store_unavailable`: allow | block
+  - `on_budget_exhausted`: block | alert
+  - `on_unknown_model`: charge_reservation | block
+- Allow-mode outage path: an in-memory counter mirror, a bounded replay buffer, and a switch to block when the buffer is full.
+- Admin API (REST, JSON) on its own listener, with a bootstrap token and an audit log. A seed file applied on first start.
+- Compose file, docs and diagrams, README "Not there yet", and a concurrency/overshoot test.
+
+**Out**
+- 2b: single sign-on and roles, the `garmr admin` CLI, budget import.
+- 2c: the UI.
+- M3: remaining-budget headers, the "my budget" endpoint, Prometheus.
+- M4: leases and several instances.
+- Catalog layer 2 (signed and fetched).
+- A cleanup job for orphaned reservations. The schema supports one later: it inserts the missing `settle` entry.
+- M1 Task 11 hardening (concurrency cap, body and header timeouts). Still deferred, still listed in the README.
+
+## Key decisions
+
+| Decision | Choice | Why |
+|---|---|---|
+| Postgres client | **sqlx** (MIT OR Apache-2.0), `default-features = false`. Features: `runtime-tokio, postgres, tls-rustls-aws-lc-rs, migrate, macros, uuid, time`. Confirm the current version and MSRV in Task 1 | Pool, rustls, `PgListener` (LISTEN/NOTIFY with reconnect), embedded migrations and `#[sqlx::test]` built in. Fallback: tokio-postgres + deadpool, isolated in `store/` |
+| Query style | Runtime `sqlx::query`/`query_as` with `#[derive(FromRow)]`. **No `query!` macros** | No `DATABASE_URL` at build time, no `.sqlx` offline directory, Docker build unchanged. Every query is exercised by a real-Postgres test instead |
+| Migrations | `sqlx::migrate!("./migrations")`, embedded and run at startup (under a Postgres advisory lock) | Self-contained distroless binary |
+| Test Postgres | Compose-provided Postgres plus `#[sqlx::test]` (a fresh database per test). **Not testcontainers** | Fewer dev dependencies for `cargo deny` to audit. Docker is already required for development (ADR 0002) |
+| Time | The `time` 0.3 crate | Small, MIT/Apache, maps to `timestamptz`/`date` |
+| Money | `Micros(i64)`: integer micro-USD. Rates in µUSD per million tokens (i64). Multipliers in ppm. Cost is computed in `i128` and **rounded up once per request** | Published prices are exact at this precision. Rounding always overcharges, by at most $0.000001 per request |
+| Ledger shape | Append-only `ledger_entries(request_id, kind ∈ {reserve, settle})`, `UNIQUE(request_id, kind)` | Strictly append-only. Writing an entry twice is harmless. A later cleanup job just inserts the missing `settle` |
+| Spend vs limits | `spend_counters` keyed by (subject, period, period_start), never by budget row | ADR 0003: changing a limit never resets spend |
+| Counters in 2a | **The database is authoritative for each request**: one reserve transaction before send. The in-memory mirror is used **only** during an allow-mode outage | Matches ADR 0002 |
+| Key cache | `ControlSnapshot` behind `RwLock<Arc<…>>`, swapped whole on reload | No new crate |
+| Exactly-once settle | The reservation ticket lives in `UsageRecorder`'s `Draft` and moves into `UsageRecord`. `ledger_entries` uniqueness is the backstop | Mirrors the existing guard and `Drop` pattern |
+| `[[keys]]` in gateway.toml | **Removed**, with a friendly startup error saying keys moved to the database and the seed file. `ConfigKeyStore` stays as a test stand-in | One source of truth |
+
+### Module layout
+
+```
+src/
+  money.rs          Micros: checked ops, ceil_div, exact "12.50" parsing, Display
+  period.rs         Period {Daily, Weekly (ISO, Monday), Monthly}; period_start(); PeriodStarts
+  pricing/mod.rs    Catalog, ModelPrice, Override, PriceBook; price(); reservation_price(); ceiling rates
+  budget/
+    mod.rs          BudgetGate trait, ReserveRequest, Reservation (ticket), ReserveError, policy enums, Subject
+    facts.rs        RequestFacts::parse(&body): model label, max_tokens, web_search max_uses (replaces proxy::requested_model)
+    estimate.rs     input-token estimate, Estimate {input, output, web_searches}
+    limits.rs       pure: which limits apply to an identity, from a snapshot
+    settle.rs       pure: final_charge(), the fail-closed table
+  control/mod.rs    ControlSnapshot, ControlCache (implements KeyStore; in-memory; checks expiry)
+  store/
+    mod.rs          PgStore: connect, migrate, load_snapshot, load_counters
+    reserve.rs      PgBudgetGate: implements BudgetGate (reserve transaction + outage path)
+    ledger.rs       LedgerSink (implements UsageSink: log + price + try_send), LedgerWriter task
+    listener.rs     LISTEN garmr_control, plus periodic refresh
+    health.rs       StoreHealth (Up | DownBuffering | DownBlocking)
+  admin/
+    mod.rs          admin_router, require_admin middleware
+    handlers.rs     REST handlers and validated request bodies
+    service.rs      mutations in transactions, each writing exactly one audit row (shared by handlers, seed, and the 2b CLI)
+    seed.rs         seed TOML → service calls, applied only if there are no orgs yet
+migrations/0001_control_plane.sql, 0002_ledger.sql
+catalog/anthropic.toml   built-in catalog, include_str!, validated at startup and in a unit test
+```
+
+**Dependencies run one way**: `usage ← pricing ← budget ← record ← metering ← proxy`.
+- `control`, `store` and `admin` sit outside this chain.
+- `record` imports only the `budget::Reservation` data type.
+- `store` implements `KeyStore`, `BudgetGate` and `UsageSink`.
+- `proxy` knows only the `BudgetGate` trait.
+
+**AppState** gains `budget: Arc<dyn BudgetGate>`.
+- `AppState::new(keys, upstream, budget)` requires it, so production can't silently run unlimited.
+- `budget::AllowAll` is a documented test stand-in, used by `tests/common`.
+- `main` sets `LedgerSink` through `with_usage_sink`.
+
+**The reservation step in `proxy::messages`** goes between reading the body and the upstream send:
+
+```rust
+let facts = match RequestFacts::parse(&body) { Ok(f) => f, Err(e) => return recorder.fail(e, None, false) };
+let recorder = recorder.with_model(facts.model_label.clone());
+let reservation = match state.budget.reserve(ReserveRequest { … }).await {
+    Ok(r) => r,
+    Err(e) => return recorder.fail(e.into_gateway_error(), None, false), // no ticket, nothing to settle
+};
+let recorder = recorder.with_reservation(reservation).sent_upstream();
+```
+
+The ticket carries the `Arc<PriceBook>` captured when the reservation was made. That gives two guarantees:
+- the request is priced at the rates in effect when it started;
+- `Drop` never takes a lock.
+
+**New `GatewayError` variants** (static text only):
+
+| Variant | Status | Error type | Message |
+|---|---|---|---|
+| `BudgetExhausted(scope)` | 403 | `permission_error` | From a fixed set, such as "monthly budget exhausted for this developer". SDKs don't retry a 403 |
+| `BudgetUnavailable` | 503 | `api_error` | "budget service is temporarily unavailable" |
+| `ModelNotPriced` | 403 | `permission_error` | "model is not in the gateway price catalog" |
+| `BadRequest` | 400 | `invalid_request_error` | "request body is not valid JSON", "max_tokens is required" |
+
+### Schema sketch
+
+```sql
+orgs(id uuid pk, slug unique, name, created_at, archived_at)
+teams(id, org_id, slug, name, …, UNIQUE(org_id, slug), UNIQUE(org_id, id))
+developers(id, org_id, slug, display_name, email null, …, UNIQUE(org_id, slug), UNIQUE(org_id, id))
+memberships(id, org_id, team_id, developer_id, created_at, removed_at,
+  UNIQUE(team_id, developer_id), FK(org_id, team_id), FK(org_id, developer_id))   -- composite FKs: no cross-org links
+keys(id, membership_id, label, key_sha256 bytea UNIQUE (32 bytes), status active|revoked, expires_at, created_at, revoked_at,
+  UNIQUE(membership_id, label))     -- the key's team = the membership's team, which is charged
+budgets(id, org_id, scope org|team|team_default_developer|developer, team_id, membership_id,
+  period daily|weekly|monthly, limit_micros null, limit_tokens null, enabled, effective_from, created_at, created_by,
+  scope/target CHECKs, UNIQUE NULLS NOT DISTINCT (org_id, scope, team_id, membership_id, period, effective_from))
+policies(id, org_id, team_id null, on_store_unavailable, on_budget_exhausted, on_unknown_model (null = inherit),
+  effective_from, created_at, created_by)
+price_overrides(id, org_id, model null (= all), version, effective_from, rates jsonb, discount_ppm, created_at, created_by)
+spend_counters(subject_kind, subject_id, period, period_start date, spent_micros, spent_tokens, PK(all four keys))
+ledger_entries(request_id, kind reserve|settle, at, org/team/membership/key ids, started_at, amount_micros, tokens,
+  requested_model, response_model, input/output/cache_write_5m/cache_write_1h/cache_read tokens, web_search_requests,
+  service_tier, catalog_version, override_version, outcome, flags text[], PK(request_id, kind))
+admin_audit(id bigserial, at, actor, action, entity_kind, entity_id, before jsonb, after jsonb, request_id)
+```
+
+**Integrity rules enforced by the database:**
+- A trigger rejects UPDATE and DELETE on `ledger_entries`, `admin_audit`, `budgets`, `policies` and `price_overrides`. Changes are made by adding new versions.
+- `keys` and `memberships` allow changes to their status and timestamps only, and every change is audited.
+- A statement-level trigger on each control table runs `pg_notify('garmr_control', table)`, so edits from the seed, the admin API and manual psql all reach the cache.
+- The minimum supported Postgres version is 15 (`NULLS NOT DISTINCT`).
+
+**The reserve transaction:**
+1. Pre-check in Rust: a reservation larger than any applicable limit on its own is refused immediately.
+2. Insert the `reserve` ledger entry. On a conflict, the request ID was already reserved; return the existing reservation.
+3. Upsert all nine counters (three subjects × three periods) in a fixed order to avoid deadlocks. A conditional check refuses any counter that would go over its limit. In alert mode the check is skipped and the entry is flagged `over_limit`.
+4. If fewer than nine counters updated, roll back and return `Exhausted` naming the first scope and period that refused.
+
+All nine counters are always kept up to date, even where no budget exists yet, so a budget added mid-period sees the real spend. A deadlock or serialisation failure is retried once. The whole transaction has a timeout (`reserve_timeout`); a timeout goes to the outage path.
+
+**The settle transaction** runs in the writer, in batches of up to 64:
+1. Insert the `settle` entry, ignoring a duplicate.
+2. If it was new, apply `final − reserved` (which may be negative) to the reservation's own period counters.
+3. On failure, log it; the reservation stays charged.
+
+### Reservation estimate
+
+- **Parsing.** `RequestFacts::parse` makes one serde pass. It reads `model`, `max_tokens` and `tools[].{type, max_uses}`.
+  - Body not JSON → 400.
+  - `max_tokens` missing or not positive → 400. Anthropic requires it and would reject the request anyway.
+  - Both checks happen before any reservation.
+- **Output tokens.** `min(max_tokens, catalog max_output(model))`.
+- **Input tokens.** `min(ceil(body_len / 3), context_window(model))`. Bytes divided by 3, not 4, because escaping, code and non-Latin text make /4 too low. An estimate that is too low is the only source of overshoot.
+- **Price.** From the requested model's rates (with any org override) if it is in the catalog, otherwise from the catalog's highest rates. Each dimension is priced conservatively:
+  - input at the highest of the input and cache-write rates;
+  - the long-context multiplier if the estimate passes the model's threshold;
+  - the largest tier, region and speed multiplier for the model;
+  - web searches at `max_uses`, or the configured default of 10.
+
+  Settlement always uses the **response** model.
+
+### Parser changes (`usage.rs`, `metering.rs`, `record.rs`)
+
+- **New `Usage` fields:**
+  - `cache_creation_5m_input_tokens` and `cache_creation_1h_input_tokens`;
+  - `web_search_requests` and `web_fetch_requests`;
+  - `service_tier`, `inference_geo` and `speed`, as small enums. An unknown value becomes a flag, never a free string.
+- **Uncached cache writes.** Any cache-creation tokens not covered by the 5m/1h breakdown are priced at the 1-hour rate.
+- **Counting rules** stay lenient and keep the larger value. A string field that changes between events marks usage uncertain.
+- **`Usage::total_tokens()`** uses saturating arithmetic.
+- **The response model** is read from `message_start.message.model` and from the JSON body's `model`. It is sanitised with the existing charset rule and carried through `BodyReport` into `UsageRecord.response_model`.
+- **`thinking_tokens`** is not parsed: it is already counted in `output_tokens`.
+
+### Admin API (2a)
+
+- **Listener.**
+  - `[admin] listen_addr`, default `127.0.0.1:8081`. Without an `[admin]` section the API is off.
+  - The same address as the gateway is a startup error. A non-loopback address logs a warning.
+  - Its own router: 64 KiB body limit, request IDs, no CORS.
+- **Login.**
+  - `Authorization: Bearer <GARMR_ADMIN_TOKEN>`. The token comes from the environment as a `Secret`, at least 32 bytes.
+  - Compared by SHA-256 digest in constant time, with no new crate.
+  - Gateway keys are never accepted.
+  - A 401 gets a throttled log line. The audit actor is `bootstrap-admin`.
+- **Errors.** An `AdminError` with static text. A uniqueness clash returns 409 and a foreign-key failure returns 422. Database errors are never echoed.
+- **Endpoints** under `/admin/v1`. All request bodies reject unknown fields.
+  - orgs, teams, developers: create, list, update.
+  - memberships: add, remove (soft).
+  - keys:
+    - create: a new key is returned **once**, and only its hash is stored. Alternatively, accept a `key_sha256` to migrate an existing key.
+    - list (metadata only), revoke, set expiry.
+  - budgets: create a version, disable, list.
+  - org and team policy: set, and get the policy in effect.
+  - price overrides; `GET /catalog`.
+  - `GET /spend`: current counters, read-only.
+  - `GET /audit`: id cursor, up to 500 per page.
+- **Seed file** (`config/seed.example.toml`): applied through `service` with the actor `seed`, so it is audited, and only when there are no orgs yet.
+
+**Shutdown.** One signal stops both servers.
+- The gateway drain shortens from 8 s to 7 s. The admin API drains at the same time.
+- The ledger writer then flushes for at most 2 s, which stays under `--stop-timeout 10`.
+- Anything left unflushed is logged at `error` with counts.
+
+### Config changes
+
+```toml
+[server]   listen_addr
+[admin]    listen_addr = "127.0.0.1:8081"            # optional; absent = disabled
+[database] max_connections, connect_timeout_secs, reserve_timeout_ms = 250, refresh_interval_secs = 30,
+           outage_buffer_entries = 10000, settle_queue_entries = 4096, migrate_on_start = true, seed_file (optional)
+[budget]   default_web_search_reservation = 10
+```
+
+**Secrets** come from the environment through the existing injectable `env` closure:
+- `DATABASE_URL`;
+- `GARMR_ADMIN_TOKEN` (required if `[admin]` is set);
+- `ANTHROPIC_API_KEY`.
+
+Each also has a `*_FILE` variant. The database URL is never displayed. A non-local database without TLS gets a warning.
+
+## Patterns to Mirror
+
+| Category | Source | Pattern |
+|---|---|---|
+| Async object-safe trait | `identity::KeyStore::resolve` (BoxFuture) | `BudgetGate::reserve` uses the same shape |
+| Injected through AppState | `lib.rs` `AppState`, `with_usage_sink` | `budget: Arc<dyn BudgetGate>`, `LedgerSink` |
+| Exactly-once guard | `record::UsageRecorder` / `Draft` / `Drop` | The reservation lives in `Draft` |
+| Non-blocking sink | `record::UsageSink` | `LedgerSink::record`: pure pricing, `try_send`, `catch_unwind` |
+| Static-text errors | `error::GatewayError` | Budget variants; `AdminError` |
+| Injectable env | `config::Config::parse(src, env)` | All new secrets |
+| Validation | `config` label and hash checks | Reused for the seed and admin request bodies |
+| Lenient monotonic counts | `usage::RawUsage::merge_into` | The new usage fields |
+| Throttled rejection logs | `auth::LogThrottle` | Admin 401s |
+| Test helpers | `tests/common` | Add `tests/common/pg.rs`, and a TCP relay that can be unplugged for outage tests |
+
+## Files to Change
+
+| File | Action |
+|---|---|
+| `Cargo.toml`, `deny.toml` | UPDATE: sqlx, time, rust-version |
+| `compose.yaml` | CREATE |
+| `migrations/*.sql`, `catalog/anthropic.toml` | CREATE |
+| `src/{money,period}.rs`, `src/pricing/`, `src/budget/`, `src/control/`, `src/store/`, `src/admin/` | CREATE |
+| `src/{lib,main,proxy,record,usage,metering,identity,config,error}.rs` | UPDATE |
+| `tests/common/*`, existing `tests/*.rs` | UPDATE: add `max_tokens` to request bodies; `AllowAll`; Postgres helpers |
+| `tests/{budget_pg,admin_api,outage,overshoot}.rs` | CREATE |
+| `Dockerfile`, `.dockerignore` | UPDATE: allowlist `migrations/` and `catalog/`; drain text |
+| `config/gateway.example.toml`, `config/gateway.compose.toml`, `config/seed.example.toml` | UPDATE / CREATE |
+| `docs/*.md`, new `docs/admin-api.md`, `README.md`, `CLAUDE.md`, PRD | UPDATE |
+| `scripts/smoke-test.sh` | UPDATE: compose; mint a key through the admin API; check ledger rows |
+
+## Tasks
+
+Each task is test-first: RED, then GREEN, with Arrange-Act-Assert tests. 🔒 marks a task that needs the security review as well as `/rust-review`. The gateway keeps running after every task.
+
+### Task 1: Dependencies, Postgres dev environment, migration runner
+- **Action**:
+  - Add sqlx and time, after confirming the current versions and MSRV; bump `rust-version`.
+  - Add `compose.yaml` with a digest-pinned `postgres:17-alpine` and a healthcheck.
+  - `store::PgStore::connect` and `migrate()`.
+  - Document `DATABASE_URL` and `docker compose up -d postgres` in CLAUDE.md.
+  - Record the change in dependency count (`cargo tree -e normal --prefix none | sort -u | wc -l`, before and after).
+- **Mirror**: `Upstream::new`: fallible setup with a typed error that echoes nothing.
+- **Validate**: `#[sqlx::test]` applies migrations and runs `SELECT 1`; `cargo deny check` passes; the Docker build still works.
+
+### Task 2: Money and periods (pure)
+- **Action**: `Micros` with exact decimal parsing (at most 6 decimal places; no negatives, exponents or overflow), checked operations and rounding up. `period_start` for UTC daily, ISO-week and monthly periods.
+- **Validate**: month, year and leap-year boundaries; Sunday to Monday; 23:59:59.999 vs 00:00; parsing round-trips.
+
+### Task 3: Usage parser extensions and response model 🔒
+- **Action**: as in "Parser changes". `BodyReport` and `UsageRecord` gain `response_model`, and the log sink logs the new fields.
+- **Validate**:
+  - fixtures with the cache-creation breakdown and `server_tool_use`, in a real-shaped `message_start`;
+  - invalid values are flagged, and the response model is sanitised;
+  - the existing split-chunk tests still pass;
+  - no prompt text appears in logs.
+
+### Task 4: Built-in price catalog and pricing 🔒
+- **Action**:
+  - Write `catalog/anthropic.toml`. **Take the numbers from Anthropic's current pricing page or the `claude-api` skill at implementation time; never guess.**
+  - `PriceBook`, `price()`, `reservation_price()`, ceiling rates.
+  - An unknown model or dimension is flagged, never priced at $0.
+- **Validate**:
+  - hand-computed costs for each dimension;
+  - rounding always goes up;
+  - an override replaces a rate, and a discount applies;
+  - the right version is picked by effective date;
+  - an unknown model is flagged and gets the ceiling price;
+  - the catalog file is internally consistent (positive rates, 1h cache write ≥ 5m ≥ input, no duplicate aliases).
+
+### Task 5: Control-plane and ledger schema 🔒
+- **Action**: migrations as sketched, including the append-only and NOTIFY triggers.
+- **Validate** (`#[sqlx::test]`):
+  - links across orgs, a key for a missing membership, and duplicate key hashes are all rejected;
+  - UPDATE or DELETE on the append-only tables raises an error;
+  - the budget scope CHECKs hold;
+  - NOTIFY fires.
+
+### Task 6: Admin service layer, audit log, seed
+- **Action**: `admin::service` mutations inside transactions, each writing exactly one audit row. `admin::seed`.
+- **Mirror**: the raw-then-validated pattern in `config.rs`.
+- **Validate**:
+  - one audit row per mutation, with the right before and after;
+  - a failed mutation writes no audit row;
+  - key audit rows contain no hash;
+  - the seed applies once, and a bad seed fails startup with a clear message;
+  - changing a limit leaves spend untouched.
+
+### Task 7: Snapshot key store, NOTIFY and refresh, main on Postgres 🔒
+- **Action**:
+  - `ControlSnapshot` and `ControlCache` (implements `KeyStore`; checks status and expiry).
+  - `Identity` gains UUIDs.
+  - The listener does a debounced reload on NOTIFY, a reload on reconnect, and a periodic refresh.
+  - Config: `[database]`, `DATABASE_URL`, `*_FILE` secrets, and the `[[keys]]` migration error.
+  - main: connect, migrate, seed, load the snapshot. **Exit non-zero on failure**: never start with an unknown key set.
+  - Budgets are still `AllowAll` in this task, with a startup warning saying so.
+- **Validate**:
+  - a revoked key is rejected within 1 s;
+  - an expired key gets 401;
+  - with the database down after startup, existing keys still work;
+  - a missed NOTIFY is caught by the periodic refresh;
+  - config tests pass;
+  - the smoke test runs against compose.
+
+### Task 8: Request facts, estimate, `BudgetGate`, reservation in the recorder 🔒
+- **Action**: `budget::{facts, estimate}`, the `BudgetGate` trait, `Reservation`, `ReserveError`, the new error variants, `UsageRecorder::with_reservation`, `UsageRecord.reservation`, and the proxy step. Add a test-only in-memory `FakeGate`.
+- **Validate** (wiremock):
+  - an exhausted budget gets 403 with the exact message, and **zero** upstream calls;
+  - an unavailable store in block mode gets 503;
+  - missing `max_tokens` or a non-JSON body gets 400 with no reservation;
+  - the ticket reaches the record on every exit path;
+  - the estimate is capped by the context window, and handles unknown models and `max_uses`.
+
+### Task 9: Postgres reserve transaction and policies 🔒
+- **Action**:
+  - `budget::limits`: org cap, team, then developer override or team default; the latest `effective_from` at or before the start time; disabled versions.
+  - Policy resolution: team, then org, then the default.
+  - `PgBudgetGate::reserve`, including alert mode and `on_unknown_model = block`.
+  - main switches to `PgBudgetGate`.
+- **Validate** (`#[sqlx::test]`):
+  - each layer refuses on its own, and the dollar and token limits each refuse on their own;
+  - the team default applies, and an override wins over it;
+  - all three periods are enforced;
+  - a repeated request ID is harmless;
+  - an exhausted reservation leaves the counters unchanged;
+  - alert mode lets requests through and flags them;
+  - raising a limit keeps the spend;
+  - 50 concurrent reservations across two teams cause no deadlock.
+
+### Task 10: Settlement, LedgerSink, writer, shutdown flush 🔒
+- **Action**: `budget::settle::final_charge`, a pure function implementing this table:
+
+  | Case | Charge |
+  |---|---|
+  | No ticket | nothing |
+  | Connection never established (not uncertain, no upstream status) | 0 (release the reservation) |
+  | Upstream non-2xx and not uncertain (including 401/403→502 and 529) | 0 |
+  | 2xx, usage known and certain, completed, model and every dimension known | the priced actual. It may exceed the reservation, flagged `exceeded_reservation` |
+  | Anything else: uncertain, truncated, errored, client gone, upstream failed, no usage, unknown model or dimension | `max(reservation, priced known part)`, with flags |
+
+  Also `LedgerSink` (a full queue logs an error and leaves the reservation charged), `LedgerWriter`, and the main drain and flush.
+- **Validate**:
+  - a pure test for every row of the table;
+  - Postgres tests:
+    - a replayed settle changes nothing;
+    - a negative delta lowers the counter;
+    - a settle after a period rollover is charged to the start period;
+    - an unknown response model is charged the reservation;
+    - a full queue overcharges and never under-counts;
+  - end-to-end: a completed SSE stream writes reserve and settle rows, and a client leaving mid-stream is charged the reservation;
+  - the flush runs on shutdown.
+- **Check before implementing**: confirm from Anthropic's docs that errored requests (4xx, 5xx, 529) are not billed.
+
+### Task 11: Outage policy: allow or block, bounded buffer, replay 🔒
+- **Action**:
+  - `StoreHealth`. A reserve timeout or connection error marks the store down until a probe (every 1 s) succeeds.
+  - **Allow mode**: check and increment the in-memory mirror. Flag the ticket `during_outage`, and buffer the reserve. A reserve is admitted only if there are **two free slots**, one for it and one for its later settle.
+  - A full buffer switches to blocking: 503 until it drains, with an error log.
+  - **Block mode**: 503.
+  - Replay runs in order, flagged `during_outage`.
+- **Validate** through a test TCP relay that can be unplugged:
+  - allow mode keeps serving within the mirror's limits;
+  - block mode returns 503;
+  - after replay, the ledger and counters equal an outage-free run;
+  - a full buffer trips block mode;
+  - keys keep working throughout.
+
+### Task 12: Admin HTTP API and second listener 🔒 (critical surface)
+- **Action**: the admin router, login middleware, request bodies, handlers over `service`, `build_admin_app`, and main serving it with shared shutdown.
+- **Validate**:
+  - a missing token, a wrong token or a gateway key gets 401;
+  - admin routes return 404 on the gateway port, and the gateway API returns 404 on the admin port;
+  - both on the same address is a startup error;
+  - unknown fields, an oversize body, a bad slug or a bad decimal each get 400 with a static message;
+  - a uniqueness clash gets 409;
+  - a created key is returned once, only its hash is stored, and it works on the gateway within 1 s;
+  - every mutation adds one audit row, and audit pagination works;
+  - logs never contain the admin token, a key or `DATABASE_URL`.
+
+### Task 13: Concurrency, overshoot and latency (PRD targets)
+- **Action**: `tests/overshoot.rs`.
+  - Set a $1.00 developer cap plus a team cap, and send 200 concurrent requests.
+  - Run three upstream scenarios: actual usage equal to the estimate, 120% of the input estimate, and uncertain or truncated.
+  - Assert:
+    - the counters never exceed the cap;
+    - final settled spend is at most **1.05 ×** the cap in block mode;
+    - accepted plus rejected equals 200, and rejections are 403;
+    - alert mode lets everything through and flags the overrun;
+    - the ledger sum equals the counters.
+  - Measure the added latency of the reserve transaction (p50 and p99) against local Postgres and record it in this plan. Not a CI gate.
+- **Validate**: passes 10 runs in a row.
+
+### Task 14: Compose, seed, image, docs, README, PRD
+- **Action**:
+  - **Compose:**
+    - the `compose.yaml` garmr service: health-gated start, ports on 127.0.0.1, `stop_grace_period: 10s`;
+    - `config/gateway.compose.toml` and `config/seed.example.toml`;
+    - `.dockerignore` allowlists `migrations/` and `catalog/`.
+  - **Smoke test:** compose up, mint a key through the admin API, stream, check the ledger rows.
+  - **Docs:**
+    - architecture, request flow, usage accounting and operations;
+    - new `docs/admin-api.md`;
+    - optional ADR 0005 for the money unit and the estimate rules.
+  - **README "Not there yet":**
+    - remove "no budgets", "revocation needs a restart" and "records are not durable";
+    - add:
+      - single instance only (M4);
+      - one admin token, no roles (2b);
+      - no remaining-budget headers (M3);
+      - full-`max_tokens` reservations can block near the cap;
+      - a crash leaves reservations charged;
+      - the outage buffer is lost if Garmr stops mid-outage;
+      - catalog prices update only with releases;
+      - no rate limiting;
+      - the admin API is plain HTTP, for private networks only.
+  - **Also:** update the CLAUDE.md module map, and mark PRD row 2a complete with a link to this plan.
+- **Validate**: `docker compose up` from clean works following the README; the smoke test passes; every doc claim is checked against the code.
+
+## Validation
+
+```bash
+docker compose up -d postgres && export DATABASE_URL=postgres://garmr:garmr@127.0.0.1:5432/garmr
+cargo fmt --check
+cargo clippy --all-targets -- -D warnings
+cargo test
+cargo llvm-cov --ignore-filename-regex 'src/main\.rs' --fail-under-lines 80
+cargo deny check
+docker compose up --build && scripts/smoke-test.sh
+```
+
+## M1 review follow-ups: addressed or deferred
+
+| Item | In 2a |
+|---|---|
+| Fail closed on no or uncertain usage; bill truncated streams conservatively; reserve from `max_tokens` | Done (Tasks 8–10) |
+| `Usage::total()` saturating; flag counts above the context window | Done (Tasks 3–4) |
+| Cache TTL breakdown, `server_tool_use`, `service_tier`/`inference_geo`/`speed` | Done (Task 3) |
+| Price from the response model; fail closed if unknown | Done (Tasks 3, 10) |
+| Durable sink | Done (the ledger) |
+| A sink must never panic in `Drop` (`catch_unwind`) | Done (Task 10) |
+| `requested_model` parses up to 32 MiB | Replaced by one `RequestFacts` pass; bounding deferred until profiling |
+| Confirm Anthropic doesn't bill 4xx, 5xx or 529 | Checked in Task 10 |
+| `anthropic-beta` allowlist | Deferred to M3. Pricing keys off response usage, and an unknown dimension charges the reservation |
+| Upstream billing errors reaching clients; `anthropic-ratelimit-*` passthrough | Deferred to M3 |
+| Flush on shutdown | Ledger flush added |
+| `ANTHROPIC_API_KEY_FILE` | Done for all three secrets (Task 7) |
+| Rest of M1 Task 11, CI, Renovate, per-IP 401 throttling, HMAC pepper | Still deferred; listed in the README |
+
+## Risks
+
+| Risk | Likelihood | Mitigation |
+|---|---|---|
+| The reserve transaction pushes added latency past 5 ms p99 | Medium | Measured in Task 13; ADR 0002 accepts one durable write in 2a; leases in M4 |
+| Hot org or team counter rows serialise requests | Medium | Short transaction, fixed lock order, deadlock retry; leases in M4 |
+| Over-reservation (large `max_tokens`, base64 media) blocks developers whose real spend is under the cap | High | Documented; a media-aware estimate later; open question 2 |
+| Input under-estimate leads to overshoot | Low–Medium | Bytes ÷ 3, ceiling rates, the Task 13 bound |
+| Outage buffer lost on a stop or crash mid-outage | Low | Loud error with counts; the two-slot rule |
+| `DATABASE_URL` or the admin token leaks through logs | Medium | `Secret`, no `Display` of connect options, log-scan tests |
+| sqlx's weight conflicts with the "lean" pitch | Medium | Dependency delta measured in Task 1; tokio-postgres fallback isolated in `store/` |
+| Catalog numbers wrong or stale | Medium | Sourced at implementation; consistency tests; overrides |
+
+## Decisions on the open questions (2026-11-05)
+
+1. **A developer's budget is per team membership.** Alice in Payments and Alice in Search have separate developer budgets, each under its team's budget.
+2. **Reservations cover the full `max_tokens`.** Near the cap, a request asking for a large `max_tokens` is blocked. Overshoot comes only from input under-estimates.
+3. **Rejected requests (403, 503) are recorded as log lines only.** The ledger holds only requests that could cost money.
+4. **The outage buffer is lost if Garmr stops mid-outage.** The container stays stateless, and Garmr logs the lost count and dollar amount at error level on exit.
+
+## Acceptance
+- [ ] Tasks 1–14 complete, each reviewed (`/rust-review`, plus the security review where marked)
+- [ ] Overshoot ≤ 5% in default mode (Task 13)
+- [ ] `docker compose up` quick start works from clean
+- [ ] Docs, README, CLAUDE.md and PRD updated
