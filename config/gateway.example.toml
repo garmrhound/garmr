@@ -16,6 +16,11 @@ listen_addr = "127.0.0.1:8080"
 # keep sending may run as long as they need).
 # read_timeout_secs = 600
 
+[budget]
+# Web searches or fetches assumed when estimating a request whose tool sets
+# no max_uses (0 to 1000). Budget limits and policies live in the database.
+# default_server_tool_uses = 10
+
 [database]
 # Postgres holds the keys, budgets and ledger. The connection URL is a
 # secret, so it is never in this file: set DATABASE_URL (or DATABASE_URL_FILE,

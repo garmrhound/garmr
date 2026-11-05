@@ -1,0 +1,341 @@
+//! Budget admission: whether a request may be sent, decided before it is.
+//!
+//! The proxy parses the request's [`RequestFacts`], then asks the
+//! [`BudgetGate`] to admit it. An [`Admission`] is the request's ticket: it
+//! rides in the usage recorder into the usage record, so the spend can be
+//! settled exactly once when the response ends (Task 10).
+//!
+//! Garmr only enforces budgets: Anthropic does the billing. "Held" and
+//! "spend" here are amounts in Garmr's own ledger.
+
+pub mod estimate;
+pub mod facts;
+
+use std::sync::Arc;
+
+use futures_util::future::BoxFuture;
+use time::UtcDateTime;
+
+pub use self::facts::{FactsError, RequestFacts, ToolUses};
+use crate::{
+    error::GatewayError,
+    identity::Identity,
+    money::Micros,
+    period::Period,
+    policy::Enforcement,
+    pricing::{Estimate, PriceBook},
+    request_id::RequestId,
+};
+
+/// Server-tool uses assumed for a tool offered without `max_uses`.
+pub const DEFAULT_SERVER_TOOL_USES: u64 = 10;
+
+/// What the gate needs to decide.
+#[derive(Debug, Clone, Copy)]
+pub struct AdmitRequest<'a> {
+    pub request_id: &'a RequestId,
+    pub identity: &'a Identity,
+    pub facts: &'a RequestFacts,
+    /// The request body's length in bytes, for the input estimate.
+    pub body_len: usize,
+    /// When the request started: it is priced, and its spend counted, as of
+    /// this moment, even if it ends in a later period.
+    pub started_at: UtcDateTime,
+}
+
+/// A request's ticket: how it was admitted and what was held for it.
+///
+/// A future Postgres gate adds what settlement needs to find the hold
+/// (Task 9). Settlement is exactly once by the recorder's ownership, with
+/// the ledger's unique `(request_id, kind)` as the backstop.
+#[derive(Clone)]
+pub struct Admission {
+    /// The strategy the request was admitted under, and will settle under,
+    /// even if the policy changes while it runs.
+    pub enforcement: Enforcement,
+    pub started_at: UtcDateTime,
+    pub estimate: Estimate,
+    /// What the estimate would cost. Counted against the budget when real
+    /// usage is unknown (in loose mode; strict mode holds it anyway).
+    pub estimated_cost: Micros,
+    /// Held against the budgets now: the estimated cost in strict mode,
+    /// zero in loose mode.
+    pub held: Micros,
+    /// The requested model is in the price catalog.
+    pub model_listed: bool,
+    /// The prices in force at admission, used again to price the response,
+    /// so settling never takes a lock or sees a later price change.
+    pub prices: Arc<PriceBook>,
+}
+
+/// Leaves out the price book, which is large and the same for every ticket.
+impl std::fmt::Debug for Admission {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Admission")
+            .field("enforcement", &self.enforcement)
+            .field("started_at", &self.started_at)
+            .field("estimate", &self.estimate)
+            .field("estimated_cost", &self.estimated_cost)
+            .field("held", &self.held)
+            .field("model_listed", &self.model_listed)
+            .finish_non_exhaustive()
+    }
+}
+
+/// Two tickets are equal when every field is, and they share one price book.
+impl PartialEq for Admission {
+    fn eq(&self, other: &Self) -> bool {
+        self.enforcement == other.enforcement
+            && self.started_at == other.started_at
+            && self.estimate == other.estimate
+            && self.estimated_cost == other.estimated_cost
+            && self.held == other.held
+            && self.model_listed == other.model_listed
+            && Arc::ptr_eq(&self.prices, &other.prices)
+    }
+}
+
+impl Eq for Admission {}
+
+/// Whose budget refused a request.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BudgetScope {
+    Org,
+    Team,
+    /// The developer's own budget in the team, or the team's default one.
+    Developer,
+}
+
+/// Why a request was not admitted.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+pub enum AdmitError {
+    /// Strict: the estimate doesn't fit. Loose: the budget is used up.
+    #[error("{} budget exhausted for {scope:?}", period.as_str())]
+    Exhausted { scope: BudgetScope, period: Period },
+    /// The budget store can't be reached, and the outage policy is block.
+    #[error("budget store unavailable")]
+    StoreUnavailable,
+    /// The requested model has no price, and the policy is block.
+    #[error("model not priced")]
+    ModelNotPriced,
+    /// The estimate's amount doesn't fit; only absurd catalogs get here.
+    #[error("estimate cannot be priced")]
+    Unpriceable,
+}
+
+impl From<AdmitError> for GatewayError {
+    fn from(error: AdmitError) -> Self {
+        match error {
+            AdmitError::Exhausted { scope, period } => {
+                Self::BudgetExhausted(exhausted_message(scope, period))
+            }
+            AdmitError::StoreUnavailable => Self::BudgetUnavailable,
+            AdmitError::ModelNotPriced => Self::ModelNotPriced,
+            AdmitError::Unpriceable => Self::Internal,
+        }
+    }
+}
+
+/// The client's message for a refusal: fixed text, naming only the period
+/// and whose budget it is.
+#[must_use]
+pub fn exhausted_message(scope: BudgetScope, period: Period) -> &'static str {
+    match (period, scope) {
+        (Period::Daily, BudgetScope::Org) => "daily budget exhausted for this organization",
+        (Period::Daily, BudgetScope::Team) => "daily budget exhausted for this team",
+        (Period::Daily, BudgetScope::Developer) => "daily budget exhausted for this developer",
+        (Period::Weekly, BudgetScope::Org) => "weekly budget exhausted for this organization",
+        (Period::Weekly, BudgetScope::Team) => "weekly budget exhausted for this team",
+        (Period::Weekly, BudgetScope::Developer) => "weekly budget exhausted for this developer",
+        (Period::Monthly, BudgetScope::Org) => "monthly budget exhausted for this organization",
+        (Period::Monthly, BudgetScope::Team) => "monthly budget exhausted for this team",
+        (Period::Monthly, BudgetScope::Developer) => "monthly budget exhausted for this developer",
+    }
+}
+
+/// Decides whether a request may be sent.
+///
+/// Async and object-safe (`Arc<dyn BudgetGate>` in `AppState`), like
+/// `KeyStore`. Implementations log the cause of a refusal; the error itself
+/// carries only what the client is told.
+pub trait BudgetGate: Send + Sync {
+    fn admit<'a>(
+        &'a self,
+        request: AdmitRequest<'a>,
+    ) -> BoxFuture<'a, Result<Admission, AdmitError>>;
+}
+
+/// Admits every request and holds nothing, so no budget is enforced. The
+/// gateway runs on it until the Postgres gate lands (Task 9), with a startup
+/// warning, and tests that aren't about budgets use it.
+///
+/// Its tickets say loose (nothing held), and carry the estimate.
+#[derive(Debug, Clone)]
+pub struct AllowAll {
+    prices: Arc<PriceBook>,
+    default_tool_uses: u64,
+}
+
+impl AllowAll {
+    #[must_use]
+    pub fn new(prices: Arc<PriceBook>, default_tool_uses: u64) -> Self {
+        Self {
+            prices,
+            default_tool_uses,
+        }
+    }
+}
+
+impl BudgetGate for AllowAll {
+    fn admit<'a>(
+        &'a self,
+        request: AdmitRequest<'a>,
+    ) -> BoxFuture<'a, Result<Admission, AdmitError>> {
+        let admitted = estimate::cost(
+            &self.prices,
+            request.facts,
+            request.body_len,
+            request.started_at,
+            self.default_tool_uses,
+        )
+        .map(|costed| Admission {
+            enforcement: Enforcement::Loose,
+            started_at: request.started_at,
+            estimate: costed.estimate,
+            estimated_cost: costed.amount,
+            held: Micros::ZERO,
+            model_listed: costed.model_listed,
+            prices: Arc::clone(&self.prices),
+        })
+        .map_err(|unpriced| {
+            tracing::warn!(
+                reason = unpriced.as_str(),
+                "cannot price a request's estimate"
+            );
+            AdmitError::Unpriceable
+        });
+        Box::pin(std::future::ready(admitted))
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod test_support {
+    use time::macros::utc_datetime;
+
+    use super::*;
+    use crate::pricing::Catalog;
+
+    /// A gate that admits everything, at the built-in catalog's prices.
+    pub fn allow_all() -> Arc<AllowAll> {
+        Arc::new(AllowAll::new(
+            Arc::new(PriceBook::new(
+                Arc::new(Catalog::built_in().expect("catalog")),
+                Vec::new(),
+            )),
+            DEFAULT_SERVER_TOOL_USES,
+        ))
+    }
+
+    /// A strict ticket holding $0.50 for a Sonnet request.
+    pub fn admission() -> Admission {
+        Admission {
+            enforcement: Enforcement::Strict,
+            started_at: utc_datetime!(2026-11-06 12:00),
+            estimate: Estimate {
+                input_tokens: 100,
+                output_tokens: 64,
+                web_searches: 0,
+                web_fetches: 0,
+            },
+            estimated_cost: Micros::new(500_000),
+            held: Micros::new(500_000),
+            model_listed: true,
+            prices: Arc::new(PriceBook::new(
+                Arc::new(Catalog::built_in().expect("catalog")),
+                Vec::new(),
+            )),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use time::macros::utc_datetime;
+
+    use super::*;
+    use crate::{identity::test_support::alice, pricing::Catalog};
+
+    fn prices() -> Arc<PriceBook> {
+        Arc::new(PriceBook::new(
+            Arc::new(Catalog::built_in().expect("catalog")),
+            Vec::new(),
+        ))
+    }
+
+    #[test]
+    fn every_refusal_names_the_period_and_whose_budget() {
+        // Arrange
+        let cases = [
+            (
+                BudgetScope::Org,
+                Period::Daily,
+                "daily budget exhausted for this organization",
+            ),
+            (
+                BudgetScope::Team,
+                Period::Weekly,
+                "weekly budget exhausted for this team",
+            ),
+            (
+                BudgetScope::Developer,
+                Period::Monthly,
+                "monthly budget exhausted for this developer",
+            ),
+        ];
+
+        for (scope, period, expected) in cases {
+            // Act
+            let error = GatewayError::from(AdmitError::Exhausted { scope, period });
+
+            // Assert
+            assert_eq!(exhausted_message(scope, period), expected);
+            assert_eq!(error.to_string(), expected);
+        }
+    }
+
+    #[tokio::test]
+    async fn allow_all_admits_holding_nothing_but_carries_the_estimate() {
+        // Arrange
+        let prices = prices();
+        let gate = AllowAll::new(Arc::clone(&prices), DEFAULT_SERVER_TOOL_USES);
+        let facts = RequestFacts::parse(br#"{"model":"claude-sonnet-5-5","max_tokens":100}"#)
+            .expect("facts");
+        let request_id = RequestId::generate();
+        let identity = alice();
+        let started_at = utc_datetime!(2026-11-06 12:00);
+
+        // Act
+        let admission = gate
+            .admit(AdmitRequest {
+                request_id: &request_id,
+                identity: &identity,
+                facts: &facts,
+                body_len: 300,
+                started_at,
+            })
+            .await
+            .expect("admitted");
+
+        // Assert
+        let costed = estimate::cost(&prices, &facts, 300, started_at, DEFAULT_SERVER_TOOL_USES)
+            .expect("priced");
+        assert_eq!(admission.enforcement, Enforcement::Loose);
+        assert_eq!(admission.held, Micros::ZERO);
+        assert_eq!(admission.estimate, costed.estimate);
+        assert_eq!(admission.estimated_cost, costed.amount);
+        assert!(admission.estimated_cost > Micros::ZERO);
+        assert!(admission.model_listed);
+        assert_eq!(admission.started_at, started_at);
+        assert!(Arc::ptr_eq(&admission.prices, &prices));
+    }
+}

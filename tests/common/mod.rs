@@ -1,6 +1,8 @@
 //! Helpers shared by the integration tests.
 #![allow(dead_code)] // each test binary uses a different subset
 
+pub mod gate;
+
 use std::{
     sync::{Arc, Mutex},
     time::Duration,
@@ -8,7 +10,9 @@ use std::{
 
 use axum::Router;
 use garmr::{
-    AppState, build_app,
+    AppState,
+    budget::BudgetGate,
+    build_app,
     config::{ANTHROPIC_API_KEY_ENV, Config, DATABASE_URL_ENV},
     control::{ControlCache, ControlSnapshot, KeyRecord},
     identity::{Identity, hash_key},
@@ -38,7 +42,21 @@ pub fn gateway_with_sink(base_url: &str, upstream_extra: &str) -> (Router, Arc<R
     (app, sink)
 }
 
+/// Like [`gateway_with_sink`], with `budget` deciding admission.
+pub fn gateway_with_gate(
+    base_url: &str,
+    budget: Arc<dyn BudgetGate>,
+) -> (Router, Arc<RecordingSink>) {
+    let sink = Arc::new(RecordingSink::default());
+    let app = build_app(state_with(base_url, "", budget).with_usage_sink(sink.clone()));
+    (app, sink)
+}
+
 fn state(base_url: &str, upstream_extra: &str) -> AppState {
+    state_with(base_url, upstream_extra, gate::allow_all())
+}
+
+fn state_with(base_url: &str, upstream_extra: &str, budget: Arc<dyn BudgetGate>) -> AppState {
     let source = format!(
         r#"
 [server]
@@ -58,7 +76,7 @@ base_url = "{base_url}"
 
     let keys = Arc::new(alice_store());
     let upstream = Arc::new(Upstream::new(&config.upstream).expect("upstream builds"));
-    AppState::new(keys, upstream)
+    AppState::new(keys, upstream, budget)
 }
 
 /// Alice's laptop key in Payments at Acme, with fixed ids.

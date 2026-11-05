@@ -80,8 +80,10 @@ Counting rules:
 stateDiagram-v2
     [*] --> Started: start(sink, request_id, identity)
     Started --> Started: with_model(label)
-    Started --> Sent: sent_upstream()
-    Started --> Written: fail(413 / 400)
+    Started --> Admitted: with_admission(ticket)
+    Admitted --> Sent: sent_upstream()
+    Started --> Written: fail(413 / 400 bad body, 403 / 503 refused: no ticket)
+    Sent --> Sent: with_upstream_request_id(id)
     Sent --> Written: fail(502 / 504, uncertain if maybe delivered)
     Sent --> InBody: upstream answered 2xx, 4xx or 5xx — moved into MeteredBody
     Sent --> Written: fail(502) on upstream 401 / 403 / 3xx
@@ -94,6 +96,8 @@ stateDiagram-v2
 ```
 
 Because the recorder is *moved* (not shared) from the handler into the body, the compiler guarantees that only one place can hold it at a time. There is no `Mutex` and no flag to forget.
+
+The budget ticket (`Admission`) rides in the same guard, so every record of an admitted request carries it on every exit path: the strategy it was admitted under, its estimate and what that would cost, and what was held (the estimate in strict mode, nothing in loose mode). A request refused or never admitted has no ticket, so there is nothing to settle. Settling (Task 10) adds the real cost, or the estimate when usage is unknown, to Garmr's own budget counters. Anthropic does the billing; Garmr only enforces budgets.
 
 ## When is usage "uncertain"?
 

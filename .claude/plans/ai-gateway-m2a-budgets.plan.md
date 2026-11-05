@@ -569,6 +569,30 @@ Each task is test-first: RED, then GREEN, with Arrange-Act-Assert tests. 🔒 ma
   - the estimate is capped by the context window, and handles unknown models and `max_uses`;
   - Anthropic's `request-id` reaches the record (and a malformed one becomes `invalid`); a request that never reached Anthropic has none.
 
+- **Done (2026-11-06)**:
+  - `src/budget/`:
+    - `facts`: one streaming serde pass that keeps no JSON values, whatever the body's size. It reads the model label, `max_tokens` (else 400), web search and fetch `max_uses` (summed; unset or malformed is unlimited, over 1000 is a 400), other server-side tools (any type that isn't `custom` or a client-run Anthropic tool), and whether input comes from outside the body (`file_id`, a `url`/`file` source, `mcp_servers`, `container`, or any server tool). It compares after JSON unescaping, and refuses repeated fields.
+    - `estimate`: bytes ÷ 3, or the whole context window for external input; × (1 + server-tool rounds); `max_tokens` capped by the model; the catalog's largest limits when `anthropic-beta` is sent; priced by `PriceBook::reservation`.
+    - The `BudgetGate` trait, the `Admission` ticket (strategy, start time, estimate, estimated cost, held amount, captured `PriceBook`; `Debug` leaves the book out), `AdmitError` → 403 `permission_error` with fixed messages (nine, naming only the period and whose budget) or 503, and `AllowAll`, which `main` uses until Task 9 (tickets say loose, holding nothing).
+  - `policy::Enforcement` (strict default, loose). `[budget] default_server_tool_uses` (10).
+  - Proxy: large bodies (over 1 MiB) are parsed on a blocking thread; admission runs in its own task that owns the recorder, so a client leaving mid-admission can't lose a hold (tested). Anthropic's `request-id` is validated and kept in the record and the usage log, with `enforcement`, `estimated_cost_micros` and `held_micros`.
+  - `tests/common/gate.rs`: `allow_all()` and `FakeGate` (one in-memory limit under either strategy, optional delay).
+  - Review (Rust and security in parallel). No CRITICAL. HIGH, all fixed:
+    - estimates a client could make far too low in strict mode: file and URL sources, MCP, server-tool loops, the beta header;
+    - memory blow-up from a wide `tools` array (now a streaming pass);
+    - a client-triggered 500 from a huge `max_uses` (now 400);
+    - a hold lost if the client left mid-admission.
+  - Also fixed: repeated fields (a parser differential with Anthropic), large-body parsing off the async threads, the unpriced log level, test helper names, a `debug_assert` on double admission. The review fixes were written with their tests, not test-first.
+  - A verification round on the fixes found no CRITICAL or HIGH. Fixed from it: a tool call's `input` (the client's own JSON) no longer counts as external content; each tool's `max_uses` is capped on its own, so an unlimited tool beside it can't hide a large value; nesting past 128 levels gets its own 400 message; the admission task keeps the request's tracing span.
+  - **Review follow-ups (deferred):**
+    - Task 9: the ticket gains what settlement needs to find its hold (the budget rows it was checked against, the resolved policies), decided with the gate. Settlement's queue-full path must not leak a hold (Task 10, already planned as "overcharge, never under-count").
+    - Task 10/13: whether output is billed per server-tool round (the estimate multiplies input only); measure with a real web-search request.
+    - Code execution, tool search and similar tools have no per-use price in the catalog; their time-based or per-use charges aren't counted (README "Not there yet" already lists code execution).
+    - `default_server_tool_uses` can be 0; it's a policy, not a bound. Revisit a minimum with the admin API.
+    - JSON nested deeper than 128 levels is a 400 ("nested too deeply", serde's limit).
+    - Tool definitions aren't searched for external input; none takes a file or URL today (commented in `facts.rs`).
+    - `anthropic-beta` is still forwarded as-is (allowlist deferred to M3); every catalog model already has the largest limits, so the beta rule changes nothing today.
+
 ### Task 9: Postgres reserve transaction and policies 🔒
 - **Action**:
   - `budget::limits`: org cap, team, then developer override or team default; the latest `effective_from` at or before the start time; disabled versions.

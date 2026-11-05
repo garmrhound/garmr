@@ -1,6 +1,6 @@
-//! What the gateway does when it can't check or can't fit a budget
-//! (ADR 0004). Set per org, optionally overridden per team; an unset value
-//! inherits (team, then org, then the default).
+//! How budgets are enforced, and what the gateway does when it can't check
+//! or can't fit a budget (ADR 0004). Set per org, optionally overridden per
+//! team; an unset value inherits (team, then org, then the default).
 
 use serde::Deserialize;
 
@@ -32,6 +32,30 @@ pub enum UnknownModel {
     ChargeReservation,
     /// Refuse with 403.
     Block,
+}
+
+/// How a budget is enforced before a request is sent.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Enforcement {
+    /// Hold the request's estimated cost against every budget before
+    /// sending; refuse if any can't fit it. Overshoot stays small.
+    #[default]
+    Strict,
+    /// Refuse only once a budget is used up; count the real cost when the
+    /// response ends. Faster, but in-flight requests can overshoot.
+    Loose,
+}
+
+impl Enforcement {
+    /// The value stored in `policies.enforcement`.
+    #[must_use]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Strict => "strict",
+            Self::Loose => "loose",
+        }
+    }
 }
 
 impl StoreUnavailable {
@@ -76,6 +100,7 @@ mod tests {
         store: StoreUnavailable,
         exhausted: BudgetExhausted,
         unknown: UnknownModel,
+        enforcement: Enforcement,
     }
 
     #[test]
@@ -85,6 +110,7 @@ mod tests {
             store = "allow"
             exhausted = "alert"
             unknown = "charge_reservation"
+            enforcement = "loose"
         "#;
 
         // Act
@@ -97,5 +123,7 @@ mod tests {
         assert_eq!(StoreUnavailable::Block.as_str(), "block");
         assert_eq!(BudgetExhausted::Block.as_str(), "block");
         assert_eq!(UnknownModel::Block.as_str(), "block");
+        assert_eq!(parsed.enforcement.as_str(), "loose");
+        assert_eq!(Enforcement::default().as_str(), "strict");
     }
 }

@@ -9,6 +9,7 @@ Sequence diagrams for `POST /v1/messages`. The participants are the same in ever
 | Auth | `auth::require_identity` middleware, using the `KeyStore` |
 | Handler | `proxy::messages` |
 | Recorder | `record::UsageRecorder`, the per-request guard |
+| Gate | `budget::BudgetGate`, which admits or refuses each request before it is sent (today `AllowAll`; the Postgres gate comes in Task 9) |
 | Anthropic | The upstream API, reached over HTTPS with the operator key |
 | Body | `metering::MeteredBody`, the response body wrapper |
 | Sink | `UsageSink`, today `LogUsageSink` |
@@ -36,10 +37,14 @@ sequenceDiagram
     A->>H: request + identity + request ID
     Note over A,H: axum reads the body (≤ 32 MiB) before the handler runs
     H->>Rec: start(sink, request_id, identity)
-    H->>H: requested_model(body) → label
-    H->>Rec: with_model(label).sent_upstream()
+    H->>H: RequestFacts::parse(body): model label,<br/>max_tokens, server-tool max_uses
+    H->>Rec: with_model(label)
+    H->>H: admit (own task, owns the Recorder): estimate<br/>(bytes ÷ 3, or the whole window for files, URLs,<br/>MCP and server tools; × tool rounds; max_tokens)<br/>priced at the dearest rates
+    Note over H: strict: hold the estimate against every budget<br/>loose: check no budget is used up, hold nothing
+    H->>Rec: with_admission(ticket).sent_upstream()
     H->>AN: POST {base_url}/v1/messages<br/>allowlisted headers + operator x-api-key
-    AN-->>H: 200 application/json
+    AN-->>H: 200 application/json + request-id
+    H->>Rec: with_upstream_request_id(request-id)
     H->>H: Meter::for_response → Json meter
     H->>B: wrap upstream body, move Recorder into it
     H-->>R: response (status 200, allowlisted headers)
@@ -144,6 +149,18 @@ sequenceDiagram
         H->>Rec: fail(413 or 400, upstream none, uncertain = false)
         Rec->>S: record (nothing was sent)
         H-->>C: 413 request_too_large
+    else body not one JSON object, max_tokens missing or not positive,<br/>a field repeated, or a tool max_uses over 1000
+        H->>Rec: fail(400, upstream none, uncertain = false)
+        Rec->>S: record (no ticket; the gate is never asked)
+        H-->>C: 400 invalid_request_error
+    else a budget refuses (strict: the estimate doesn't fit; loose: already used up)
+        H->>Rec: fail(403, upstream none, uncertain = false)
+        Rec->>S: record (no ticket, nothing held)
+        H-->>C: 403 permission_error "daily budget exhausted for this developer"
+    else model not priced and the policy is block
+        H-->>C: 403 permission_error, record without a ticket
+    else budget store down and the policy is block
+        H-->>C: 503 api_error, record without a ticket
     else cannot connect to Anthropic
         H->>AN: connect
         AN--xH: connection refused / DNS failure
@@ -255,6 +272,10 @@ sequenceDiagram
 | Repeated or conflicting auth headers | 400 | none | no |
 | Key store down (M2) | 503 | none | no |
 | Body over 32 MiB | 413 `request_too_large` | none | yes |
+| Body not one JSON object; `max_tokens` missing or not positive; a field repeated (top level or in a tool); a tool's `max_uses` over 1000; nesting past 128 levels | 400 `invalid_request_error` | none | yes, no ticket |
+| A budget refuses | 403 `permission_error`, naming the period and whose budget | none | yes, no ticket |
+| Model not priced, policy block | 403 `permission_error` | none | yes, no ticket |
+| Budget store down, policy block | 503 `api_error` | none | yes, no ticket |
 | `GET /v1/messages` | 401 without a key, 405 with a valid one (auth runs first) | none | no |
 | Cannot connect (refused, DNS) | 502 | none | yes |
 | Connect timeout | 504 | none | yes |

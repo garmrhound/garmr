@@ -2,6 +2,7 @@
 
 pub mod admin;
 pub mod auth;
+pub mod budget;
 pub mod cli;
 pub mod config;
 pub mod control;
@@ -32,6 +33,7 @@ use axum::{
 };
 
 use crate::{
+    budget::BudgetGate,
     identity::KeyStore,
     proxy::Upstream,
     record::{LogUsageSink, UsageSink},
@@ -46,14 +48,23 @@ pub struct AppState {
     pub upstream: Arc<Upstream>,
     /// Receives one usage record per authenticated request.
     pub usage_sink: Arc<dyn UsageSink>,
+    /// Admits (or refuses) each request before it is sent.
+    pub budget: Arc<dyn BudgetGate>,
 }
 
 impl AppState {
-    pub fn new(keys: Arc<dyn KeyStore>, upstream: Arc<Upstream>) -> Self {
+    /// `budget` is required, so the gateway can't run without a budget gate
+    /// by accident; `budget::AllowAll` admits everything, deliberately.
+    pub fn new(
+        keys: Arc<dyn KeyStore>,
+        upstream: Arc<Upstream>,
+        budget: Arc<dyn BudgetGate>,
+    ) -> Self {
         Self {
             keys,
             upstream,
             usage_sink: Arc::new(LogUsageSink),
+            budget,
         }
     }
 

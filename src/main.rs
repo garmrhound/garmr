@@ -12,12 +12,14 @@ use anyhow::Context;
 use garmr::{
     AppState,
     admin::seed::{Seed, SeedOutcome},
+    budget::AllowAll,
     build_app,
     cli::{Command, USAGE, parse_args},
     config::{Config, DatabaseConfig},
     control::ControlCache,
     keygen::{GeneratedKey, keygen_output},
     logging::log_filter,
+    pricing::{Catalog, PriceBook},
     proxy::{Upstream, is_cleartext_remote},
     store::{self, PgStore, PoolSettings, Refresher},
 };
@@ -125,7 +127,15 @@ async fn run(config_path: &Path) -> anyhow::Result<()> {
     tracing::info!(addr = %config.listen_addr, keys, "gateway listening");
 
     let upstream = Arc::new(Upstream::new(&config.upstream).context("failed to set up upstream")?);
-    let state = AppState::new(cache, upstream);
+    let catalog = Catalog::built_in().context("the built-in price catalog is invalid")?;
+    tracing::info!(catalog = catalog.version(), "price catalog loaded");
+    let prices = Arc::new(PriceBook::new(Arc::new(catalog), Vec::new()));
+    // Admits everything until the Postgres gate lands; warned about above.
+    let budget = Arc::new(AllowAll::new(
+        prices,
+        config.budget.default_server_tool_uses,
+    ));
+    let state = AppState::new(cache, upstream, budget);
     let stop_accepting = Arc::new(Notify::new());
     let app = build_app(state).into_make_service_with_connect_info::<SocketAddr>();
     let server = axum::serve(listener, app).with_graceful_shutdown({

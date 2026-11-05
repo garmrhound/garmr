@@ -9,26 +9,26 @@
 //! - Only allowlisted response headers come back, so operator details (such as
 //!   the Anthropic organisation id) stay private.
 
-use std::{borrow::Cow, sync::Arc};
+use std::sync::Arc;
 
 use axum::{
     Extension,
     body::{Body, Bytes},
     extract::{State, rejection::BytesRejection},
     http::{HeaderMap, HeaderName, HeaderValue, StatusCode, header},
-    response::Response,
+    response::{IntoResponse, Response},
 };
 use futures_util::TryStreamExt;
-use serde::Deserialize;
+use time::UtcDateTime;
 use url::{Host, Url};
 
 use crate::{
     AppState,
+    budget::{AdmitRequest, BudgetGate, RequestFacts},
     config::UpstreamConfig,
     error::GatewayError,
     identity::Identity,
     metering::{Meter, MeteredBody},
-    model_name,
     record::UsageRecorder,
     request_id::RequestId,
 };
@@ -40,13 +40,18 @@ pub const MAX_REQUEST_BODY_BYTES: usize = 32 * 1024 * 1024;
 const USER_AGENT: &str = concat!("garmr/", env!("CARGO_PKG_VERSION"));
 const MESSAGES_PATH: &str = "v1/messages";
 const X_API_KEY: HeaderName = HeaderName::from_static("x-api-key");
+const UPSTREAM_REQUEST_ID: HeaderName = HeaderName::from_static("request-id");
+const ANTHROPIC_BETA: HeaderName = HeaderName::from_static("anthropic-beta");
+/// Bodies bigger than this are parsed on a blocking thread, so a 32 MiB
+/// body doesn't stall other requests on the same worker.
+const INLINE_PARSE_MAX_BYTES: usize = 1024 * 1024;
 
 /// Client headers forwarded to Anthropic. Everything else is dropped.
 const FORWARDED_REQUEST_HEADERS: [HeaderName; 4] = [
     header::CONTENT_TYPE,
     header::ACCEPT,
     HeaderName::from_static("anthropic-version"),
-    HeaderName::from_static("anthropic-beta"),
+    ANTHROPIC_BETA,
 ];
 
 /// Anthropic headers returned to the client, plus any rate-limit header
@@ -57,7 +62,7 @@ const RETURNED_RESPONSE_HEADERS: [HeaderName; 5] = [
     header::CONTENT_TYPE,
     header::CONTENT_ENCODING,
     header::RETRY_AFTER,
-    HeaderName::from_static("request-id"),
+    UPSTREAM_REQUEST_ID,
     HeaderName::from_static("x-should-retry"),
 ];
 const RATE_LIMIT_HEADER_PREFIX: &str = "anthropic-ratelimit-";
@@ -139,7 +144,9 @@ pub fn is_cleartext_remote(url: &Url) -> bool {
 /// identity and request ID are in the request extensions.
 ///
 /// Owns the request's [`UsageRecorder`]; every exit path hands it on, so
-/// exactly one usage record is written.
+/// exactly one usage record is written. Before sending, the body's facts are
+/// read (a bad body is a 400) and the budget gate admits the request (or
+/// refuses it with 403 or 503); nothing reaches Anthropic before both.
 pub async fn messages(
     State(state): State<AppState>,
     Extension(request_id): Extension<RequestId>,
@@ -147,12 +154,37 @@ pub async fn messages(
     headers: HeaderMap,
     body: Result<Bytes, BytesRejection>,
 ) -> Response {
-    let recorder = UsageRecorder::start(Arc::clone(&state.usage_sink), request_id, identity);
+    let started_at = UtcDateTime::now();
+    let recorder = UsageRecorder::start(
+        Arc::clone(&state.usage_sink),
+        request_id.clone(),
+        Arc::clone(&identity),
+    );
     let body = match body {
         Ok(body) => body,
         Err(rejection) => return recorder.fail(body_rejection(rejection), None, false),
     };
-    let recorder = recorder.with_model(requested_model(&body)).sent_upstream();
+    let facts = match read_facts(&body).await {
+        // `anthropic-beta` can raise a model's limits.
+        Ok(facts) => RequestFacts {
+            beta: headers.contains_key(ANTHROPIC_BETA),
+            ..facts
+        },
+        Err(error) => return recorder.fail(error, None, false),
+    };
+    let recorder = recorder.with_model(facts.model.clone());
+    let admission = Admission {
+        gate: Arc::clone(&state.budget),
+        request_id,
+        identity,
+        facts,
+        body_len: body.len(),
+        started_at,
+    };
+    let recorder = match admission.run(recorder).await {
+        Ok(recorder) => recorder.sent_upstream(),
+        Err(refused) => return *refused,
+    };
 
     let upstream = &state.upstream;
     let sent = upstream
@@ -170,6 +202,7 @@ pub async fn messages(
         }
     };
 
+    let recorder = recorder.with_upstream_request_id(upstream_request_id(response.headers()));
     let status = response.status();
     if let Err(error) = check_upstream_status(status) {
         // Anthropic answered with a status it does not bill for.
@@ -187,16 +220,89 @@ pub async fn messages(
     client_response
 }
 
-/// The `model` named in the request body, as a [`model_name::label`].
-/// Client-supplied: only a label. Pricing uses the model Anthropic reports.
-fn requested_model(body: &[u8]) -> Option<String> {
-    #[derive(Deserialize)]
-    struct MessagesRequest<'a> {
-        #[serde(borrow)]
-        model: Option<Cow<'a, str>>,
+/// The request's facts, parsed on a blocking thread if the body is large.
+async fn read_facts(body: &Bytes) -> Result<RequestFacts, GatewayError> {
+    if body.len() <= INLINE_PARSE_MAX_BYTES {
+        return RequestFacts::parse(body).map_err(Into::into);
     }
-    let request: MessagesRequest = serde_json::from_slice(body).ok()?;
-    request.model.map(|model| model_name::label(&model))
+    let body = body.clone();
+    match tokio::task::spawn_blocking(move || RequestFacts::parse(&body)).await {
+        Ok(facts) => facts.map_err(Into::into),
+        Err(error) => {
+            tracing::error!(%error, "request body parse task failed");
+            Err(GatewayError::Internal)
+        }
+    }
+}
+
+/// Everything the gate needs, owned, so admission can run in its own task.
+struct Admission {
+    gate: Arc<dyn BudgetGate>,
+    request_id: RequestId,
+    identity: Arc<Identity>,
+    facts: RequestFacts,
+    body_len: usize,
+    started_at: UtcDateTime,
+}
+
+impl Admission {
+    /// Asks the gate, in a task that owns the recorder. If the client leaves
+    /// while the gate decides, the handler is dropped but the task finishes:
+    /// a ticket the gate issued (a strict hold already written) still lands
+    /// in the recorder, whose record then settles it. Returns the recorder,
+    /// ticket attached, or the refusal response (record written).
+    async fn run(self, recorder: UsageRecorder) -> Result<UsageRecorder, Box<Response>> {
+        // In the request's span, so the gate's log lines carry its ID.
+        let task = tokio::spawn(tracing::Instrument::instrument(
+            async move {
+                let admitted = self
+                    .gate
+                    .admit(AdmitRequest {
+                        request_id: &self.request_id,
+                        identity: &self.identity,
+                        facts: &self.facts,
+                        body_len: self.body_len,
+                        started_at: self.started_at,
+                    })
+                    .await;
+                match admitted {
+                    Ok(admission) => Ok(recorder.with_admission(admission)),
+                    // No ticket: nothing was held, so nothing is settled.
+                    Err(error) => Err(Box::new(recorder.fail(error.into(), None, false))),
+                }
+            },
+            tracing::Span::current(),
+        ));
+        task.await.unwrap_or_else(|error| {
+            // The recorder was dropped in the task, writing the record.
+            tracing::error!(%error, "budget admission task failed");
+            Err(Box::new(GatewayError::Internal.into_response()))
+        })
+    }
+}
+
+/// Longest Anthropic `request-id` kept; theirs are about 30 characters.
+const MAX_UPSTREAM_REQUEST_ID_LEN: usize = 128;
+/// Kept in place of a malformed `request-id`.
+const INVALID_UPSTREAM_REQUEST_ID: &str = "invalid";
+
+/// Anthropic's `request-id` header, to store with the record. Upstream
+/// controls it, so anything but a short `[A-Za-z0-9_-]` value is replaced by
+/// `invalid` before it reaches logs or the ledger.
+fn upstream_request_id(headers: &HeaderMap) -> Option<String> {
+    let value = headers.get(UPSTREAM_REQUEST_ID)?;
+    let well_formed = value.to_str().ok().filter(|id| {
+        !id.is_empty()
+            && id.len() <= MAX_UPSTREAM_REQUEST_ID_LEN
+            && id
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_' || byte == b'-')
+    });
+    Some(
+        well_formed
+            .unwrap_or(INVALID_UPSTREAM_REQUEST_ID)
+            .to_string(),
+    )
 }
 
 fn upstream_request_headers(client_headers: &HeaderMap, api_key: &HeaderValue) -> HeaderMap {
@@ -322,28 +428,17 @@ mod tests {
         }
     }
 
-    #[test]
-    fn requested_model_is_read_from_the_body() {
-        let model = requested_model(br#"{"max_tokens":1,"model":"claude-sonnet-5-5"}"#);
-
-        assert_eq!(model.as_deref(), Some("claude-sonnet-5-5"));
-    }
-
-    #[test]
-    fn requested_model_is_none_for_odd_bodies() {
-        for body in [&b"not json"[..], br#"{"model":7}"#, br#"{}"#] {
-            assert_eq!(requested_model(body), None);
-        }
+    /// The model label a body yields (with `max_tokens` added).
+    fn requested_model(model: &serde_json::Value) -> Option<String> {
+        let body = serde_json::json!({ "model": model, "max_tokens": 1 }).to_string();
+        RequestFacts::parse(body.as_bytes()).unwrap().model
     }
 
     #[test]
     fn long_model_name_is_cut_to_the_limit() {
-        let body = serde_json::json!({ "model": "m".repeat(1000) }).to_string();
+        let model = requested_model(&"m".repeat(1000).into()).unwrap();
 
-        assert_eq!(
-            requested_model(body.as_bytes()).unwrap().len(),
-            MAX_MODEL_LEN
-        );
+        assert_eq!(model.len(), MAX_MODEL_LEN);
     }
 
     #[test]
@@ -354,22 +449,57 @@ mod tests {
             "claude@20250101",
             "org/model_1",
         ] {
-            let body = serde_json::json!({ "model": model }).to_string();
-
-            assert_eq!(requested_model(body.as_bytes()).as_deref(), Some(model));
+            assert_eq!(requested_model(&model.into()).as_deref(), Some(model));
         }
     }
 
     #[test]
     fn model_name_with_other_characters_is_labelled_invalid() {
         for model in ["é", "a b", "a\nb", "a\"b", ""] {
-            let body = serde_json::json!({ "model": model }).to_string();
-
             assert_eq!(
-                requested_model(body.as_bytes()).as_deref(),
+                requested_model(&model.into()).as_deref(),
                 Some(INVALID_MODEL_LABEL)
             );
         }
+        assert_eq!(
+            requested_model(&7.into()).as_deref(),
+            Some(INVALID_MODEL_LABEL)
+        );
+        assert_eq!(requested_model(&serde_json::Value::Null), None);
+    }
+
+    #[test]
+    fn upstream_request_ids_are_kept_only_when_well_formed() {
+        // Arrange
+        let header = |value: &str| {
+            let mut headers = HeaderMap::new();
+            headers.insert(UPSTREAM_REQUEST_ID, HeaderValue::from_str(value).unwrap());
+            headers
+        };
+        let cases = [
+            ("req_011CUpstream-1", "req_011CUpstream-1"),
+            ("req 1", "invalid"),
+            ("req_1\"x", "invalid"),
+            ("", "invalid"),
+        ];
+
+        for (value, expected) in cases {
+            // Act + Assert
+            assert_eq!(
+                upstream_request_id(&header(value)).as_deref(),
+                Some(expected),
+                "{value}"
+            );
+        }
+        assert_eq!(
+            upstream_request_id(&header(&"a".repeat(129))).as_deref(),
+            Some("invalid")
+        );
+        assert_eq!(
+            upstream_request_id(&header(&"a".repeat(128))).map(|id| id.len()),
+            Some(128)
+        );
+        assert_eq!(upstream_request_id(&HeaderMap::new()), None);
     }
 
     #[test]

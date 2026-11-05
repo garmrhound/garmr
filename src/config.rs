@@ -36,6 +36,8 @@ const DATABASE_CONNECT_TIMEOUT_SECS: std::ops::RangeInclusive<u64> = 1..=300;
 const DEFAULT_DATABASE_CONNECT_TIMEOUT_SECS: u64 = 5;
 /// The timer is the backstop for a missed notice, so it bounds how long a
 /// revocation can take while the listener is reconnecting.
+/// Server-tool uses assumed when a tool sets no `max_uses`.
+const SERVER_TOOL_USES: std::ops::RangeInclusive<u64> = 0..=1000;
 const REFRESH_INTERVAL_SECS: std::ops::RangeInclusive<u64> = 1..=300;
 const DEFAULT_REFRESH_INTERVAL_SECS: u64 = 30;
 
@@ -100,6 +102,15 @@ pub struct Config {
     pub listen_addr: SocketAddr,
     pub upstream: UpstreamConfig,
     pub database: DatabaseConfig,
+    pub budget: BudgetConfig,
+}
+
+/// How budgets are checked. Limits and policies live in the database.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BudgetConfig {
+    /// Web searches or fetches assumed in an estimate for a tool offered
+    /// without `max_uses`.
+    pub default_server_tool_uses: u64,
 }
 
 #[derive(Debug, Clone)]
@@ -138,6 +149,8 @@ struct FileConfig {
     upstream: FileUpstream,
     #[serde(default)]
     database: FileDatabase,
+    #[serde(default)]
+    budget: FileBudget,
     /// Only so an old config gets a helpful error instead of "unknown field".
     keys: Option<toml::Value>,
 }
@@ -154,6 +167,12 @@ struct FileUpstream {
     base_url: Option<String>,
     connect_timeout_secs: Option<u64>,
     read_timeout_secs: Option<u64>,
+}
+
+#[derive(Deserialize, Default)]
+#[serde(deny_unknown_fields)]
+struct FileBudget {
+    default_server_tool_uses: Option<u64>,
 }
 
 #[derive(Deserialize, Default)]
@@ -194,6 +213,15 @@ impl Config {
             listen_addr: file.server.listen_addr,
             upstream: validate_upstream(file.upstream, api_key)?,
             database: validate_database(file.database, database_url)?,
+            budget: BudgetConfig {
+                default_server_tool_uses: in_range(
+                    "budget.default_server_tool_uses",
+                    file.budget
+                        .default_server_tool_uses
+                        .unwrap_or(crate::budget::DEFAULT_SERVER_TOOL_USES),
+                    SERVER_TOOL_USES,
+                )?,
+            },
         })
     }
 }
@@ -401,6 +429,21 @@ mod tests {
         assert_eq!(database.refresh_interval, Duration::from_secs(30));
         assert!(database.migrate_on_start);
         assert_eq!(database.seed_file, None);
+        assert_eq!(config.budget.default_server_tool_uses, 10);
+    }
+
+    #[test]
+    fn the_default_server_tool_uses_can_be_set_within_range() {
+        let set = config_toml("[budget]\ndefault_server_tool_uses = 25\n");
+
+        let config = Config::parse(&set, env_with_secrets).unwrap();
+        let message = assert_invalid(&config_toml("[budget]\ndefault_server_tool_uses = 1001\n"));
+
+        assert_eq!(config.budget.default_server_tool_uses, 25);
+        assert_eq!(
+            message,
+            "invalid config: budget.default_server_tool_uses must be from 0 to 1000"
+        );
     }
 
     #[test]

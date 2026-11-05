@@ -27,6 +27,14 @@ pub enum GatewayError {
     UpstreamTimeout,
     #[error("authentication service is temporarily unavailable")]
     AuthUnavailable,
+    /// A budget refused the request. The message is one of a fixed set
+    /// (`budget::exhausted_message`). 403, so SDKs don't retry it.
+    #[error("{0}")]
+    BudgetExhausted(&'static str),
+    #[error("budget service is temporarily unavailable")]
+    BudgetUnavailable,
+    #[error("model is not in the gateway price catalog")]
+    ModelNotPriced,
     #[error("internal error")]
     Internal,
 }
@@ -40,7 +48,8 @@ impl GatewayError {
             Self::PayloadTooLarge => StatusCode::PAYLOAD_TOO_LARGE,
             Self::UpstreamUnavailable => StatusCode::BAD_GATEWAY,
             Self::UpstreamTimeout => StatusCode::GATEWAY_TIMEOUT,
-            Self::AuthUnavailable => StatusCode::SERVICE_UNAVAILABLE,
+            Self::AuthUnavailable | Self::BudgetUnavailable => StatusCode::SERVICE_UNAVAILABLE,
+            Self::BudgetExhausted(_) | Self::ModelNotPriced => StatusCode::FORBIDDEN,
             Self::Internal => StatusCode::INTERNAL_SERVER_ERROR,
         }
     }
@@ -50,10 +59,12 @@ impl GatewayError {
         match self {
             Self::MissingKey | Self::InvalidKey => "authentication_error",
             Self::BadRequest(_) => "invalid_request_error",
+            Self::BudgetExhausted(_) | Self::ModelNotPriced => "permission_error",
             Self::PayloadTooLarge => "request_too_large",
             Self::UpstreamUnavailable
             | Self::UpstreamTimeout
             | Self::AuthUnavailable
+            | Self::BudgetUnavailable
             | Self::Internal => "api_error",
         }
     }
@@ -113,5 +124,41 @@ mod tests {
 
         assert_eq!(response.status(), StatusCode::GATEWAY_TIMEOUT);
         assert_eq!(body_json(response).await["error"]["type"], "api_error");
+    }
+
+    #[tokio::test]
+    async fn budget_refusals_are_403_permission_errors_and_outages_503() {
+        // Arrange
+        let cases = [
+            (
+                GatewayError::BudgetExhausted("daily budget exhausted for this team"),
+                StatusCode::FORBIDDEN,
+                "permission_error",
+                "daily budget exhausted for this team",
+            ),
+            (
+                GatewayError::ModelNotPriced,
+                StatusCode::FORBIDDEN,
+                "permission_error",
+                "model is not in the gateway price catalog",
+            ),
+            (
+                GatewayError::BudgetUnavailable,
+                StatusCode::SERVICE_UNAVAILABLE,
+                "api_error",
+                "budget service is temporarily unavailable",
+            ),
+        ];
+
+        for (error, status, error_type, message) in cases {
+            // Act
+            let response = error.into_response();
+
+            // Assert
+            assert_eq!(response.status(), status);
+            let body = body_json(response).await;
+            assert_eq!(body["error"]["type"], error_type);
+            assert_eq!(body["error"]["message"], message);
+        }
     }
 }

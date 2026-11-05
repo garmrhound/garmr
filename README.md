@@ -100,6 +100,7 @@ Settings come from a TOML file. Its path is `GATEWAY_CONFIG`, defaulting to `con
 | `upstream.base_url` | `https://api.anthropic.com` | Where requests go. A path prefix is kept; a query or fragment is rejected. |
 | `upstream.connect_timeout_secs` | `10` | Time allowed to connect to upstream. |
 | `upstream.read_timeout_secs` | `600` | The longest silence allowed from upstream. This is not a total limit, so a stream that keeps sending can run as long as it needs. Both timeouts must be above 0, and the connect timeout must not exceed the read timeout. |
+| `budget.default_server_tool_uses` | `10` | Web searches or fetches assumed when estimating a request whose tool sets no `max_uses`, 0 to 1000. |
 | `database.max_connections` | `16` | Postgres pool size, 4 to 1000. The change listener uses one more connection, of its own. |
 | `database.connect_timeout_secs` | `5` | How long to wait for a database connection, 1 to 300. |
 | `database.refresh_interval_secs` | `30` | How often keys are reloaded even without a change notice, 1 to 300. Changes normally arrive within a second through `LISTEN/NOTIFY`; this catches any notice missed while the listener reconnects, so it is the worst case for a revocation to land while Postgres is reachable. |
@@ -138,6 +139,8 @@ Each authenticated request produces exactly one JSON log line with target `usage
 | `usage_uncertain` | The counts or price may be too low: a client disconnected, a connection dropped after sending, a response was unreadable, or it lacked a required count or model. These records are logged at `warn`. |
 | `outcome`, `body_end` | How the response ended: `completed` / `errored` / `truncated`, and `complete` / `upstream_failed` / `client_gone`. |
 | `latency_ms` | Time from the start of the request until the record was written. |
+| `upstream_request_id` | Anthropic's `request-id` for the request, to quote to Anthropic support. `invalid` if the header was malformed; empty if Anthropic never answered. |
+| `enforcement`, `estimated_cost_micros`, `held_micros` | How the request was admitted against budgets: `strict` or `loose`, its estimated cost and what was held for it, in millionths of a dollar. Empty for a request that was refused or never admitted. Budgets aren't enforced yet, so every request is admitted as `loose`, holding nothing. |
 
 Records never contain prompts, responses or keys. Requests with a bad gateway key get no usage record. Instead, Garmr logs a `warn` line with the caller's IP, at most one per second.
 
@@ -149,7 +152,7 @@ Records never contain prompts, responses or keys. Requests with a bad gateway ke
 - **Garmr speaks plain HTTP.** Keep `listen_addr` on loopback, or put a TLS-terminating proxy or load balancer in front of it. Otherwise gateway keys cross the network in clear text. Upstream traffic to Anthropic uses TLS, and Garmr warns at startup if `base_url` is plain `http` to a non-local host.
 - **Behind a load balancer**, the IP logged for rejected keys is the balancer's. Garmr deliberately ignores `X-Forwarded-For`, because any client can forge it.
 - **Your Anthropic key goes only to `upstream.base_url`, never to clients**, so point `base_url` only at a host you trust. Upstream request headers are built from an allowlist, so the gateway key, cookies and proxy headers are dropped. Redirects are never followed. Environment proxy variables are ignored. If Anthropic rejects your key (`401`/`403`), callers see `502`, so they don't blame their own key.
-- **Limits:** request bodies up to 32 MB (the Messages API limit). A body over the limit gets an Anthropic-style `413 request_too_large`.
+- **Limits:** request bodies up to 32 MB (the Messages API limit). A body over the limit gets an Anthropic-style `413 request_too_large`. A body that isn't one JSON object, lacks a positive `max_tokens`, repeats a field (Garmr and Anthropic might read different copies), or gives a tool `max_uses` over 1000 gets `400` without reaching Anthropic.
 
 ### Not there yet (know these before deploying)
 

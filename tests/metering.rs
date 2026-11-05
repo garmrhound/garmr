@@ -230,7 +230,7 @@ async fn upstream_is_never_asked_for_compression() {
     let request = Request::post("/v1/messages")
         .header("x-api-key", ALICE_KEY)
         .header(header::ACCEPT_ENCODING, "gzip, br")
-        .body(Body::from("{}"))
+        .body(Body::from(r#"{"max_tokens":1}"#))
         .unwrap();
     let (app, _sink) = gateway_with_sink(&upstream.uri(), "");
 

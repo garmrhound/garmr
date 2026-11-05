@@ -62,6 +62,8 @@ flowchart TB
     control["control<br/>ControlSnapshot, ControlCache"]
     store["store<br/>PgStore, snapshot load,<br/>Refresher"]
     proxy["proxy<br/>/v1/messages handler"]
+    budget["budget<br/>facts, estimate,<br/>BudgetGate, Admission"]
+    pricing["pricing<br/>catalog, PriceBook"]
     metering["metering<br/>Meter, MeteredBody"]
     record["record<br/>UsageRecord, UsageSink,<br/>UsageRecorder"]
     usage["usage<br/>JSON + SSE usage parser"]
@@ -78,11 +80,14 @@ flowchart TB
     proxy --> metering & record & config & error & identity & reqid
     metering --> record & usage
     record --> usage & identity & error & reqid
+    record --> budget
+    proxy --> budget
+    budget --> pricing & identity & error
 ```
 
-Accounting modules depend in one direction: `usage ← record ← metering ← proxy`. `usage` is pure parsing, with no I/O and only `model_name` imported from the crate, so it is tested on byte fixtures alone.
+Accounting modules depend in one direction: `usage ← pricing ← budget ← record ← metering ← proxy` (`record` uses only the `Admission` type from `budget`). `usage` is pure parsing, with no I/O and only `model_name` imported from the crate, so it is tested on byte fixtures alone.
 
-The dotted edges are the one deliberate cycle. `lib.rs` defines `AppState` and builds the router from `auth` and `proxy`, while those two modules take `AppState` as their axum state. Cycles between modules inside one crate are normal in Rust. `keygen`'s tests also use `auth` and the seed parser, and `main` also uses `admin::seed`; those edges, and the `admin`, `pricing`, `money`, `period` and `policy` modules (not yet on the request path), are not shown.
+The dotted edges are the one deliberate cycle. `lib.rs` defines `AppState` and builds the router from `auth` and `proxy`, while those two modules take `AppState` as their axum state. Cycles between modules inside one crate are normal in Rust. `keygen`'s tests also use `auth` and the seed parser, and `main` also uses `admin::seed`; those edges, and the `admin`, `money`, `period` and `policy` modules, are not shown.
 
 | Module | Responsibility |
 |---|---|
@@ -91,7 +96,8 @@ The dotted edges are the one deliberate cycle. `lib.rs` defines `AppState` and b
 | `control` | `ControlSnapshot`: every usable key, indexed by SHA-256, with its expiry checked on each lookup. `ControlCache` holds the current snapshot, swaps in a new one whole, and is the gateway's `KeyStore`. |
 | `store` | `PgStore`: pool, migrations, `load_snapshot`, and the `Refresher` that keeps the cache current. |
 | `auth` | Strict key extraction rules and the `require_identity` middleware. Rejected requests get a throttled warning. |
-| `proxy` | The `POST /v1/messages` handler: header allowlists, the fixed upstream URL, status mapping. |
+| `proxy` | The `POST /v1/messages` handler: reads the body's facts, asks the budget gate to admit the request, then forwards it with header allowlists to the fixed upstream URL, and maps statuses. Keeps Anthropic's `request-id` for the record. |
+| `budget` | Admission before send: `RequestFacts` (one parse of `model`, `max_tokens`, tool `max_uses`), the estimate and its price, the `BudgetGate` trait and the `Admission` ticket (strict holds the estimate; loose holds nothing). `AllowAll` admits everything until the Postgres gate lands. |
 | `metering` | Picks a meter from the upstream response and wraps the body so every chunk is metered on its way out. |
 | `record` | The usage record, the sink trait, and the guard that writes exactly one record per request. |
 | `usage` | Reads token counts, pricing details and the response model from JSON bodies (`mod.rs`) and from SSE streams, incrementally (`sse.rs`). `dimension.rs` holds the tier, region and speed enums. |
@@ -126,6 +132,7 @@ classDiagram
         +Arc~KeyStore~ keys
         +Arc~Upstream~ upstream
         +Arc~UsageSink~ usage_sink
+        +Arc~BudgetGate~ budget
         +with_usage_sink(sink) AppState
     }
     class KeyStore {

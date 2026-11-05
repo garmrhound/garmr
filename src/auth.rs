@@ -214,6 +214,7 @@ mod tests {
     use tower::ServiceExt;
 
     use super::*;
+    use crate::budget::test_support::allow_all;
     use crate::identity::test_support::{ALICE_KEY, FailingStore, alice_store};
     use crate::proxy::test_support::unused_upstream;
 
@@ -377,7 +378,11 @@ mod tests {
     }
 
     fn alice_app() -> Router {
-        protected_app(AppState::new(Arc::new(alice_store()), unused_upstream()))
+        protected_app(AppState::new(
+            Arc::new(alice_store()),
+            unused_upstream(),
+            allow_all(),
+        ))
     }
 
     async fn call(app: Router, header: Option<(&str, &str)>) -> (StatusCode, String) {
@@ -420,7 +425,11 @@ mod tests {
 
     #[tokio::test]
     async fn key_store_outage_gets_503_not_401() {
-        let app = protected_app(AppState::new(Arc::new(FailingStore), unused_upstream()));
+        let app = protected_app(AppState::new(
+            Arc::new(FailingStore),
+            unused_upstream(),
+            allow_all(),
+        ));
 
         let (status, body) = call(app, Some(("x-api-key", ALICE_KEY))).await;
 

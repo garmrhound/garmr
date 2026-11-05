@@ -1,0 +1,146 @@
+//! Budget gates for tests: one that admits everything, and an in-memory one
+//! that enforces a single limit under either strategy.
+
+use std::{
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicUsize, Ordering},
+    },
+    time::Duration,
+};
+
+use futures_util::future::BoxFuture;
+use garmr::{
+    budget::{
+        Admission, AdmitError, AdmitRequest, AllowAll, BudgetGate, BudgetScope,
+        DEFAULT_SERVER_TOOL_USES, estimate,
+    },
+    money::Micros,
+    period::Period,
+    policy::Enforcement,
+    pricing::{Catalog, PriceBook},
+};
+
+pub fn prices() -> Arc<PriceBook> {
+    Arc::new(PriceBook::new(
+        Arc::new(Catalog::built_in().expect("catalog")),
+        Vec::new(),
+    ))
+}
+
+pub fn allow_all() -> Arc<AllowAll> {
+    Arc::new(AllowAll::new(prices(), DEFAULT_SERVER_TOOL_USES))
+}
+
+/// One daily developer budget, kept in memory.
+pub struct FakeGate {
+    enforcement: Enforcement,
+    limit: Micros,
+    spent: Mutex<Micros>,
+    refusal: Option<AdmitError>,
+    calls: AtomicUsize,
+    prices: Arc<PriceBook>,
+    /// How long each decision takes.
+    delay: Duration,
+}
+
+impl FakeGate {
+    pub fn new(enforcement: Enforcement, limit: Micros) -> Arc<Self> {
+        Arc::new(Self {
+            enforcement,
+            limit,
+            spent: Mutex::new(Micros::ZERO),
+            refusal: None,
+            calls: AtomicUsize::new(0),
+            prices: prices(),
+            delay: Duration::ZERO,
+        })
+    }
+
+    /// Like [`FakeGate::new`], taking `delay` to decide.
+    pub fn slow(enforcement: Enforcement, limit: Micros, delay: Duration) -> Arc<Self> {
+        Arc::new(Self {
+            delay,
+            ..Arc::into_inner(Self::new(enforcement, limit)).expect("fresh")
+        })
+    }
+
+    /// A gate that refuses every request with `refusal`.
+    pub fn refusing(refusal: AdmitError) -> Arc<Self> {
+        Arc::new(Self {
+            refusal: Some(refusal),
+            ..Arc::into_inner(Self::new(Enforcement::Strict, Micros::ZERO)).expect("fresh")
+        })
+    }
+
+    /// Sets what has been spent so far.
+    pub fn set_spent(&self, spent: Micros) {
+        *self.spent.lock().unwrap() = spent;
+    }
+
+    pub fn spent(&self) -> Micros {
+        *self.spent.lock().unwrap()
+    }
+
+    /// How many times `admit` was called.
+    pub fn calls(&self) -> usize {
+        self.calls.load(Ordering::SeqCst)
+    }
+
+    fn decide(&self, request: &AdmitRequest<'_>) -> Result<Admission, AdmitError> {
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        if let Some(refusal) = self.refusal {
+            return Err(refusal);
+        }
+        let costed = estimate::cost(
+            &self.prices,
+            request.facts,
+            request.body_len,
+            request.started_at,
+            DEFAULT_SERVER_TOOL_USES,
+        )
+        .map_err(|_| AdmitError::Unpriceable)?;
+        let exhausted = AdmitError::Exhausted {
+            scope: BudgetScope::Developer,
+            period: Period::Daily,
+        };
+        let mut spent = self.spent.lock().unwrap();
+        let held = match self.enforcement {
+            Enforcement::Strict => {
+                let after = spent.checked_add(costed.amount).ok_or(exhausted)?;
+                if after > self.limit {
+                    return Err(exhausted);
+                }
+                *spent = after;
+                costed.amount
+            }
+            Enforcement::Loose => {
+                if *spent >= self.limit {
+                    return Err(exhausted);
+                }
+                Micros::ZERO
+            }
+        };
+        Ok(Admission {
+            enforcement: self.enforcement,
+            started_at: request.started_at,
+            estimate: costed.estimate,
+            estimated_cost: costed.amount,
+            held,
+            model_listed: costed.model_listed,
+            prices: Arc::clone(&self.prices),
+        })
+    }
+}
+
+impl BudgetGate for FakeGate {
+    fn admit<'a>(
+        &'a self,
+        request: AdmitRequest<'a>,
+    ) -> BoxFuture<'a, Result<Admission, AdmitError>> {
+        Box::pin(async move {
+            tokio::time::sleep(self.delay).await;
+            self.decide(&request)
+        })
+    }
+}

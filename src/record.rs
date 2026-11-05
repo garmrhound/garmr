@@ -25,6 +25,7 @@ use axum::{
 };
 
 use crate::{
+    budget::Admission,
     error::GatewayError,
     identity::Identity,
     request_id::RequestId,
@@ -110,6 +111,13 @@ pub struct UsageRecord {
     pub usage_uncertain: bool,
     /// From the start of the handler until the record was written.
     pub latency: Duration,
+    /// The request's budget ticket; `None` if it was refused or never got
+    /// as far as admission, so nothing is to be settled.
+    pub admission: Option<Admission>,
+    /// Anthropic's `request-id` for the request, to quote to its support;
+    /// `invalid` if the header was malformed, `None` if Anthropic never
+    /// answered.
+    pub upstream_request_id: Option<String>,
 }
 
 /// Where usage records go: a log line today, budget accounting in M2.
@@ -155,6 +163,10 @@ macro_rules! log_usage_record {
             inference_geo = usage.inference_geo.map($crate::usage::InferenceGeo::as_str),
             speed = usage.speed.map($crate::usage::Speed::as_str),
             latency_ms = u64::try_from(record.latency.as_millis()).unwrap_or(u64::MAX),
+            upstream_request_id = record.upstream_request_id.as_deref(),
+            enforcement = record.admission.as_ref().map(|admission| admission.enforcement.as_str()),
+            estimated_cost_micros = record.admission.as_ref().map(|admission| admission.estimated_cost.get()),
+            held_micros = record.admission.as_ref().map(|admission| admission.held.get()),
             "usage"
         )
     }};
@@ -183,6 +195,8 @@ struct Draft {
     start: Instant,
     /// The request has been handed to Anthropic, so tokens may be spent.
     sent_upstream: bool,
+    admission: Option<Admission>,
+    upstream_request_id: Option<String>,
 }
 
 impl UsageRecorder {
@@ -196,6 +210,8 @@ impl UsageRecorder {
                 model: None,
                 start: Instant::now(),
                 sent_upstream: false,
+                admission: None,
+                upstream_request_id: None,
             }),
         }
     }
@@ -204,6 +220,25 @@ impl UsageRecorder {
     pub fn with_model(mut self, model: Option<String>) -> Self {
         if let Some(draft) = self.draft.as_mut() {
             draft.model = model;
+        }
+        self
+    }
+
+    /// The request's budget ticket, which the record carries to settlement.
+    #[must_use]
+    pub fn with_admission(mut self, admission: Admission) -> Self {
+        if let Some(draft) = self.draft.as_mut() {
+            debug_assert!(draft.admission.is_none(), "a request is admitted once");
+            draft.admission = Some(admission);
+        }
+        self
+    }
+
+    /// Anthropic's `request-id`, once it has answered.
+    #[must_use]
+    pub fn with_upstream_request_id(mut self, upstream_request_id: Option<String>) -> Self {
+        if let Some(draft) = self.draft.as_mut() {
+            draft.upstream_request_id = upstream_request_id;
         }
         self
     }
@@ -284,6 +319,8 @@ impl Draft {
             response_model: body.and_then(|body| body.response_model),
             usage_uncertain,
             latency: self.start.elapsed(),
+            admission: self.admission,
+            upstream_request_id: self.upstream_request_id,
         };
         self.sink.record(record);
     }
@@ -371,6 +408,39 @@ mod tests {
         assert_eq!(records[0].body_end, None);
     }
 
+    #[test]
+    fn the_ticket_and_upstream_request_id_reach_the_record_on_failure_and_drop() {
+        // Arrange
+        let sink = Arc::new(Recorder::default());
+        let ticket = || crate::budget::test_support::admission();
+
+        // Act
+        let response = recorder_into(&sink)
+            .with_admission(ticket())
+            .with_upstream_request_id(Some("req_up".into()))
+            .fail(GatewayError::UpstreamUnavailable, None, false);
+        drop(
+            recorder_into(&sink)
+                .with_admission(ticket())
+                .sent_upstream(),
+        );
+
+        // Assert
+        assert_eq!(response.status(), StatusCode::BAD_GATEWAY);
+        let records = sink.0.lock().unwrap();
+        assert_eq!(records.len(), 2);
+        assert_eq!(
+            records[0].admission.as_ref().map(|a| a.held),
+            Some(ticket().held)
+        );
+        assert_eq!(records[0].upstream_request_id.as_deref(), Some("req_up"));
+        assert!(
+            records[1].admission.is_some(),
+            "a dropped request keeps its ticket"
+        );
+        assert_eq!(records[1].upstream_request_id, None);
+    }
+
     /// Captures what the JSON log formatter writes.
     #[derive(Clone, Default)]
     struct Captured(Arc<Mutex<Vec<u8>>>);
@@ -426,6 +496,8 @@ mod tests {
             body_end: Some(BodyEnd::Complete),
             usage_uncertain: false,
             latency: Duration::from_millis(1234),
+            admission: None,
+            upstream_request_id: Some("req_011CUpstream".to_string()),
         }
     }
 
@@ -452,6 +524,7 @@ mod tests {
             ("outcome", serde_json::json!("completed")),
             ("body_end", serde_json::json!("complete")),
             ("input_tokens", serde_json::json!(25)),
+            ("upstream_request_id", serde_json::json!("req_011CUpstream")),
             ("output_tokens", serde_json::json!(15)),
             (
                 "response_model",

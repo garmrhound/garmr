@@ -299,7 +299,7 @@ async fn request_bodies_larger_than_axum_default_are_accepted() {
         .expect(1)
         .mount(&upstream)
         .await;
-    let body = json!({"model": "m", "padding": "x".repeat(5 * 1024 * 1024)});
+    let body = json!({"model": "m", "max_tokens": 1, "padding": "x".repeat(5 * 1024 * 1024)});
     let request = sdk_request(&body)
         .body(Body::from(body.to_string()))
         .unwrap();
