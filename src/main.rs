@@ -20,7 +20,7 @@ use garmr::{
     logging::log_filter,
     pricing::Catalog,
     proxy::{Upstream, is_cleartext_remote},
-    store::{self, PgBudgetGate, PgStore, PoolSettings, Refresher},
+    store::{self, PgBudgetGate, PgStore, PoolSettings, Refresher, ledger},
 };
 use tokio::sync::Notify;
 use tracing_subscriber::{EnvFilter, fmt};
@@ -30,9 +30,11 @@ const DEFAULT_CONFIG_PATH: &str = "config/gateway.toml";
 /// Exit status for bad command-line usage (BSD `EX_USAGE`).
 const USAGE_ERROR: u8 = 64;
 /// How long open requests (including streams) may finish after a shutdown
-/// signal. Kept under the 10s grace period that `docker stop` (and most
-/// orchestrators) allow before force-killing the container.
-const SHUTDOWN_DRAIN_TIMEOUT: Duration = Duration::from_secs(8);
+/// signal, then how long queued settlements may take to write. Together
+/// under the 10s grace period that `docker stop` (and most orchestrators)
+/// allow before force-killing the container.
+const SHUTDOWN_DRAIN_TIMEOUT: Duration = Duration::from_secs(7);
+const SETTLE_FLUSH_TIMEOUT: Duration = Duration::from_secs(2);
 
 fn main() -> ExitCode {
     let args: Result<Vec<String>, _> = std::env::args_os()
@@ -132,9 +134,6 @@ async fn run(config_path: &Path) -> anyhow::Result<()> {
         config.budget.default_server_tool_uses,
         config.database.reserve_timeout,
     ));
-    tracing::warn!(
-        "spend is not yet settled after responses: strict holds stay at the estimate, and loose mode counts nothing yet"
-    );
 
     let listener = tokio::net::TcpListener::bind(config.listen_addr)
         .await
@@ -142,29 +141,38 @@ async fn run(config_path: &Path) -> anyhow::Result<()> {
     tracing::info!(addr = %config.listen_addr, keys, "gateway listening");
 
     let upstream = Arc::new(Upstream::new(&config.upstream).context("failed to set up upstream")?);
-    let state = AppState::new(cache, upstream, budget);
+    let (sink, writer) = ledger(store.clone(), config.database.settle_queue_entries);
+    let state = AppState::new(cache, upstream, budget).with_usage_sink(Arc::new(sink));
     let stop_accepting = Arc::new(Notify::new());
     let app = build_app(state).into_make_service_with_connect_info::<SocketAddr>();
     let server = axum::serve(listener, app).with_graceful_shutdown({
         let stop_accepting = Arc::clone(&stop_accepting);
         async move { stop_accepting.notified().await }
     });
-    let mut server = std::pin::pin!(server.into_future());
+    // Boxed, so it can be dropped (with the router and every sink) before
+    // the settlement queue is flushed.
+    let mut server = Box::pin(server.into_future());
 
-    tokio::select! {
-        result = &mut server => return result.context("server error"),
-        () = shutdown_signal() => {}
-    }
-
-    tracing::info!(timeout = ?SHUTDOWN_DRAIN_TIMEOUT, "shutdown signal received, draining");
-    stop_accepting.notify_one();
-    match tokio::time::timeout(SHUTDOWN_DRAIN_TIMEOUT, server).await {
-        Ok(result) => result.context("server error during shutdown"),
-        Err(_) => {
-            tracing::warn!("drain timed out, closing remaining connections");
-            Ok(())
+    let served = tokio::select! {
+        result = &mut server => result.context("server error"),
+        () = shutdown_signal() => {
+            tracing::info!(timeout = ?SHUTDOWN_DRAIN_TIMEOUT, "shutdown signal received, draining");
+            stop_accepting.notify_one();
+            match tokio::time::timeout(SHUTDOWN_DRAIN_TIMEOUT, &mut server).await {
+                Ok(result) => result.context("server error during shutdown"),
+                Err(_) => {
+                    tracing::warn!("drain timed out, closing remaining connections");
+                    Ok(())
+                }
+            }
         }
-    }
+    };
+    // The writer stops taking settlements, then drains what is queued.
+    // Connection tasks the drain cut short may still hold a sink; anything
+    // they record from now on is refused and logged for replay.
+    drop(server);
+    writer.finish(SETTLE_FLUSH_TIMEOUT).await;
+    served
 }
 
 /// Connects, migrates (unless turned off) and applies the seed file, if any.

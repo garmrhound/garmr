@@ -3,7 +3,9 @@
 //! Every query is a runtime `sqlx::query`, so building needs no database.
 //! Migrations are embedded in the binary and applied at startup.
 
+mod counters;
 mod gate;
+mod ledger;
 mod refresh;
 mod rules;
 mod snapshot;
@@ -17,6 +19,7 @@ use sqlx::{
 };
 
 pub use gate::PgBudgetGate;
+pub use ledger::{LedgerSink, LedgerWriter, ledger};
 pub use refresh::Refresher;
 
 /// SQLSTATE raised when the schema refuses a change: an UPDATE, DELETE or

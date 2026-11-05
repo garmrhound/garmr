@@ -1,0 +1,211 @@
+//! The nine spend counters one request counts against (org, team and
+//! membership × day, week, month), and the one way to lock them: create
+//! any missing, then lock all nine in primary-key order. Admission and
+//! settlement both lock this way, so they can't deadlock each other.
+
+use std::collections::HashMap;
+
+use sqlx::PgConnection;
+use time::Date;
+use uuid::Uuid;
+
+use crate::{
+    budget::{BudgetScope, rules::Limit},
+    identity::Identity,
+    period::{Period, PeriodStarts},
+};
+
+/// Counters per request: org, team and membership × three periods.
+pub(super) const COUNTERS: usize = 9;
+
+/// A token count as stored (limits and counts are at most 10^15).
+pub(super) fn stored(tokens: u64) -> i64 {
+    i64::try_from(tokens).unwrap_or(i64::MAX)
+}
+
+/// One counter's running spend.
+#[derive(Debug, Clone, Copy, Default)]
+pub(super) struct Spent {
+    pub(super) micros: i64,
+    pub(super) tokens: i64,
+}
+
+impl Spent {
+    pub(super) const NONE: Self = Self {
+        micros: 0,
+        tokens: 0,
+    };
+
+    /// Whether this spend has used up `limit` (loose mode's test).
+    pub(super) fn reaches(self, limit: &Limit) -> bool {
+        let micros = limit.micros.is_some_and(|cap| self.micros >= cap.get());
+        let tokens = limit.tokens.is_some_and(|cap| self.tokens >= stored(cap));
+        micros || tokens
+    }
+}
+
+/// The nine counters one request counts against, as parallel arrays for
+/// `unnest`.
+pub(super) struct Counters {
+    kinds: Vec<&'static str>,
+    ids: Vec<Uuid>,
+    periods: Vec<&'static str>,
+    starts: Vec<Date>,
+    org: Uuid,
+    team: Uuid,
+    membership: Uuid,
+}
+
+/// Spend by (subject, period); a counter not yet written has spent nothing.
+pub(super) struct SpentBy(HashMap<(Uuid, Period), Spent>);
+
+impl SpentBy {
+    /// Whether adding `micros` and `tokens` would take any counter below
+    /// zero: an accounting bug, since a refund never exceeds its hold.
+    pub(super) fn would_go_negative(&self, micros: i64, tokens: i64) -> bool {
+        self.0.values().any(|spent| {
+            spent.micros.saturating_add(micros) < 0 || spent.tokens.saturating_add(tokens) < 0
+        })
+    }
+
+    pub(super) fn of(&self, subject: Uuid, period: Period) -> Spent {
+        self.0.get(&(subject, period)).copied().unwrap_or_default()
+    }
+}
+
+impl Counters {
+    pub(super) fn of(identity: &Identity, starts: PeriodStarts) -> Self {
+        let subjects = [
+            ("org", identity.org_id),
+            ("team", identity.team_id),
+            ("membership", identity.membership_id),
+        ];
+        let all = subjects
+            .into_iter()
+            .flat_map(|subject| Period::ALL.map(|period| (subject, period)));
+        let (mut kinds, mut ids, mut periods, mut dates) = (
+            Vec::with_capacity(COUNTERS),
+            Vec::with_capacity(COUNTERS),
+            Vec::with_capacity(COUNTERS),
+            Vec::with_capacity(COUNTERS),
+        );
+        for ((kind, id), period) in all {
+            kinds.push(kind);
+            ids.push(id);
+            periods.push(period.as_str());
+            dates.push(starts.get(period));
+        }
+        Self {
+            kinds,
+            ids,
+            periods,
+            starts: dates,
+            org: identity.org_id,
+            team: identity.team_id,
+            membership: identity.membership_id,
+        }
+    }
+
+    /// The counter subject a scope's budget is checked against.
+    pub(super) fn subject(&self, scope: BudgetScope) -> Uuid {
+        match scope {
+            BudgetScope::Org => self.org,
+            BudgetScope::Team => self.team,
+            BudgetScope::Developer => self.membership,
+        }
+    }
+
+    /// Reads the counters; with `lock`, locks them in primary-key order.
+    /// Settlement locks them the same way, in the same order (`lock`).
+    pub(super) async fn spent(
+        &self,
+        conn: &mut PgConnection,
+        lock: bool,
+    ) -> Result<SpentBy, sqlx::Error> {
+        const READ: &str = "
+            SELECT subject_id, period, spent_micros, spent_tokens FROM spend_counters
+            WHERE (subject_kind, subject_id, period, period_start) IN
+                  (SELECT * FROM unnest($1::text[], $2::uuid[], $3::text[], $4::date[]))";
+        const LOCK: &str = "
+            SELECT subject_id, period, spent_micros, spent_tokens FROM spend_counters
+            WHERE (subject_kind, subject_id, period, period_start) IN
+                  (SELECT * FROM unnest($1::text[], $2::uuid[], $3::text[], $4::date[]))
+            ORDER BY subject_kind, subject_id, period, period_start
+            FOR NO KEY UPDATE";
+        let rows: Vec<(Uuid, String, i64, i64)> = sqlx::query_as(if lock { LOCK } else { READ })
+            .bind(&self.kinds)
+            .bind(&self.ids)
+            .bind(&self.periods)
+            .bind(&self.starts)
+            .fetch_all(conn)
+            .await?;
+        rows.into_iter()
+            .map(|(subject, period, micros, tokens)| {
+                let period = Period::from_stored(&period)
+                    .ok_or_else(|| sqlx::Error::Decode("an unknown counter period".into()))?;
+                Ok(((subject, period), Spent { micros, tokens }))
+            })
+            .collect::<Result<_, sqlx::Error>>()
+            .map(SpentBy)
+    }
+
+    /// Creates any counter not yet written (in key order), then locks all
+    /// nine in key order and returns their spend.
+    pub(super) async fn lock(&self, conn: &mut PgConnection) -> Result<SpentBy, sqlx::Error> {
+        sqlx::query(
+            "INSERT INTO spend_counters (subject_kind, subject_id, period, period_start)
+             SELECT * FROM unnest($1::text[], $2::uuid[], $3::text[], $4::date[])
+                 AS c(k, i, p, s)
+             ORDER BY k, i, p, s
+             ON CONFLICT DO NOTHING",
+        )
+        .bind(&self.kinds)
+        .bind(&self.ids)
+        .bind(&self.periods)
+        .bind(&self.starts)
+        .execute(&mut *conn)
+        .await?;
+        let spent = self.spent(conn, true).await?;
+        if spent.0.len() == COUNTERS {
+            Ok(spent)
+        } else {
+            Err(sqlx::Error::Protocol(
+                "not every spend counter could be locked".into(),
+            ))
+        }
+    }
+
+    /// Adds `micros` and `tokens` (either may be negative) to all nine,
+    /// which the caller has locked (so this statement's own row order
+    /// doesn't matter). Never below zero: a refund larger than what was
+    /// counted (only a bug could cause one) stops at zero; the caller
+    /// checks [`SpentBy::would_go_negative`] first and logs it.
+    pub(super) async fn add(
+        &self,
+        conn: &mut PgConnection,
+        micros: i64,
+        tokens: i64,
+    ) -> Result<(), sqlx::Error> {
+        sqlx::query(
+            "UPDATE spend_counters
+             SET spent_micros = GREATEST(spent_micros + $5, 0),
+                 spent_tokens = GREATEST(spent_tokens + $6, 0)
+             WHERE (subject_kind, subject_id, period, period_start) IN
+                   (SELECT * FROM unnest($1::text[], $2::uuid[], $3::text[], $4::date[]))",
+        )
+        .bind(&self.kinds)
+        .bind(&self.ids)
+        .bind(&self.periods)
+        .bind(&self.starts)
+        .bind(micros)
+        .bind(tokens)
+        .execute(conn)
+        .await?;
+        Ok(())
+    }
+
+    /// The arrays, for statements that update the counters themselves.
+    pub(super) fn keys(&self) -> (&[&'static str], &[Uuid], &[&'static str], &[Date]) {
+        (&self.kinds, &self.ids, &self.periods, &self.starts)
+    }
+}

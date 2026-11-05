@@ -1,0 +1,463 @@
+//! How much a finished request counts against its budgets. Pure: the
+//! ledger writer applies it. Garmr only enforces budgets; Anthropic bills.
+//!
+//! | How the request ended | Counted |
+//! |---|---|
+//! | No ticket (refused, or never admitted) | nothing to settle |
+//! | Never reached the provider | 0 (a strict hold is released) |
+//! | The provider answered with an error status, nothing generated | 0, flagged `upstream_error` |
+//! | 2xx, body complete, usage known and certain, model and every price dimension known | the priced actual; above the estimate it is flagged `exceeded_estimate` |
+//! | Anything else (cut short, errored mid-stream, client gone, usage missing or uncertain, unpriced) | the larger of the estimate and the priced known part, flagged |
+//!
+//! The provider's docs don't say whether an error status is billed, so
+//! those entries are flagged for reconciliation (milestone 3) to check.
+//! The estimate stands in for a strict hold and a loose ticket alike.
+
+use super::Admission;
+use crate::{
+    money::Micros,
+    pricing::Priced,
+    record::UsageRecord,
+    usage::{StreamOutcome, Usage},
+};
+
+/// How a settled request ended, as stored in `ledger_entries.outcome`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SettleOutcome {
+    /// Complete, with usage the gateway trusts.
+    Completed,
+    /// Never reached the provider.
+    NotSent,
+    /// The provider answered with an error status.
+    UpstreamError,
+    /// Anything else: cut short, errored mid-stream, usage missing or unsure.
+    Incomplete,
+}
+
+impl SettleOutcome {
+    #[must_use]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Completed => "completed",
+            Self::NotSent => "not_sent",
+            Self::UpstreamError => "upstream_error",
+            Self::Incomplete => "incomplete",
+        }
+    }
+}
+
+/// What a request counts against its budgets in the end.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Settlement {
+    pub amount: Micros,
+    pub tokens: u64,
+    pub outcome: SettleOutcome,
+    /// Short lowercase words, for the ledger's `flags`.
+    pub flags: Vec<&'static str>,
+    /// The price override used, for the ledger; `None` for catalog prices.
+    pub override_version: Option<i64>,
+}
+
+/// The settlement for `record`, or `None` if it has no ticket.
+#[must_use]
+pub fn budget_spend(record: &UsageRecord) -> Option<Settlement> {
+    let admission = record.admission.as_ref()?;
+    let mut flags = Vec::new();
+    if admission.over_limit {
+        flags.push("over_limit");
+    }
+    let nothing = |outcome, flags| Settlement {
+        amount: Micros::ZERO,
+        tokens: 0,
+        outcome,
+        flags,
+        override_version: None,
+    };
+    let unsure = record.usage_uncertain;
+    match record.upstream_status {
+        None if !unsure => return Some(nothing(SettleOutcome::NotSent, flags)),
+        Some(status) if !status.is_success() && !unsure => {
+            flags.push("upstream_error");
+            return Some(nothing(SettleOutcome::UpstreamError, flags));
+        }
+        _ => {}
+    }
+    let priced = record.usage.as_ref().map(|usage| {
+        let price = admission.prices.price(
+            record.response_model.as_deref(),
+            usage,
+            admission.started_at,
+        );
+        (usage, price)
+    });
+    let complete = record.outcome == Some(StreamOutcome::Completed)
+        && record.body_end == Some(crate::record::BodyEnd::Complete)
+        && !unsure;
+    if complete
+        && let Some((
+            usage,
+            Priced::Cost {
+                amount,
+                override_version,
+            },
+        )) = priced
+    {
+        if amount > admission.estimated_cost {
+            flags.push("exceeded_estimate");
+        }
+        return Some(Settlement {
+            amount,
+            tokens: usage.total_tokens(),
+            outcome: SettleOutcome::Completed,
+            flags,
+            override_version,
+        });
+    }
+    flags.extend(incomplete_reasons(
+        record,
+        priced.as_ref().map(|(_, price)| *price),
+    ));
+    Some(fallback(admission, priced, flags))
+}
+
+/// Why a request couldn't be counted at its priced actual.
+fn incomplete_reasons(record: &UsageRecord, price: Option<Priced>) -> Vec<&'static str> {
+    let mut reasons = Vec::new();
+    match record.outcome {
+        Some(StreamOutcome::Truncated) => reasons.push("truncated"),
+        Some(StreamOutcome::Errored) => reasons.push("errored"),
+        Some(StreamOutcome::Completed) | None => {}
+    }
+    if record.body_end == Some(crate::record::BodyEnd::UpstreamFailed) {
+        reasons.push("upstream_failed");
+    }
+    if record.usage_uncertain {
+        reasons.push("usage_uncertain");
+    }
+    match price {
+        None => reasons.push("no_usage"),
+        Some(Priced::Unpriced(why)) => reasons.push(why.as_str()),
+        Some(Priced::Cost { .. }) => {}
+    }
+    reasons
+}
+
+/// The larger of the estimate and the priced known part: what might have
+/// been used, when it isn't known for sure.
+fn fallback(
+    admission: &Admission,
+    priced: Option<(&Usage, Priced)>,
+    mut flags: Vec<&'static str>,
+) -> Settlement {
+    let estimate_tokens = admission
+        .estimate
+        .input_tokens
+        .saturating_add(admission.estimate.output_tokens);
+    let known_tokens = priced.map_or(0, |(usage, _)| usage.total_tokens());
+    let (known, override_version) = match priced {
+        Some((
+            _,
+            Priced::Cost {
+                amount,
+                override_version,
+            },
+        )) => (amount, override_version),
+        _ => (Micros::ZERO, None),
+    };
+    let (amount, override_version) = if known > admission.estimated_cost {
+        (known, override_version)
+    } else {
+        flags.push("counted_estimate");
+        (admission.estimated_cost, None)
+    };
+    Settlement {
+        amount,
+        tokens: estimate_tokens.max(known_tokens),
+        outcome: SettleOutcome::Incomplete,
+        flags,
+        override_version,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{sync::Arc, time::Duration};
+
+    use axum::http::StatusCode;
+
+    use super::*;
+    use crate::{
+        budget::test_support::admission, identity::test_support::alice, policy::Enforcement,
+        record::BodyEnd, usage::InferenceGeo,
+    };
+
+    /// A completed, certain 200 of Sonnet with `usage`.
+    fn completed(usage: Usage) -> UsageRecord {
+        UsageRecord {
+            request_id: "req_garmr_1".into(),
+            identity: Arc::new(alice()),
+            model: Some("claude-sonnet-5-5".into()),
+            response_model: Some("claude-sonnet-5-5".into()),
+            status: Some(StatusCode::OK),
+            upstream_status: Some(StatusCode::OK),
+            stream: true,
+            usage: Some(usage),
+            outcome: Some(StreamOutcome::Completed),
+            body_end: Some(BodyEnd::Complete),
+            usage_uncertain: false,
+            latency: Duration::from_millis(5),
+            admission: Some(admission()),
+            upstream_request_id: Some("req_up".into()),
+        }
+    }
+
+    fn usage(input: u64, output: u64) -> Usage {
+        Usage {
+            input_tokens: input,
+            output_tokens: output,
+            ..Usage::default()
+        }
+    }
+
+    fn estimate_of(record: &UsageRecord) -> Micros {
+        record.admission.as_ref().unwrap().estimated_cost
+    }
+
+    /// The priced cost of the record's usage, by the ticket's prices.
+    fn priced(record: &UsageRecord) -> Micros {
+        let admission = record.admission.as_ref().unwrap();
+        match admission.prices.price(
+            record.response_model.as_deref(),
+            record.usage.as_ref().unwrap(),
+            admission.started_at,
+        ) {
+            Priced::Cost { amount, .. } => amount,
+            Priced::Unpriced(why) => panic!("unpriced: {why:?}"),
+        }
+    }
+
+    #[test]
+    fn a_request_without_a_ticket_has_nothing_to_settle() {
+        // Arrange
+        let record = UsageRecord {
+            admission: None,
+            ..completed(usage(10, 10))
+        };
+
+        // Act + Assert
+        assert_eq!(budget_spend(&record), None);
+    }
+
+    #[test]
+    fn a_completed_request_counts_its_priced_actual() {
+        // Arrange
+        let record = completed(usage(100, 20));
+
+        // Act
+        let settled = budget_spend(&record).unwrap();
+
+        // Assert
+        assert_eq!(settled.outcome, SettleOutcome::Completed);
+        assert_eq!(settled.amount, priced(&record));
+        assert!(settled.amount < estimate_of(&record));
+        assert_eq!(settled.tokens, 120);
+        assert!(settled.flags.is_empty(), "{:?}", settled.flags);
+    }
+
+    #[test]
+    fn a_completed_request_above_its_estimate_counts_it_all_and_is_flagged() {
+        // Arrange: far more than the ticket's $0.50.
+        let record = completed(usage(900_000, 100_000));
+
+        // Act
+        let settled = budget_spend(&record).unwrap();
+
+        // Assert
+        assert_eq!(settled.amount, priced(&record));
+        assert!(settled.amount > estimate_of(&record));
+        assert_eq!(settled.flags, ["exceeded_estimate"]);
+    }
+
+    #[test]
+    fn a_request_that_never_reached_the_provider_counts_nothing() {
+        // Arrange: connection refused.
+        let record = UsageRecord {
+            status: Some(StatusCode::BAD_GATEWAY),
+            upstream_status: None,
+            usage: None,
+            outcome: None,
+            body_end: None,
+            response_model: None,
+            upstream_request_id: None,
+            ..completed(usage(0, 0))
+        };
+
+        // Act
+        let settled = budget_spend(&record).unwrap();
+
+        // Assert
+        assert_eq!(settled.outcome, SettleOutcome::NotSent);
+        assert_eq!((settled.amount, settled.tokens), (Micros::ZERO, 0));
+    }
+
+    #[test]
+    fn an_error_status_counts_nothing_but_is_flagged() {
+        for status in [
+            StatusCode::BAD_REQUEST,
+            StatusCode::TOO_MANY_REQUESTS,
+            StatusCode::from_u16(529).unwrap(),
+            StatusCode::UNAUTHORIZED,
+        ] {
+            // Arrange
+            let record = UsageRecord {
+                upstream_status: Some(status),
+                usage: None,
+                response_model: None,
+                ..completed(usage(0, 0))
+            };
+
+            // Act
+            let settled = budget_spend(&record).unwrap();
+
+            // Assert
+            assert_eq!(settled.outcome, SettleOutcome::UpstreamError, "{status}");
+            assert_eq!(settled.amount, Micros::ZERO, "{status}");
+            assert_eq!(settled.flags, ["upstream_error"], "{status}");
+        }
+    }
+
+    #[test]
+    fn anything_cut_short_or_unsure_counts_at_least_the_estimate() {
+        // Arrange: a small known part, under the $0.50 estimate.
+        let base = completed(usage(100, 20));
+        let estimate = estimate_of(&base);
+        let cases = [
+            (
+                UsageRecord {
+                    outcome: Some(StreamOutcome::Truncated),
+                    body_end: Some(BodyEnd::ClientGone),
+                    ..base.clone()
+                },
+                "truncated",
+            ),
+            (
+                UsageRecord {
+                    outcome: Some(StreamOutcome::Errored),
+                    ..base.clone()
+                },
+                "errored",
+            ),
+            (
+                UsageRecord {
+                    body_end: Some(BodyEnd::UpstreamFailed),
+                    ..base.clone()
+                },
+                "upstream_failed",
+            ),
+            (
+                UsageRecord {
+                    usage_uncertain: true,
+                    ..base.clone()
+                },
+                "usage_uncertain",
+            ),
+            (
+                UsageRecord {
+                    usage: None,
+                    ..base.clone()
+                },
+                "no_usage",
+            ),
+            (
+                UsageRecord {
+                    upstream_status: None,
+                    usage: None,
+                    outcome: None,
+                    body_end: None,
+                    usage_uncertain: true,
+                    ..base.clone()
+                },
+                "usage_uncertain",
+            ),
+        ];
+
+        for (record, flag) in cases {
+            // Act
+            let settled = budget_spend(&record).unwrap();
+
+            // Assert
+            assert_eq!(settled.outcome, SettleOutcome::Incomplete, "{flag}");
+            assert_eq!(settled.amount, estimate, "{flag}");
+            assert!(settled.flags.contains(&flag), "{flag}: {:?}", settled.flags);
+            assert!(settled.flags.contains(&"counted_estimate"), "{flag}");
+        }
+    }
+
+    #[test]
+    fn a_cut_short_request_that_used_more_than_its_estimate_counts_what_it_used() {
+        // Arrange
+        let record = UsageRecord {
+            outcome: Some(StreamOutcome::Truncated),
+            body_end: Some(BodyEnd::ClientGone),
+            ..completed(usage(900_000, 100_000))
+        };
+
+        // Act
+        let settled = budget_spend(&record).unwrap();
+
+        // Assert
+        assert_eq!(settled.amount, priced(&record));
+        assert_eq!(settled.tokens, 1_000_000);
+        assert!(!settled.flags.contains(&"counted_estimate"));
+    }
+
+    #[test]
+    fn an_unpriceable_response_counts_the_estimate_and_says_why() {
+        // Arrange
+        let unknown_model = UsageRecord {
+            response_model: Some("claude-from-the-future".into()),
+            ..completed(usage(100, 20))
+        };
+        let unknown_region = completed(Usage {
+            inference_geo: Some(InferenceGeo::Unknown),
+            ..usage(100, 20)
+        });
+
+        for (record, why) in [
+            (unknown_model, "unknown_model"),
+            (unknown_region, "unknown_dimension"),
+        ] {
+            // Act
+            let settled = budget_spend(&record).unwrap();
+
+            // Assert
+            assert_eq!(settled.amount, estimate_of(&record), "{why}");
+            assert!(settled.flags.contains(&why), "{why}: {:?}", settled.flags);
+            assert_eq!(settled.outcome, SettleOutcome::Incomplete, "{why}");
+        }
+    }
+
+    #[test]
+    fn the_estimate_stands_in_for_a_loose_ticket_too_and_flags_carry_over() {
+        // Arrange: a loose ticket holds nothing, admitted over a limit.
+        let loose = Admission {
+            enforcement: Enforcement::Loose,
+            held: Micros::ZERO,
+            held_tokens: 0,
+            over_limit: true,
+            ..admission()
+        };
+        let record = UsageRecord {
+            admission: Some(loose),
+            outcome: Some(StreamOutcome::Truncated),
+            ..completed(usage(10, 1))
+        };
+
+        // Act
+        let settled = budget_spend(&record).unwrap();
+
+        // Assert
+        assert_eq!(settled.amount, estimate_of(&record));
+        assert!(settled.flags.contains(&"over_limit"));
+    }
+}

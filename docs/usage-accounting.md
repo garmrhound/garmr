@@ -97,7 +97,21 @@ stateDiagram-v2
 
 Because the recorder is *moved* (not shared) from the handler into the body, the compiler guarantees that only one place can hold it at a time. There is no `Mutex` and no flag to forget.
 
-The budget ticket (`Admission`) rides in the same guard, so every record of an admitted request carries it on every exit path: the strategy it was admitted under, its estimate and what that would cost, and what was held (the estimate in strict mode, nothing in loose mode). A request refused or never admitted has no ticket, so there is nothing to settle. Settling (Task 10) adds the real cost, or the estimate when usage is unknown, to Garmr's own budget counters. Anthropic does the billing; Garmr only enforces budgets.
+The budget ticket (`Admission`) rides in the same guard, so every record of an admitted request carries it on every exit path: the strategy it was admitted under, its estimate and what that would cost, and what was held (the estimate in strict mode, nothing in loose mode). A request refused or never admitted has no ticket, so there is nothing to settle. Anthropic does the billing; Garmr only enforces budgets.
+
+## Settlement
+
+`store::LedgerSink` is the gateway's sink. It logs each record, works out its settlement (`budget::settle::budget_spend`), and queues it without blocking; a writer task applies it in one transaction: a `settle` ledger entry (a loose ticket also gets its zero `reserve`), then the nine counters, locked in the same order admission locks them, move by `final − held` (strict) or `final` (loose).
+
+| How the request ended | Counted |
+|---|---|
+| No ticket (refused, or never admitted) | nothing |
+| Never reached the provider | 0 (a strict hold is released) |
+| The provider answered with an error status | 0, flagged `upstream_error` (Anthropic's docs don't say whether these are billed; reconciliation in milestone 3 will check) |
+| 2xx, complete, usage certain, model and every price dimension known | the priced actual, flagged `exceeded_estimate` if above the estimate |
+| Anything else: cut short, errored mid-stream, client gone, usage missing or uncertain, unpriceable | the larger of the estimate and the priced known part, flagged with the reasons and `counted_estimate` |
+
+A replayed settlement changes nothing (the ledger's key), spend counts against the periods the request started in, and the price is as of its start.
 
 ## When is usage "uncertain"?
 

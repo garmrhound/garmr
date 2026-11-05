@@ -255,25 +255,24 @@ sequenceDiagram
 flowchart LR
     subgraph done["Done"]
         Cache["ControlCache<br/>key snapshot from Postgres"]
-        LUS["LogUsageSink<br/>(log lines)"]
+        Ledger["LedgerSink + writer<br/>settle real cost per record"]
         Catalog["Price catalog<br/>built-in + org overrides"]
         AdminSvc["Admin service + audit log,<br/>seed file"]
+        Reserve["PgBudgetGate<br/>strict reserve / loose check"]
     end
     subgraph next["Still to come in 2a"]
-        Ledger["Ledger sink<br/>settle cost per record"]
-        Reserve["Reserve before send<br/>developer + team budgets"]
         AdminAPI["Admin API<br/>separate port"]
+        Outage["Outage allow mode<br/>in-memory mirror + replay"]
     end
     PG[("Postgres<br/>control plane + ledger")]
     KeyStoreTrait{{"KeyStore trait"}} --> Cache
-    SinkTrait{{"UsageSink trait"}} --> LUS
-    SinkTrait -.-> Ledger
-    Recorder["UsageRecorder<br/>(proxy handler)"] -.-> Reserve
-    Ledger -.-> Catalog
+    SinkTrait{{"UsageSink trait"}} --> Ledger
+    Recorder["UsageRecorder<br/>(proxy handler)"] --> Reserve
+    Ledger --> Catalog
     Cache --> PG
     AdminSvc --> PG
-    Reserve -.-> PG
-    Ledger -.-> PG
+    Reserve --> PG
+    Ledger --> PG
     AdminAPI -.-> AdminSvc
 ```
 

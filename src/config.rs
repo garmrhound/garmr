@@ -38,6 +38,10 @@ const DEFAULT_DATABASE_CONNECT_TIMEOUT_SECS: u64 = 5;
 /// revocation can take while the listener is reconnecting.
 /// Server-tool uses assumed when a tool sets no `max_uses`.
 const SERVER_TOOL_USES: std::ops::RangeInclusive<u64> = 0..=1000;
+/// Settlements waiting to be written; past it, the newest are dropped
+/// (and logged): a strict hold stays at its estimate.
+const SETTLE_QUEUE_ENTRIES: std::ops::RangeInclusive<usize> = 64..=1_000_000;
+const DEFAULT_SETTLE_QUEUE_ENTRIES: usize = 4096;
 /// How long a budget check may take before the store counts as down.
 const RESERVE_TIMEOUT_MS: std::ops::RangeInclusive<u64> = 10..=10_000;
 const DEFAULT_RESERVE_TIMEOUT_MS: u64 = 250;
@@ -141,6 +145,8 @@ pub struct DatabaseConfig {
     /// The longest a request's budget check (strict reservation or loose
     /// read) may take; past it, the store counts as unavailable.
     pub reserve_timeout: Duration,
+    /// Room for settlements waiting to be written.
+    pub settle_queue_entries: usize,
     /// Applied at startup while the database has no orgs.
     pub seed_file: Option<PathBuf>,
 }
@@ -189,6 +195,7 @@ struct FileDatabase {
     refresh_interval_secs: Option<u64>,
     migrate_on_start: Option<bool>,
     reserve_timeout_ms: Option<u64>,
+    settle_queue_entries: Option<usize>,
     seed_file: Option<PathBuf>,
 }
 
@@ -354,6 +361,12 @@ fn validate_database(raw: FileDatabase, url: Secret) -> Result<DatabaseConfig, C
             raw.reserve_timeout_ms.unwrap_or(DEFAULT_RESERVE_TIMEOUT_MS),
             RESERVE_TIMEOUT_MS,
         )?),
+        settle_queue_entries: in_range(
+            "database.settle_queue_entries",
+            raw.settle_queue_entries
+                .unwrap_or(DEFAULT_SETTLE_QUEUE_ENTRIES),
+            SETTLE_QUEUE_ENTRIES,
+        )?,
         seed_file: raw.seed_file,
     })
 }
@@ -441,6 +454,7 @@ mod tests {
         assert_eq!(database.refresh_interval, Duration::from_secs(30));
         assert!(database.migrate_on_start);
         assert_eq!(database.reserve_timeout, Duration::from_millis(250));
+        assert_eq!(database.settle_queue_entries, 4096);
         assert_eq!(database.seed_file, None);
         assert_eq!(config.budget.default_server_tool_uses, 10);
     }

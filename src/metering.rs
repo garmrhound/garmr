@@ -42,7 +42,9 @@ impl Meter {
     #[must_use]
     pub fn for_response(status: StatusCode, headers: &HeaderMap) -> Self {
         if !status.is_success() {
-            // Anthropic does not bill failed requests.
+            // Not metered: an error response carries no usage. Settlement
+            // counts it as 0, flagged `upstream_error` (Anthropic's docs
+            // don't say whether errors are billed; see `budget::settle`).
             return Self::Unmetered { uncertain: false };
         }
         if is_encoded(headers) {

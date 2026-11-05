@@ -11,6 +11,7 @@
 pub mod estimate;
 pub mod facts;
 pub mod rules;
+pub mod settle;
 
 use std::sync::Arc;
 

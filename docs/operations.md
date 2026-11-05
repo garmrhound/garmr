@@ -92,19 +92,22 @@ sequenceDiagram
     O->>M: SIGTERM (docker stop, Kubernetes)<br/>or Ctrl-C
     M->>M: info "shutdown signal received, draining"
     M->>S: stop accepting new connections
-    par drain (up to 8 s)
+    par drain (up to 7 s)
         R-->>R: streams keep flowing to clients
         R->>Sink: each finishing request writes its record
     end
-    alt all requests done within 8 s
+    alt all requests done within 7 s
         S-->>M: server finished
-        M-->>O: exit 0
-    else 8 s elapsed
+    else 7 s elapsed
         M->>M: warn "drain timed out"
         M->>Sink: dropped bodies write their records<br/>(outcome truncated, body_end client_gone)
-        M-->>O: exit 0
     end
-    Note over O,M: the orchestrator must allow more than 8 s<br/>before SIGKILL, or records of cut streams are lost
+    M->>Sink: wait up to 2 s for queued settlements to be written
+    alt some still queued
+        M->>M: error "settlements … were not written" (with the count)
+    end
+    M-->>O: exit 0
+    Note over O,M: the orchestrator must allow more than 9 s<br/>before SIGKILL, or cut streams lose their records and settlements
 ```
 
 Verified with the container (Docker Desktop 29.7.2):
@@ -112,7 +115,7 @@ Verified with the container (Docker Desktop 29.7.2):
 | Test | Result |
 |---|---|
 | Stop during a 4 s stream | `docker stop` waited about 3 s. The stream finished, and the record was `completed`. |
-| Stop during a 16 s stream, `docker stop -t 15` | Garmr drained for exactly 8 s, logged "drain timed out", wrote the record (`truncated`, `client_gone`, 25 input tokens) and exited 0. |
+| Stop during a 16 s stream, `docker stop -t 15` (measured before settlement, with an 8 s drain; now 7 s plus up to 2 s to flush settlements) | Garmr drained for exactly 8 s, logged "drain timed out", wrote the record (`truncated`, `client_gone`, 25 input tokens) and exited 0. |
 | Same, plain `docker stop` | Docker Desktop sent SIGKILL after about **3 s**, not Docker's documented 10 s default. Exit code 137, and **no record**. |
 
 **Set the stop grace period explicitly**, to 10 s or more:

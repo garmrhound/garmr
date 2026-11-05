@@ -12,7 +12,7 @@ Sequence diagrams for `POST /v1/messages`. The participants are the same in ever
 | Gate | `budget::BudgetGate`, which admits or refuses each request before it is sent (`store::PgBudgetGate`: limits and policies from the in-memory snapshot, spend counters from Postgres) |
 | Anthropic | The upstream API, reached over HTTPS with the operator key |
 | Body | `metering::MeteredBody`, the response body wrapper |
-| Sink | `UsageSink`, today `LogUsageSink` |
+| Sink | `UsageSink`: the gateway's is `store::LedgerSink`, which logs the record and queues its settlement (the real cost, written to the ledger and counters by a background writer) |
 
 ## 1. Non-streaming success
 

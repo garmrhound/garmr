@@ -4,7 +4,7 @@ A lean LLM gateway, written in Rust, that will enforce **dollar and token budget
 
 Garmr sits between your developers and Anthropic. Each developer gets their own gateway key. Garmr checks the key, forwards the request with your real Anthropic key, streams the response back untouched, and writes one usage record per request saying who spent what.
 
-> **Status: milestone 2a in progress (budgets).** Garmr authenticates, proxies and meters `POST /v1/messages`, streaming included. Keys, orgs, teams, developers, budgets and policies live in Postgres, and a revoked key normally stops working within a second (at most `refresh_interval_secs`, 30 s by default, while Postgres is reachable). Requests are now checked against budgets before they are sent, strictly or loosely per org (a team can only tighten its org's settings). What is still missing is counting real spend after the response (settlement), so for now a strict request counts at its estimate and a loose one counts nothing.
+> **Status: milestone 2a in progress (budgets).** Garmr authenticates, proxies and meters `POST /v1/messages`, streaming included. Keys, orgs, teams, developers, budgets and policies live in Postgres, and a revoked key normally stops working within a second (at most `refresh_interval_secs`, 30 s by default, while Postgres is reachable). Requests are checked against budgets before they are sent, strictly or loosely per org (a team can only tighten its org's settings), and each response's real cost is counted against them afterwards.
 
 ## Quick start
 
@@ -86,7 +86,7 @@ The hardening flags are optional, but Garmr runs fine with all of them. It only 
 
 - **Small and sparse.** The image is about 14 MB: the release binary on [distroless](https://github.com/GoogleContainerTools/distroless) `cc`, which holds glibc, CA certificates and a non-root user, and no shell or package manager. Base images are pinned by digest in the `Dockerfile`.
 - **Runs as `nonroot`** (uid 65532). The config is mounted read-only. `ANTHROPIC_API_KEY` and `DATABASE_URL` are passed through from your environment (`-e NAME` with no value), so they never appear in the command line. They are still visible to anyone who can run `docker inspect` or reach the Docker socket. To avoid that, mount them as files and set `ANTHROPIC_API_KEY_FILE` and `DATABASE_URL_FILE` to their paths instead, as Docker and Kubernetes secrets do.
-- **`docker stop` is graceful.** On SIGTERM, Garmr stops accepting connections and gives open requests, streams included, up to 8 seconds to finish. Streams still open after that are cut, but still get a usage record. Give the container more than 8 seconds before SIGKILL: `--stop-timeout 10` as above. Docker Desktop was seen killing after about 3 seconds without it, which loses those records.
+- **`docker stop` is graceful.** On SIGTERM, Garmr stops accepting connections and gives open requests, streams included, up to 7 seconds to finish, then up to 2 more seconds to write their settlements to the ledger. Streams still open after 7 seconds are cut, but still get a usage record and a settlement. Give the container more than 9 seconds before SIGKILL: `--stop-timeout 10` as above. Docker Desktop was seen killing after about 3 seconds without it, which loses those records.
 - **Health check:** `GET /healthz` (no key needed). The image has no shell, so point your orchestrator's HTTP probe at it.
 - **Still needs TLS in front.** Inside the container Garmr listens on `0.0.0.0`, so the `127.0.0.1:` in `-p 127.0.0.1:8080:8080` is what keeps it local. Drop it only when a TLS-terminating proxy or load balancer sits in front. Otherwise gateway keys cross the network in clear text.
 
@@ -105,6 +105,7 @@ Settings come from a TOML file. Its path is `GATEWAY_CONFIG`, defaulting to `con
 | `database.connect_timeout_secs` | `5` | How long to wait for a database connection, 1 to 300. |
 | `database.refresh_interval_secs` | `30` | How often keys are reloaded even without a change notice, 1 to 300. Changes normally arrive within a second through `LISTEN/NOTIFY`; this catches any notice missed while the listener reconnects, so it is the worst case for a revocation to land while Postgres is reachable. |
 | `database.reserve_timeout_ms` | `250` | How long a request's budget check may take, 10 to 10000 ms; past it, the budget store counts as unavailable and the request gets `503`. |
+| `database.settle_queue_entries` | `4096` | Settlements (finished requests' real cost) waiting to be written, 64 to 1000000. |
 | `database.migrate_on_start` | `true` | Create or update the tables at startup. Turn off if migrations run separately, with a more privileged role. |
 | `database.seed_file` | none | A seed file ([`config/seed.example.toml`](config/seed.example.toml)) applied at startup while the database has no orgs: orgs, teams, developers, memberships, keys (by hash), budgets, policies and price overrides. Checked in full before anything is written, then applied in one transaction. |
 
@@ -157,7 +158,9 @@ Records never contain prompts, responses or keys. Requests with a bad gateway ke
 
 ### Not there yet (know these before deploying)
 
-- **Budgets count estimates, not real spend, yet.** Requests are checked against budgets before they are sent, but the real cost isn't counted after the response until settlement lands (the rest of milestone 2a). Until then a strict request counts at its estimate (an overcount, so budgets run out early), and loose admissions count nothing (so loose budgets never run out). Garmr logs a warning saying so at startup.
+- **Spend is counted after the response, off the request path.** Settlements wait in a bounded queue (`database.settle_queue_entries`, 4096). If the queue fills or a write fails, a strict request stays counted at its estimate (an overcount) and a loose request's spend is lost (an undercount); both are logged as errors with every field needed to apply the settlement by hand. Settlements still queued 2 seconds into shutdown are lost the same way, and logged.
+- **Whether Anthropic bills errored requests isn't documented.** Garmr counts nothing for a request Anthropic answers with an error status (flagged `upstream_error`), and the estimate for one cut short mid-stream. The reconciliation job planned for milestone 3 will check this against Anthropic's own reports.
+- **A crash between a strict request's admission and its settlement leaves its hold counted at the estimate.** A cleanup job is planned.
 - **A budget store outage refuses requests (`503`) whatever `on_store_unavailable` says.** The `allow` policy (serve from an in-memory copy and replay later) arrives with the rest of milestone 2a.
 - **No admin API yet.** The seed file only applies to an empty database. After the first start, add, revoke or expire keys with SQL (see [operations](docs/operations.md#issuing-a-gateway-key)); running gateways pick the change up within a second. SQL skips the admin service's rules: removing a membership by hand does not revoke its keys, so revoke them first.
 - **No rate limiting.** Neither leaked keys nor unauthenticated floods are throttled. Only the rejection *log line* is limited, to one per second.

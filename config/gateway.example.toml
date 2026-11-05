@@ -37,6 +37,9 @@ listen_addr = "127.0.0.1:8080"
 # How long a request's budget check may take (10 to 10000 ms) before the
 # budget store counts as unavailable.
 # reserve_timeout_ms = 250
+# Settlements (the real cost of finished requests) waiting to be written
+# (64 to 1000000). If the queue fills, the newest are dropped and logged.
+# settle_queue_entries = 4096
 #
 # Applied once, at startup, while the database has no orgs. Create its
 # [[keys]] entries with `garmr keygen`. See config/seed.example.toml.
