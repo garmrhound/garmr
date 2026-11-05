@@ -597,7 +597,8 @@ Each task is test-first: RED, then GREEN, with Arrange-Act-Assert tests. 🔒 ma
 - **Action**:
   - `budget::limits`: org cap, team, then developer override or team default; the latest `effective_from` at or before the start time; disabled versions.
   - Policy resolution: team, then org, then the default, including `enforcement`.
-  - Migration `0003`: `policies.enforcement`, the strategy on `ledger_entries`, and `ledger_entries.upstream_request_id` (nullable, with a named CHECK on length and characters). The seed file and `admin::set_policy` accept `enforcement`.
+  - Migration `0003`: `policies.enforcement`, the strategy on `ledger_entries`, and `ledger_entries.upstream_request_id` (nullable, with a named CHECK on length and characters). For provider neutrality (see "Provider neutrality"): a `garmr_provider` domain; `provider` on `ledger_entries` and `price_overrides` (`anthropic` for existing rows), with override versions unique per (org, provider); and `ledger_entries.usage_detail jsonb` for provider-specific dimensions.
+  - `PriceBook` and the catalog loader take the provider (only `anthropic` exists); the `Admission` ticket records it. The seed file and `admin::set_policy` accept `enforcement`.
   - `PgBudgetGate::admit`: strict reserves in one transaction; loose reads the nine counters and refuses only a used-up budget. Both handle alert mode and `on_unknown_model = block`.
   - main switches to `PgBudgetGate`.
 - **Validate** (`#[sqlx::test]`):
@@ -751,6 +752,28 @@ docker compose up --build && scripts/smoke-test.sh
 | sqlx's weight conflicts with the "lean" pitch | Medium | Dependency delta measured in Task 1; tokio-postgres fallback isolated in `store/` |
 | Catalog numbers wrong or stale | Medium | Sourced at implementation; consistency tests; overrides |
 
+## Provider neutrality (2026-11-06)
+
+Garmr will route to more providers later: Amazon Bedrock, Google Vertex AI (including Model Garden), and open models, which are usually self-hosted behind an OpenAI-compatible API (vLLM, Ollama). So the budget core must not be Anthropic-specific. There are two separate axes:
+- **Client API format**, what developers send: the Anthropic Messages API now, an OpenAI-compatible endpoint in milestone 3.
+- **Upstream provider**, where Garmr sends it: Anthropic now; Bedrock, Vertex and self-hosted in milestone 6. Bedrock and Vertex also serve Claude in the Messages format, but with their own auth, URLs, model IDs and prices.
+
+**Where things stand:**
+
+| | Modules |
+|---|---|
+| Provider-neutral (keep it so) | `money`, `period`, `policy`, `control`, `identity`, `auth`, `store`, `admin`, `record`, the `BudgetGate` and `Admission` interface (amounts and token counts), the ledger's amounts and counters |
+| Anthropic-specific, at the edge (fine) | `proxy` (Messages API, `x-api-key`, `request-id`), `usage` (Anthropic's SSE events), `budget::facts` (the Messages body), `catalog/anthropic.toml` and its price dimensions (5-minute and 1-hour cache writes, tiers, region, speed, web search) |
+| Anthropic-specific in **data** (fix in Task 9, while it's cheap) | the ledger has no provider; prices and overrides are keyed by model ID alone, but the same model has different IDs and prices per provider |
+
+**Decisions:**
+1. **Data is keyed by (provider, model).** Task 9's migration adds a `provider` (a slug domain, `anthropic` for now) to `ledger_entries` and `price_overrides` (an override names its provider; a NULL model still means every model of that provider). Catalogs are one file per provider (`catalog/<provider>.toml`, as now), and `PriceBook` looks prices up by provider and model.
+2. **Common usage columns, plus a detail column.** The ledger's input, output, cache read and cache write totals, amount and tokens are common to all providers. The Anthropic-only columns stay (migrations are append-only; they're nullable). Any further provider-specific dimension goes in a `usage_detail jsonb` column added in Task 9, not in new columns.
+3. **No `Provider` trait yet.** Designed against one provider it would guess wrong. When the second provider lands (milestone 6), the proxy, usage parser, request parser and price dimensions move under `provider/anthropic/`, behind a trait shaped by two real providers. Until then: no Anthropic specifics in neutral modules, and neutral names for neutral things (as with `upstream_request_id`).
+4. **Gateway keys aren't tied to a provider.** Choosing the provider for a request (by model, with fallback) is milestone 6 routing; budgets apply whichever provider serves it.
+5. **Reconciliation is per provider** (milestone 3): Anthropic's Usage and Cost API first, then adapters for Bedrock (AWS Cost and Usage Reports) and Vertex (Cloud Billing export). The reconciliation table carries the provider.
+6. **Errors follow the client's API format** (Anthropic's error shape for Messages, OpenAI's for the OpenAI-compatible endpoint), not the upstream's.
+
 ## Provider reconciliation and provider cost (planned 2026-11-06; milestone 3)
 
 Garmr's ledger is its own record, kept to enforce budgets. Anthropic's bill is the truth. A report-only job compares the two, and the provider's figures are kept so a dashboard can show them beside Garmr's.
@@ -766,7 +789,7 @@ Garmr's ledger is its own record, kept to enforce budgets. Anthropic's bill is t
 - **Each run** (on the hour, or at a set UTC hour daily, for the previous complete bucket plus a lag of at least 10 minutes for Anthropic's data to land, and re-checking the last few buckets, since late data can arrive):
   1. Fetch the provider's usage (and, daily, cost) for the bucket, by model and pricing dimension.
   2. Sum Garmr's settled ledger entries for the same bucket and dimensions.
-  3. Store both in a new `provider_reconciliation` table (bucket start and width, model, dimension, provider tokens and cost, Garmr tokens and cost, drift), append-only like the ledger; a re-check of a bucket adds a newer row, never edits one.
+  3. Store both in a new `provider_reconciliation` table (provider, bucket start and width, model, dimension, provider tokens and cost, Garmr tokens and cost, drift), append-only like the ledger; a re-check of a bucket adds a newer row, never edits one.
   4. Log a warning when drift exceeds `drift_warn_percent`, in tokens (which isolates catalog-price errors from traffic differences) and, daily, in dollars.
 - **Hourly vs daily:** hourly compares **tokens** each hour, with the cost comparison still daily, since Anthropic's cost report is daily only. Daily compares both once a day.
 - **Never adjusts budgets.** Drift can't be traced to a developer. It is a signal for the operator: catalog prices out of date, traffic using Garmr's key directly, things Garmr can't meter (code-execution container time), or Garmr's deliberate over-counting of cut-short responses (Garmr's total should sit slightly *above* Anthropic's).

@@ -118,7 +118,7 @@ We'll know we're right when **3 design partners from the author's customer conve
 | 3b | OpenAI-compatible endpoint | OpenAI SDK clients call Claude through `/v1/chat/completions`, streaming included. Budgets apply the same way. | pending | — |
 | 4 | Multiple instances | Budgets stay consistent across several running containers. Image published. | pending | — |
 | 5 | Configurable actions | Soft limit and switch-to-cheaper-model actions. Strict enforcement mode. | pending | — |
-| 6 | More providers | OpenAI and Gemini/Vertex, with fallback between providers. | pending | — |
+| 6 | More providers | Amazon Bedrock, Google Vertex AI (including Model Garden), OpenAI, and self-hosted open models (OpenAI-compatible, such as vLLM or Ollama), with routing and fallback between providers. Budgets, the ledger and policies are provider-neutral from milestone 2a; prices and spend are keyed by provider and model. | pending | — |
 | 7 | Enterprise identity | OIDC/JWT; teams taken from identity-provider groups. | pending | — |
 
 ## Open Questions
