@@ -102,9 +102,9 @@ sequenceDiagram
         M->>M: warn "drain timed out"
         M->>Sink: dropped bodies write their records<br/>(outcome truncated, body_end client_gone)
     end
-    M->>Sink: wait up to 2 s for queued settlements to be written
-    alt some still queued
-        M->>M: error "settlements … were not written" (with the count)
+    M->>Sink: wait up to 2 s for queued settlements to be written<br/>(and, mid-outage, for Postgres to come back and the buffer to replay)
+    alt some still queued or buffered
+        M->>M: error per lost write (with its replay fields),<br/>then the count and amount lost
     end
     M-->>O: exit 0
     Note over O,M: the orchestrator must allow more than 9 s<br/>before SIGKILL, or cut streams lose their records and settlements
@@ -159,9 +159,43 @@ flowchart LR
 Points to know:
 
 - Run **one instance** for now. Keys are shared through Postgres, and every instance picks up changes within a second, but budgets will be per instance until milestone 4 shares them.
-- **Postgres outages:** a running gateway keeps accepting the keys it last loaded and logs a warning with the snapshot's age on every failed reload. It can't start without the database.
+- **Postgres outages:** a running gateway keeps accepting the keys it last loaded and logs a warning with the snapshot's age on every failed reload. Budgets follow each org's `on_store_unavailable` policy (see [budget store outages](#budget-store-outages)). It can't start without the database.
 - **Behind a load balancer, the logged peer IP is the balancer's.** `X-Forwarded-For` is deliberately ignored.
 - Garmr has **no rate limiting yet**, and a key passed in the environment is visible through `docker inspect`. The README's "Not there yet" list covers both.
+
+## Budget store outages
+
+ADR 0004's `on_store_unavailable` policy decides what happens when Postgres can't be reached. A broken connection (refused, reset, a handshake cut short, the server shutting down) marks the store down. A timeout or an exhausted pool could be either an outage or contention, so that request gets a `503` and the writer probes Postgres on a fresh connection: only a failed probe marks the store down. Any other database error is a `503` for that one request.
+
+```mermaid
+stateDiagram-v2
+    [*] --> Up
+    Up --> Down: connection failure, or a timeout<br/>and a failed probe (error log)
+    Down --> Recovering: probe (SELECT 1 on a fresh<br/>connection, every second) succeeds
+    Recovering --> Down: a replayed write fails
+    Recovering --> Up: buffer empty (warn log with the outage's length)
+    note right of Down
+        allow: admit from the in-memory counters,
+        flag during_outage, buffer every ledger write
+        block: 503 at once, without waiting on Postgres
+    end note
+    note right of Recovering
+        the writer replays the buffer oldest first;
+        new requests are written to Postgres but judged
+        by the in-memory counters, which include the
+        buffered spend; new settlements are written
+        directly, alongside the replay
+    end note
+```
+
+- **The in-memory counters.** Loaded for the current periods at startup, then moved by every change the gateway commits or buffers (a strict hold, a settlement). Garmr runs as one instance, so nothing else writes the counters and the copy stays exact. Strict requests hold their estimate in memory; loose ones are checked against it.
+- **The buffer** holds up to `database.outage_buffer_entries` writes (50 000; about 1–2 KB each). It is shared by every org: one org sending many requests during an outage can fill it for all. A request admitted during an outage keeps room for its writes (two for strict: its hold and its settlement; one for loose), so its settlement always fits. When there is no room left, every request under `allow` gets `503` until the buffer drains, with one error log. A settlement of a request admitted before the outage needs a free slot, or is lost and logged.
+- **Replay** writes each entry exactly as it would have been written, flagged `during_outage`. A request ID already in the ledger (say, a reservation that committed just as the connection dropped) adds nothing twice. Tested: after replay, the ledger and counters match those of the same requests sent with no outage.
+- **Stopping mid-outage loses the buffer.** At shutdown Garmr gives Postgres the 2 s flush window to come back; past that it logs every buffered write with its replay fields, then the count and amount lost.
+- **A busy counter is not an outage.** A reservation that waits longer than `database.reserve_timeout_ms` for a counter's lock gets a `503`; the probe finds Postgres up, and nothing else changes. A connection lost silently (no reset) shows up the same way at first: requests get `503` for up to a second, until the probe fails.
+- **Replay speed.** One writer replays about 240 writes a second on a local database (fewer with network latency), alongside new settlements; 50 000 buffered writes take a few minutes. New requests don't add to the buffer once Postgres is back, so it always drains.
+- **The in-memory counters aren't re-read from Postgres** after startup. A settlement lost (and logged) or a hand-made change to the counters leaves them off until the next restart.
+- **Keys keep working throughout:** authentication reads the in-memory key snapshot, never the database.
 
 ## Container build
 

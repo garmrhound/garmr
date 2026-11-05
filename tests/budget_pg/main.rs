@@ -19,10 +19,10 @@ use garmr::{
     identity::{Identity, hash_key},
     money::Micros,
     period::Period,
-    policy::{BudgetExhausted, Enforcement, UnknownModel},
+    policy::{BudgetExhausted, Enforcement, StoreUnavailable, UnknownModel},
     pricing::PriceBook,
     request_id::RequestId,
-    store::{PgBudgetGate, PgStore},
+    store::{Outage, PgBudgetGate, PgStore},
 };
 use sqlx::{PgConnection, PgPool, postgres::PgPoolOptions};
 use time::{OffsetDateTime, UtcDateTime};
@@ -43,7 +43,7 @@ async fn gate_with(pool: &PgPool, store: PgStore, timeout: Duration) -> PgBudget
         .await
         .expect("snapshot");
     let cache = Arc::new(ControlCache::new(snapshot));
-    PgBudgetGate::new(store, cache, 10, timeout)
+    PgBudgetGate::new(store, cache, 10, timeout, Arc::new(Outage::new(64)))
 }
 
 async fn gate(pool: &PgPool) -> PgBudgetGate {
@@ -964,9 +964,24 @@ async fn concurrent_requests_racing_a_limit_admit_exactly_what_fits(pool: PgPool
 #[sqlx::test]
 async fn a_locked_counter_times_out_as_unavailable_and_holds_nothing(pool: PgPool) {
     // Arrange: one request creates the counters; another session then holds
-    // the org counter's lock.
+    // the org counter's lock. The outage policy is block.
     let mut conn = conn(&pool).await;
-    tenant(&mut conn, "acme", ALICE_KEY).await;
+    let acme = tenant(&mut conn, "acme", ALICE_KEY).await;
+    admin::set_policy(
+        &mut conn,
+        &ctx(),
+        NewPolicy {
+            org_id: acme.org,
+            team_id: None,
+            on_store_unavailable: Some(StoreUnavailable::Block),
+            on_budget_exhausted: None,
+            on_unknown_model: None,
+            enforcement: None,
+            effective_from: None,
+        },
+    )
+    .await
+    .expect("policy");
     let who = identity(&pool, ALICE_KEY).await;
     let gate = gate_with(
         &pool,

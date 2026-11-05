@@ -161,6 +161,8 @@ sequenceDiagram
         H-->>C: 403 permission_error, record without a ticket
     else budget store down and the policy is block
         H-->>C: 503 api_error, record without a ticket
+    else budget store down and the policy is allow, but the outage buffer is full
+        H-->>C: 503 api_error, record without a ticket
     else cannot connect to Anthropic
         H->>AN: connect
         AN--xH: connection refused / DNS failure
@@ -276,6 +278,8 @@ sequenceDiagram
 | A budget refuses | 403 `permission_error`, naming the period and whose budget | none | yes, no ticket |
 | Model not priced, policy block | 403 `permission_error` | none | yes, no ticket |
 | Budget store down, policy block | 503 `api_error` | none | yes, no ticket |
+| Budget store down, policy allow | as if up: admitted from the in-memory counters (or 403 if a budget refuses), flagged `during_outage` | as usual | yes |
+| Budget store down, policy allow, outage buffer full | 503 `api_error` | none | yes, no ticket |
 | `GET /v1/messages` | 401 without a key, 405 with a valid one (auth runs first) | none | no |
 | Cannot connect (refused, DNS) | 502 | none | yes |
 | Connect timeout | 504 | none | yes |

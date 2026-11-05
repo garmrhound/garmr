@@ -71,6 +71,10 @@ pub struct Admission {
     /// Admitted past a limit under the `alert` policy; the ledger flags it
     /// `over_limit`.
     pub over_limit: bool,
+    /// Admitted from the in-memory counters while the budget store was
+    /// down (the `allow` outage policy); the ledger flags it
+    /// `during_outage`.
+    pub during_outage: bool,
     /// The prices in force at admission, used again to price the response,
     /// so settling never takes a lock or sees a later price change. Its
     /// catalog names the provider.
@@ -97,6 +101,7 @@ impl std::fmt::Debug for Admission {
             .field("held_tokens", &self.held_tokens)
             .field("model_listed", &self.model_listed)
             .field("over_limit", &self.over_limit)
+            .field("during_outage", &self.during_outage)
             .finish_non_exhaustive()
     }
 }
@@ -112,6 +117,7 @@ impl PartialEq for Admission {
             && self.held_tokens == other.held_tokens
             && self.model_listed == other.model_listed
             && self.over_limit == other.over_limit
+            && self.during_outage == other.during_outage
             && Arc::ptr_eq(&self.prices, &other.prices)
     }
 }
@@ -228,6 +234,7 @@ impl BudgetGate for AllowAll {
             held_tokens: 0,
             model_listed: costed.model_listed,
             over_limit: false,
+            during_outage: false,
             prices: Arc::clone(&self.prices),
         })
         .map_err(|unpriced| {
@@ -275,6 +282,7 @@ pub(crate) mod test_support {
             held_tokens: 164,
             model_listed: true,
             over_limit: false,
+            during_outage: false,
             prices: Arc::new(PriceBook::new(
                 Arc::new(Catalog::built_in().expect("catalog")),
                 Vec::new(),

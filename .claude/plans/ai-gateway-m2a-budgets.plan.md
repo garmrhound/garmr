@@ -701,6 +701,32 @@ Each task is test-first: RED, then GREEN, with Arrange-Act-Assert tests. 🔒 ma
   - a full buffer trips block mode;
   - keys keep working throughout.
 
+- **Done (2026-11-06)**:
+  - `store::outage::Outage`, shared by the gate, the ledger sink and the writer: health (`Up`, `Down`, `Recovering`), the **in-memory spend counters** (the current periods' counters loaded at startup, then moved by every change the gateway commits or buffers; additive, so order doesn't matter; exact for one instance), and the **bounded buffer** (`[database] outage_buffer_entries`, 50 000, at most 200 000). An outage admission keeps a slot for its settlement (strict needs two free slots, loose one); an entry being replayed keeps its slot. Up only with an empty buffer.
+  - `store::check`: one rule for whether a charge fits, used against Postgres's locked counters and against memory.
+  - Errors are classified `Down` (connection refused or reset, a handshake cut short, the server shutting down), `Busy` (lock or statement timeout, deadlock, serialisation failure, exhausted pool, client timeout) or `Other`. Down marks the store down. Busy is a 503 for that request and asks the writer to probe on a fresh connection; only a failed probe marks it down.
+  - **Gate:** `Down` → `block` refuses at once; `allow` judges and holds in memory, buffers a strict hold, flags `during_outage`. `Recovering` → written to Postgres, judged by memory read while the nine rows are locked (the hold is added to memory before the commit, undone if it fails). `decide` split into `plan` and the strategies.
+  - **Writer** (`store::writer`, split from `ledger`): one `select!` in every state (so shutdown is always seen); Down buffers and probes every second; Recovering replays oldest first, taking turns with new settlements, which are written directly unless their hold may still be buffered. Every write has a client-side limit. At shutdown, anything still buffered is logged entry by entry with the count and amount.
+  - A loose ticket's zero reserve carries `during_outage` when its settlement does; `budget_spend` flags outage tickets.
+  - Tests: 17 unit tests in `outage.rs` (test-first), 9 `#[sqlx::test]` in `tests/outage_pg` through an unpluggable relay: allow serves within the in-memory budget (counting the hold taken before the outage); block is a 503 without waiting; **after replay the ledger and counters equal an outage-free run** (both strategies; every slot given back); a full buffer refuses until it drains; keys keep working through the real router; a request admitted before the outage settles after it; shutdown mid-outage and mid-replay stop in time and leave nothing buffered; a busy counter is a 503 but not an outage.
+  - **Found while testing:** a proxy that accepts and then closes the connection shows up as `sqlx::Error::Protocol`, which wasn't treated as an outage (a 503 instead of the `allow` path; about one run in 50). Classified as Down, with a regression test.
+  - Review (Rust, security, database in parallel). No CRITICAL. Fixed, from the HIGHs all three shared:
+    - **A busy database was taken for a down one**: one lock timeout or a full pool moved the whole gateway into outage mode for every org, and could keep it there. Now Busy/Down as above.
+    - **Replay could never drain** (~240 writes/s measured, one writer; every strict request added two entries while Recovering). Now Recovering writes new requests to Postgres, so the buffer only shrinks.
+    - **Shutdown during Recovering was ignored** and an abort logged nothing per entry. Fixed as above, plus client-side write limits.
+    - Also: in-flight slots; a retried settlement found already written counts in memory; logs outside the mutex; notify only on transitions; per-request block-policy refusals log at debug (the outage is logged once); the buffer's maximum lowered to 200 000.
+  - **Review follow-ups (deferred):**
+    - **One shared buffer** (security HIGH): one org flooding requests during an outage can fill it for every org. Needs a per-org share or rate limiting (README "Not there yet").
+    - Replay throughput: batch entries per transaction (with Task 13's settlement batching).
+    - The in-memory counters are never re-read from Postgres; lost settlements and hand edits leave them off until restart. Re-read the current periods on `Recovering → Up` (racing in-flight holds needs care).
+    - `Outage::load` scans all of `spend_counters` (107 ms at 2M rows, measured); add an index on `(period_start, period)` in a later migration, built concurrently.
+    - A settlement written directly while Recovering adds to memory just after its commit; a reservation on the same counters in that instant reads memory without it (tiny undercount window).
+    - The buffer is lost if Garmr stops before Postgres is back (decided 2026-11-05); every entry is logged.
+  - A verification round on the fixes found no CRITICAL or HIGH. Fixed from it: probes are always real (a cached "reachable" could swallow a suspicion); SQLSTATE 25006 (read-only, a demoted primary after failover) is Down and class 53 (too many connections, out of resources) is Busy; a loose outage ticket isn't queued behind a hold it doesn't have; no retries once shutdown has started. Deferred from it:
+    - While Recovering, replay and new settlements take turns, halving direct settlement throughput (~120/s locally); above that the settlement queue overflows and logs lost settlements. Task 13, with batching.
+    - If `finish` has to abort the writer, settlements still in its queue are counted in the log but not logged one by one.
+    - An entry that keeps failing as Busy while the probe succeeds is retried every 100 ms with no "stuck" alert; add one with the metrics (milestone 3).
+
 ### Task 12: Admin HTTP API and second listener 🔒 (critical surface)
 - **Action**: the admin router, login middleware, request bodies, handlers over `service`, `build_admin_app`, and main serving it with shared shutdown.
   - Publish an **OpenAPI spec** for the admin API (`docs/admin-api.openapi.yaml`) with stable error shapes. The 2b CLI and MCP server generate their tool definitions from it.

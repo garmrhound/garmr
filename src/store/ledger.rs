@@ -3,9 +3,9 @@
 //!
 //! [`LedgerSink`] is the gateway's `UsageSink`. It logs the usage record,
 //! works out the settlement (`budget::settle`), and hands it to a bounded
-//! queue without blocking: it runs in `Drop` and stream polls. One
-//! [`LedgerWriter`] task drains the queue. For each settlement, in one
-//! transaction:
+//! queue without blocking: it runs in `Drop` and stream polls. One writer
+//! task (`writer`) drains the queue. For each settlement, in one
+//! transaction ([`write`]):
 //! - a loose ticket gets its `reserve` entry now, with amount zero (the
 //!   ledger requires one before a settle);
 //! - the `settle` entry is inserted; a replay inserts nothing and stops;
@@ -13,12 +13,12 @@
 //!   and moved by the difference: `final − held` for strict (negative when
 //!   the request cost less than its estimate), `final` for loose.
 //!
-//! Transient failures are retried; a permanent one is logged at once, so
-//! one bad settlement can't stall the queue. A full queue, a failed write,
-//! or a settlement arriving after shutdown leaves a strict hold at its
-//! estimate (an overcount) and loses a loose request's spend (an
-//! undercount); each is logged as an error with every field needed to
-//! replay it by hand.
+//! While the store is down, settlements go to the outage buffer (`outage`)
+//! and are replayed in order when it is back. A full queue, a full buffer,
+//! a permanent write failure, or a settlement arriving after shutdown
+//! leaves a strict hold at its estimate (an overcount) and loses a loose
+//! request's spend (an undercount); each is logged as an error with every
+//! field needed to replay it by hand.
 
 use std::{
     panic::{AssertUnwindSafe, catch_unwind},
@@ -26,24 +26,17 @@ use std::{
         Arc,
         atomic::{AtomicUsize, Ordering},
     },
-    time::Duration,
 };
 
 use sqlx::{Postgres, Transaction};
 use time::UtcOffset;
-use tokio::{
-    sync::{
-        mpsc::{self, error::TrySendError},
-        oneshot,
-    },
-    task::JoinHandle,
-};
+use tokio::sync::mpsc::{self, error::TrySendError};
 
-use super::{PgStore, counters::Counters};
+use super::{PgStore, counters::Counters, outage::Outage, set_timeouts, writer::LedgerWriter};
 use crate::{
     budget::{
         Admission,
-        settle::{Settlement, budget_spend},
+        settle::{DURING_OUTAGE_FLAG, Settlement, budget_spend},
     },
     period::PeriodStarts,
     policy::Enforcement,
@@ -52,54 +45,67 @@ use crate::{
 };
 
 /// The ledger's cap on amounts and token counts (`migrations/0002`).
-const LEDGER_MAX: i64 = 1_000_000_000_000_000;
-/// Server-side limit on one settlement's statements and lock waits. Off
-/// the request path, but short: one writer serves every settlement.
-const WRITE_TIMEOUT: &str = "2s";
-/// Waits before each retry of a transient failure.
-const RETRY_WAITS: [Duration; 2] = [Duration::from_millis(100), Duration::from_millis(500)];
-/// How much longer than its deadline `finish` waits for the writer: the
-/// write under way when the deadline passes may take its own timeout.
-const WRITE_GRACE: Duration = Duration::from_secs(1);
-/// SQLSTATEs worth retrying: serialisation, deadlock, lock and statement
-/// timeouts. Class 08 (connection) is matched by prefix.
-const TRANSIENT_SQLSTATES: [&str; 4] = ["40001", "40P01", "55P03", "57014"];
+pub(super) const LEDGER_MAX: i64 = 1_000_000_000_000_000;
+/// Server-side limit on one write's statements and lock waits. Off the
+/// request path, but short: one writer serves every settlement.
+pub(super) const WRITE_TIMEOUT: &str = "2s";
 
 /// One settlement waiting to be written.
-struct Pending {
-    record: UsageRecord,
-    admission: Admission,
-    settlement: Settlement,
+#[derive(Debug)]
+pub(super) struct Pending {
+    pub(super) record: UsageRecord,
+    pub(super) admission: Admission,
+    pub(super) settlement: Settlement,
+}
+
+impl Pending {
+    /// The counters it moves.
+    pub(super) fn counters(&self) -> Counters {
+        Counters::of(
+            &self.record.identity,
+            PeriodStarts::at(self.admission.started_at),
+        )
+    }
+
+    /// How far it moves them, in micros and tokens: `final − held` for
+    /// strict, `final` for loose.
+    pub(super) fn delta(&self) -> (i64, i64) {
+        let admission = &self.admission;
+        let (held, held_tokens) = match admission.enforcement {
+            Enforcement::Strict => (
+                admission.held.get().min(LEDGER_MAX),
+                capped(admission.held_tokens),
+            ),
+            Enforcement::Loose => (0, 0),
+        };
+        (
+            self.settlement.amount.get().min(LEDGER_MAX) - held,
+            capped(self.settlement.tokens) - held_tokens,
+        )
+    }
 }
 
 /// The gateway's usage sink: logs every record and queues its settlement.
 pub struct LedgerSink {
-    queue: mpsc::Sender<Pending>,
+    queue: mpsc::Sender<Box<Pending>>,
     queued: Arc<AtomicUsize>,
-}
-
-/// The task that writes settlements; see [`LedgerWriter::finish`].
-pub struct LedgerWriter {
-    task: JoinHandle<()>,
-    queued: Arc<AtomicUsize>,
-    /// Tells the writer to stop taking settlements, and by when it must
-    /// have written the queued ones.
-    stop: oneshot::Sender<tokio::time::Instant>,
+    outage: Arc<Outage>,
 }
 
 /// A sink and its writer, with room for `capacity` settlements in flight.
+/// `outage` is shared with the budget gate.
 #[must_use]
-pub fn ledger(store: PgStore, capacity: usize) -> (LedgerSink, LedgerWriter) {
+pub fn ledger(store: PgStore, capacity: usize, outage: Arc<Outage>) -> (LedgerSink, LedgerWriter) {
     let (queue, receiver) = mpsc::channel(capacity.max(1));
-    let (stop, stopped) = oneshot::channel();
     let queued = Arc::new(AtomicUsize::new(0));
-    let task = tokio::spawn(write_all(store, receiver, stopped, Arc::clone(&queued)));
+    let writer = LedgerWriter::spawn(store, receiver, Arc::clone(&outage), Arc::clone(&queued));
     (
         LedgerSink {
             queue,
-            queued: Arc::clone(&queued),
+            queued,
+            outage,
         },
-        LedgerWriter { task, queued, stop },
+        writer,
     )
 }
 
@@ -125,118 +131,29 @@ impl UsageSink for LedgerSink {
                     request_id = record.request_id.as_str(),
                     "settling a request panicked; its strict hold stays at the estimate"
                 );
+                if let Some(admission) = &record.admission {
+                    self.outage.release(admission);
+                }
                 return;
             }
         };
         self.queued.fetch_add(1, Ordering::SeqCst);
-        if let Err(error) = self.queue.try_send(Pending {
+        if let Err(error) = self.queue.try_send(Box::new(Pending {
             record,
             admission,
             settlement,
-        }) {
+        })) {
             self.queued.fetch_sub(1, Ordering::SeqCst);
             let (TrySendError::Full(pending) | TrySendError::Closed(pending)) = error;
+            self.outage.release(&pending.admission);
             lost(&pending, "the settlement queue is full or closed");
         }
     }
 }
 
-impl LedgerWriter {
-    /// Settlements not yet written.
-    #[must_use]
-    pub fn queued(&self) -> usize {
-        self.queued.load(Ordering::SeqCst)
-    }
-
-    /// Stops taking settlements and gives the writer `within` to write the
-    /// queued ones; past that it logs each one left, for replay, and stops.
-    /// Anything recorded afterwards (say, by a stream the drain cut short,
-    /// still held by a connection task) is refused and logged the same way.
-    pub async fn finish(self, within: Duration) {
-        let Self { task, queued, stop } = self;
-        // The writer may already have ended (every sink dropped).
-        let _ = stop.send(tokio::time::Instant::now() + within);
-        let abort = task.abort_handle();
-        // A write already under way may take up to its own timeout.
-        match tokio::time::timeout(within + WRITE_GRACE, task).await {
-            Ok(Ok(())) => {}
-            Ok(Err(error)) => tracing::error!(%error, "the settlement writer failed"),
-            Err(_) => {
-                abort.abort();
-                tracing::error!(
-                    unwritten = queued.load(Ordering::SeqCst),
-                    "the settlement writer didn't stop in time; settlements still queued \
-                     were not written"
-                );
-            }
-        }
-    }
-}
-
-async fn write_all(
-    store: PgStore,
-    mut receiver: mpsc::Receiver<Pending>,
-    mut stopped: oneshot::Receiver<tokio::time::Instant>,
-    queued: Arc<AtomicUsize>,
-) {
-    let mut deadline = None;
-    loop {
-        if deadline.is_some_and(|deadline| tokio::time::Instant::now() >= deadline) {
-            // Out of time: log every settlement left, for replay.
-            while let Ok(pending) = receiver.try_recv() {
-                lost(&pending, "shutdown came before the settlement was written");
-                queued.fetch_sub(1, Ordering::SeqCst);
-            }
-            return;
-        }
-        let pending = tokio::select! {
-            pending = receiver.recv() => pending,
-            by = &mut stopped, if deadline.is_none() => {
-                // Refuse new settlements; write what is queued, in time.
-                deadline = Some(by.unwrap_or_else(|_| tokio::time::Instant::now()));
-                receiver.close();
-                continue;
-            }
-        };
-        let Some(pending) = pending else { return };
-        if let Err(error) = write_with_retries(&store, &pending).await {
-            tracing::error!(%error, "cannot write a settlement");
-            lost(&pending, "the settlement could not be written");
-        }
-        queued.fetch_sub(1, Ordering::SeqCst);
-    }
-}
-
-async fn write_with_retries(store: &PgStore, pending: &Pending) -> Result<(), sqlx::Error> {
-    let mut result = write(store, pending).await;
-    for wait in RETRY_WAITS {
-        match &result {
-            Err(error) if is_transient(error) => {
-                tokio::time::sleep(wait).await;
-                result = write(store, pending).await;
-            }
-            _ => break,
-        }
-    }
-    result
-}
-
-/// Whether retrying might help: a dropped connection, a pool timeout, a
-/// lock or statement timeout, a deadlock or a serialisation failure. A
-/// constraint violation would fail the same way again.
-fn is_transient(error: &sqlx::Error) -> bool {
-    match error {
-        sqlx::Error::Io(_) | sqlx::Error::PoolTimedOut => true,
-        sqlx::Error::Database(error) => error.code().is_some_and(|code| {
-            code.starts_with("08") || TRANSIENT_SQLSTATES.contains(&code.as_ref())
-        }),
-        _ => false,
-    }
-}
-
 /// Logs a settlement that won't be written, with what is needed to apply
 /// it by hand.
-fn lost(pending: &Pending, why: &'static str) {
+pub(super) fn lost(pending: &Pending, why: &'static str) {
     let identity = &pending.record.identity;
     let admission = &pending.admission;
     tracing::error!(
@@ -258,15 +175,11 @@ fn lost(pending: &Pending, why: &'static str) {
     );
 }
 
-/// Writes one settlement in one transaction.
-async fn write(store: &PgStore, pending: &Pending) -> Result<(), sqlx::Error> {
+/// Writes one settlement in one transaction. Returns whether it was new
+/// (a replay writes nothing and moves no counter).
+pub(super) async fn write(store: &PgStore, pending: &Pending) -> Result<bool, sqlx::Error> {
     let mut tx = store.pool().begin().await?;
-    sqlx::query(
-        "SELECT set_config('statement_timeout', $1, true), set_config('lock_timeout', $1, true)",
-    )
-    .bind(WRITE_TIMEOUT)
-    .execute(&mut *tx)
-    .await?;
+    set_timeouts(&mut tx, WRITE_TIMEOUT).await?;
     let admission = &pending.admission;
     if admission.enforcement == Enforcement::Loose {
         insert_loose_reserve(&mut tx, pending).await?;
@@ -274,22 +187,11 @@ async fn write(store: &PgStore, pending: &Pending) -> Result<(), sqlx::Error> {
     if insert_settle(&mut tx, pending).await? == 0 {
         // Already settled: a replay changes nothing.
         tx.rollback().await?;
-        return Ok(());
+        return Ok(false);
     }
-    let (held, held_tokens) = match admission.enforcement {
-        Enforcement::Strict => (
-            admission.held.get().min(LEDGER_MAX),
-            capped(admission.held_tokens),
-        ),
-        Enforcement::Loose => (0, 0),
-    };
-    let counters = Counters::of(
-        &pending.record.identity,
-        PeriodStarts::at(admission.started_at),
-    );
+    let counters = pending.counters();
     let spent = counters.lock(&mut tx).await?;
-    let micros = pending.settlement.amount.get().min(LEDGER_MAX) - held;
-    let tokens = capped(pending.settlement.tokens) - held_tokens;
+    let (micros, tokens) = pending.delta();
     if spent.would_go_negative(micros, tokens) {
         tracing::error!(
             request_id = pending.record.request_id.as_str(),
@@ -299,11 +201,13 @@ async fn write(store: &PgStore, pending: &Pending) -> Result<(), sqlx::Error> {
         );
     }
     counters.add(&mut tx, micros, tokens).await?;
-    tx.commit().await
+    tx.commit().await?;
+    Ok(true)
 }
 
-/// A loose ticket's `reserve`, written with its settle: amount zero, and
-/// only the fields every ledger entry has.
+/// A loose ticket's `reserve`, written with its settle: amount zero, the
+/// fields every ledger entry has, and the `during_outage` flag if its
+/// settlement has it.
 async fn insert_loose_reserve(
     tx: &mut Transaction<'static, Postgres>,
     pending: &Pending,
@@ -311,11 +215,16 @@ async fn insert_loose_reserve(
     let record = &pending.record;
     let admission = &pending.admission;
     let identity = &record.identity;
+    let flags: &[&str] = if pending.settlement.flags.contains(&DURING_OUTAGE_FLAG) {
+        &[DURING_OUTAGE_FLAG]
+    } else {
+        &[]
+    };
     sqlx::query(
         "INSERT INTO ledger_entries (request_id, kind, started_at, org_id, team_id,
              membership_id, key_id, amount_micros, tokens, requested_model, catalog_version,
-             provider, enforcement)
-         VALUES ($1, 'reserve', $2, $3, $4, $5, $6, 0, 0, $7, $8, $9, 'loose')
+             provider, enforcement, flags)
+         VALUES ($1, 'reserve', $2, $3, $4, $5, $6, 0, 0, $7, $8, $9, 'loose', $10)
          ON CONFLICT (request_id, kind) DO NOTHING",
     )
     .bind(record.request_id.as_str())
@@ -327,6 +236,7 @@ async fn insert_loose_reserve(
     .bind(record.model.as_deref())
     .bind(admission.prices.catalog().version())
     .bind(admission.provider())
+    .bind(flags)
     .execute(&mut **tx)
     .await?;
     Ok(())
@@ -396,6 +306,6 @@ async fn insert_settle(
 }
 
 /// A count as stored: at most the ledger's cap.
-fn capped(count: u64) -> i64 {
+pub(super) fn capped(count: u64) -> i64 {
     i64::try_from(count).unwrap_or(i64::MAX).min(LEDGER_MAX)
 }

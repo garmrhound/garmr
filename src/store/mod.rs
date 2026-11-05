@@ -3,24 +3,29 @@
 //! Every query is a runtime `sqlx::query`, so building needs no database.
 //! Migrations are embedded in the binary and applied at startup.
 
+mod check;
 mod counters;
 mod gate;
 mod ledger;
+mod outage;
 mod refresh;
 mod rules;
 mod snapshot;
+mod writer;
 
 use std::{net::IpAddr, str::FromStr, time::Duration};
 
 use sqlx::{
-    PgPool,
+    Connection, PgConnection, PgPool,
     migrate::{MigrateError, Migrator},
     postgres::{PgConnectOptions, PgPoolOptions, PgSslMode},
 };
 
 pub use gate::PgBudgetGate;
-pub use ledger::{LedgerSink, LedgerWriter, ledger};
+pub use ledger::{LedgerSink, ledger};
+pub use outage::{Health, MIN_OUTAGE_BUFFER, Outage};
 pub use refresh::Refresher;
+pub use writer::LedgerWriter;
 
 /// SQLSTATE raised when the schema refuses a change: an UPDATE, DELETE or
 /// TRUNCATE of a history row, a change to a column that must not change, or
@@ -135,6 +140,74 @@ impl PgStore {
     }
 }
 
+/// SQLSTATEs that say the database is busy, not gone: serialisation
+/// failure, deadlock, lock timeout, statement timeout.
+const BUSY_SQLSTATES: [&str; 4] = ["40001", "40P01", "55P03", "57014"];
+
+/// What a database error says about the store.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Fault {
+    /// The connection failed: refused, reset, a broken handshake (a proxy
+    /// that accepts and then hangs up shows up as `Protocol`), or the
+    /// server shutting down (classes 08 and 57P).
+    Down,
+    /// The database answered but too slowly, or the pool had no free
+    /// connection: contention, or a connection lost silently. Only a probe
+    /// on a fresh connection can tell which.
+    Busy,
+    /// Anything else, such as a constraint violation: retrying won't help.
+    Other,
+}
+
+fn fault(error: &sqlx::Error) -> Fault {
+    match error {
+        sqlx::Error::Io(_)
+        | sqlx::Error::Tls(_)
+        | sqlx::Error::Protocol(_)
+        | sqlx::Error::WorkerCrashed => Fault::Down,
+        sqlx::Error::PoolTimedOut => Fault::Busy,
+        sqlx::Error::Database(error) => match error.code() {
+            // 25006: a read-only transaction, what a connection to a
+            // demoted primary sees after a failover.
+            Some(code) if code.starts_with("08") || code.starts_with("57P") || code == "25006" => {
+                Fault::Down
+            }
+            // Class 53: too many connections, out of memory or disk.
+            Some(code) if BUSY_SQLSTATES.contains(&code.as_ref()) || code.starts_with("53") => {
+                Fault::Busy
+            }
+            _ => Fault::Other,
+        },
+        _ => Fault::Other,
+    }
+}
+
+/// Whether Postgres answers a trivial query on a new connection within
+/// `within`. A fresh connection, not the pool's: a pool exhausted by
+/// stuck connections must not look like a dead server, and a pooled
+/// connection lost silently must not look like a live one.
+async fn probe(store: &PgStore, within: Duration) -> bool {
+    let options = store.pool().connect_options();
+    let check = async {
+        let mut conn = PgConnection::connect_with(&options).await?;
+        sqlx::query("SELECT 1").execute(&mut conn).await?;
+        conn.close().await
+    };
+    matches!(tokio::time::timeout(within, check).await, Ok(Ok(())))
+}
+
+/// Bounds the current transaction's statements and lock waits on the
+/// server, as `timeout` (a Postgres interval such as `250ms`).
+async fn set_timeouts(conn: &mut PgConnection, timeout: &str) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "SELECT set_config('statement_timeout', $1, true), set_config('lock_timeout', $1, true)",
+    )
+    .bind(timeout)
+    .execute(conn)
+    .await?;
+    Ok(())
+}
+
 /// Whether `url` lets the connection to a non-local server go unprotected:
 /// `sslmode` is `disable`, `allow` or `prefer` (the default, which silently
 /// falls back to plain text), or `require`, which encrypts but doesn't check
@@ -164,6 +237,32 @@ pub fn is_cleartext_remote(url: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn connection_failures_are_down_and_slowness_is_busy() {
+        // Arrange: a proxy that accepts and then hangs up shows up as a
+        // protocol error during the handshake.
+        let cases = [
+            (
+                sqlx::Error::Io(std::io::ErrorKind::ConnectionReset.into()),
+                Fault::Down,
+            ),
+            (
+                sqlx::Error::Protocol("unexpected response from SSLRequest: 0x00".into()),
+                Fault::Down,
+            ),
+            (sqlx::Error::WorkerCrashed, Fault::Down),
+            (sqlx::Error::PoolTimedOut, Fault::Busy),
+            (sqlx::Error::RowNotFound, Fault::Other),
+            (sqlx::Error::PoolClosed, Fault::Other),
+            (sqlx::Error::ColumnNotFound("spent".into()), Fault::Other),
+        ];
+
+        // Act + Assert
+        for (error, expected) in &cases {
+            assert_eq!(fault(error), *expected, "{error:?}");
+        }
+    }
 
     #[test]
     fn only_a_remote_server_without_verified_tls_is_cleartext() {

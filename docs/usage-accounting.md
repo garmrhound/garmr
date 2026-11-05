@@ -113,6 +113,8 @@ The budget ticket (`Admission`) rides in the same guard, so every record of an a
 
 A replayed settlement changes nothing (the ledger's key), spend counts against the periods the request started in, and the price is as of its start.
 
+While Postgres is down, settlements go to the outage buffer instead, flagged `during_outage`, and are replayed in order once it is back (see [operations](operations.md#budget-store-outages)). The same table decides what each counts.
+
 ## When is usage "uncertain"?
 
 | Situation | `usage` | `usage_uncertain` | Why |

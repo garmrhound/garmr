@@ -51,13 +51,24 @@ pub(super) struct Counters {
     ids: Vec<Uuid>,
     periods: Vec<&'static str>,
     starts: Vec<Date>,
+    entries: Vec<CounterKey>,
     org: Uuid,
     team: Uuid,
     membership: Uuid,
 }
 
+/// One counter: its subject, period and the period's first day. Subjects
+/// are UUIDs, unique across kinds, so the kind isn't needed.
+pub(super) type CounterKey = (Uuid, Period, Date);
+
 /// Spend by (subject, period); a counter not yet written has spent nothing.
 pub(super) struct SpentBy(HashMap<(Uuid, Period), Spent>);
+
+impl FromIterator<((Uuid, Period), Spent)> for SpentBy {
+    fn from_iter<I: IntoIterator<Item = ((Uuid, Period), Spent)>>(spent: I) -> Self {
+        Self(spent.into_iter().collect())
+    }
+}
 
 impl SpentBy {
     /// Whether adding `micros` and `tokens` would take any counter below
@@ -83,7 +94,8 @@ impl Counters {
         let all = subjects
             .into_iter()
             .flat_map(|subject| Period::ALL.map(|period| (subject, period)));
-        let (mut kinds, mut ids, mut periods, mut dates) = (
+        let (mut kinds, mut ids, mut periods, mut dates, mut entries) = (
+            Vec::with_capacity(COUNTERS),
             Vec::with_capacity(COUNTERS),
             Vec::with_capacity(COUNTERS),
             Vec::with_capacity(COUNTERS),
@@ -94,12 +106,14 @@ impl Counters {
             ids.push(id);
             periods.push(period.as_str());
             dates.push(starts.get(period));
+            entries.push((id, period, starts.get(period)));
         }
         Self {
             kinds,
             ids,
             periods,
             starts: dates,
+            entries,
             org: identity.org_id,
             team: identity.team_id,
             membership: identity.membership_id,
@@ -169,9 +183,9 @@ impl Counters {
         if spent.0.len() == COUNTERS {
             Ok(spent)
         } else {
-            Err(sqlx::Error::Protocol(
-                "not every spend counter could be locked".into(),
-            ))
+            // Not a connection failure (those are `Protocol` or `Io`), so
+            // an outage isn't assumed: the request gets a 503.
+            Err(sqlx::Error::RowNotFound)
         }
     }
 
@@ -202,6 +216,11 @@ impl Counters {
         .execute(conn)
         .await?;
         Ok(())
+    }
+
+    /// The nine counters' keys.
+    pub(super) fn entries(&self) -> &[CounterKey] {
+        &self.entries
     }
 
     /// The arrays, for statements that update the counters themselves.

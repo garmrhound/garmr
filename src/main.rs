@@ -20,7 +20,7 @@ use garmr::{
     logging::log_filter,
     pricing::Catalog,
     proxy::{Upstream, is_cleartext_remote},
-    store::{self, PgBudgetGate, PgStore, PoolSettings, Refresher, ledger},
+    store::{self, Outage, PgBudgetGate, PgStore, PoolSettings, Refresher, ledger},
 };
 use tokio::sync::Notify;
 use tracing_subscriber::{EnvFilter, fmt};
@@ -128,11 +128,16 @@ async fn run(config_path: &Path) -> anyhow::Result<()> {
         Arc::clone(&catalog),
         config.database.refresh_interval,
     );
+    // The spend counters in memory, used to admit while Postgres is down.
+    let outage = Outage::load(&store, config.database.outage_buffer_entries)
+        .await
+        .context("failed to load the spend counters from the database")?;
     let budget = Arc::new(PgBudgetGate::new(
         store.clone(),
         Arc::clone(&cache),
         config.budget.default_server_tool_uses,
         config.database.reserve_timeout,
+        Arc::clone(&outage),
     ));
 
     let listener = tokio::net::TcpListener::bind(config.listen_addr)
@@ -141,7 +146,7 @@ async fn run(config_path: &Path) -> anyhow::Result<()> {
     tracing::info!(addr = %config.listen_addr, keys, "gateway listening");
 
     let upstream = Arc::new(Upstream::new(&config.upstream).context("failed to set up upstream")?);
-    let (sink, writer) = ledger(store.clone(), config.database.settle_queue_entries);
+    let (sink, writer) = ledger(store.clone(), config.database.settle_queue_entries, outage);
     let state = AppState::new(cache, upstream, budget).with_usage_sink(Arc::new(sink));
     let stop_accepting = Arc::new(Notify::new());
     let app = build_app(state).into_make_service_with_connect_info::<SocketAddr>();

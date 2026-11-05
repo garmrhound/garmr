@@ -15,8 +15,18 @@
 //! stricter of the org's and the team's (a team can only tighten).
 //!
 //! Every counter is kept current even without a budget, so a budget added
-//! mid-period sees the real spend. A database failure is a 503 for now; the
-//! `allow` outage policy (serve from an in-memory mirror) is Task 11.
+//! mid-period sees the real spend.
+//!
+//! **Outages.** A connection failure marks the store down (`outage`);
+//! until a probe reaches it, requests skip Postgres: under
+//! `on_store_unavailable = allow` they are judged against the in-memory
+//! counters (strict holds there too, and its hold is buffered), flagged
+//! `during_outage`; under `block` they get a 503. While the buffer replays
+//! (`Recovering`), requests are written to Postgres again but judged by the
+//! in-memory counters, which include the buffered spend. A timeout or an
+//! exhausted pool is a 503 for that request, and asks the writer to probe:
+//! only a failed probe marks the store down. Any other database error is a
+//! 503 for that request only.
 
 use std::{sync::Arc, time::Duration};
 
@@ -25,17 +35,23 @@ use sqlx::{Postgres, Transaction};
 use time::UtcOffset;
 
 use super::{
-    PgStore,
-    counters::{Counters, Spent, stored},
+    Fault, PgStore,
+    check::{Charge, Check, exhausted},
+    counters::{Counters, Spent},
+    fault,
+    ledger::WRITE_TIMEOUT,
+    outage::{Health, Outage, OutageHold},
+    set_timeouts,
 };
 use crate::{
     budget::{
-        Admission, AdmitError, AdmitRequest, BudgetGate, BudgetScope, estimate, rules::Limit,
+        Admission, AdmitError, AdmitRequest, BudgetGate, BudgetScope, estimate,
+        settle::DURING_OUTAGE_FLAG,
     },
     control::ControlCache,
-    money::Micros,
+    identity::Identity,
     period::PeriodStarts,
-    policy::{BudgetExhausted, Enforcement, UnknownModel},
+    policy::{BudgetExhausted, Enforcement, StoreUnavailable, UnknownModel},
 };
 
 const OVER_LIMIT_FLAG: &str = "over_limit";
@@ -50,6 +66,7 @@ pub struct PgBudgetGate {
     default_tool_uses: u64,
     /// The longest a reservation (or loose check) may take on the server.
     timeout: Duration,
+    outage: Arc<Outage>,
 }
 
 impl PgBudgetGate {
@@ -59,16 +76,68 @@ impl PgBudgetGate {
         cache: Arc<ControlCache>,
         default_tool_uses: u64,
         timeout: Duration,
+        outage: Arc<Outage>,
     ) -> Self {
         Self {
             store,
             cache,
             default_tool_uses,
             timeout,
+            outage,
         }
     }
 
     async fn decide(&self, request: AdmitRequest<'_>) -> Result<Admission, AdmitError> {
+        let Planned {
+            check,
+            admission,
+            charge,
+            on_outage,
+        } = self.plan(&request)?;
+        let health = self.outage.health();
+        if health == Health::Down {
+            return self.during_outage(on_outage, &request, admission, charge, &check);
+        }
+        // Recovering: Postgres answers but lacks the buffered spend, so the
+        // in-memory counters judge; the request is written to Postgres.
+        let judge_in_memory = health == Health::Recovering;
+        let attempt = match admission.enforcement {
+            Enforcement::Strict => {
+                self.reserve(&request, &admission, charge, &check, judge_in_memory)
+                    .await
+            }
+            Enforcement::Loose if judge_in_memory => check
+                .judge(
+                    Enforcement::Loose,
+                    Charge::NOTHING,
+                    &self.outage.spent(&check.counters),
+                )
+                .map_err(Failure::Refused),
+            Enforcement::Loose => self.check_loosely(&check).await,
+        };
+        match attempt {
+            Ok(over_limit) => Ok(Admission {
+                over_limit,
+                ..admission
+            }),
+            Err(Failure::Refused(error)) => Err(error),
+            Err(Failure::Down(why)) => {
+                self.outage.mark_down(&why);
+                self.during_outage(on_outage, &request, admission, charge, &check)
+            }
+            Err(Failure::Busy(why)) => {
+                // Slow or out of connections: maybe down, maybe contention.
+                // This request gets a 503; the writer probes the store.
+                self.outage.suspect();
+                Err(unavailable(&why))
+            }
+            Err(Failure::Broken(why)) => Err(unavailable(&why)),
+        }
+    }
+
+    /// Everything admission decides before it asks for the spend: the
+    /// limits and policies in force, the estimate, and what to hold.
+    fn plan(&self, request: &AdmitRequest<'_>) -> Result<Planned, AdmitError> {
         let identity = request.identity;
         let at = request.started_at;
         // Every live org has an entry, loaded with the keys; a key whose org
@@ -115,97 +184,142 @@ impl PgBudgetGate {
             };
             policies.on_budget_exhausted == BudgetExhausted::Alert
         };
-        let check = Check {
-            counters: Counters::of(identity, PeriodStarts::at(at)),
-            limits: rules
-                .limits(identity, at)
-                .into_iter()
-                .map(|limit| (limit, alerts(limit.scope)))
-                .collect(),
-        };
+        Ok(Planned {
+            check: Check {
+                counters: Counters::of(identity, PeriodStarts::at(at)),
+                limits: rules
+                    .limits(identity, at)
+                    .into_iter()
+                    .map(|limit| (limit, alerts(limit.scope)))
+                    .collect(),
+            },
+            admission: Admission {
+                enforcement,
+                started_at: at,
+                estimate: costed.estimate,
+                estimated_cost: costed.amount,
+                held: charge.micros,
+                held_tokens: charge.tokens,
+                model_listed: costed.model_listed,
+                prices: Arc::clone(&rules.prices),
+                over_limit: false,
+                during_outage: false,
+            },
+            charge,
+            on_outage: team_policies.on_store_unavailable,
+        })
+    }
+
+    /// The store is down: refuse under `block`; under `allow`, judge and
+    /// hold in memory, buffering a strict hold for replay.
+    fn during_outage(
+        &self,
+        policy: StoreUnavailable,
+        request: &AdmitRequest<'_>,
+        admission: Admission,
+        charge: Charge,
+        check: &Check,
+    ) -> Result<Admission, AdmitError> {
+        if policy == StoreUnavailable::Block {
+            // The outage itself is logged once, as an error.
+            tracing::debug!("budget store unavailable and the outage policy is block; refusing");
+            return Err(AdmitError::StoreUnavailable);
+        }
         let admission = Admission {
-            enforcement,
-            started_at: at,
-            estimate: costed.estimate,
-            estimated_cost: costed.amount,
-            held: charge.micros,
-            held_tokens: charge.tokens,
-            model_listed: costed.model_listed,
-            prices: Arc::clone(&rules.prices),
-            over_limit: false,
+            during_outage: true,
+            ..admission
         };
-        let over_limit = match enforcement {
-            Enforcement::Strict => self.reserve(&request, &admission, charge, &check).await?,
-            Enforcement::Loose => self.check_loosely(&check).await?,
-        };
+        let hold = (admission.enforcement == Enforcement::Strict).then(|| OutageHold {
+            request_id: request.request_id.as_str().to_owned(),
+            identity: Arc::new(request.identity.clone()),
+            model: request.facts.model.clone(),
+            admission: admission.clone(),
+        });
+        let over_limit = self
+            .outage
+            .admit(check, admission.enforcement, charge, hold)?;
         Ok(Admission {
             over_limit,
             ..admission
         })
     }
 
-    /// Strict: holds `charge` against every counter. Returns whether a
-    /// limit was passed (only under the `alert` policy).
+    /// Strict: holds `charge` against every counter, judged by the locked
+    /// counters or, with `judge_in_memory`, by the in-memory ones (read
+    /// while the rows are locked, so requests sharing a counter see each
+    /// other's holds). Returns whether a limit was passed (only under the
+    /// `alert` policy).
     async fn reserve(
         &self,
         request: &AdmitRequest<'_>,
         admission: &Admission,
         charge: Charge,
         check: &Check,
-    ) -> Result<bool, AdmitError> {
+        judge_in_memory: bool,
+    ) -> Result<bool, Failure> {
         // On its own bigger than a blocking limit: no need to ask the database.
         if let Some((limit, _)) = check
             .limits
             .iter()
             .find(|(limit, alert)| !alert && charge.exceeds(limit, Spent::NONE))
         {
-            return Err(exhausted(limit));
+            return Err(Failure::Refused(exhausted(limit)));
         }
         // Everything up to the commit runs under the timeout; a timeout
         // drops the transaction, which rolls it back. The commit has its own
         // bound and is never cut short by the prepare timeout. The client
         // leaving can't cancel any of this: the proxy runs admission in its
         // own task, which hands the ticket to the request's recorder.
+        let in_memory = judge_in_memory.then_some(&*self.outage);
         let prepare = async {
             let mut tx = self.store.pool().begin().await?;
             let outcome =
-                prepare_reservation(&mut tx, request, admission, check, self.timeout).await;
+                prepare_reservation(&mut tx, request, admission, check, self.timeout, in_memory)
+                    .await;
             Ok::<_, sqlx::Error>((tx, outcome))
         };
         let (tx, outcome) =
             match tokio::time::timeout(self.timeout + CLIENT_TIMEOUT_MARGIN, prepare).await {
                 Ok(Ok(prepared)) => prepared,
-                Ok(Err(error)) => return Err(unavailable(&error)),
-                Err(_) => return Err(unavailable(&"timed out")),
+                Ok(Err(error)) => return Err(Failure::from(error)),
+                Err(_) => return Err(Failure::Busy("the reservation timed out".into())),
             };
-        match outcome {
-            Ok(Prepared::Held { over_limit }) => {
-                match tokio::time::timeout(self.timeout, tx.commit()).await {
-                    Ok(Ok(())) => Ok(over_limit),
-                    Ok(Err(error)) => Err(unavailable(&error)),
-                    // The outcome is unknown: the hold may have committed
-                    // with no request to settle it (a planned cleanup job
-                    // releases such holds). Over-counting, never under.
-                    Err(_) => Err(unavailable(&"commit timed out; the hold may stand")),
-                }
-            }
+        let over_limit = match outcome {
+            Ok(Prepared::Held { over_limit }) => over_limit,
             Ok(Prepared::AlreadyHeld) => {
                 rollback(tx, self.timeout).await;
-                Ok(false)
+                return Ok(false);
             }
-            Err(Failure::Refused(error)) => {
+            Err(failure) => {
                 rollback(tx, self.timeout).await;
-                Err(error)
+                return Err(failure);
             }
-            Err(Failure::Store(error)) => {
-                rollback(tx, self.timeout).await;
-                Err(unavailable(&error))
-            }
+        };
+        // Counted in memory before the commit, while the rows are locked,
+        // so the next request on these counters sees it; undone if the
+        // commit fails or its outcome is unknown (the outage path, if
+        // taken, counts it again).
+        let (micros, tokens) = (charge.micros.get(), charge.tokens_stored());
+        self.outage.counted(&check.counters, micros, tokens);
+        let committed = tokio::time::timeout(self.timeout, tx.commit()).await;
+        if !matches!(committed, Ok(Ok(()))) {
+            self.outage.counted(&check.counters, -micros, -tokens);
+        }
+        match committed {
+            Ok(Ok(())) => Ok(over_limit),
+            Ok(Err(error)) => Err(Failure::from(error)),
+            // The outcome is unknown: the hold may have committed with no
+            // request to settle it (a planned cleanup job releases such
+            // holds). Over-counting, never under; a hold replayed from the
+            // outage buffer with the same request ID adds nothing twice.
+            Err(_) => Err(Failure::Busy(
+                "the reservation's commit timed out; the hold may stand".into(),
+            )),
         }
     }
 
     /// Loose: refuses only a budget already used up. Writes nothing.
-    async fn check_loosely(&self, check: &Check) -> Result<bool, AdmitError> {
+    async fn check_loosely(&self, check: &Check) -> Result<bool, Failure> {
         if check.limits.is_empty() {
             return Ok(false);
         }
@@ -215,21 +329,21 @@ impl PgBudgetGate {
         };
         let spent = match tokio::time::timeout(self.timeout, read).await {
             Ok(Ok(spent)) => spent,
-            Ok(Err(error)) => return Err(unavailable(&error)),
-            Err(_) => return Err(unavailable(&"timed out")),
+            Ok(Err(error)) => return Err(Failure::from(error)),
+            Err(_) => return Err(Failure::Busy("the budget check timed out".into())),
         };
-        let mut over_limit = false;
-        for (limit, alert) in &check.limits {
-            let subject = check.counters.subject(limit.scope);
-            if spent.of(subject, limit.period).reaches(limit) {
-                if !alert {
-                    return Err(exhausted(limit));
-                }
-                over_limit = true;
-            }
-        }
-        Ok(over_limit)
+        check
+            .judge(Enforcement::Loose, Charge::NOTHING, &spent)
+            .map_err(Failure::Refused)
     }
+}
+
+/// What [`PgBudgetGate::plan`] decided.
+struct Planned {
+    check: Check,
+    admission: Admission,
+    charge: Charge,
+    on_outage: StoreUnavailable,
 }
 
 impl BudgetGate for PgBudgetGate {
@@ -241,47 +355,6 @@ impl BudgetGate for PgBudgetGate {
     }
 }
 
-/// What a request holds: its estimated cost and tokens (nothing in loose
-/// mode).
-#[derive(Debug, Clone, Copy)]
-struct Charge {
-    micros: Micros,
-    tokens: u64,
-}
-
-impl Charge {
-    const NOTHING: Self = Self {
-        micros: Micros::ZERO,
-        tokens: 0,
-    };
-
-    /// Whether this charge doesn't fit `limit` given `spent`: the limit is
-    /// already reached (so a zero limit blocks everything), or adding the
-    /// charge would pass it.
-    fn exceeds(self, limit: &Limit, spent: Spent) -> bool {
-        let over =
-            |spent: i64, charge: i64, cap: i64| spent >= cap || spent.saturating_add(charge) > cap;
-        let micros = limit
-            .micros
-            .is_some_and(|cap| over(spent.micros, self.micros.get(), cap.get()));
-        let tokens = limit
-            .tokens
-            .is_some_and(|cap| over(spent.tokens, self.tokens_stored(), stored(cap)));
-        micros || tokens
-    }
-
-    fn tokens_stored(self) -> i64 {
-        stored(self.tokens)
-    }
-}
-
-/// What admission checks a request against: each limit, and whether its
-/// policy is `alert` (let it through, flagged) rather than `block`.
-struct Check {
-    counters: Counters,
-    limits: Vec<(Limit, bool)>,
-}
-
 /// How a prepared reservation turned out.
 enum Prepared {
     /// Counters updated and the reserve written; commit it.
@@ -290,15 +363,25 @@ enum Prepared {
     AlreadyHeld,
 }
 
-/// Why a reservation attempt didn't succeed.
+/// Why admission through Postgres didn't succeed.
 enum Failure {
+    /// A budget refused the request.
     Refused(AdmitError),
-    Store(sqlx::Error),
+    /// The connection failed: the store is down.
+    Down(String),
+    /// Too slow, or no free connection: a 503, and a probe.
+    Busy(String),
+    /// Any other database error: this request gets a 503.
+    Broken(String),
 }
 
 impl From<sqlx::Error> for Failure {
     fn from(error: sqlx::Error) -> Self {
-        Self::Store(error)
+        match fault(&error) {
+            Fault::Down => Self::Down(error.to_string()),
+            Fault::Busy => Self::Busy(error.to_string()),
+            Fault::Other => Self::Broken(error.to_string()),
+        }
     }
 }
 
@@ -309,36 +392,59 @@ async fn prepare_reservation(
     admission: &Admission,
     check: &Check,
     timeout: Duration,
+    in_memory: Option<&Outage>,
 ) -> Result<Prepared, Failure> {
-    let counters = &check.counters;
+    set_timeouts(tx, &format!("{}ms", timeout.as_millis().max(1))).await?;
     let charge = Charge {
         micros: admission.held,
         tokens: admission.held_tokens,
     };
-    let millis = format!("{}ms", timeout.as_millis().max(1));
-    sqlx::query(
-        "SELECT set_config('statement_timeout', $1, true), set_config('lock_timeout', $1, true)",
-    )
-    .bind(&millis)
-    .execute(&mut **tx)
-    .await?;
-    let spent = counters.lock(tx).await?;
-    let mut over_limit = false;
-    for (limit, alert) in &check.limits {
-        if charge.exceeds(limit, spent.of(counters.subject(limit.scope), limit.period)) {
-            if !alert {
-                return Err(Failure::Refused(exhausted(limit)));
-            }
-            over_limit = true;
-        }
+    let locked = check.counters.lock(tx).await?;
+    let spent = match in_memory {
+        Some(outage) => outage.spent(&check.counters),
+        None => locked,
+    };
+    let over_limit = check
+        .judge(Enforcement::Strict, charge, &spent)
+        .map_err(Failure::Refused)?;
+    let flags: &[&str] = if over_limit { &[OVER_LIMIT_FLAG] } else { &[] };
+    let reserve = Reserve {
+        request_id: request.request_id.as_str(),
+        identity: request.identity,
+        model: request.facts.model.as_deref(),
+        admission,
+        flags,
+    };
+    if hold_and_reserve(tx, &check.counters, &reserve).await? == 0 {
+        // Request IDs are generated by the gateway, so this needs a bug.
+        tracing::warn!("request was already reserved; not holding it twice");
+        return Ok(Prepared::AlreadyHeld);
     }
-    // Add the hold and write the reserve in one statement. On a replay the
-    // insert writes nothing, and the caller rolls the update back.
-    let identity = request.identity;
-    let flags: Vec<&str> = if over_limit {
-        vec![OVER_LIMIT_FLAG]
-    } else {
-        Vec::new()
+    Ok(Prepared::Held { over_limit })
+}
+
+/// A strict `reserve` entry and what it holds.
+struct Reserve<'a> {
+    request_id: &'a str,
+    identity: &'a Identity,
+    model: Option<&'a str>,
+    admission: &'a Admission,
+    flags: &'a [&'a str],
+}
+
+/// Adds the hold to the nine counters (which the caller has locked) and
+/// writes the `reserve` entry, in one statement. Returns the entries
+/// written: 0 on a replay, and the caller must roll the update back.
+async fn hold_and_reserve(
+    tx: &mut Transaction<'static, Postgres>,
+    counters: &Counters,
+    reserve: &Reserve<'_>,
+) -> Result<u64, sqlx::Error> {
+    let identity = reserve.identity;
+    let admission = reserve.admission;
+    let charge = Charge {
+        micros: admission.held,
+        tokens: admission.held_tokens,
     };
     let (kinds, ids, periods, starts) = counters.keys();
     let written = sqlx::query(
@@ -360,24 +466,47 @@ async fn prepare_reservation(
     .bind(starts)
     .bind(charge.micros.get())
     .bind(charge.tokens_stored())
-    .bind(request.request_id.as_str())
+    .bind(reserve.request_id)
     .bind(admission.started_at.to_offset(UtcOffset::UTC))
     .bind(identity.org_id)
     .bind(identity.team_id)
     .bind(identity.membership_id)
     .bind(identity.key_id)
-    .bind(request.facts.model.as_deref())
+    .bind(reserve.model)
     .bind(admission.prices.catalog().version())
-    .bind(&flags)
+    .bind(reserve.flags)
     .bind(admission.provider())
     .execute(&mut **tx)
     .await?;
-    if written.rows_affected() == 0 {
-        // Request IDs are generated by the gateway, so this needs a bug.
-        tracing::warn!("request was already reserved; not holding it twice");
-        return Ok(Prepared::AlreadyHeld);
+    Ok(written.rows_affected())
+}
+
+/// Replays a strict hold taken during an outage: its `reserve` entry,
+/// flagged `during_outage`, and its hold on the counters. A hold already
+/// written (its reservation committed just as the store went down) adds
+/// nothing.
+pub(super) async fn write_hold(store: &PgStore, hold: &OutageHold) -> Result<(), sqlx::Error> {
+    let admission = &hold.admission;
+    let mut flags = vec![DURING_OUTAGE_FLAG];
+    if admission.over_limit {
+        flags.push(OVER_LIMIT_FLAG);
     }
-    Ok(Prepared::Held { over_limit })
+    let reserve = Reserve {
+        request_id: &hold.request_id,
+        identity: &hold.identity,
+        model: hold.model.as_deref(),
+        admission,
+        flags: &flags,
+    };
+    let counters = Counters::of(&hold.identity, PeriodStarts::at(admission.started_at));
+    let mut tx = store.pool().begin().await?;
+    set_timeouts(&mut tx, WRITE_TIMEOUT).await?;
+    counters.lock(&mut tx).await?;
+    if hold_and_reserve(&mut tx, &counters, &reserve).await? == 0 {
+        tx.rollback().await
+    } else {
+        tx.commit().await
+    }
 }
 
 /// Ends a transaction now rather than when its connection is next used, so
@@ -388,13 +517,6 @@ async fn rollback(tx: Transaction<'static, Postgres>, timeout: Duration) {
         Ok(Ok(())) => {}
         Ok(Err(error)) => tracing::warn!(%error, "cannot roll back a budget reservation"),
         Err(_) => tracing::warn!("rolling back a budget reservation timed out"),
-    }
-}
-
-fn exhausted(limit: &Limit) -> AdmitError {
-    AdmitError::Exhausted {
-        scope: limit.scope,
-        period: limit.period,
     }
 }
 

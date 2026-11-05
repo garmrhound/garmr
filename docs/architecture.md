@@ -259,10 +259,10 @@ flowchart LR
         Catalog["Price catalog<br/>built-in + org overrides"]
         AdminSvc["Admin service + audit log,<br/>seed file"]
         Reserve["PgBudgetGate<br/>strict reserve / loose check"]
+        Outage["Outage state<br/>in-memory counters + buffer + replay"]
     end
     subgraph next["Still to come in 2a"]
         AdminAPI["Admin API<br/>separate port"]
-        Outage["Outage allow mode<br/>in-memory mirror + replay"]
     end
     PG[("Postgres<br/>control plane + ledger")]
     KeyStoreTrait{{"KeyStore trait"}} --> Cache
@@ -272,6 +272,8 @@ flowchart LR
     Cache --> PG
     AdminSvc --> PG
     Reserve --> PG
+    Reserve --> Outage
+    Ledger --> Outage
     Ledger --> PG
     AdminAPI -.-> AdminSvc
 ```

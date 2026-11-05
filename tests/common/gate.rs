@@ -134,6 +134,7 @@ impl FakeGate {
             held_tokens,
             model_listed: costed.model_listed,
             over_limit: false,
+            during_outage: false,
             prices: Arc::clone(&self.prices),
         })
     }

@@ -30,7 +30,7 @@ use garmr::{
     proxy::Upstream,
     record::{BodyEnd, UsageRecord, UsageSink},
     request_id::RequestId,
-    store::{PgBudgetGate, PgStore, ledger},
+    store::{Outage, PgBudgetGate, PgStore, ledger},
     usage::{StreamOutcome, Usage},
 };
 use http_body_util::BodyExt;
@@ -43,6 +43,11 @@ use wiremock::{Mock, MockServer, ResponseTemplate, matchers::method};
 const MODEL: &str = "claude-haiku-5-5";
 const BODY: &str = r#"{"model":"claude-haiku-5-5","max_tokens":1000,"messages":[]}"#;
 
+/// Outage state for a test that never loses Postgres.
+fn fresh_outage() -> Arc<Outage> {
+    Arc::new(Outage::new(64))
+}
+
 async fn cache(pool: &PgPool) -> Arc<ControlCache> {
     let snapshot = PgStore::from_pool(pool.clone())
         .load_snapshot(&catalog())
@@ -53,7 +58,13 @@ async fn cache(pool: &PgPool) -> Arc<ControlCache> {
 
 async fn gate(pool: &PgPool) -> PgBudgetGate {
     let store = PgStore::from_pool(pool.clone());
-    PgBudgetGate::new(store, cache(pool).await, 10, Duration::from_secs(5))
+    PgBudgetGate::new(
+        store,
+        cache(pool).await,
+        10,
+        Duration::from_secs(5),
+        fresh_outage(),
+    )
 }
 
 async fn identity(pool: &PgPool, key: &str) -> Arc<Identity> {
@@ -190,7 +201,7 @@ async fn a_strict_hold_settles_down_to_the_real_cost(pool: PgPool) {
     let used = usage(40, 12);
     let cost = actual(&admission, &used);
     assert!(admission.held.get() > cost, "the estimate is the bigger");
-    let (sink, writer) = ledger(PgStore::from_pool(pool.clone()), 16);
+    let (sink, writer) = ledger(PgStore::from_pool(pool.clone()), 16, fresh_outage());
 
     // Act
     sink.record(completed(&who, &id, admission, used));
@@ -230,7 +241,7 @@ async fn a_replayed_settlement_changes_nothing(pool: PgPool) {
     let used = usage(40, 12);
     let cost = actual(&admission, &used);
     let record = completed(&who, &id, admission, used);
-    let (sink, writer) = ledger(PgStore::from_pool(pool.clone()), 16);
+    let (sink, writer) = ledger(PgStore::from_pool(pool.clone()), 16, fresh_outage());
 
     // Act
     sink.record(record.clone());
@@ -257,7 +268,7 @@ async fn a_request_settles_into_the_period_it_started_in(pool: PgPool) {
         .await
         .expect("admitted");
     let used = usage(40, 12);
-    let (sink, writer) = ledger(PgStore::from_pool(pool.clone()), 16);
+    let (sink, writer) = ledger(PgStore::from_pool(pool.clone()), 16, fresh_outage());
 
     // Act
     sink.record(completed(&who, &id, admission, used));
@@ -279,7 +290,7 @@ async fn an_unknown_response_model_or_a_cut_short_stream_keeps_the_estimate(pool
     let gate = gate(&pool).await;
     let who = identity(&pool, ALICE_KEY).await;
     let now = UtcDateTime::now();
-    let (sink, writer) = ledger(PgStore::from_pool(pool.clone()), 16);
+    let (sink, writer) = ledger(PgStore::from_pool(pool.clone()), 16, fresh_outage());
     let mut held = 0;
 
     // Act
@@ -327,7 +338,7 @@ async fn a_full_queue_overcounts_but_never_undercounts(pool: PgPool) {
         cost = actual(&admission, &usage(40, 12));
         records.push(completed(&who, &id, admission, usage(40, 12)));
     }
-    let (sink, writer) = ledger(PgStore::from_pool(pool.clone()), 1);
+    let (sink, writer) = ledger(PgStore::from_pool(pool.clone()), 1, fresh_outage());
 
     // Act: no await between sends, so the writer can't drain in between.
     for record in records {
@@ -361,7 +372,7 @@ async fn loose_spend_accumulates_and_then_refuses(pool: PgPool) {
     let cost = actual(&probe, &usage(40, 12));
     budget(&pool, t.org, cost * 3).await;
     let gate = gate(&pool).await;
-    let (sink, writer) = ledger(PgStore::from_pool(pool.clone()), 16);
+    let (sink, writer) = ledger(PgStore::from_pool(pool.clone()), 16, fresh_outage());
     let now = UtcDateTime::now();
 
     // Act: three requests fit; each settles before the next.
@@ -429,8 +440,9 @@ async fn a_request_through_the_gateway_reserves_then_settles(pool: PgPool) {
         Arc::clone(&cache),
         10,
         Duration::from_secs(5),
+        fresh_outage(),
     );
-    let (sink, writer) = ledger(store, 16);
+    let (sink, writer) = ledger(store, 16, fresh_outage());
     let upstream = Arc::new(Upstream::new(&config.upstream).expect("upstream"));
     let state = AppState::new(cache, upstream, Arc::new(gate)).with_usage_sink(Arc::new(sink));
     let app = build_app(state);
@@ -476,7 +488,7 @@ async fn shutdown_writes_what_was_queued_even_while_a_sink_lives_on(pool: PgPool
     let late_ticket = admit_at(&gate, &who, &late, now).await.expect("late");
     let late_hold = late_ticket.held.get();
     let cost = actual(&first_ticket, &usage(40, 12));
-    let (sink, writer) = ledger(PgStore::from_pool(pool.clone()), 16);
+    let (sink, writer) = ledger(PgStore::from_pool(pool.clone()), 16, fresh_outage());
     sink.record(completed(&who, &first, first_ticket, usage(40, 12)));
 
     // Act

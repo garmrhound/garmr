@@ -21,6 +21,10 @@ use crate::{
     usage::{StreamOutcome, Usage},
 };
 
+/// The ledger flag on everything admitted or settled while the budget
+/// store was down.
+pub const DURING_OUTAGE_FLAG: &str = "during_outage";
+
 /// How a settled request ended, as stored in `ledger_entries.outcome`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SettleOutcome {
@@ -65,6 +69,9 @@ pub fn budget_spend(record: &UsageRecord) -> Option<Settlement> {
     let mut flags = Vec::new();
     if admission.over_limit {
         flags.push("over_limit");
+    }
+    if admission.during_outage {
+        flags.push(DURING_OUTAGE_FLAG);
     }
     let nothing = |outcome, flags| Settlement {
         amount: Micros::ZERO,
@@ -459,5 +466,31 @@ mod tests {
         // Assert
         assert_eq!(settled.amount, estimate_of(&record));
         assert!(settled.flags.contains(&"over_limit"));
+    }
+
+    #[test]
+    fn a_ticket_admitted_during_an_outage_is_flagged_whatever_the_outcome() {
+        // Arrange: one completed request, one that never reached the provider.
+        let during = Admission {
+            during_outage: true,
+            ..admission()
+        };
+        let finished = UsageRecord {
+            admission: Some(during.clone()),
+            ..completed(usage(100, 10))
+        };
+        let not_sent = UsageRecord {
+            upstream_status: None,
+            admission: Some(during),
+            ..completed(usage(100, 10))
+        };
+
+        // Act
+        let finished = budget_spend(&finished).unwrap();
+        let not_sent = budget_spend(&not_sent).unwrap();
+
+        // Assert
+        assert!(finished.flags.contains(&"during_outage"));
+        assert!(not_sent.flags.contains(&"during_outage"));
     }
 }

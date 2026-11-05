@@ -42,6 +42,8 @@ const SERVER_TOOL_USES: std::ops::RangeInclusive<u64> = 0..=1000;
 /// (and logged): a strict hold stays at its estimate.
 const SETTLE_QUEUE_ENTRIES: std::ops::RangeInclusive<usize> = 64..=1_000_000;
 const DEFAULT_SETTLE_QUEUE_ENTRIES: usize = 4096;
+const OUTAGE_BUFFER_ENTRIES: std::ops::RangeInclusive<usize> = 2..=200_000;
+const DEFAULT_OUTAGE_BUFFER_ENTRIES: usize = 50_000;
 /// How long a budget check may take before the store counts as down.
 const RESERVE_TIMEOUT_MS: std::ops::RangeInclusive<u64> = 10..=10_000;
 const DEFAULT_RESERVE_TIMEOUT_MS: u64 = 250;
@@ -147,6 +149,9 @@ pub struct DatabaseConfig {
     pub reserve_timeout: Duration,
     /// Room for settlements waiting to be written.
     pub settle_queue_entries: usize,
+    /// Room for ledger writes waiting for Postgres during an outage, under
+    /// the `allow` policy.
+    pub outage_buffer_entries: usize,
     /// Applied at startup while the database has no orgs.
     pub seed_file: Option<PathBuf>,
 }
@@ -196,6 +201,7 @@ struct FileDatabase {
     migrate_on_start: Option<bool>,
     reserve_timeout_ms: Option<u64>,
     settle_queue_entries: Option<usize>,
+    outage_buffer_entries: Option<usize>,
     seed_file: Option<PathBuf>,
 }
 
@@ -367,6 +373,12 @@ fn validate_database(raw: FileDatabase, url: Secret) -> Result<DatabaseConfig, C
                 .unwrap_or(DEFAULT_SETTLE_QUEUE_ENTRIES),
             SETTLE_QUEUE_ENTRIES,
         )?,
+        outage_buffer_entries: in_range(
+            "database.outage_buffer_entries",
+            raw.outage_buffer_entries
+                .unwrap_or(DEFAULT_OUTAGE_BUFFER_ENTRIES),
+            OUTAGE_BUFFER_ENTRIES,
+        )?,
         seed_file: raw.seed_file,
     })
 }
@@ -455,6 +467,7 @@ mod tests {
         assert!(database.migrate_on_start);
         assert_eq!(database.reserve_timeout, Duration::from_millis(250));
         assert_eq!(database.settle_queue_entries, 4096);
+        assert_eq!(database.outage_buffer_entries, 50_000);
         assert_eq!(database.seed_file, None);
         assert_eq!(config.budget.default_server_tool_uses, 10);
     }
@@ -516,6 +529,10 @@ mod tests {
             (
                 "reserve_timeout_ms = 5",
                 "database.reserve_timeout_ms must be from 10 to 10000",
+            ),
+            (
+                "outage_buffer_entries = 1",
+                "database.outage_buffer_entries must be from 2 to 200000",
             ),
             ("seed_file = \"\"", "database.seed_file must not be empty"),
         ];
