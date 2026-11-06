@@ -914,9 +914,9 @@ Each task is test-first: RED, then GREEN, with Arrange-Act-Assert tests. 🔒 ma
     - sizing arithmetic (~220/s);
     - a 403 can also mean an unpriced model.
   - **Found:** Claude Code posts to `/v1/messages?beta=true`. Garmr serves it, but the query isn't forwarded (betas travel in `anthropic-beta`); the client check should confirm nothing depends on it. It also tries `count_tokens` (optional; it falls back to an estimate) and `HEAD /api/hello`.
-  - **Not done (the user's):**
-    - the full smoke test;
-    - the Claude Code client check, listing the paths Garmr answered 404 and recording them here.
+  - **Smoke test passed (2026-11-06, the user's run, real API).** Every step passed. Two requests on `claude-haiku-5-5` (about 12 in and 14 out each) cost 18 micro-USD, matching the catalog (8.2, rounded up to 9, per request).
+    - The response carried fields Garmr doesn't read: `output_tokens_details.thinking_tokens` and `diagnostics`. They are skipped, which is safe only if thinking tokens are already inside `output_tokens`. Confirm against Anthropic's docs, then in the milestone 3 reconciliation; if not, it is a pricing dimension to add.
+  - **Not done (the user's):** the Claude Code client check: list the paths Garmr answered with 404 and record them here.
   - **Skipped:** the optional ADR 0005 (money unit and estimate rules); `docs/usage-accounting.md` and the code comments already state both.
 
 ## Validation
