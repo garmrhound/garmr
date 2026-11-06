@@ -12,14 +12,16 @@ use std::{
 use futures_util::future::BoxFuture;
 use garmr::{
     budget::{
-        Admission, AdmitError, AdmitRequest, AllowAll, BudgetGate, BudgetScope,
-        DEFAULT_SERVER_TOOL_USES, estimate,
+        Admission, AdmitError, AdmitRequest, AllowAll, BudgetGate, BudgetScope, BudgetView,
+        DEFAULT_SERVER_TOOL_USES, Remaining, estimate,
     },
+    identity::Identity,
     money::Micros,
     period::Period,
     policy::Enforcement,
     pricing::{Catalog, PriceBook},
 };
+use time::UtcDateTime;
 
 pub fn prices() -> Arc<PriceBook> {
     Arc::new(PriceBook::new(
@@ -87,6 +89,22 @@ impl FakeGate {
         self.calls.load(Ordering::SeqCst)
     }
 
+    /// The one budget, as the real gate reports it, after `spent`.
+    fn view(&self, spent: Micros) -> BudgetView {
+        let left = self.limit.checked_sub(spent).unwrap_or(Micros::ZERO);
+        BudgetView {
+            budgets: vec![Remaining {
+                scope: BudgetScope::Developer,
+                period: Period::Daily,
+                limit_micros: Some(self.limit),
+                remaining_micros: Some(left.max(Micros::ZERO)),
+                limit_tokens: None,
+                remaining_tokens: None,
+            }],
+            over_limit: false,
+        }
+    }
+
     fn decide(&self, request: &AdmitRequest<'_>) -> Result<Admission, AdmitError> {
         self.calls.fetch_add(1, Ordering::SeqCst);
         if let Some(refusal) = self.refusal {
@@ -125,6 +143,8 @@ impl FakeGate {
                 Micros::ZERO
             }
         };
+        // What is left once this request's hold is counted.
+        let view = self.view(*spent);
         Ok(Admission {
             enforcement: self.enforcement,
             started_at: request.started_at,
@@ -135,6 +155,7 @@ impl FakeGate {
             model_listed: costed.model_listed,
             over_limit: false,
             during_outage: false,
+            view,
             prices: Arc::clone(&self.prices),
         })
     }
@@ -148,6 +169,17 @@ impl BudgetGate for FakeGate {
         Box::pin(async move {
             tokio::time::sleep(self.delay).await;
             self.decide(&request)
+        })
+    }
+
+    fn remaining<'a>(
+        &'a self,
+        _identity: &'a Identity,
+        _at: UtcDateTime,
+    ) -> BoxFuture<'a, Result<BudgetView, AdmitError>> {
+        Box::pin(async move {
+            tokio::time::sleep(self.delay).await;
+            Ok(self.view(self.spent()))
         })
     }
 }

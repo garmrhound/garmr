@@ -120,7 +120,7 @@ async fn assert_accounted(pool: &PgPool, outcome: &Outcome) {
         .filter(|r| r.status != StatusCode::OK)
     {
         assert_eq!(refused.error_type.as_deref(), Some("permission_error"));
-        assert_ne!(refused.should_retry.as_deref(), Some("true"));
+        assert_eq!(refused.should_retry.as_deref(), Some("false"));
     }
     let settles = scalar(
         pool,

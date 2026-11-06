@@ -32,12 +32,12 @@ use std::{sync::Arc, time::Duration};
 
 use futures_util::future::BoxFuture;
 use sqlx::{AssertSqlSafe, Connection, Postgres, Transaction, pool::PoolConnection};
-use time::UtcOffset;
+use time::{UtcDateTime, UtcOffset};
 
 use super::{
     Fault, PgStore, begin_with_timeouts,
-    check::{Charge, Check, exhausted},
-    counters::{Counters, Spent},
+    check::{Charge, Check, Judged, exhausted},
+    counters::{Counters, Spent, SpentBy},
     fault,
     ledger::WRITE_TIMEOUT,
     outage::{Health, Outage, OutageHold},
@@ -45,11 +45,12 @@ use super::{
 };
 use crate::{
     budget::{
-        Admission, AdmitError, AdmitRequest, BudgetGate, BudgetScope, estimate,
-        settle::DURING_OUTAGE_FLAG,
+        Admission, AdmitError, AdmitRequest, BudgetGate, BudgetScope, BudgetView, estimate,
+        rules::OrgRules, settle::DURING_OUTAGE_FLAG,
     },
     control::ControlCache,
     identity::Identity,
+    metrics::Refusal,
     period::PeriodStarts,
     policy::{BudgetExhausted, Enforcement, StoreUnavailable, UnknownModel},
 };
@@ -115,7 +116,7 @@ impl PgBudgetGate {
                     .await
             }
             Enforcement::Loose if judge_in_memory => check
-                .judge(
+                .assess(
                     Enforcement::Loose,
                     Charge::NOTHING,
                     &self.outage.spent(&check.counters),
@@ -124,8 +125,9 @@ impl PgBudgetGate {
             Enforcement::Loose => self.check_loosely(&check).await,
         };
         match attempt {
-            Ok(over_limit) => Ok(Admission {
+            Ok(Judged { over_limit, view }) => Ok(Admission {
                 over_limit,
+                view,
                 ..admission
             }),
             Err(Failure::Refused(error)) => Err(error),
@@ -137,9 +139,13 @@ impl PgBudgetGate {
                 // Slow or out of connections: maybe down, maybe contention.
                 // This request gets a 503; the writer probes the store.
                 self.outage.suspect();
+                self.outage.refused(Refusal::StoreBusy);
                 Err(unavailable(&why))
             }
-            Err(Failure::Broken(why)) => Err(unavailable(&why)),
+            Err(Failure::Broken(why)) => {
+                self.outage.refused(Refusal::StoreError);
+                Err(unavailable(&why))
+            }
         }
     }
 
@@ -152,10 +158,10 @@ impl PgBudgetGate {
         // is missing means the snapshot is inconsistent. Never admit blind.
         let Some(rules) = self.cache.snapshot().rules(identity.org_id).cloned() else {
             tracing::error!("the key's org is missing from the control snapshot");
+            self.outage.refused(Refusal::OrgMissing);
             return Err(AdmitError::StoreUnavailable);
         };
         let team_policies = rules.policies(identity.team_id, at);
-        let org_policies = rules.org_policies(at);
         let costed = estimate::cost(
             &rules.prices,
             request.facts,
@@ -184,23 +190,8 @@ impl PgBudgetGate {
             },
             Enforcement::Loose => Charge::NOTHING,
         };
-        let alerts = |scope| {
-            let policies = if scope == BudgetScope::Org {
-                org_policies
-            } else {
-                team_policies
-            };
-            policies.on_budget_exhausted == BudgetExhausted::Alert
-        };
         Ok(Planned {
-            check: Check {
-                counters: Counters::of(identity, PeriodStarts::at(at)),
-                limits: rules
-                    .limits(identity, at)
-                    .into_iter()
-                    .map(|limit| (limit, alerts(limit.scope)))
-                    .collect(),
-            },
+            check: check_for(&rules, identity, at),
             admission: Admission {
                 enforcement,
                 started_at: at,
@@ -212,6 +203,7 @@ impl PgBudgetGate {
                 prices: Arc::clone(&rules.prices),
                 over_limit: false,
                 during_outage: false,
+                view: BudgetView::default(),
             },
             charge,
             on_outage: team_policies.on_store_unavailable,
@@ -231,6 +223,7 @@ impl PgBudgetGate {
         if policy == StoreUnavailable::Block {
             // The outage itself is logged once, as an error.
             tracing::debug!("budget store unavailable and the outage policy is block; refusing");
+            self.outage.refused(Refusal::OutageBlock);
             return Err(AdmitError::StoreUnavailable);
         }
         let admission = Admission {
@@ -243,11 +236,12 @@ impl PgBudgetGate {
             model: request.facts.model.clone(),
             admission: admission.clone(),
         });
-        let over_limit = self
-            .outage
-            .admit(check, admission.enforcement, charge, hold)?;
+        let Judged { over_limit, view } =
+            self.outage
+                .admit(check, admission.enforcement, charge, hold)?;
         Ok(Admission {
             over_limit,
+            view,
             ..admission
         })
     }
@@ -256,7 +250,7 @@ impl PgBudgetGate {
     /// counters or, with `judge_in_memory`, by the in-memory ones (read
     /// while the rows are locked, so requests sharing a counter see each
     /// other's holds). Returns whether a limit was passed (only under the
-    /// `alert` policy).
+    /// `alert` policy) and what is left once the hold is counted.
     async fn reserve(
         &self,
         request: &AdmitRequest<'_>,
@@ -264,7 +258,7 @@ impl PgBudgetGate {
         charge: Charge,
         check: &Check,
         judge_in_memory: bool,
-    ) -> Result<bool, Failure> {
+    ) -> Result<Judged, Failure> {
         // On its own bigger than a blocking limit: no need to ask the database.
         if let Some((limit, _)) = check
             .limits
@@ -295,11 +289,12 @@ impl PgBudgetGate {
                 Ok(Err(error)) => return Err(Failure::from(error)),
                 Err(_) => return Err(Failure::Busy("the reservation timed out".into())),
             };
-        let over_limit = match outcome {
-            Ok(Prepared::Held { over_limit }) => over_limit,
+        let judged = match outcome {
+            Ok(Prepared::Held { judged }) => judged,
             Ok(Prepared::AlreadyHeld) => {
+                // A replay (needs a bug): nothing new held, nothing to show.
                 rollback(tx, self.timeout).await;
-                return Ok(false);
+                return Ok(Judged::default());
             }
             Err(failure) => {
                 rollback(tx, self.timeout).await;
@@ -317,7 +312,7 @@ impl PgBudgetGate {
             self.outage.counted(&check.counters, -micros, -tokens);
         }
         match committed {
-            Ok(Ok(())) => Ok(over_limit),
+            Ok(Ok(())) => Ok(judged),
             Ok(Err(error)) => Err(Failure::from(error)),
             // The outcome is unknown: the hold may have committed with no
             // request to settle it (a planned cleanup job releases such
@@ -340,9 +335,9 @@ impl PgBudgetGate {
     }
 
     /// Loose: refuses only a budget already used up. Writes nothing.
-    async fn check_loosely(&self, check: &Check) -> Result<bool, Failure> {
+    async fn check_loosely(&self, check: &Check) -> Result<Judged, Failure> {
         if check.limits.is_empty() {
-            return Ok(false);
+            return Ok(Judged::default());
         }
         // As for a reservation, the wait for a connection isn't timed here.
         let mut conn = self.connection().await?;
@@ -353,8 +348,95 @@ impl PgBudgetGate {
             Err(_) => return Err(Failure::Busy("the budget check timed out".into())),
         };
         check
-            .judge(Enforcement::Loose, Charge::NOTHING, &spent)
+            .assess(Enforcement::Loose, Charge::NOTHING, &spent)
             .map_err(Failure::Refused)
+    }
+}
+
+impl PgBudgetGate {
+    /// What `identity` has left of its own and team budgets at `at`: from
+    /// Postgres while the store is up, from memory while it is recovering
+    /// or down, as admission judges. Holds and writes nothing. Never the
+    /// org's (see [`BudgetView`]).
+    async fn read_remaining(
+        &self,
+        identity: &Identity,
+        at: UtcDateTime,
+    ) -> Result<BudgetView, AdmitError> {
+        let Some(rules) = self.cache.snapshot().rules(identity.org_id).cloned() else {
+            tracing::error!("the key's org is missing from the control snapshot");
+            return Err(AdmitError::StoreUnavailable);
+        };
+        let check = check_for(&rules, identity, at);
+        if check
+            .limits
+            .iter()
+            .all(|(limit, _)| limit.scope == BudgetScope::Org)
+        {
+            // Nothing the caller may see: no need to ask the database.
+            return Ok(BudgetView::default());
+        }
+        if self.outage.health() != Health::Up {
+            let spent = self.outage.spent(&check.counters);
+            return Ok(check.view(Enforcement::Loose, Charge::NOTHING, &spent));
+        }
+        let spent = match self.read_spent(&check).await {
+            Ok(spent) => spent,
+            // As admission does: a lost connection marks the store down,
+            // and memory answers from then on.
+            Err(Failure::Down(why)) => {
+                self.outage.mark_down(&why);
+                self.outage.spent(&check.counters)
+            }
+            // Busy: a 503 for this read, but no probe: a client looping on
+            // this endpoint must not keep the writer probing the store.
+            Err(Failure::Busy(why)) => return Err(unavailable(&why)),
+            Err(failure) => return Err(read_failed(failure)),
+        };
+        Ok(check.view(Enforcement::Loose, Charge::NOTHING, &spent))
+    }
+
+    /// One unlocked read of the nine counters, under the gate's timeouts.
+    async fn read_spent(&self, check: &Check) -> Result<SpentBy, Failure> {
+        let mut conn = self.connection().await?;
+        let read = check.counters.spent(&mut conn, false);
+        match tokio::time::timeout(self.timeout, read).await {
+            Ok(Ok(spent)) => Ok(spent),
+            Ok(Err(error)) => Err(Failure::from(error)),
+            Err(_) => Err(Failure::Busy("the budget read timed out".into())),
+        }
+    }
+}
+
+/// What admission checks `identity` against at `at`: every limit in force,
+/// each with whether its policy is `alert`. The org cap follows the org's
+/// policies; team and developer budgets the team's (which only tighten).
+fn check_for(rules: &OrgRules, identity: &Identity, at: UtcDateTime) -> Check {
+    let team_policies = rules.policies(identity.team_id, at);
+    let org_policies = rules.org_policies(at);
+    let alerts = |scope| {
+        let policies = if scope == BudgetScope::Org {
+            org_policies
+        } else {
+            team_policies
+        };
+        policies.on_budget_exhausted == BudgetExhausted::Alert
+    };
+    Check {
+        counters: Counters::of(identity, PeriodStarts::at(at)),
+        limits: rules
+            .limits(identity, at)
+            .into_iter()
+            .map(|limit| (limit, alerts(limit.scope)))
+            .collect(),
+    }
+}
+
+/// A failed budget read is a retryable 503, whatever the cause.
+fn read_failed(failure: Failure) -> AdmitError {
+    match failure {
+        Failure::Refused(error) => error,
+        Failure::Down(why) | Failure::Busy(why) | Failure::Broken(why) => unavailable(&why),
     }
 }
 
@@ -375,21 +457,36 @@ impl BudgetGate for PgBudgetGate {
             // Room for this request's settlement, kept from the start: no
             // room is a retryable 503 now, never a settlement lost later.
             let Some(slot) = self.outage.reserve_settlement() else {
+                self.outage.refused(Refusal::Backlog);
                 return Err(AdmitError::StoreUnavailable);
             };
             let decided = self.decide(request).await;
-            if decided.is_ok() {
-                slot.keep();
+            match &decided {
+                Ok(_) => slot.keep(),
+                // The store's own refusals are counted where they happen,
+                // with their reason.
+                Err(AdmitError::Exhausted { .. }) => self.outage.refused(Refusal::Exhausted),
+                Err(AdmitError::ModelNotPriced) => self.outage.refused(Refusal::ModelNotPriced),
+                Err(AdmitError::Unpriceable) => self.outage.refused(Refusal::Unpriceable),
+                Err(AdmitError::StoreUnavailable) => {}
             }
             decided
         })
+    }
+
+    fn remaining<'a>(
+        &'a self,
+        identity: &'a Identity,
+        at: UtcDateTime,
+    ) -> BoxFuture<'a, Result<BudgetView, AdmitError>> {
+        Box::pin(self.read_remaining(identity, at))
     }
 }
 
 /// How a prepared reservation turned out.
 enum Prepared {
     /// Counters updated and the reserve written; commit it.
-    Held { over_limit: bool },
+    Held { judged: Judged },
     /// The request ID was already reserved: a replay. Roll back.
     AlreadyHeld,
 }
@@ -433,10 +530,14 @@ async fn prepare_reservation(
         Some(outage) => outage.spent(&check.counters),
         None => locked,
     };
-    let over_limit = check
-        .judge(Enforcement::Strict, charge, &spent)
+    let judged = check
+        .assess(Enforcement::Strict, charge, &spent)
         .map_err(Failure::Refused)?;
-    let flags: &[&str] = if over_limit { &[OVER_LIMIT_FLAG] } else { &[] };
+    let flags: &[&str] = if judged.over_limit {
+        &[OVER_LIMIT_FLAG]
+    } else {
+        &[]
+    };
     let reserve = Reserve {
         request_id: request.request_id.as_str(),
         identity: request.identity,
@@ -449,7 +550,7 @@ async fn prepare_reservation(
         tracing::warn!("request was already reserved; not holding it twice");
         return Ok(Prepared::AlreadyHeld);
     }
-    Ok(Prepared::Held { over_limit })
+    Ok(Prepared::Held { judged })
 }
 
 /// A strict `reserve` entry and what it holds.

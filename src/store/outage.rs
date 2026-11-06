@@ -30,7 +30,7 @@ use std::{
     collections::{HashMap, VecDeque},
     fmt::Display,
     sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError, atomic::AtomicUsize},
-    time::Instant,
+    time::{Duration, Instant},
 };
 
 use time::{Date, UtcDateTime};
@@ -40,13 +40,14 @@ use uuid::Uuid;
 use super::{
     PgStore,
     backlog::{Backlog, Slot},
-    check::{Charge, Check},
+    check::{Charge, Check, Judged},
     counters::{CounterKey, Counters, Spent, SpentBy},
     ledger::Pending,
 };
 use crate::{
     budget::{Admission, AdmitError, settle::DURING_OUTAGE_FLAG},
     identity::Identity,
+    metrics::{Event, Metrics, Refusal},
     period::{Period, PeriodStarts},
     policy::Enforcement,
 };
@@ -98,6 +99,31 @@ pub struct Outage {
     capacity: usize,
     /// The settlement queue's backlog, once the ledger has registered it.
     backlog: OnceLock<Backlog>,
+    /// Where refusals and failures are counted, once `main` attaches it.
+    /// Everything that shares this outage state (the gate, the ledger sink
+    /// and the writer) counts through it.
+    metrics: OnceLock<Arc<Metrics>>,
+}
+
+/// The outage state and the settlement backlog at one instant, for metrics.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct OutageStats {
+    pub health: Health,
+    /// How long the store has been down or recovering; `None` while up.
+    pub unhealthy_for: Option<Duration>,
+    /// Ledger writes waiting for Postgres.
+    pub buffered: usize,
+    /// Buffer slots taken: buffered, being replayed, and kept for settlements.
+    pub buffer_used: usize,
+    pub buffer_capacity: usize,
+    /// The buffer is refusing new requests.
+    pub buffer_full: bool,
+    /// Settlements queued for the writer.
+    pub settle_queued: usize,
+    /// Admitted requests whose settlement isn't queued yet.
+    pub settle_in_flight: usize,
+    /// Queued plus in flight at which admission pushes back.
+    pub settle_high_water: usize,
 }
 
 struct Inner {
@@ -190,6 +216,48 @@ impl Outage {
             wake: Notify::new(),
             capacity: capacity.max(MIN_OUTAGE_BUFFER),
             backlog: OnceLock::new(),
+            metrics: OnceLock::new(),
+        }
+    }
+
+    /// Counts refusals and failures in `metrics` from now on. Called once.
+    pub fn attach_metrics(&self, metrics: Arc<Metrics>) {
+        if self.metrics.set(metrics).is_err() {
+            tracing::error!("metrics were attached to the outage state twice; keeping the first");
+        }
+    }
+
+    /// Counts a refusal, if metrics are attached.
+    pub(super) fn refused(&self, reason: Refusal) {
+        if let Some(metrics) = self.metrics.get() {
+            metrics.refused(reason);
+        }
+    }
+
+    /// Counts a failure, if metrics are attached.
+    pub(super) fn event(&self, event: Event) {
+        if let Some(metrics) = self.metrics.get() {
+            metrics.event(event);
+        }
+    }
+
+    /// The outage state now, read under one lock, and the backlog (atomics,
+    /// read just before).
+    #[must_use]
+    pub fn stats(&self) -> OutageStats {
+        let (settle_queued, settle_in_flight, settle_high_water) =
+            self.backlog.get().map_or((0, 0, 0), Backlog::stats);
+        let inner = self.lock();
+        OutageStats {
+            health: inner.health,
+            unhealthy_for: inner.down_since.map(|since| since.elapsed()),
+            buffered: inner.buffer.len(),
+            buffer_used: inner.used(),
+            buffer_capacity: self.capacity,
+            buffer_full: inner.full,
+            settle_queued,
+            settle_in_flight,
+            settle_high_water,
         }
     }
 
@@ -292,6 +360,7 @@ impl Outage {
         inner.down_since.get_or_insert_with(Instant::now);
         let buffered = inner.buffer.len();
         drop(inner);
+        self.event(Event::StoreDown);
         tracing::error!(
             error = %why,
             buffered,
@@ -326,14 +395,14 @@ impl Outage {
     /// Admits a request from memory: if the buffer has room for its writes
     /// (a strict `hold` and the later settlement), judges it against the
     /// in-memory counters and holds `charge` there. Returns whether an
-    /// `alert` limit was passed.
+    /// `alert` limit was passed and what is left once `charge` is held.
     pub(super) fn admit(
         &self,
         check: &Check,
         enforcement: Enforcement,
         charge: Charge,
         hold: Option<OutageHold>,
-    ) -> Result<bool, AdmitError> {
+    ) -> Result<Judged, AdmitError> {
         let mut inner = self.lock();
         let slots = 1 + usize::from(hold.is_some());
         if inner.used() + slots > self.capacity {
@@ -346,11 +415,13 @@ impl Outage {
                      the buffer drains"
                 );
             }
+            self.refused(Refusal::BufferFull);
             return Err(AdmitError::StoreUnavailable);
         }
         inner.full = false;
         let spent = inner.mirror.spent(&check.counters);
-        let over_limit = check.judge(enforcement, charge, &spent)?;
+        let judged = check.assess(enforcement, charge, &spent)?;
+        let over_limit = judged.over_limit;
         inner
             .mirror
             .add(&check.counters, charge.micros.get(), charge.tokens_stored());
@@ -362,7 +433,7 @@ impl Outage {
             };
             self.push(&mut inner, Buffered::Hold(OutageHold { admission, ..hold }));
         }
-        Ok(over_limit)
+        Ok(judged)
     }
 
     /// Buffers a settlement, flagged `during_outage`, and moves the
@@ -615,8 +686,8 @@ mod tests {
         let third = admit();
 
         // Assert
-        assert_eq!(first, Ok(false));
-        assert_eq!(second, Ok(false));
+        assert_eq!(first.map(|judged| judged.over_limit), Ok(false));
+        assert_eq!(second.map(|judged| judged.over_limit), Ok(false));
         assert!(matches!(third, Err(AdmitError::Exhausted { .. })));
         assert_eq!(daily_spent(&outage), 800_000);
         assert_eq!(outage.buffered(), 2, "one hold per admitted request");
@@ -647,7 +718,7 @@ mod tests {
         let after = admit();
 
         // Assert
-        assert_eq!(before, Ok(false));
+        assert_eq!(before.map(|judged| judged.over_limit), Ok(false));
         assert!(matches!(after, Err(AdmitError::Exhausted { .. })));
         assert_eq!(outage.buffered(), 0, "loose holds nothing");
     }
@@ -673,9 +744,13 @@ mod tests {
         let full = outage.admit(&check(100), Enforcement::Loose, Charge::NOTHING, None);
 
         // Assert
-        assert_eq!(first, Ok(false));
+        assert_eq!(first.map(|judged| judged.over_limit), Ok(false));
         assert_eq!(second, Err(AdmitError::StoreUnavailable), "one slot left");
-        assert_eq!(loose, Ok(false), "a loose request needs one slot");
+        assert_eq!(
+            loose.map(|judged| judged.over_limit),
+            Ok(false),
+            "a loose request needs one slot"
+        );
         assert_eq!(full, Err(AdmitError::StoreUnavailable));
     }
 

@@ -25,7 +25,7 @@ use sqlx::{
 
 pub use gate::PgBudgetGate;
 pub use ledger::{LedgerSink, ledger};
-pub use outage::{Health, MIN_OUTAGE_BUFFER, Outage};
+pub use outage::{Health, MIN_OUTAGE_BUFFER, Outage, OutageStats};
 pub use refresh::Refresher;
 pub use writer::LedgerWriter;
 

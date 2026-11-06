@@ -17,6 +17,7 @@ use garmr::{
     },
     control::ControlCache,
     identity::{Identity, hash_key},
+    metrics::{Gauges, Metrics, render},
     money::Micros,
     period::Period,
     policy::{BudgetExhausted, Enforcement, StoreUnavailable, UnknownModel},
@@ -1023,4 +1024,324 @@ async fn a_key_whose_org_the_gate_has_not_loaded_is_refused(pool: PgPool) {
 
     // Assert
     assert_eq!(outcome(result), Err(AdmitError::StoreUnavailable));
+}
+
+#[sqlx::test]
+async fn a_strict_admission_carries_what_is_left_after_its_hold_but_never_the_org_s(pool: PgPool) {
+    // Arrange: org, team and developer budgets, three estimates spent on
+    // each. The org cap is the tightest (nothing left after this hold).
+    let mut conn = conn(&pool).await;
+    let t = tenant(&mut conn, "acme", ALICE_KEY).await;
+    let (cost, tokens) = cost();
+    budget(
+        &mut conn,
+        t.org,
+        BudgetTarget::Org,
+        Period::Daily,
+        Some(cost * 4),
+        None,
+    )
+    .await;
+    budget(
+        &mut conn,
+        t.org,
+        BudgetTarget::Team(t.team),
+        Period::Monthly,
+        Some(cost * 30),
+        Some(tokens * 30),
+    )
+    .await;
+    budget(
+        &mut conn,
+        t.org,
+        BudgetTarget::Developer(t.membership),
+        Period::Daily,
+        Some(cost * 10),
+        None,
+    )
+    .await;
+    let who = identity(&pool, ALICE_KEY).await;
+    spend(&pool, &who, cost * 3, tokens * 3).await;
+    let gate = gate(&pool).await;
+
+    // Act
+    let view = admit(&gate, &who).await.expect("admitted").view;
+
+    // Assert: what is left once this request's estimate is held.
+    let left: Vec<_> = view
+        .budgets
+        .iter()
+        .map(|b| {
+            (
+                b.scope,
+                b.period,
+                b.remaining_micros.map(Micros::get),
+                b.remaining_tokens,
+            )
+        })
+        .collect();
+    let tokens_left = u64::try_from(tokens * 26).unwrap();
+    assert_eq!(
+        left,
+        [
+            (
+                BudgetScope::Team,
+                Period::Monthly,
+                Some(cost * 26),
+                Some(tokens_left)
+            ),
+            (BudgetScope::Developer, Period::Daily, Some(cost * 6), None),
+        ]
+    );
+    assert_eq!(
+        view.tightest_usd().map(|t| (t.scope, t.remaining.get())),
+        Some((BudgetScope::Developer, cost * 6))
+    );
+    assert!(!view.over_limit);
+}
+
+#[sqlx::test]
+async fn a_loose_admission_carries_what_is_left_without_holding_anything(pool: PgPool) {
+    // Arrange
+    let mut conn = conn(&pool).await;
+    let t = tenant(&mut conn, "acme", ALICE_KEY).await;
+    let (cost, _) = cost();
+    budget(
+        &mut conn,
+        t.org,
+        BudgetTarget::Team(t.team),
+        Period::Daily,
+        Some(cost * 10),
+        None,
+    )
+    .await;
+    policy(&mut conn, t.org, None, Some(Enforcement::Loose), None, None).await;
+    let who = identity(&pool, ALICE_KEY).await;
+    spend(&pool, &who, cost * 3, 0).await;
+    let gate = gate(&pool).await;
+
+    // Act
+    let view = admit(&gate, &who).await.expect("admitted").view;
+
+    // Assert
+    assert_eq!(
+        view.tightest_usd().map(|t| (t.scope, t.remaining.get())),
+        Some((BudgetScope::Team, cost * 7))
+    );
+}
+
+#[sqlx::test]
+async fn an_admission_with_no_team_or_developer_budget_has_an_empty_view(pool: PgPool) {
+    // Arrange: only an org cap.
+    let mut conn = conn(&pool).await;
+    let t = tenant(&mut conn, "acme", ALICE_KEY).await;
+    let (cost, _) = cost();
+    budget(
+        &mut conn,
+        t.org,
+        BudgetTarget::Org,
+        Period::Daily,
+        Some(cost * 10),
+        None,
+    )
+    .await;
+    let who = identity(&pool, ALICE_KEY).await;
+    let gate = gate(&pool).await;
+
+    // Act
+    let view = admit(&gate, &who).await.expect("admitted").view;
+
+    // Assert
+    assert!(view.budgets.is_empty(), "{view:?}");
+}
+
+#[sqlx::test]
+async fn remaining_reads_what_is_left_from_postgres_and_never_the_org_s(pool: PgPool) {
+    // Arrange: $4 spent on every counter; the org cap is the tightest.
+    let mut conn = conn(&pool).await;
+    let t = tenant(&mut conn, "acme", ALICE_KEY).await;
+    budget(
+        &mut conn,
+        t.org,
+        BudgetTarget::Org,
+        Period::Daily,
+        Some(5_000_000),
+        None,
+    )
+    .await;
+    budget(
+        &mut conn,
+        t.org,
+        BudgetTarget::Team(t.team),
+        Period::Monthly,
+        Some(50_000_000),
+        None,
+    )
+    .await;
+    budget(
+        &mut conn,
+        t.org,
+        BudgetTarget::Developer(t.membership),
+        Period::Daily,
+        Some(10_000_000),
+        None,
+    )
+    .await;
+    let who = identity(&pool, ALICE_KEY).await;
+    spend(&pool, &who, 4_000_000, 0).await;
+    let gate = gate(&pool).await;
+
+    // Act
+    let view = gate
+        .remaining(&who, UtcDateTime::now())
+        .await
+        .expect("read");
+
+    // Assert
+    let left: Vec<_> = view
+        .budgets
+        .iter()
+        .map(|b| (b.scope, b.period, b.remaining_micros.map(Micros::get)))
+        .collect();
+    assert_eq!(
+        left,
+        [
+            (BudgetScope::Team, Period::Monthly, Some(46_000_000)),
+            (BudgetScope::Developer, Period::Daily, Some(6_000_000)),
+        ]
+    );
+    assert_eq!(
+        count(&pool, "SELECT count(*) FROM ledger_entries").await,
+        0,
+        "a read writes nothing"
+    );
+}
+
+#[sqlx::test]
+async fn remaining_for_an_org_the_gate_has_not_loaded_is_unavailable(pool: PgPool) {
+    // Arrange: the gate's snapshot is taken before the org exists.
+    let gate = gate(&pool).await;
+    let mut conn = conn(&pool).await;
+    tenant(&mut conn, "acme", ALICE_KEY).await;
+    let who = identity(&pool, ALICE_KEY).await;
+
+    // Act
+    let result = gate.remaining(&who, UtcDateTime::now()).await;
+
+    // Assert
+    assert_eq!(result, Err(AdmitError::StoreUnavailable));
+}
+
+#[sqlx::test]
+async fn refusals_are_counted_by_reason(pool: PgPool) {
+    // Arrange: two gates sharing one outage state with metrics attached;
+    // one loaded its snapshot before the org existed.
+    let metrics = Arc::new(Metrics::new(false));
+    let outage = Arc::new(Outage::new(64));
+    outage.attach_metrics(Arc::clone(&metrics));
+    let gate_with_outage = |cache: ControlCache| {
+        PgBudgetGate::new(
+            PgStore::from_pool(pool.clone()),
+            Arc::new(cache),
+            10,
+            Duration::from_secs(5),
+            Arc::clone(&outage),
+        )
+    };
+    let load = || async {
+        PgStore::from_pool(pool.clone())
+            .load_snapshot(&catalog())
+            .await
+            .expect("snapshot")
+    };
+    let stale = gate_with_outage(ControlCache::new(load().await));
+    let mut conn = conn(&pool).await;
+    let t = tenant(&mut conn, "acme", ALICE_KEY).await;
+    budget(
+        &mut conn,
+        t.org,
+        BudgetTarget::Developer(t.membership),
+        Period::Daily,
+        Some(1),
+        None,
+    )
+    .await;
+    let current = gate_with_outage(ControlCache::new(load().await));
+    let who = identity(&pool, ALICE_KEY).await;
+
+    // Act
+    let missing = admit(&stale, &who).await;
+    let exhausted = admit(&current, &who).await;
+
+    // Assert
+    assert_eq!(outcome(missing), Err(AdmitError::StoreUnavailable));
+    assert_eq!(
+        outcome(exhausted),
+        refused(BudgetScope::Developer, Period::Daily)
+    );
+    let text = render(&metrics, &Gauges::default());
+    assert!(
+        text.contains("garmr_admission_refusals_total{reason=\"org_missing\"} 1\n"),
+        "{text}"
+    );
+    assert!(
+        text.contains("garmr_admission_refusals_total{reason=\"exhausted\"} 1\n"),
+        "{text}"
+    );
+    assert!(
+        text.contains("garmr_admission_refusals_total{reason=\"backlog\"} 0\n"),
+        "{text}"
+    );
+}
+
+#[sqlx::test]
+async fn an_unpriced_model_refusal_is_counted(pool: PgPool) {
+    // Arrange
+    let metrics = Arc::new(Metrics::new(false));
+    let outage = Arc::new(Outage::new(64));
+    outage.attach_metrics(Arc::clone(&metrics));
+    let mut conn = conn(&pool).await;
+    let t = tenant(&mut conn, "acme", ALICE_KEY).await;
+    policy(
+        &mut conn,
+        t.org,
+        None,
+        None,
+        None,
+        Some(UnknownModel::Block),
+    )
+    .await;
+    let snapshot = PgStore::from_pool(pool.clone())
+        .load_snapshot(&catalog())
+        .await
+        .expect("snapshot");
+    let gate = PgBudgetGate::new(
+        PgStore::from_pool(pool.clone()),
+        Arc::new(ControlCache::new(snapshot)),
+        10,
+        Duration::from_secs(5),
+        outage,
+    );
+    let facts = RequestFacts::parse(br#"{"model":"claude-from-the-future","max_tokens":10}"#)
+        .expect("facts");
+    let who = identity(&pool, ALICE_KEY).await;
+
+    // Act
+    let refused = gate
+        .admit(AdmitRequest {
+            request_id: &RequestId::generate(),
+            identity: &who,
+            facts: &facts,
+            body_len: 60,
+            started_at: UtcDateTime::now(),
+        })
+        .await;
+
+    // Assert
+    assert_eq!(outcome(refused), Err(AdmitError::ModelNotPriced));
+    let text = render(&metrics, &Gauges::default());
+    assert!(
+        text.contains("garmr_admission_refusals_total{reason=\"model_not_priced\"} 1\n"),
+        "{text}"
+    );
 }

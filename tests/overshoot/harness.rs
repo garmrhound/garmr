@@ -15,10 +15,13 @@ use axum::{
 use futures_util::future::BoxFuture;
 use garmr::{
     AppState,
-    budget::{Admission, AdmitError, AdmitRequest, BudgetGate, DEFAULT_SERVER_TOOL_USES},
+    budget::{
+        Admission, AdmitError, AdmitRequest, BudgetGate, BudgetView, DEFAULT_SERVER_TOOL_USES,
+    },
     build_app,
     config::{ANTHROPIC_API_KEY_ENV, Config, DATABASE_URL_ENV},
     control::ControlCache,
+    identity::Identity,
     pricing::Catalog,
     proxy::Upstream,
     store::{LedgerWriter, Outage, PgBudgetGate, PgStore, ledger},
@@ -185,6 +188,14 @@ impl BudgetGate for TimedGate {
                 .push(started.elapsed());
             decided
         })
+    }
+
+    fn remaining<'a>(
+        &'a self,
+        identity: &'a Identity,
+        at: time::UtcDateTime,
+    ) -> BoxFuture<'a, Result<BudgetView, AdmitError>> {
+        self.inner.remaining(identity, at)
     }
 }
 

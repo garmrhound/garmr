@@ -162,6 +162,7 @@ async fn upstream_overloaded_passes_through_with_retry_hints() {
         .respond_with(
             ResponseTemplate::new(529)
                 .insert_header("retry-after", "7")
+                .insert_header("x-should-retry", "true")
                 .insert_header("anthropic-ratelimit-requests-remaining", "0")
                 .set_body_json(json!({"type": "error", "error": {"type": "overloaded_error"}})),
         )
@@ -175,6 +176,7 @@ async fn upstream_overloaded_passes_through_with_retry_hints() {
 
     assert_eq!(response.status().as_u16(), 529);
     assert_eq!(response.headers()["retry-after"], "7");
+    assert_eq!(response.headers()["x-should-retry"], "true");
     assert_eq!(
         response.headers()["anthropic-ratelimit-requests-remaining"],
         "0"

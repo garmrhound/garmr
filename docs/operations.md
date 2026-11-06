@@ -93,15 +93,15 @@ sequenceDiagram
     alt any database step fails
         PG-->>M: error → log + exit 1 (never serve an unknown key set)
     end
-    M->>M: warn if no usable keys; warn that budgets are not enforced yet
+    M->>M: warn if no usable keys
     M->>M: spawn Refresher (LISTEN + timer)
-    M->>N: bind listen_addr, and [admin] listen_addr if set<br/>(warn if the admin address isn't loopback)
-    M->>M: info "admin API listening", "gateway listening" with the key count
+    M->>N: bind listen_addr, [admin] listen_addr and [metrics] listen_addr if set<br/>(warn if the admin or metrics address isn't loopback)
+    M->>M: info "admin API listening", "metrics listening", "gateway listening" with the key count
     M->>U: build client: no redirects, no env proxy,<br/>connect + read timeouts, key marked sensitive
     alt key not a valid header value, or base_url has query/fragment
         U-->>M: error → exit 1
     end
-    M->>S: serve build_app(state), and build_admin_app(admin state),<br/>with peer addresses
+    M->>S: serve build_app(state), build_admin_app(admin state) and<br/>build_metrics_app(metrics state), with peer addresses
 ```
 
 Exit codes: `0` after a clean shutdown, `1` for startup or server errors, `64` for bad command-line usage.
@@ -113,19 +113,19 @@ sequenceDiagram
     autonumber
     participant O as Orchestrator
     participant M as main
-    participant S as axum servers<br/>(gateway, admin API)
+    participant S as axum servers<br/>(gateway, admin API, metrics)
     participant R as in-flight requests
     participant Sink as UsageSink
 
     O->>M: SIGTERM (docker stop, Kubernetes)<br/>or Ctrl-C
     M->>M: info "shutdown signal received, draining"
-    M->>S: both stop accepting new connections
+    M->>S: every server stops accepting new connections
     par drain (up to 7 s)
         R-->>R: streams keep flowing to clients
         R->>Sink: each finishing request writes its record
     end
     alt all requests done within 7 s
-        S-->>M: both servers finished
+        S-->>M: all servers finished
     else 7 s elapsed
         M->>M: warn "drain timed out"
         M->>Sink: dropped bodies write their records<br/>(outcome truncated, body_end client_gone)
@@ -186,8 +186,9 @@ flowchart LR
 
 Points to know:
 
-- Run **one instance** for now. Keys are shared through Postgres, and every instance picks up changes within a second, and several instances share budgets through Postgres (see [running more than one instance](#running-more-than-one-instance)); leases and tested scale-out come in milestone 4.
-- **Postgres outages:** a running gateway keeps accepting the keys it last loaded and logs a warning with the snapshot's age on every failed reload. Budgets follow each org's `on_store_unavailable` policy (see [budget store outages](#budget-store-outages)). It can't start without the database.
+- Run **one instance** for now. Keys are shared through Postgres, and every instance picks up changes within a second, and several instances share budgets through Postgres (see [running more than one instance](#running-more-than-one-instance)); leases and tested scale-out come in milestone 11.
+- **The metrics port** is a third listener, off by default. Keep it on a private network or set a token; see [metrics](#metrics).
+- **Postgres outages:** a running gateway keeps accepting the keys it last loaded and logs a warning with the snapshot's age on every failed reload. The age is also `garmr_snapshot_age_seconds` on the metrics listener. Budgets follow each org's `on_store_unavailable` policy (see [budget store outages](#budget-store-outages)). It can't start without the database.
 - **Behind a load balancer, the logged peer IP is the balancer's.** `X-Forwarded-For` is deliberately ignored.
 - Garmr has **no rate limiting yet**, and a key passed in the environment is visible through `docker inspect`. The README's "Not there yet" list covers both.
 
@@ -222,8 +223,124 @@ stateDiagram-v2
 - **Stopping mid-outage loses the buffer.** At shutdown Garmr gives Postgres the 2 s flush window to come back; past that it logs every buffered write with its replay fields, then the count and amount lost.
 - **A busy counter is not an outage.** A reservation that waits longer than `database.reserve_timeout_ms` for a counter's lock gets a `503`; the probe finds Postgres up, and nothing else changes. A connection lost silently (no reset) shows up the same way at first: requests get `503` for up to a second, until the probe fails.
 - **Replay speed.** One writer replays buffered writes one by one, about 240 a second on a local database (fewer with network latency), alongside new settlements (which are batched); 50 000 buffered writes take a few minutes. New requests don't add to the buffer once Postgres is back, so it always drains.
+- **Outages are visible** on the [metrics](#metrics) listener: `garmr_store_health`, the time spent unhealthy, and the buffer gauges. Each outage is also logged at error level.
 - **The in-memory counters aren't re-read from Postgres** after startup. A settlement lost (and logged) or a hand-made change to the counters leaves them off until the next restart.
 - **Keys keep working throughout:** authentication reads the in-memory key snapshot, never the database.
+
+## Metrics
+
+Off unless the config has a `[metrics]` section. Then Garmr serves `GET /metrics` on its own listener, in the Prometheus text format (0.0.4). It is a third port, with the same shutdown as the others. It may not share a port with the gateway or the admin API.
+
+```toml
+[metrics]
+listen_addr = "127.0.0.1:9464"   # default
+per_developer = false            # default
+```
+
+- **Memory only.** A scrape reads counters, the outage state and the snapshot's age. It never touches Postgres, so it works while the database is down. Nothing else is served there: any other path gets `404`.
+- **Token.** Set `GARMR_METRICS_TOKEN` (or `GARMR_METRICS_TOKEN_FILE`) to at least 32 bytes, and a scrape must send it as `Authorization: Bearer …`. A missing or wrong token gets `401`. Without a token, anyone who can reach the port can read spend by team and model, so Garmr refuses to start with a listener beyond loopback and no token, unless `allow_unauthenticated = true` is set in `[metrics]` (for a private network, as in the compose demo). It warns at startup whenever the listener is beyond loopback.
+- **Per instance.** Each gateway counts only its own traffic and its own in-memory state. Add instances together in Prometheus, and read `garmr_store_health` per instance: during an outage each instance judges from its own memory.
+- **Nothing is counted** unless `[metrics]` is set.
+
+### What is counted
+
+Counters count from the start of the process, and every family is written from the first scrape, zeros included, so rate alerts work at once.
+
+| Metric | Type | Labels | Meaning |
+|---|---|---|---|
+| `garmr_requests_total` | counter | `team`, `model`, `status`, `developer`* | Authenticated requests that finished (one usage record each). `status` is `none` if no response was sent. Requests with no valid key aren't counted. |
+| `garmr_spend_usd_micros_total` | counter | `team`, `model`, `developer`* | Spend counted against budgets, in micro-dollars, as each request finishes. |
+| `garmr_tokens_total` | counter | `team`, `model`, `developer`* | Tokens counted against budgets, as above. |
+| `garmr_admission_refusals_total` | counter | `reason` | Requests turned away before reaching the provider, by reason (below). |
+| `garmr_admission_duration_seconds` | histogram | | Time to admit or refuse a request, the budget check (buckets from 1 ms to 2.5 s). |
+| `garmr_request_duration_seconds` | histogram | | Time from request to the end of the response, streams included (buckets from 0.1 s to 10 min). |
+| `garmr_store_health` | gauge | | 0 up, 1 recovering (replaying the buffer), 2 down. Absent when Garmr has no store. |
+| `garmr_store_unhealthy_seconds` | gauge | | Seconds the store has been down or recovering; 0 while up. |
+| `garmr_store_down_total` | counter | | Times the store was marked down. |
+| `garmr_outage_buffer_entries` | gauge | | Ledger writes buffered during an outage. |
+| `garmr_outage_buffer_used_slots` | gauge | | Buffer slots taken: buffered writes, replays in progress, and room kept for settlements. |
+| `garmr_outage_buffer_capacity_slots` | gauge | | Buffer slots in all (`database.outage_buffer_entries`). |
+| `garmr_outage_buffer_full` | gauge | | 1 while the buffer is full and refusing requests. |
+| `garmr_settle_queue_entries` | gauge | | Settlements waiting for the writer. |
+| `garmr_settle_in_flight` | gauge | | Admitted requests whose settlement isn't queued yet. |
+| `garmr_settle_high_water` | gauge | | Queued plus in-flight settlements above which admission returns 503. |
+| `garmr_settlements_lost_total` | counter | | Settlements given up, each also logged with its fields. |
+| `garmr_ledger_write_retries_total` | counter | | Ledger writes retried after a transient failure. |
+| `garmr_ledger_batch_fallbacks_total` | counter | | Settlement batches that failed and were written one by one. |
+| `garmr_replay_busy_total` | counter | | Replayed outage writes that failed as busy while the store answered its probes. Also logged, at most once a second. |
+| `garmr_snapshot_age_seconds` | gauge | | Seconds since the control snapshot (keys, budgets, policies) was loaded. Reloads run every `refresh_interval_secs` (30 s by default), so this stays near that. |
+| `garmr_snapshot_reload_failures_total` | counter | | Reloads that failed. The last snapshot is kept. |
+| `garmr_control_listener_reconnects_total` | counter | | Reconnections of the change listener. |
+
+\* `developer` appears only with `per_developer = true`, with one series per developer.
+
+Refusal reasons, the `reason` label of `garmr_admission_refusals_total`:
+
+| Reason | Meaning |
+|---|---|
+| `exhausted` | A budget refused the request: any scope, the organisation's included. |
+| `model_not_priced` | The model is not in the price catalog, and `on_unknown_model` is `block`. |
+| `unpriceable` | The request's cost can't be estimated (a 500). |
+| `backlog` | Settlements are at the high-water mark. |
+| `outage_block` | The store is down and the outage policy is `block`. |
+| `buffer_full` | The store is down, the policy is `allow`, and the outage buffer is full. |
+| `store_busy` | The store is slow or out of connections (it may be down). |
+| `store_error` | The store answered with an error a retry won't fix: look for a bug. |
+| `org_missing` | The key's organisation is missing from the snapshot. |
+
+Notes on the numbers:
+
+- **Labels.** `team` and `model` on requests and spend. `model` is the one the provider reported (the requested one if it reported none), cleaned as in the usage records; a model the catalog doesn't list is `other`.
+- **Cardinality.** Each labelled family holds at most 10,000 label sets. Past that, a new set is counted under `other` (for team and model; the status stays). Label values come only from the snapshot and the catalog.
+- **Spend counts when the request finishes.** If a settlement is later lost, its spend stays in `garmr_spend_usd_micros_total` and `garmr_settlements_lost_total` goes up.
+- **The budget endpoint isn't counted** in these families. Its refusals (busy, or a missing org) aren't in the refusal counter either.
+- **Escaping.** Label values escape `\`, `"` and line feed; any other control character is written as `?`.
+
+### Scrape and alert examples
+
+A Prometheus scrape job, with the token from a file when `GARMR_METRICS_TOKEN` is set:
+
+```yaml
+scrape_configs:
+  - job_name: garmr
+    scrape_interval: 15s
+    static_configs:
+      - targets: ["garmr.internal.example:9464"]
+    authorization:
+      type: Bearer
+      credentials_file: /etc/prometheus/garmr-metrics-token
+```
+
+Alert rules. The thresholds are starting points; tune them.
+
+```yaml
+groups:
+  - name: garmr
+    rules:
+      - alert: GarmrStoreDown
+        expr: garmr_store_health == 2
+        for: 1m
+        annotations:
+          summary: "{{ $labels.instance }} cannot reach Postgres; budgets follow the outage policy"
+      - alert: GarmrReplayStuck
+        expr: increase(garmr_replay_busy_total[10m]) > 0
+        annotations:
+          summary: "{{ $labels.instance }} keeps failing to replay buffered writes as busy"
+      - alert: GarmrSnapshotStale
+        expr: garmr_snapshot_age_seconds > 300
+        annotations:
+          summary: "{{ $labels.instance }} has not reloaded its keys and budgets for 5 minutes"
+      - alert: GarmrSettlementBacklog
+        expr: (garmr_settle_queue_entries + garmr_settle_in_flight) > 0.9 * garmr_settle_high_water
+        for: 5m
+        annotations:
+          summary: "{{ $labels.instance }} is near its settlement high-water mark; new requests get 503"
+      - alert: GarmrRefusalsRising
+        expr: rate(garmr_admission_refusals_total[5m]) > 3 * rate(garmr_admission_refusals_total[1h]) and rate(garmr_admission_refusals_total[5m]) > 0
+        for: 10m
+        annotations:
+          summary: "Refusals for {{ $labels.reason }} are rising on {{ $labels.instance }}"
+```
 
 ## Capacity
 
@@ -245,6 +362,7 @@ What sets each limit:
 - **Bursts queue for connections.** Admission waits up to 2 s for one of the pool's connections (`503` past that), then has `database.reserve_timeout_ms` (250 ms) for the reservation itself, including the wait for the org's counter lock. Up to 50 requests at once on one key are all admitted; at 100 to 400 at once a few percent wait past the lock timeout and get `503`, which SDKs retry.
 - **In flight:** at most three quarters of `database.settle_queue_entries` (about 12,000 by default) requests at once, shared by every org. Past that, new requests get `503` until settlements catch up.
 - **Connections:** the gateway opens up to `database.max_connections` (16) for admission, 2 for the settlement writer, 4 for the admin API and 1 for change notices. Size Postgres's `max_connections` for that per instance.
+- **The budget endpoint** (`GET /garmr/v1/budget`) reads through the same pool, with one unlocked read per call. At most four run at once per gateway; a fifth gets a `503` at once, not a queue. Each waits up to 2 s for a connection, then up to `database.reserve_timeout_ms` for the read.
 
 ### Sizing example
 
@@ -261,7 +379,7 @@ Requests in flight are the number to watch: streamed replies last 10–60 s, so 
 
 ## Running more than one instance
 
-Only one instance is tested; leases and tested scale-out come in milestone 4. Several instances against one Postgres work today, with these limits:
+Only one instance is tested; leases and tested scale-out come in milestone 11. Several instances against one Postgres work today, with these limits:
 
 - **Budgets still hold.** Counters and strict reservations live in Postgres, locked in one order, so every instance sees one total; loose reads Postgres too. Key and policy changes reach every instance by change notice, within about a second.
 - **What grows with instances:** settlements (each has its own writer), loose admissions, and requests in flight (each has its own queue). **What doesn't:** strict admissions per org stay at about 320 a second in total at a 1 ms round trip, because every instance takes turns on the same counter rows.

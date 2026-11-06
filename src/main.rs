@@ -15,12 +15,15 @@ use garmr::{
     admin_api::{AdminState, build_admin_app},
     build_app,
     cli::{Command, USAGE, parse_args},
-    config::{AdminConfig, Config, DatabaseConfig},
+    config::{AdminConfig, Config, DatabaseConfig, MetricsConfig},
     control::ControlCache,
     keygen::{GeneratedKey, keygen_output},
     logging::log_filter,
+    metrics::{Metrics, MetricsSink},
+    metrics_api::{MetricsState, build_metrics_app},
     pricing::Catalog,
     proxy::{Upstream, is_cleartext_remote},
+    record::UsageSink,
     store::{self, Outage, PgBudgetGate, PgStore, PoolSettings, Refresher, ledger},
 };
 use tokio::{net::TcpListener, sync::watch};
@@ -133,6 +136,15 @@ async fn run(config_path: &Path) -> anyhow::Result<()> {
     let outage = Outage::load(&store, config.database.outage_buffer_entries)
         .await
         .context("failed to load the spend counters from the database")?;
+    // Counted only when the metrics listener is configured.
+    let metrics = config
+        .metrics
+        .as_ref()
+        .map(|metrics| Arc::new(Metrics::new(metrics.per_developer)));
+    if let Some(metrics) = &metrics {
+        outage.attach_metrics(Arc::clone(metrics));
+        cache.attach_metrics(Arc::clone(metrics));
+    }
     let budget = Arc::new(PgBudgetGate::new(
         store.clone(),
         Arc::clone(&cache),
@@ -148,10 +160,38 @@ async fn run(config_path: &Path) -> anyhow::Result<()> {
         Some(admin) => Some(admin_listener(admin).await?),
         None => None,
     };
+    let metrics_bound = match &config.metrics {
+        Some(metrics) => Some(metrics_listener(metrics).await?),
+        None => None,
+    };
     tracing::info!(addr = %config.listen_addr, keys, "gateway listening");
 
     let upstream = Arc::new(Upstream::new(&config.upstream).context("failed to set up upstream")?);
-    let (sink, writer) = ledger(store.clone(), config.database.settle_queue_entries, outage);
+    let (sink, writer) = ledger(
+        store.clone(),
+        config.database.settle_queue_entries,
+        Arc::clone(&outage),
+    );
+    let sink: Arc<dyn UsageSink> = Arc::new(sink);
+    let sink: Arc<dyn UsageSink> = match &metrics {
+        Some(metrics) => Arc::new(MetricsSink::new(
+            sink,
+            Arc::clone(metrics),
+            Arc::clone(&catalog),
+        )),
+        None => sink,
+    };
+    let metrics_app = metrics
+        .as_ref()
+        .zip(config.metrics.as_ref())
+        .map(|(metrics, config)| {
+            build_metrics_app(MetricsState::new(
+                Arc::clone(metrics),
+                Some(Arc::clone(&outage)),
+                Arc::clone(&cache),
+                config.token.as_ref(),
+            ))
+        });
     let admin_app = config.admin.as_ref().map(|admin| {
         let state = AdminState::new(
             store.admin_pool(),
@@ -161,9 +201,23 @@ async fn run(config_path: &Path) -> anyhow::Result<()> {
         );
         build_admin_app(state)
     });
-    let state = AppState::new(cache, upstream, budget).with_usage_sink(Arc::new(sink));
+    let state = AppState::new(cache, upstream, budget)
+        .with_usage_sink(sink)
+        .with_budget_reads(garmr::my_budget::budget_reads_for(
+            config.database.max_connections,
+        ));
+    let state = match metrics {
+        Some(metrics) => state.with_metrics(metrics),
+        None => state,
+    };
     let gateway_app = build_app(state);
-    let served = serve_until_stopped(listener, gateway_app, admin.zip(admin_app)).await;
+    let served = serve_until_stopped(
+        listener,
+        gateway_app,
+        admin.zip(admin_app),
+        metrics_bound.zip(metrics_app),
+    )
+    .await;
     // The writer stops taking settlements, then drains what is queued.
     // Connection tasks the drain cut short may still hold a sink; anything
     // they record from now on is refused and logged for replay.
@@ -179,6 +233,7 @@ async fn serve_until_stopped(
     listener: TcpListener,
     gateway: axum::Router,
     admin: Option<(TcpListener, axum::Router)>,
+    metrics: Option<(TcpListener, axum::Router)>,
 ) -> anyhow::Result<()> {
     let (stop, stopping) = watch::channel(false);
     let stopped = |mut stopping: watch::Receiver<bool>| async move {
@@ -189,6 +244,11 @@ async fn serve_until_stopped(
         .with_graceful_shutdown(stopped(stopping.clone()))
         .into_future();
     let admin = admin.map(|(listener, app)| {
+        axum::serve(listener, with_peers(app))
+            .with_graceful_shutdown(stopped(stopping.clone()))
+            .into_future()
+    });
+    let metrics = metrics.map(|(listener, app)| {
         axum::serve(listener, with_peers(app))
             .with_graceful_shutdown(stopped(stopping))
             .into_future()
@@ -202,8 +262,14 @@ async fn serve_until_stopped(
                 None => Ok(()),
             }
         };
+        let metrics = async {
+            match metrics {
+                Some(metrics) => metrics.await.context("metrics server error"),
+                None => Ok(()),
+            }
+        };
         let gateway = async { gateway.await.context("server error") };
-        tokio::try_join!(gateway, admin).map(|_| ())
+        tokio::try_join!(gateway, admin, metrics).map(|_| ())
     });
 
     tokio::select! {
@@ -236,6 +302,28 @@ async fn admin_listener(admin: &AdminConfig) -> anyhow::Result<TcpListener> {
         );
     }
     tracing::info!(addr = %admin.listen_addr, "admin API listening");
+    Ok(listener)
+}
+
+/// Binds the metrics listener. Without a token, anyone who can reach it can
+/// read spend by team and model, so beyond loopback it gets a warning.
+async fn metrics_listener(metrics: &MetricsConfig) -> anyhow::Result<TcpListener> {
+    let listener = TcpListener::bind(metrics.listen_addr)
+        .await
+        .with_context(|| {
+            format!(
+                "failed to bind the metrics listener to {}",
+                metrics.listen_addr
+            )
+        })?;
+    if !metrics.listen_addr.ip().is_loopback() {
+        tracing::warn!(
+            addr = %metrics.listen_addr,
+            token = metrics.token.is_some(),
+            "metrics listen beyond loopback: keep the port private, or set GARMR_METRICS_TOKEN"
+        );
+    }
+    tracing::info!(addr = %metrics.listen_addr, "metrics listening");
     Ok(listener)
 }
 

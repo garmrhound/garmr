@@ -4,7 +4,7 @@
 
 use super::counters::{Counters, Spent, SpentBy, stored};
 use crate::{
-    budget::{AdmitError, rules::Limit},
+    budget::{AdmitError, BudgetScope, BudgetView, Remaining, rules::Limit},
     money::Micros,
     policy::Enforcement,
 };
@@ -50,7 +50,30 @@ pub(super) struct Check {
     pub(super) limits: Vec<(Limit, bool)>,
 }
 
+/// An admitted request's verdict: whether an `alert` limit was passed, and
+/// what the caller has left (from the same spend).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(super) struct Judged {
+    pub(super) over_limit: bool,
+    pub(super) view: BudgetView,
+}
+
 impl Check {
+    /// Judges a request holding `charge` against `spent`, as [`Check::judge`],
+    /// and if it is admitted, what is left ([`Check::view`]).
+    pub(super) fn assess(
+        &self,
+        enforcement: Enforcement,
+        charge: Charge,
+        spent: &SpentBy,
+    ) -> Result<Judged, AdmitError> {
+        let over_limit = self.judge(enforcement, charge, spent)?;
+        Ok(Judged {
+            over_limit,
+            view: self.view(enforcement, charge, spent),
+        })
+    }
+
     /// Judges a request holding `charge` against `spent`. Strict refuses a
     /// charge that doesn't fit; loose refuses only a budget already used
     /// up. Returns whether an `alert` limit was passed.
@@ -63,11 +86,7 @@ impl Check {
         let mut over_limit = false;
         for (limit, alert) in &self.limits {
             let spent = spent.of(self.counters.subject(limit.scope), limit.period);
-            let refused = match enforcement {
-                Enforcement::Strict => charge.exceeds(limit, spent),
-                Enforcement::Loose => spent.reaches(limit),
-            };
-            if refused {
+            if refuses(enforcement, charge, limit, spent) {
                 if !alert {
                     return Err(exhausted(limit));
                 }
@@ -76,11 +95,356 @@ impl Check {
         }
         Ok(over_limit)
     }
+
+    /// What is left of each team and developer budget once `charge` is held
+    /// (nothing is held in loose mode), from the same spend and the same
+    /// rule as [`Check::judge`]. Never the org's: see [`BudgetView`].
+    pub(super) fn view(
+        &self,
+        enforcement: Enforcement,
+        charge: Charge,
+        spent: &SpentBy,
+    ) -> BudgetView {
+        let shown: Vec<_> = self
+            .limits
+            .iter()
+            .filter(|(limit, _)| limit.scope != BudgetScope::Org)
+            .map(|(limit, alert)| {
+                let spent = spent.of(self.counters.subject(limit.scope), limit.period);
+                (limit, *alert, spent)
+            })
+            .collect();
+        BudgetView {
+            budgets: shown
+                .iter()
+                .map(|&(limit, _, spent)| remaining(limit, charge, spent))
+                .collect(),
+            over_limit: shown
+                .iter()
+                .any(|&(limit, alert, spent)| alert && refuses(enforcement, charge, limit, spent)),
+        }
+    }
+}
+
+/// Whether `limit` turns away a request holding `charge`: strict refuses a
+/// charge that doesn't fit, loose only a budget already used up. The one
+/// rule behind both the decision and the view's over-limit flag.
+fn refuses(enforcement: Enforcement, charge: Charge, limit: &Limit, spent: Spent) -> bool {
+    match enforcement {
+        Enforcement::Strict => charge.exceeds(limit, spent),
+        Enforcement::Loose => spent.reaches(limit),
+    }
+}
+
+/// What is left of `limit` once `charge` is added to `spent`; zero, never
+/// negative, if an `alert` policy let spend pass it.
+fn remaining(limit: &Limit, charge: Charge, spent: Spent) -> Remaining {
+    let used_micros = spent.micros.saturating_add(charge.micros.get());
+    let used_tokens = spent.tokens.saturating_add(charge.tokens_stored());
+    Remaining {
+        scope: limit.scope,
+        period: limit.period,
+        limit_micros: limit.micros,
+        remaining_micros: limit
+            .micros
+            .map(|cap| Micros::new(cap.get().saturating_sub(used_micros).max(0))),
+        limit_tokens: limit.tokens,
+        remaining_tokens: limit
+            .tokens
+            .map(|cap| u64::try_from(stored(cap).saturating_sub(used_tokens)).unwrap_or(0)),
+    }
 }
 
 pub(super) fn exhausted(limit: &Limit) -> AdmitError {
     AdmitError::Exhausted {
         scope: limit.scope,
         period: limit.period,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use time::UtcDateTime;
+    use uuid::Uuid;
+
+    use super::*;
+    use crate::{
+        budget::{BudgetScope, Tightest},
+        identity::Identity,
+        period::{Period, PeriodStarts},
+    };
+
+    fn identity() -> Identity {
+        Identity {
+            key_id: Uuid::new_v4(),
+            key_label: "laptop".into(),
+            membership_id: Uuid::new_v4(),
+            org_id: Uuid::new_v4(),
+            org: "acme".into(),
+            team_id: Uuid::new_v4(),
+            team: "payments".into(),
+            developer_id: Uuid::new_v4(),
+            developer: "alice".into(),
+        }
+    }
+
+    fn usd(dollars: i64) -> Micros {
+        Micros::new(dollars * 1_000_000)
+    }
+
+    fn limit(
+        scope: BudgetScope,
+        period: Period,
+        dollars: Option<i64>,
+        tokens: Option<u64>,
+    ) -> Limit {
+        Limit {
+            scope,
+            period,
+            micros: dollars.map(usd),
+            tokens,
+        }
+    }
+
+    /// A check for `identity` against `limits` (each with its alert flag).
+    fn check(identity: &Identity, limits: Vec<(Limit, bool)>) -> Check {
+        let at = UtcDateTime::from_unix_timestamp(1_793_000_000).unwrap();
+        Check {
+            counters: Counters::of(identity, PeriodStarts::at(at)),
+            limits,
+        }
+    }
+
+    /// Spend per (subject, period), in dollars and tokens.
+    fn spent(entries: &[(Uuid, Period, i64, i64)]) -> SpentBy {
+        entries
+            .iter()
+            .map(|&(subject, period, dollars, tokens)| {
+                let spent = Spent {
+                    micros: usd(dollars).get(),
+                    tokens,
+                };
+                ((subject, period), spent)
+            })
+            .collect()
+    }
+
+    fn charge(dollars: i64, tokens: u64) -> Charge {
+        Charge {
+            micros: usd(dollars),
+            tokens,
+        }
+    }
+
+    #[test]
+    fn the_view_shows_what_is_left_of_each_own_and_team_budget_after_the_charge() {
+        // Arrange
+        let who = identity();
+        let check = check(
+            &who,
+            vec![
+                (
+                    limit(BudgetScope::Team, Period::Monthly, Some(100), None),
+                    false,
+                ),
+                (
+                    limit(BudgetScope::Developer, Period::Daily, Some(10), None),
+                    false,
+                ),
+            ],
+        );
+        let spent = spent(&[
+            (who.team_id, Period::Monthly, 40, 0),
+            (who.membership_id, Period::Daily, 3, 0),
+        ]);
+
+        // Act
+        let view = check.view(Enforcement::Strict, charge(2, 0), &spent);
+
+        // Assert
+        let left: Vec<_> = view
+            .budgets
+            .iter()
+            .map(|b| (b.scope, b.period, b.remaining_micros))
+            .collect();
+        assert_eq!(
+            left,
+            [
+                (BudgetScope::Team, Period::Monthly, Some(usd(58))),
+                (BudgetScope::Developer, Period::Daily, Some(usd(5))),
+            ]
+        );
+        assert_eq!(
+            view.tightest_usd(),
+            Some(Tightest {
+                scope: BudgetScope::Developer,
+                period: Period::Daily,
+                remaining: usd(5),
+            })
+        );
+        assert!(!view.over_limit);
+    }
+
+    #[test]
+    fn dollars_and_tokens_can_be_bound_by_different_budgets() {
+        // Arrange
+        let who = identity();
+        let check = check(
+            &who,
+            vec![
+                (
+                    limit(BudgetScope::Team, Period::Daily, None, Some(1_000)),
+                    false,
+                ),
+                (
+                    limit(BudgetScope::Developer, Period::Daily, Some(10), None),
+                    false,
+                ),
+            ],
+        );
+        let spent = spent(&[
+            (who.team_id, Period::Daily, 0, 900),
+            (who.membership_id, Period::Daily, 1, 0),
+        ]);
+
+        // Act
+        let view = check.view(Enforcement::Strict, Charge::NOTHING, &spent);
+
+        // Assert
+        assert_eq!(
+            view.tightest_usd().map(|t| (t.scope, t.remaining)),
+            Some((BudgetScope::Developer, usd(9)))
+        );
+        assert_eq!(
+            view.tightest_tokens().map(|t| (t.scope, t.remaining)),
+            Some((BudgetScope::Team, 100))
+        );
+    }
+
+    #[test]
+    fn a_measure_with_no_limit_has_no_tightest_budget() {
+        // Arrange
+        let who = identity();
+        let dollars_only = check(
+            &who,
+            vec![(
+                limit(BudgetScope::Developer, Period::Weekly, Some(10), None),
+                false,
+            )],
+        );
+        let none = check(&who, Vec::new());
+        let nothing = spent(&[]);
+
+        // Act
+        let dollars_view = dollars_only.view(Enforcement::Strict, Charge::NOTHING, &nothing);
+        let empty_view = none.view(Enforcement::Strict, Charge::NOTHING, &nothing);
+
+        // Assert
+        assert!(dollars_view.tightest_usd().is_some());
+        assert_eq!(dollars_view.tightest_tokens(), None);
+        assert!(empty_view.budgets.is_empty());
+        assert_eq!(empty_view.tightest_usd(), None);
+        assert_eq!(empty_view.tightest_tokens(), None);
+    }
+
+    #[test]
+    fn the_org_budget_never_shows_even_when_it_is_the_tightest() {
+        // Arrange: the org has a cent left; the team has plenty. The org's
+        // alert limit is already passed.
+        let who = identity();
+        let check = check(
+            &who,
+            vec![
+                (
+                    limit(BudgetScope::Org, Period::Daily, Some(1), Some(10)),
+                    true,
+                ),
+                (
+                    limit(BudgetScope::Team, Period::Monthly, Some(100), None),
+                    false,
+                ),
+            ],
+        );
+        let spent = spent(&[(who.org_id, Period::Daily, 1, 10)]);
+
+        // Act
+        let view = check.view(Enforcement::Strict, charge(0, 5), &spent);
+
+        // Assert
+        assert!(view.budgets.iter().all(|b| b.scope != BudgetScope::Org));
+        assert_eq!(view.budgets.len(), 1);
+        assert_eq!(
+            view.tightest_usd().map(|t| (t.scope, t.remaining)),
+            Some((BudgetScope::Team, usd(100)))
+        );
+        assert_eq!(view.tightest_tokens(), None);
+        assert!(!view.over_limit, "an org limit must not set the flag");
+    }
+
+    #[test]
+    fn passing_an_alert_limit_leaves_nothing_and_flags_over_limit() {
+        // Arrange: $9 of $10 spent, a $2 hold, alert rather than block.
+        let who = identity();
+        let check = check(
+            &who,
+            vec![(
+                limit(BudgetScope::Developer, Period::Daily, Some(10), None),
+                true,
+            )],
+        );
+        let spent = spent(&[(who.membership_id, Period::Daily, 9, 0)]);
+
+        // Act
+        let strict = check.view(Enforcement::Strict, charge(2, 0), &spent);
+        let loose_used_up = check.view(
+            Enforcement::Loose,
+            Charge::NOTHING,
+            &self::spent(&[(who.membership_id, Period::Daily, 10, 0)]),
+        );
+        let loose_with_room = check.view(Enforcement::Loose, Charge::NOTHING, &spent);
+
+        // Assert
+        assert_eq!(strict.budgets[0].remaining_micros, Some(Micros::ZERO));
+        assert!(strict.over_limit);
+        assert_eq!(
+            loose_used_up.budgets[0].remaining_micros,
+            Some(Micros::ZERO)
+        );
+        assert!(loose_used_up.over_limit);
+        assert_eq!(loose_with_room.budgets[0].remaining_micros, Some(usd(1)));
+        assert!(!loose_with_room.over_limit);
+    }
+
+    #[test]
+    fn ties_go_to_the_first_budget_in_rule_order() {
+        // Arrange: $5 left on each; rules list team before developer and
+        // daily before monthly.
+        let who = identity();
+        let check = check(
+            &who,
+            vec![
+                (
+                    limit(BudgetScope::Team, Period::Daily, Some(5), None),
+                    false,
+                ),
+                (
+                    limit(BudgetScope::Developer, Period::Daily, Some(5), None),
+                    false,
+                ),
+                (
+                    limit(BudgetScope::Developer, Period::Monthly, Some(5), None),
+                    false,
+                ),
+            ],
+        );
+
+        // Act
+        let view = check.view(Enforcement::Strict, Charge::NOTHING, &spent(&[]));
+
+        // Assert
+        assert_eq!(
+            view.tightest_usd().map(|t| (t.scope, t.period)),
+            Some((BudgetScope::Team, Period::Daily))
+        );
     }
 }

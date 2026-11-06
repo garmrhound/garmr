@@ -38,3 +38,5 @@ The other exhaustion actions (switch to a cheaper model, approval workflows) and
 - An organisation can say "never block developers" (`allow`, `alert`), "hard limits always" (`block`, `block`), or anything between.
 - `alert` brings the PRD's soft limit forward from milestone 5 into milestone 2a. It costs little, since it's the same accounting without the rejection.
 - The bounded buffer is a new component that needs a size limit and tests for replay.
+
+> **Note (2026-11-06, milestone 3):** the outage metric promised above is delivered: `garmr_store_health` (0 up, 1 recovering, 2 down), `garmr_store_down_total`, `garmr_store_unhealthy_seconds`, and the outage buffer gauges (`garmr_outage_buffer_*`). See [operations](../operations.md#metrics).

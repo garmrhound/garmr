@@ -25,6 +25,17 @@ listen_addr = "127.0.0.1:8080"
 # [admin]
 # listen_addr = "127.0.0.1:8081"
 
+# Prometheus metrics: GET /metrics only, from memory (it works while Postgres
+# is down). Off unless this section is present. Its own port, never the
+# gateway's or the admin API's. Beyond loopback, set GARMR_METRICS_TOKEN (at
+# least 32 bytes; or GARMR_METRICS_TOKEN_FILE) so scrapes need it as a bearer
+# token, or Garmr refuses to start unless allow_unauthenticated = true. Plain HTTP: keep it on a private network (Garmr warns otherwise).
+# [metrics]
+# listen_addr = "127.0.0.1:9464"
+# Adds a developer label to requests and spend: one series per developer, so
+# off by default.
+# per_developer = false
+
 [budget]
 # Web searches or fetches assumed when estimating a request whose tool sets
 # no max_uses (0 to 1000). Budget limits and policies live in the database.

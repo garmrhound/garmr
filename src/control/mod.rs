@@ -7,7 +7,8 @@
 
 use std::{
     collections::HashMap,
-    sync::{Arc, PoisonError, RwLock},
+    sync::{Arc, OnceLock, PoisonError, RwLock},
+    time::{Duration, Instant},
 };
 
 use futures_util::future::BoxFuture;
@@ -18,6 +19,7 @@ use uuid::Uuid;
 use crate::{
     budget::rules::OrgRules,
     identity::{Identity, KeyStore, KeyStoreError, hash_key},
+    metrics::{Event, Metrics},
 };
 
 /// One usable key: active, and its membership, team, developer and org all
@@ -33,11 +35,21 @@ pub struct KeyRecord {
 
 /// Everything the request path needs from the control plane, loaded at one
 /// moment. Never changed after it is built: a change means a new snapshot.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct ControlSnapshot {
     keys: HashMap<[u8; 32], KeyRecord>,
     /// Budgets, policies and prices, for orgs that have any.
     rules: HashMap<Uuid, Arc<OrgRules>>,
+    /// When it was built: its age is a metric, since a stale snapshot keeps
+    /// revoked keys working.
+    loaded_at: Instant,
+}
+
+impl Default for ControlSnapshot {
+    /// No keys and no rules, built now.
+    fn default() -> Self {
+        Self::new([])
+    }
 }
 
 impl ControlSnapshot {
@@ -51,7 +63,14 @@ impl ControlSnapshot {
         Self {
             keys,
             rules: HashMap::new(),
+            loaded_at: Instant::now(),
         }
+    }
+
+    /// How long ago this snapshot was built.
+    #[must_use]
+    pub fn age(&self) -> Duration {
+        self.loaded_at.elapsed()
     }
 
     /// The same snapshot, with each org's budgets, policies and prices.
@@ -90,6 +109,8 @@ impl ControlSnapshot {
 #[derive(Debug)]
 pub struct ControlCache {
     current: RwLock<Arc<ControlSnapshot>>,
+    /// Where the refresher counts its failures, once `main` attaches it.
+    metrics: OnceLock<Arc<Metrics>>,
 }
 
 impl ControlCache {
@@ -97,6 +118,21 @@ impl ControlCache {
     pub fn new(snapshot: ControlSnapshot) -> Self {
         Self {
             current: RwLock::new(Arc::new(snapshot)),
+            metrics: OnceLock::new(),
+        }
+    }
+
+    /// Counts the refresher's failures in `metrics` from now on.
+    pub fn attach_metrics(&self, metrics: Arc<Metrics>) {
+        if self.metrics.set(metrics).is_err() {
+            tracing::error!("metrics were attached to the control cache twice; keeping the first");
+        }
+    }
+
+    /// Counts a failure, if metrics are attached.
+    pub fn event(&self, event: Event) {
+        if let Some(metrics) = self.metrics.get() {
+            metrics.event(event);
         }
     }
 

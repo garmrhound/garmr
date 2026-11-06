@@ -1,0 +1,120 @@
+//! The metrics listener: `GET /metrics`, in the Prometheus text format, on
+//! its own port (`[metrics] listen_addr`), never the gateway's or the admin
+//! API's. It reads only memory (counters, the outage state, the snapshot's
+//! age) and never the database, so a scrape works while Postgres is down.
+//!
+//! With `GARMR_METRICS_TOKEN` set, a scrape needs it as a bearer token,
+//! compared as a SHA-256 digest in constant time; without it, scrapes need
+//! no token, as Prometheus expects, so keep the port private.
+
+use std::sync::Arc;
+
+use axum::{
+    Router,
+    extract::State,
+    http::{
+        HeaderMap, StatusCode,
+        header::{AUTHORIZATION, CONTENT_TYPE, WWW_AUTHENTICATE},
+    },
+    response::{IntoResponse, Response},
+    routing::get,
+};
+
+use crate::{
+    admin_api::AdminToken,
+    config::Secret,
+    control::ControlCache,
+    metrics::{self, Gauges, Metrics},
+    store::{Health, Outage},
+};
+
+/// What a scrape reads.
+#[derive(Clone)]
+pub struct MetricsState {
+    metrics: Arc<Metrics>,
+    /// `None` when the gateway has no spend store (tests).
+    outage: Option<Arc<Outage>>,
+    cache: Arc<ControlCache>,
+    /// Kept only as a digest; `None` means no token is needed.
+    token: Option<Arc<AdminToken>>,
+}
+
+impl MetricsState {
+    #[must_use]
+    pub fn new(
+        metrics: Arc<Metrics>,
+        outage: Option<Arc<Outage>>,
+        cache: Arc<ControlCache>,
+        token: Option<&Secret>,
+    ) -> Self {
+        Self {
+            metrics,
+            outage,
+            cache,
+            token: token.map(|token| Arc::new(AdminToken::new(token))),
+        }
+    }
+}
+
+/// Builds the metrics router. `main` serves it on `[metrics] listen_addr`.
+pub fn build_metrics_app(state: MetricsState) -> Router {
+    Router::new()
+        .route("/metrics", get(scrape))
+        .fallback(|| async { (StatusCode::NOT_FOUND, "not found\n") })
+        .with_state(state)
+}
+
+async fn scrape(State(state): State<MetricsState>, headers: HeaderMap) -> Response {
+    if let Some(token) = &state.token
+        && !bearer(&headers).is_some_and(|presented| token.matches(presented))
+    {
+        return (
+            StatusCode::UNAUTHORIZED,
+            [(WWW_AUTHENTICATE, "Bearer")],
+            "a valid metrics token is required\n",
+        )
+            .into_response();
+    }
+    let text = metrics::render(&state.metrics, &gauges(&state));
+    ([(CONTENT_TYPE, metrics::CONTENT_TYPE)], text).into_response()
+}
+
+/// The live gauges, read now.
+fn gauges(state: &MetricsState) -> Gauges {
+    let snapshot_age_seconds = state.cache.snapshot().age().as_secs_f64();
+    let Some(outage) = &state.outage else {
+        return Gauges {
+            snapshot_age_seconds,
+            ..Gauges::default()
+        };
+    };
+    let stats = outage.stats();
+    let count = |value: usize| u64::try_from(value).unwrap_or(u64::MAX);
+    Gauges {
+        store_health: Some(match stats.health {
+            Health::Up => 0,
+            Health::Recovering => 1,
+            Health::Down => 2,
+        }),
+        store_unhealthy_seconds: stats.unhealthy_for.map_or(0.0, |for_| for_.as_secs_f64()),
+        outage_buffered: count(stats.buffered),
+        outage_buffer_used: count(stats.buffer_used),
+        outage_buffer_capacity: count(stats.buffer_capacity),
+        outage_buffer_full: stats.buffer_full,
+        settle_queued: count(stats.settle_queued),
+        settle_in_flight: count(stats.settle_in_flight),
+        settle_high_water: count(stats.settle_high_water),
+        snapshot_age_seconds,
+    }
+}
+
+/// The token in exactly one `Authorization: Bearer` header.
+fn bearer(headers: &HeaderMap) -> Option<&str> {
+    let mut values = headers.get_all(AUTHORIZATION).iter();
+    let value = values.next()?;
+    if values.next().is_some() {
+        return None;
+    }
+    let (scheme, token) = value.to_str().ok()?.split_once(' ')?;
+    (scheme.eq_ignore_ascii_case("bearer") && !token.is_empty()).then_some(token)
+}

@@ -6,7 +6,7 @@
 
 use axum::{
     Json,
-    http::StatusCode,
+    http::{HeaderName, HeaderValue, StatusCode},
     response::{IntoResponse, Response},
 };
 use serde_json::json;
@@ -15,8 +15,9 @@ use serde_json::json;
 pub enum GatewayError {
     #[error("missing API key: send `Authorization: Bearer <key>` or `x-api-key: <key>`")]
     MissingKey,
-    /// A path the gateway doesn't serve (it serves `POST /v1/messages`).
-    #[error("not found: this gateway serves POST /v1/messages")]
+    /// A path the gateway doesn't serve (it serves `POST /v1/messages` and
+    /// `GET /garmr/v1/budget`).
+    #[error("not found: this gateway serves POST /v1/messages and GET /garmr/v1/budget")]
     NotFound,
     #[error("invalid API key")]
     InvalidKey,
@@ -38,9 +39,20 @@ pub enum GatewayError {
     BudgetUnavailable,
     #[error("model is not in the gateway price catalog")]
     ModelNotPriced,
+    /// The estimate's cost can't be computed (only absurd catalogs get
+    /// here). The same request fails the same way, so it isn't retried.
+    #[error("the request's cost cannot be estimated")]
+    Unpriceable,
     #[error("internal error")]
     Internal,
 }
+
+/// Anthropic's SDKs obey this before the status: `false` stops a retry of
+/// a 403 or 500 that would fail the same way, `true` asks for one.
+const SHOULD_RETRY: &str = "x-should-retry";
+const RETRY_AFTER: &str = "retry-after";
+/// Seconds a client should wait before retrying a briefly unavailable store.
+const RETRY_AFTER_SECS: &str = "1";
 
 impl GatewayError {
     /// HTTP status sent to the client.
@@ -54,7 +66,29 @@ impl GatewayError {
             Self::UpstreamTimeout => StatusCode::GATEWAY_TIMEOUT,
             Self::AuthUnavailable | Self::BudgetUnavailable => StatusCode::SERVICE_UNAVAILABLE,
             Self::BudgetExhausted(_) | Self::ModelNotPriced => StatusCode::FORBIDDEN,
-            Self::Internal => StatusCode::INTERNAL_SERVER_ERROR,
+            Self::Unpriceable | Self::Internal => StatusCode::INTERNAL_SERVER_ERROR,
+        }
+    }
+
+    /// `x-should-retry` and `retry-after`, for the errors whose outcome a
+    /// retry would or wouldn't change; none for the rest, so clients use
+    /// their own defaults.
+    fn retry_headers(&self) -> &'static [(&'static str, &'static str)] {
+        match self {
+            Self::BudgetExhausted(_) | Self::ModelNotPriced | Self::Unpriceable => {
+                &[(SHOULD_RETRY, "false")]
+            }
+            Self::AuthUnavailable | Self::BudgetUnavailable => {
+                &[(SHOULD_RETRY, "true"), (RETRY_AFTER, RETRY_AFTER_SECS)]
+            }
+            Self::MissingKey
+            | Self::NotFound
+            | Self::InvalidKey
+            | Self::BadRequest(_)
+            | Self::PayloadTooLarge
+            | Self::UpstreamUnavailable
+            | Self::UpstreamTimeout
+            | Self::Internal => &[],
         }
     }
 
@@ -70,6 +104,7 @@ impl GatewayError {
             | Self::UpstreamTimeout
             | Self::AuthUnavailable
             | Self::BudgetUnavailable
+            | Self::Unpriceable
             | Self::Internal => "api_error",
         }
     }
@@ -81,7 +116,14 @@ impl IntoResponse for GatewayError {
             "type": "error",
             "error": { "type": self.error_type(), "message": self.to_string() },
         });
-        (self.status(), Json(body)).into_response()
+        let mut response = (self.status(), Json(body)).into_response();
+        for &(name, value) in self.retry_headers() {
+            response.headers_mut().insert(
+                HeaderName::from_static(name),
+                HeaderValue::from_static(value),
+            );
+        }
+        response
     }
 }
 
@@ -165,5 +207,70 @@ mod tests {
             assert_eq!(body["error"]["type"], error_type);
             assert_eq!(body["error"]["message"], message);
         }
+    }
+
+    #[test]
+    fn refusals_that_will_fail_again_say_not_to_retry() {
+        for error in [
+            GatewayError::BudgetExhausted("daily budget exhausted for this team"),
+            GatewayError::ModelNotPriced,
+            GatewayError::Unpriceable,
+        ] {
+            // Act
+            let response = error.into_response();
+
+            // Assert
+            assert_eq!(response.headers()["x-should-retry"], "false");
+            assert!(response.headers().get("retry-after").is_none());
+        }
+    }
+
+    #[test]
+    fn a_store_that_is_briefly_unavailable_says_to_retry_after_a_second() {
+        for error in [
+            GatewayError::BudgetUnavailable,
+            GatewayError::AuthUnavailable,
+        ] {
+            // Act
+            let response = error.into_response();
+
+            // Assert
+            assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+            assert_eq!(response.headers()["x-should-retry"], "true");
+            assert_eq!(response.headers()["retry-after"], "1");
+        }
+    }
+
+    #[test]
+    fn other_errors_leave_retrying_to_the_client() {
+        for error in [
+            GatewayError::InvalidKey,
+            GatewayError::BadRequest("x"),
+            GatewayError::UpstreamUnavailable,
+            GatewayError::UpstreamTimeout,
+            GatewayError::Internal,
+        ] {
+            // Act
+            let response = error.into_response();
+
+            // Assert
+            assert!(response.headers().get("x-should-retry").is_none());
+            assert!(response.headers().get("retry-after").is_none());
+        }
+    }
+
+    #[tokio::test]
+    async fn an_unpriceable_estimate_is_a_500_with_a_static_message() {
+        // Act
+        let response = GatewayError::Unpriceable.into_response();
+
+        // Assert
+        assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        let body = body_json(response).await;
+        assert_eq!(body["error"]["type"], "api_error");
+        assert_eq!(
+            body["error"]["message"],
+            "the request's cost cannot be estimated"
+        );
     }
 }

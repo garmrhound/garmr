@@ -1,6 +1,6 @@
 # Usage accounting
 
-Budgets (milestone 2) will be charged from usage records, so the pieces that produce them are built never to under-count silently. Whenever tokens might have been spent where Garmr could not see them, the record says so with `usage_uncertain`.
+Budgets are charged from usage records, so the pieces that produce them are built never to under-count silently. Whenever tokens might have been spent where Garmr could not see them, the record says so with `usage_uncertain`.
 
 ## The pipeline
 
@@ -111,13 +111,23 @@ Admission keeps room in the queue for every request it lets in (`store::backlog`
 |---|---|
 | No ticket (refused, or never admitted) | nothing |
 | Never reached the provider | 0 (a strict hold is released) |
-| The provider answered with an error status | 0, flagged `upstream_error` (Anthropic's docs don't say whether these are billed; reconciliation in milestone 3 will check) |
+| The provider answered with an error status | 0, flagged `upstream_error` (Anthropic's docs don't say whether these are billed; reconciliation in milestone 6 will check) |
 | 2xx, complete, usage certain, model and every price dimension known | the priced actual, flagged `exceeded_estimate` if above the estimate |
 | Anything else: cut short, errored mid-stream, client gone, usage missing or uncertain, unpriceable | the larger of the estimate and the priced known part, flagged with the reasons and `counted_estimate` |
 
 A replayed settlement changes nothing (the ledger's key), spend counts against the periods the request started in, and the price is as of its start.
 
 While Postgres is down, settlements go to the outage buffer instead, flagged `during_outage`, and are replayed in order once it is back (see [operations](operations.md#budget-store-outages)). The same table decides what each counts.
+
+## Remaining budget in headers
+
+The `x-garmr-budget-*` headers on a response (see [clients](clients.md#seeing-what-is-left)) are admission-time estimates, not settled figures. They come from the same spend that admission judged the request against:
+
+- **Under `strict`** the request's own hold is already taken off, so the figure is the budget minus this request's estimate. It errs low, and it is the estimate, not the cost.
+- **Under `loose`** nothing is held, so the figure is what the budget had left when the request was admitted.
+- **Settlement comes later.** The next response shows the spend as settled by then, which may differ. A response is never updated afterwards, so a long stream shows the figure it started with.
+
+The headers are computed from team and developer budgets only. The organisation's budget is never in them, so a header can show money left while the org cap still refuses (see [clients](clients.md#seeing-what-is-left)).
 
 ## When is usage "uncertain"?
 
@@ -137,7 +147,7 @@ While Postgres is down, settlements go to the outage buffer instead, flagged `du
 | Usage missing a required count, the model, or the final `message_delta` | the counts seen | **true** | the price could be too low |
 | A pricing dimension or the response model contradicts an earlier event | counts, dimension `unknown` | **true** | the price is unclear |
 
-Uncertain records are logged at `warn`. Milestone 2 will charge a reservation, the input estimate plus `max_tokens`, for any record that is uncertain, `truncated` or has no usage. Garmr fails closed, never open.
+Uncertain records are logged at `warn`. Settlement charges an uncertain, `truncated` or usage-less record the larger of the estimate and the known part (the table above), so Garmr fails closed, never open.
 
 ## Pricing details in the record
 
@@ -159,4 +169,4 @@ Also `uncertain`, because the price could otherwise come out too low:
 
 The other counts in the event still count. Nested objects are read with purpose-built types that skip unknown keys without storing them, so a large response can't inflate into a large in-memory tree. `output_tokens_details.thinking_tokens` is not read: it is already included in `output_tokens`.
 
-The record's `model` is the client's label. Pricing (milestone 2) uses `response_model`.
+The record's `model` is the client's label. Pricing uses `response_model`.

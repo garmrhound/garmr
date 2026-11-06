@@ -13,6 +13,7 @@ Sequence diagrams for `POST /v1/messages`. The participants are the same in ever
 | Anthropic | The upstream API, reached over HTTPS with the operator key |
 | Body | `metering::MeteredBody`, the response body wrapper |
 | Sink | `UsageSink`: the gateway's is `store::LedgerSink`, which logs the record and queues its settlement (the real cost, written to the ledger and counters by a background writer) |
+| MyBudget | `my_budget::my_budget`, `GET /garmr/v1/budget`: what the caller has left (section 7) |
 
 ## 1. Non-streaming success
 
@@ -47,7 +48,7 @@ sequenceDiagram
     H->>Rec: with_upstream_request_id(request-id)
     H->>H: Meter::for_response → Json meter
     H->>B: wrap upstream body, move Recorder into it
-    H-->>R: response (status 200, allowlisted headers)
+    H-->>R: response (status 200, allowlisted upstream headers,<br/>then x-garmr-budget-* from the view)
     R-->>C: + x-garmr-request-id
     loop each chunk
         AN-->>B: bytes
@@ -156,13 +157,15 @@ sequenceDiagram
     else a budget refuses (strict: the estimate doesn't fit; loose: already used up)
         H->>Rec: fail(403, upstream none, uncertain = false)
         Rec->>S: record (no ticket, nothing held)
-        H-->>C: 403 permission_error "daily budget exhausted for this developer"
+        H-->>C: 403 permission_error, x-should-retry: false,<br/>x-garmr-budget-exhausted: developer/daily (not for the org)
     else model not priced and the policy is block
-        H-->>C: 403 permission_error, record without a ticket
+        H-->>C: 403 permission_error, x-should-retry: false, record without a ticket
+    else the estimate's cost can't be computed
+        H-->>C: 500 api_error, x-should-retry: false, record without a ticket
     else budget store down and the policy is block
-        H-->>C: 503 api_error, record without a ticket
+        H-->>C: 503 api_error, x-should-retry: true, retry-after: 1, record without a ticket
     else budget store down and the policy is allow, but the outage buffer is full
-        H-->>C: 503 api_error, record without a ticket
+        H-->>C: 503 api_error, x-should-retry: true, retry-after: 1, record without a ticket
     else cannot connect to Anthropic
         H->>AN: connect
         AN--xH: connection refused / DNS failure
@@ -196,7 +199,9 @@ sequenceDiagram
     end
 ```
 
-Any other upstream status (400, 404, 429, 500, 529…) is passed through unchanged as a normal response body, as in diagram 1, together with `retry-after` and the rate-limit headers. The record keeps the status and notes that there is no usage.
+Any other upstream status (400, 404, 429, 500, 529…) is passed through unchanged as a normal response body, as in diagram 1, together with the allowlisted headers (`retry-after`, `x-should-retry`, the rate-limit headers). The record keeps the status and notes that there is no usage.
+
+Once a request is admitted, every response from this point on, including the 502 and 504 above, also carries the `x-garmr-budget-*` headers. Garmr adds them after the upstream allowlist, so an upstream response can't set them.
 
 ## 5. Client disconnects
 
@@ -238,7 +243,7 @@ How the record marks an incomplete count after a mid-body disconnect:
 | SSE stream | tokens seen so far (input known, output partial) | `truncated` | `false` unless the parser hit something unreadable |
 | JSON body | none (an unfinished JSON body can't be parsed) | `truncated` | `true` |
 
-Milestone 2 bills `truncated` and uncertain records conservatively, from a reservation (see the plan).
+Settlement bills `truncated` and uncertain records conservatively, as the table in [usage accounting](usage-accounting.md#settlement) shows.
 
 ## 6. Upstream fails mid-stream
 
@@ -265,6 +270,40 @@ sequenceDiagram
     B--xC: stream aborted (headers already sent, so no error status)
 ```
 
+## 7. Budget endpoint: `GET /garmr/v1/budget`
+
+What the caller has left of their own and their team's budgets, from the same spend and the same rule as admission. It holds nothing and writes nothing. The org's budget is never included.
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant C as Client
+    participant A as Auth
+    participant H as my_budget handler
+    participant G as Gate (PgBudgetGate)
+    participant PG as Postgres
+    participant M as Memory (outage counters)
+
+    C->>A: GET /garmr/v1/budget<br/>x-api-key: sk-garmr-…
+    A->>A: same key checks as POST /v1/messages (memory only)
+    A->>H: request + identity
+    alt all 4 read slots taken
+        H-->>C: 503 api_error, x-should-retry: true, retry-after: 1
+    else a slot is free
+        H->>G: remaining(identity, now)
+        alt store up
+            G->>PG: one unlocked read of the counters<br/>(2 s wait for a connection, then reserve_timeout)
+            PG-->>G: spend
+        else store recovering or down
+            G->>M: spend held in memory
+        end
+        G-->>H: view (own and team budgets)
+        H-->>C: 200 JSON: as_of, budgets, tightest
+    end
+```
+
+A connection lost during the read marks the store down, and the answer comes from memory, as admission does. A busy read gives the same 503 as the first case.
+
 ## Status codes at a glance
 
 | Situation | Client sees | `upstream_status` | Usage record? |
@@ -272,14 +311,17 @@ sequenceDiagram
 | Success | upstream status (200) | 200 | yes |
 | Missing or bad gateway key | 401 | none | no, throttled warning only |
 | Repeated or conflicting auth headers | 400 | none | no |
-| Key store down (M2) | 503 | none | no |
+| Key store unavailable (none in use: the control cache always answers) | 503, `x-should-retry: true` | none | no |
 | Body over 32 MiB | 413 `request_too_large` | none | yes |
 | Body not one JSON object; `max_tokens` missing or not positive; a field repeated (top level or in a tool); a tool's `max_uses` over 1000; nesting past 128 levels | 400 `invalid_request_error` | none | yes, no ticket |
-| A budget refuses | 403 `permission_error`, naming the period and whose budget | none | yes, no ticket |
-| Model not priced, policy block | 403 `permission_error` | none | yes, no ticket |
-| Budget store down, policy block | 503 `api_error` | none | yes, no ticket |
+| A budget refuses | 403 `permission_error`, naming the period and whose budget; `x-should-retry: false`; `x-garmr-budget-exhausted` for a team or developer budget, never the org's | none | yes, no ticket |
+| Model not priced, policy block | 403 `permission_error`, `x-should-retry: false` | none | yes, no ticket |
+| Estimate can't be priced | 500 `api_error`, `x-should-retry: false` | none | yes, no ticket |
+| Budget store down, policy block | 503 `api_error`, `x-should-retry: true`, `retry-after: 1` | none | yes, no ticket |
 | Budget store down, policy allow | as if up: admitted from the in-memory counters (or 403 if a budget refuses), flagged `during_outage` | as usual | yes |
-| Budget store down, policy allow, outage buffer full | 503 `api_error` | none | yes, no ticket |
+| Budget store down, policy allow, outage buffer full | 503 `api_error`, `x-should-retry: true`, `retry-after: 1` | none | yes, no ticket |
+| Admitted, any response (success, streamed, upstream error) | the response, plus `x-garmr-budget-*` headers for the tightest own or team budget | as usual | as usual |
+| `GET /garmr/v1/budget` | 200 JSON; 503 when its reads (a quarter of the pool, four at most) are all running, or the store is busy; 401 without a valid key | none | no |
 | `GET /v1/messages` | 401 without a key, 405 with a valid one (auth runs first) | none | no |
 | Cannot connect (refused, DNS) | 502 | none | yes |
 | Connect timeout | 504 | none | yes |

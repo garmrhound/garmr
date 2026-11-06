@@ -22,6 +22,14 @@ pub const ADMIN_TOKEN_ENV: &str = "GARMR_ADMIN_TOKEN";
 pub const MIN_ADMIN_TOKEN_BYTES: usize = 32;
 const DEFAULT_ADMIN_LISTEN_ADDR: SocketAddr =
     SocketAddr::new(std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST), 8081);
+/// The metrics listener's optional bearer token. Without it, scrapes need
+/// no token (as Prometheus expects), so keep the port private.
+pub const METRICS_TOKEN_ENV: &str = "GARMR_METRICS_TOKEN";
+/// Shortest metrics token accepted, when one is set.
+pub const MIN_METRICS_TOKEN_BYTES: usize = 32;
+/// 9464 is the port Prometheus exporters conventionally use.
+const DEFAULT_METRICS_LISTEN_ADDR: SocketAddr =
+    SocketAddr::new(std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST), 9464);
 /// Appended to a secret's variable name to name a file holding it instead,
 /// as Docker and Kubernetes secrets mount them.
 const FILE_SUFFIX: &str = "_FILE";
@@ -124,6 +132,19 @@ pub struct Config {
     pub budget: BudgetConfig,
     /// The admin API; `None` when the file has no `[admin]` section.
     pub admin: Option<AdminConfig>,
+    /// Prometheus metrics; `None` when the file has no `[metrics]` section.
+    pub metrics: Option<MetricsConfig>,
+}
+
+/// The metrics listener: `GET /metrics`, from memory only.
+#[derive(Debug, Clone)]
+pub struct MetricsConfig {
+    pub listen_addr: SocketAddr,
+    /// Adds a `developer` label to requests and spend: one series per
+    /// developer, so off by default.
+    pub per_developer: bool,
+    /// Required as a bearer token when set.
+    pub token: Option<Secret>,
 }
 
 /// The admin API's own listener and bearer token.
@@ -188,6 +209,7 @@ struct FileConfig {
     #[serde(default)]
     budget: FileBudget,
     admin: Option<FileAdmin>,
+    metrics: Option<FileMetrics>,
     /// Only so an old config gets a helpful error instead of "unknown field".
     keys: Option<toml::Value>,
 }
@@ -210,6 +232,14 @@ struct FileUpstream {
 #[serde(deny_unknown_fields)]
 struct FileAdmin {
     listen_addr: Option<SocketAddr>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct FileMetrics {
+    listen_addr: Option<SocketAddr>,
+    per_developer: Option<bool>,
+    allow_unauthenticated: Option<bool>,
 }
 
 #[derive(Deserialize, Default)]
@@ -258,6 +288,11 @@ impl Config {
             .admin
             .map(|admin| validate_admin(admin, file.server.listen_addr, &env))
             .transpose()?;
+        let admin_addr = admin.as_ref().map(|admin| admin.listen_addr);
+        let metrics = file
+            .metrics
+            .map(|metrics| validate_metrics(metrics, file.server.listen_addr, admin_addr, &env))
+            .transpose()?;
 
         Ok(Self {
             listen_addr: file.server.listen_addr,
@@ -273,6 +308,7 @@ impl Config {
                 )?,
             },
             admin,
+            metrics,
         })
     }
 }
@@ -295,6 +331,58 @@ fn validate_admin(
         )));
     }
     Ok(AdminConfig { listen_addr, token })
+}
+
+fn validate_metrics(
+    raw: FileMetrics,
+    gateway: SocketAddr,
+    admin: Option<SocketAddr>,
+    env: &impl Fn(&str) -> Option<String>,
+) -> Result<MetricsConfig, ConfigError> {
+    let listen_addr = raw.listen_addr.unwrap_or(DEFAULT_METRICS_LISTEN_ADDR);
+    if overlaps(listen_addr, gateway) || admin.is_some_and(|admin| overlaps(listen_addr, admin)) {
+        return Err(ConfigError::Invalid(
+            "metrics.listen_addr must differ from server.listen_addr and admin.listen_addr"
+                .to_string(),
+        ));
+    }
+    let token = optional_secret(env, METRICS_TOKEN_ENV)?;
+    // Spend by team and model, health and snapshot age: reachable from the
+    // network only with a token, or by saying so.
+    if token.is_none()
+        && !listen_addr.ip().is_loopback()
+        && !raw.allow_unauthenticated.unwrap_or(false)
+    {
+        return Err(ConfigError::Invalid(format!(
+            "metrics.listen_addr is beyond loopback: set {METRICS_TOKEN_ENV}, or \
+             metrics.allow_unauthenticated = true for a private network"
+        )));
+    }
+    if token
+        .as_ref()
+        .is_some_and(|token| token.expose().len() < MIN_METRICS_TOKEN_BYTES)
+    {
+        return Err(ConfigError::Invalid(format!(
+            "{METRICS_TOKEN_ENV} must be at least {MIN_METRICS_TOKEN_BYTES} bytes"
+        )));
+    }
+    Ok(MetricsConfig {
+        listen_addr,
+        per_developer: raw.per_developer.unwrap_or(false),
+        token,
+    })
+}
+
+/// Like [`secret`], but `None` when neither `name` nor `<name>_FILE` is set.
+fn optional_secret(
+    env: &impl Fn(&str) -> Option<String>,
+    name: &'static str,
+) -> Result<Option<Secret>, ConfigError> {
+    let file_var = format!("{name}{FILE_SUFFIX}");
+    if env(name).is_none() && env(&file_var).is_none() {
+        return Ok(None);
+    }
+    secret(env, name).map(Some)
 }
 
 /// Whether two listeners would claim the same port: the same port on the

@@ -454,3 +454,116 @@ fn the_admin_token_is_redacted_from_debug_output() {
         "{debug}"
     );
 }
+
+#[test]
+fn metrics_are_off_without_a_metrics_section() {
+    // Act
+    let config = Config::parse(&config_toml(""), env_with_secrets).unwrap();
+
+    // Assert
+    assert!(config.metrics.is_none());
+}
+
+#[test]
+fn an_empty_metrics_section_listens_on_loopback_with_no_token_or_developer_labels() {
+    // Act
+    let config = Config::parse(&config_toml("[metrics]\n"), env_with_secrets).unwrap();
+
+    // Assert
+    let metrics = config.metrics.unwrap();
+    assert_eq!(metrics.listen_addr, "127.0.0.1:9464".parse().unwrap());
+    assert!(!metrics.per_developer);
+    assert!(metrics.token.is_none());
+}
+
+#[test]
+fn the_metrics_token_and_developer_labels_are_read_when_set() {
+    // Arrange
+    let token = "m".repeat(MIN_METRICS_TOKEN_BYTES);
+    let env = |name: &str| match name {
+        METRICS_TOKEN_ENV => Some(token.clone()),
+        other => env_with_secrets(other),
+    };
+    let source = config_toml("[metrics]\nlisten_addr = \"127.0.0.1:9100\"\nper_developer = true\n");
+
+    // Act
+    let metrics = Config::parse(&source, env).unwrap().metrics.unwrap();
+
+    // Assert
+    assert_eq!(metrics.listen_addr, "127.0.0.1:9100".parse().unwrap());
+    assert!(metrics.per_developer);
+    assert_eq!(metrics.token.unwrap().expose(), token);
+}
+
+#[test]
+fn a_short_metrics_token_is_refused_without_echoing_it() {
+    // Arrange
+    let env = |name: &str| match name {
+        METRICS_TOKEN_ENV => Some("short-metrics-secret".to_string()),
+        other => env_with_secrets(other),
+    };
+
+    // Act
+    let error = Config::parse(&config_toml("[metrics]\n"), env).unwrap_err();
+
+    // Assert
+    let text = error.to_string();
+    assert!(text.contains(METRICS_TOKEN_ENV), "{text}");
+    assert!(!text.contains("short-metrics-secret"), "{text}");
+}
+
+#[test]
+fn the_metrics_listener_cannot_share_the_gateway_or_admin_address() {
+    for source in [
+        config_toml("[metrics]\nlisten_addr = \"127.0.0.1:8080\"\n"),
+        config_toml("[metrics]\nlisten_addr = \"0.0.0.0:8080\"\n"),
+        config_toml("[admin]\n[metrics]\nlisten_addr = \"127.0.0.1:8081\"\n"),
+    ] {
+        // Act
+        let error = Config::parse(&source, env_with_admin_token).unwrap_err();
+
+        // Assert
+        assert!(
+            error
+                .to_string()
+                .contains("metrics.listen_addr must differ"),
+            "{source}: {error}"
+        );
+    }
+}
+
+#[test]
+fn an_unknown_metrics_setting_is_refused() {
+    // Act
+    let result = Config::parse(&config_toml("[metrics]\nport = 9464\n"), env_with_secrets);
+
+    // Assert
+    assert!(
+        matches!(result, Err(ConfigError::Parse { .. })),
+        "{result:?}"
+    );
+}
+
+#[test]
+fn metrics_beyond_loopback_need_a_token_or_an_explicit_choice() {
+    // Arrange
+    let open = config_toml("[metrics]\nlisten_addr = \"0.0.0.0:9464\"\n");
+    let chosen =
+        config_toml("[metrics]\nlisten_addr = \"0.0.0.0:9464\"\nallow_unauthenticated = true\n");
+    let token = "m".repeat(MIN_METRICS_TOKEN_BYTES);
+    let with_token = |name: &str| match name {
+        METRICS_TOKEN_ENV => Some(token.clone()),
+        other => env_with_secrets(other),
+    };
+
+    // Act
+    let refused = Config::parse(&open, env_with_secrets);
+    let allowed = Config::parse(&chosen, env_with_secrets);
+    let tokened = Config::parse(&open, with_token);
+
+    // Assert
+    let error = refused.unwrap_err().to_string();
+    assert!(error.contains("beyond loopback"), "{error}");
+    assert!(allowed.unwrap().metrics.unwrap().token.is_none());
+    assert!(tokened.unwrap().metrics.unwrap().token.is_some());
+}

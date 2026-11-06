@@ -12,8 +12,11 @@ pub mod identity;
 pub mod keygen;
 pub mod logging;
 pub mod metering;
+pub mod metrics;
+pub mod metrics_api;
 pub mod model_name;
 pub mod money;
+pub mod my_budget;
 pub mod period;
 pub mod policy;
 pub mod pricing;
@@ -26,6 +29,8 @@ pub mod toml_error;
 pub mod usage;
 
 use std::sync::Arc;
+
+use tokio::sync::Semaphore;
 
 use axum::{
     Router,
@@ -40,6 +45,7 @@ use crate::{
     budget::BudgetGate,
     error::GatewayError,
     identity::KeyStore,
+    metrics::Metrics,
     proxy::Upstream,
     record::{LogUsageSink, UsageSink},
 };
@@ -55,6 +61,10 @@ pub struct AppState {
     pub usage_sink: Arc<dyn UsageSink>,
     /// Admits (or refuses) each request before it is sent.
     pub budget: Arc<dyn BudgetGate>,
+    /// Bounds the "my budget" endpoint ([`my_budget::MAX_CONCURRENT_BUDGET_READS`]).
+    budget_reads: Arc<Semaphore>,
+    /// Counts admissions; `main` shares it with the metrics listener.
+    pub metrics: Arc<Metrics>,
 }
 
 impl AppState {
@@ -70,7 +80,24 @@ impl AppState {
             upstream,
             usage_sink: Arc::new(LogUsageSink),
             budget,
+            budget_reads: Arc::new(Semaphore::new(my_budget::MAX_CONCURRENT_BUDGET_READS)),
+            metrics: Arc::new(Metrics::new(false)),
         }
+    }
+
+    /// Allows `reads` "my budget" reads at once (see [`my_budget::budget_reads_for`]).
+    #[must_use]
+    pub fn with_budget_reads(self, reads: usize) -> Self {
+        Self {
+            budget_reads: Arc::new(Semaphore::new(reads.max(1))),
+            ..self
+        }
+    }
+
+    /// Counts into `metrics`, the instance the metrics listener serves.
+    #[must_use]
+    pub fn with_metrics(self, metrics: Arc<Metrics>) -> Self {
+        Self { metrics, ..self }
     }
 
     /// Replaces the default log sink, e.g. with a recording sink in tests.
@@ -82,9 +109,11 @@ impl AppState {
 
 /// Builds the HTTP router. `main` and the integration tests both use this.
 pub fn build_app(state: AppState) -> Router {
-    // Everything under `/v1` needs a gateway key; `/healthz` does not.
+    // Everything under `/v1` and `/garmr/v1` needs a gateway key; `/healthz`
+    // does not.
     let api = Router::new()
         .route("/v1/messages", post(proxy::messages))
+        .route("/garmr/v1/budget", get(my_budget::my_budget))
         .layer(DefaultBodyLimit::max(proxy::MAX_REQUEST_BODY_BYTES))
         .route_layer(from_fn_with_state(state.clone(), auth::require_identity));
 

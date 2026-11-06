@@ -684,3 +684,202 @@ async fn shutdown_while_replaying_stops_in_time_and_accounts_for_every_write(poo
     assert!(took < Duration::from_secs(3), "stopped in {took:?}");
     assert_eq!(outage.buffered(), 0);
 }
+
+#[sqlx::test]
+async fn an_admission_from_memory_carries_what_is_left(pool: PgPool) {
+    // Arrange: a team budget of $1 under a large org cap; one hold is taken
+    // in Postgres before the outage.
+    let acme = org(
+        &pool,
+        "acme",
+        ALICE_KEY,
+        1_000_000_000,
+        Enforcement::Strict,
+        StoreUnavailable::Allow,
+    )
+    .await;
+    let team_budget = NewBudget {
+        org_id: acme.org,
+        target: BudgetTarget::Team(acme.team),
+        period: Period::Daily,
+        limit: BudgetLimit::new(Some(Micros::new(1_000_000)), None).expect("limit"),
+        effective_from: None,
+    };
+    let mut admin_conn = conn(&pool).await;
+    admin::create_budget(&mut admin_conn, &ctx(), team_budget)
+        .await
+        .expect("team budget");
+    let rig = Rig::start(&pool, 64).await;
+    let who = rig.identity(ALICE_KEY);
+    let left = |admission: &Admission| admission.view.tightest_usd().map(|t| t.remaining.get());
+    let before = rig
+        .admit(&who, &RequestId::generate())
+        .await
+        .expect("held in Postgres");
+
+    // Act: Postgres goes away.
+    rig.relay.unplug();
+    let during = rig
+        .admit(&who, &RequestId::generate())
+        .await
+        .expect("admitted from memory");
+
+    // Assert: memory counts the hold taken before the outage.
+    let cost = before.held.get();
+    assert!(during.during_outage);
+    assert_eq!(left(&before), Some(1_000_000 - cost));
+    assert_eq!(left(&during), Some(1_000_000 - 2 * cost));
+}
+
+#[sqlx::test]
+async fn remaining_during_an_outage_comes_from_memory(pool: PgPool) {
+    // Arrange: a $1 team budget; one hold taken before Postgres goes away.
+    let acme = org(
+        &pool,
+        "acme",
+        ALICE_KEY,
+        1_000_000_000,
+        Enforcement::Strict,
+        StoreUnavailable::Allow,
+    )
+    .await;
+    let team_budget = NewBudget {
+        org_id: acme.org,
+        target: BudgetTarget::Team(acme.team),
+        period: Period::Daily,
+        limit: BudgetLimit::new(Some(Micros::new(1_000_000)), None).expect("limit"),
+        effective_from: None,
+    };
+    let mut admin_conn = conn(&pool).await;
+    admin::create_budget(&mut admin_conn, &ctx(), team_budget)
+        .await
+        .expect("team budget");
+    let rig = Rig::start(&pool, 64).await;
+    let who = rig.identity(ALICE_KEY);
+    let held = rig
+        .admit(&who, &RequestId::generate())
+        .await
+        .expect("held in Postgres")
+        .held
+        .get();
+
+    // Act
+    rig.relay.unplug();
+    let during = rig.gate.remaining(&who, UtcDateTime::now()).await;
+
+    // Assert
+    let left = during
+        .expect("answered from memory")
+        .tightest_usd()
+        .map(|t| t.remaining.get());
+    assert_eq!(left, Some(1_000_000 - held));
+}
+
+#[sqlx::test]
+async fn losing_the_store_is_counted_once(pool: PgPool) {
+    // Arrange
+    org(
+        &pool,
+        "acme",
+        ALICE_KEY,
+        1_000_000_000,
+        Enforcement::Strict,
+        StoreUnavailable::Allow,
+    )
+    .await;
+    let rig = Rig::start(&pool, 64).await;
+    let metrics = Arc::new(garmr::metrics::Metrics::new(false));
+    rig.outage.attach_metrics(Arc::clone(&metrics));
+    let who = rig.identity(ALICE_KEY);
+
+    // Act: two requests after Postgres goes away.
+    rig.relay.unplug();
+    for _ in 0..2 {
+        rig.admit(&who, &RequestId::generate())
+            .await
+            .expect("admitted from memory");
+    }
+
+    // Assert
+    let stats = rig.outage.stats();
+    let text = garmr::metrics::render(&metrics, &garmr::metrics::Gauges::default());
+    assert!(text.contains("garmr_store_down_total 1\n"), "{text}");
+    assert_eq!(stats.health, Health::Down);
+    assert!(stats.unhealthy_for.is_some());
+}
+
+/// The refusal count for `reason` in a scrape of `metrics`.
+fn refusals(metrics: &garmr::metrics::Metrics, reason: &str) -> String {
+    let text = garmr::metrics::render(metrics, &garmr::metrics::Gauges::default());
+    text.lines()
+        .find(|line| {
+            line.starts_with(&format!(
+                "garmr_admission_refusals_total{{reason=\"{reason}\"}}"
+            ))
+        })
+        .and_then(|line| line.rsplit(' ').next())
+        .unwrap_or("missing")
+        .to_owned()
+}
+
+#[sqlx::test]
+async fn a_refusal_under_the_block_policy_is_counted_as_outage_block(pool: PgPool) {
+    // Arrange
+    org(
+        &pool,
+        "acme",
+        ALICE_KEY,
+        1_000_000_000,
+        Enforcement::Strict,
+        StoreUnavailable::Block,
+    )
+    .await;
+    let rig = Rig::start(&pool, 64).await;
+    let metrics = Arc::new(garmr::metrics::Metrics::new(false));
+    rig.outage.attach_metrics(Arc::clone(&metrics));
+    let who = rig.identity(ALICE_KEY);
+
+    // Act
+    rig.relay.unplug();
+    let refused = rig.admit(&who, &RequestId::generate()).await;
+
+    // Assert
+    assert!(
+        matches!(refused, Err(AdmitError::StoreUnavailable)),
+        "{refused:?}"
+    );
+    assert_eq!(refusals(&metrics, "outage_block"), "1");
+    assert_eq!(refusals(&metrics, "buffer_full"), "0");
+}
+
+#[sqlx::test]
+async fn a_refusal_by_a_full_buffer_is_counted_as_buffer_full(pool: PgPool) {
+    // Arrange: room for one strict request's hold and settlement.
+    org(
+        &pool,
+        "acme",
+        ALICE_KEY,
+        100_000_000,
+        Enforcement::Strict,
+        StoreUnavailable::Allow,
+    )
+    .await;
+    let rig = Rig::start(&pool, 3).await;
+    let metrics = Arc::new(garmr::metrics::Metrics::new(false));
+    rig.outage.attach_metrics(Arc::clone(&metrics));
+    let who = rig.identity(ALICE_KEY);
+    rig.relay.unplug();
+
+    // Act
+    let first = rig.admit(&who, &RequestId::generate()).await;
+    let second = rig.admit(&who, &RequestId::generate()).await;
+
+    // Assert
+    assert!(first.is_ok(), "{first:?}");
+    assert!(
+        matches!(second, Err(AdmitError::StoreUnavailable)),
+        "{second:?}"
+    );
+    assert_eq!(refusals(&metrics, "buffer_full"), "1");
+    assert_eq!(refusals(&metrics, "outage_block"), "0");
+}

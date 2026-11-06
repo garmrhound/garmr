@@ -38,6 +38,7 @@ use crate::{
         Admission,
         settle::{DURING_OUTAGE_FLAG, Settlement, budget_spend},
     },
+    metrics::Event,
     period::PeriodStarts,
     policy::Enforcement,
     record::{LogUsageSink, UsageRecord, UsageSink},
@@ -161,7 +162,11 @@ impl UsageSink for LedgerSink {
             self.queued.fetch_sub(1, Ordering::SeqCst);
             let (TrySendError::Full(pending) | TrySendError::Closed(pending)) = error;
             self.outage.release(&pending.admission);
-            lost(&pending, "the settlement queue is full or closed");
+            lost(
+                &self.outage,
+                &pending,
+                "the settlement queue is full or closed",
+            );
         }
     }
 }
@@ -180,7 +185,8 @@ impl Drop for HandedOver<'_> {
 
 /// Logs a settlement that won't be written, with what is needed to apply
 /// it by hand.
-pub(super) fn lost(pending: &Pending, why: &'static str) {
+pub(super) fn lost(outage: &Outage, pending: &Pending, why: &'static str) {
+    outage.event(Event::SettlementLost);
     let identity = &pending.record.identity;
     let admission = &pending.admission;
     tracing::error!(

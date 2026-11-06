@@ -42,6 +42,7 @@ services:
     ports:
       - "127.0.0.1:8080:8080"   # gateway
       - "127.0.0.1:8081:8081"   # admin API
+      - "127.0.0.1:9464:9464"   # metrics
     # Garmr drains open requests for up to 7 s, then flushes settlements
     # for up to 2 s; Docker must not kill it sooner.
     stop_grace_period: 10s

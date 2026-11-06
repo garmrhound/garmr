@@ -42,6 +42,25 @@ pub fn gateway_with_sink(base_url: &str, upstream_extra: &str) -> (Router, Arc<R
     (app, sink)
 }
 
+/// Like [`gateway_with_gate`], counting into `metrics` as `main` does.
+pub fn gateway_with_metrics(
+    base_url: &str,
+    budget: Arc<dyn BudgetGate>,
+    metrics: Arc<garmr::metrics::Metrics>,
+) -> Router {
+    let catalog = Arc::new(garmr::pricing::Catalog::built_in().expect("catalog"));
+    let sink = Arc::new(garmr::metrics::MetricsSink::new(
+        Arc::new(RecordingSink::default()),
+        Arc::clone(&metrics),
+        catalog,
+    ));
+    build_app(
+        state_with(base_url, "", budget)
+            .with_usage_sink(sink)
+            .with_metrics(metrics),
+    )
+}
+
 /// Like [`gateway_with_sink`], with `budget` deciding admission.
 pub fn gateway_with_gate(
     base_url: &str,

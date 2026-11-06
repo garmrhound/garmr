@@ -10,15 +10,20 @@
 
 pub mod estimate;
 pub mod facts;
+pub mod headers;
 pub mod rules;
 pub mod settle;
+mod view;
 
 use std::sync::Arc;
 
 use futures_util::future::BoxFuture;
 use time::UtcDateTime;
 
-pub use self::facts::{FactsError, RequestFacts, ToolUses};
+pub use self::{
+    facts::{FactsError, RequestFacts, ToolUses},
+    view::{BudgetView, Remaining, Tightest},
+};
 use crate::{
     error::GatewayError,
     identity::Identity,
@@ -75,6 +80,9 @@ pub struct Admission {
     /// down (the `allow` outage policy); the ledger flags it
     /// `during_outage`.
     pub during_outage: bool,
+    /// What the caller has left of their own and team budgets once this
+    /// request is held (never the org's), for the response headers.
+    pub view: BudgetView,
     /// The prices in force at admission, used again to price the response,
     /// so settling never takes a lock or sees a later price change. Its
     /// catalog names the provider.
@@ -102,6 +110,7 @@ impl std::fmt::Debug for Admission {
             .field("model_listed", &self.model_listed)
             .field("over_limit", &self.over_limit)
             .field("during_outage", &self.during_outage)
+            .field("view", &self.view)
             .finish_non_exhaustive()
     }
 }
@@ -118,6 +127,7 @@ impl PartialEq for Admission {
             && self.model_listed == other.model_listed
             && self.over_limit == other.over_limit
             && self.during_outage == other.during_outage
+            && self.view == other.view
             && Arc::ptr_eq(&self.prices, &other.prices)
     }
 }
@@ -131,6 +141,18 @@ pub enum BudgetScope {
     Team,
     /// The developer's own budget in the team, or the team's default one.
     Developer,
+}
+
+impl BudgetScope {
+    /// The name shown to callers in headers and the "my budget" endpoint.
+    #[must_use]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Org => "org",
+            Self::Team => "team",
+            Self::Developer => "developer",
+        }
+    }
 }
 
 /// Why a request was not admitted.
@@ -158,7 +180,7 @@ impl From<AdmitError> for GatewayError {
             }
             AdmitError::StoreUnavailable => Self::BudgetUnavailable,
             AdmitError::ModelNotPriced => Self::ModelNotPriced,
-            AdmitError::Unpriceable => Self::Internal,
+            AdmitError::Unpriceable => Self::Unpriceable,
         }
     }
 }
@@ -190,6 +212,15 @@ pub trait BudgetGate: Send + Sync {
         &'a self,
         request: AdmitRequest<'a>,
     ) -> BoxFuture<'a, Result<Admission, AdmitError>>;
+
+    /// What `identity` has left of its own and team budgets at `at`, from
+    /// the same spend admission would judge by. Never the org's. Holds and
+    /// writes nothing: the "my budget" endpoint.
+    fn remaining<'a>(
+        &'a self,
+        identity: &'a Identity,
+        at: UtcDateTime,
+    ) -> BoxFuture<'a, Result<BudgetView, AdmitError>>;
 }
 
 /// Admits every request and holds nothing, so no budget is enforced. The
@@ -235,6 +266,7 @@ impl BudgetGate for AllowAll {
             model_listed: costed.model_listed,
             over_limit: false,
             during_outage: false,
+            view: BudgetView::default(),
             prices: Arc::clone(&self.prices),
         })
         .map_err(|unpriced| {
@@ -245,6 +277,15 @@ impl BudgetGate for AllowAll {
             AdmitError::Unpriceable
         });
         Box::pin(std::future::ready(admitted))
+    }
+
+    /// No budgets are enforced, so there are none to show.
+    fn remaining<'a>(
+        &'a self,
+        _identity: &'a Identity,
+        _at: UtcDateTime,
+    ) -> BoxFuture<'a, Result<BudgetView, AdmitError>> {
+        Box::pin(std::future::ready(Ok(BudgetView::default())))
     }
 }
 
@@ -283,6 +324,7 @@ pub(crate) mod test_support {
             model_listed: true,
             over_limit: false,
             during_outage: false,
+            view: BudgetView::default(),
             prices: Arc::new(PriceBook::new(
                 Arc::new(Catalog::built_in().expect("catalog")),
                 Vec::new(),

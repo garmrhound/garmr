@@ -4,7 +4,7 @@ A lean LLM gateway, written in Rust, that enforces **dollar and token budgets pe
 
 Garmr sits between your developers and Anthropic. Each developer gets their own gateway key. Garmr checks the key, forwards the request with your real Anthropic key, streams the response back untouched, and writes one usage record per request saying who spent what.
 
-> **Status: milestones 2a and 2b complete (budgets, admin keys).** Garmr authenticates, proxies and meters `POST /v1/messages`, streaming included. Keys, orgs, teams, developers, budgets and policies live in Postgres, and a revoked key normally stops working within a second (at most `refresh_interval_secs`, 30 s by default, while Postgres is reachable). Requests are checked against budgets before they are sent, strictly or loosely per org (a team can only tighten its org's settings), and each response's real cost is counted against them afterwards.
+> **Status: milestones 2a, 2b and 3 complete (budgets, admin keys, developer visibility).** Garmr authenticates, proxies and meters `POST /v1/messages`, streaming included. Keys, orgs, teams, developers, budgets and policies live in Postgres, and a revoked key normally stops working within a second (at most `refresh_interval_secs`, 30 s by default, while Postgres is reachable). Requests are checked against budgets before they are sent, strictly or loosely per org (a team can only tighten its org's settings), and each response's real cost is counted against them afterwards.
 
 ## Quick start with Docker Compose
 
@@ -121,6 +121,8 @@ Settings come from a TOML file. Its path is `GATEWAY_CONFIG`, defaulting to `con
 | `database.outage_buffer_entries` | `50000` | Ledger writes buffered while Postgres is down (under `on_store_unavailable = allow`), 2 to 200000, about 1–2 KB each. When full, requests get `503` until it drains. |
 | `database.migrate_on_start` | `true` | Create or update the tables at startup. Turn off if migrations run separately, with a more privileged role. |
 | `admin.listen_addr` | `127.0.0.1:8081` | The admin API's own address. The API is off unless the file has an `[admin]` section. It may not share the gateway's port; anything but loopback logs a warning. |
+| `metrics.listen_addr` | `127.0.0.1:9464` | Prometheus metrics: `GET /metrics` only, from memory. The listener is off unless the file has a `[metrics]` section. It may not share a port with the gateway or the admin API; anything but loopback logs a warning. See [metrics](docs/operations.md#metrics). |
+| `metrics.per_developer` | `false` | Adds a `developer` label to the request and spend metrics: one series per developer. |
 | `database.seed_file` | none | A seed file ([`config/seed.example.toml`](config/seed.example.toml)) applied at startup while the database has no orgs: orgs, teams, developers, memberships, keys (by hash), budgets, policies and price overrides. Checked in full before anything is written, then applied in one transaction. |
 
 Gateway keys are no longer listed in this file. A config that still has a `[[keys]]` table is refused, with a message saying to move the entries to the seed file.
@@ -130,7 +132,8 @@ Gateway keys are no longer listed in this file. A config that still has a `[[key
 | `ANTHROPIC_API_KEY` | Required. The Anthropic key Garmr uses upstream. |
 | `DATABASE_URL` | Required. The Postgres connection URL (Postgres 15 or later). It is never logged. For a server that isn't local, add `?sslmode=verify-full`; Garmr warns unless the server's certificate is verified (`verify-ca` or `verify-full`). |
 | `GARMR_ADMIN_TOKEN` | Required when `[admin]` is set. The admin API's bearer token, at least 32 bytes (`openssl rand -hex 32`). Never logged. |
-| `ANTHROPIC_API_KEY_FILE`, `DATABASE_URL_FILE`, `GARMR_ADMIN_TOKEN_FILE` | Instead of the variable itself, the path of a file holding the value (trailing newline ignored). Setting both forms is an error. |
+| `GARMR_METRICS_TOKEN` | Optional, when `[metrics]` is set. A bearer token for `GET /metrics`, at least 32 bytes. Without it, scrapes need no token: Garmr then refuses a listener beyond loopback unless `[metrics] allow_unauthenticated = true` says it is on a private network. Never logged. |
+| `ANTHROPIC_API_KEY_FILE`, `DATABASE_URL_FILE`, `GARMR_ADMIN_TOKEN_FILE`, `GARMR_METRICS_TOKEN_FILE` | Instead of the variable itself, the path of a file holding the value (trailing newline ignored). Setting both forms is an error. |
 | `GATEWAY_CONFIG` | Path to the config file. |
 | `RUST_LOG` | Log filter (default `info`). Usage records are always logged, whatever this says. |
 
@@ -157,7 +160,7 @@ Each authenticated request produces exactly one JSON log line with target `usage
 | `outcome`, `body_end` | How the response ended: `completed` / `errored` / `truncated`, and `complete` / `upstream_failed` / `client_gone`. |
 | `latency_ms` | Time from the start of the request until the record was written. |
 | `upstream_request_id` | Anthropic's `request-id` for the request, to quote to Anthropic support. `invalid` if the header was malformed; empty if Anthropic never answered. |
-| `enforcement`, `estimated_cost_micros`, `held_micros` | How the request was admitted against budgets: `strict` or `loose`, its estimated cost and what was held for it, in millionths of a dollar. Empty for a request that was refused or never admitted. Budgets aren't enforced yet, so every request is admitted as `loose`, holding nothing. |
+| `enforcement`, `estimated_cost_micros`, `held_micros` | How the request was admitted against budgets: `strict` or `loose`, its estimated cost and what was held for it, in millionths of a dollar. Empty for a request that was refused or never admitted. A strict request holds its estimate; a loose one holds nothing. |
 
 Records never contain prompts, responses or keys. Requests with a bad gateway key get no usage record. Instead, Garmr logs a `warn` line with the caller's IP, at most one per second.
 
@@ -180,11 +183,14 @@ Records never contain prompts, responses or keys. Requests with a bad gateway ke
 - **Admin credentials can do almost everything.** Admin keys give each person or script their own revocable key, named in the audit log, but there are no roles: anyone with an admin key or `GARMR_ADMIN_TOKEN` can issue gateway keys and change every org's budgets. Only `GARMR_ADMIN_TOKEN` can issue admin keys. Rotating `GARMR_ADMIN_TOKEN` needs a restart. No SSO and no web console yet (parked; the UI is milestone 12). It speaks plain HTTP: keep it on loopback or a private network, behind TLS.
 - **Capacity is one instance's.** Measured limits, and how they fall as the round trip to Postgres grows, are in [operations](docs/operations.md#capacity). In short, at a 1 ms round trip: about 1,800 settlements a second for the whole gateway, about 320 strict admissions a second per org (each org's requests take turns on its counters), and strict admission adds about 9 ms at the median, 17 ms at p99 (loose about 2 and 5 ms). Several instances come in milestone 11.
 - **No rate limiting (milestone 7).** Neither leaked keys nor unauthenticated floods are throttled. On the admin port, made-up admin keys each cost one database lookup, so a flood can fill its 8 request slots. Only the rejection *log line* is limited, to one per second.
-- **A key revoked while Postgres is unreachable** keeps working on gateways that can't reach it, until the database is back. There is no maximum snapshot age yet, and `/healthz` doesn't report the snapshot's age; watch for the "cannot reload the control snapshot" warning.
+- **A key revoked while Postgres is unreachable** keeps working on gateways that can't reach it, until the database is back. There is no maximum snapshot age yet, and `/healthz` doesn't report the snapshot's age; watch for the "cannot reload the control snapshot" warning, or `garmr_snapshot_age_seconds` when metrics are on.
 - **Code execution isn't billed by Garmr.** Anthropic charges the code execution tool by container time, which responses don't report per request. Budgets won't include it.
 - **Usage records are log lines, not durable accounting.** They can be lost to log rotation, dropped logs or a crash. The ledger in Postgres is durable: chargeback should come from it (or the admin API's spend), not the logs.
 - **One instance is what's tested.** Several share budgets correctly (counters and reservations live in Postgres), but each one's in-memory counters see only its own spend, which matters during an outage. Leases and tested scale-out come in milestone 11; until then see [running more than one instance](docs/operations.md#running-more-than-one-instance).
-- **Callers can't see their remaining budget.** No response headers and no "my budget" endpoint yet (milestone 3); a refusal names the budget that refused.
+- **Metrics and the budget endpoint count per instance.** Each gateway's counters and memory reads cover only its own traffic, so add instances together in Prometheus. During an outage, `GET /garmr/v1/budget` answers from one instance's memory.
+- **The budget endpoint is bounded, not rate-limited.** At most a quarter of the database pool (four at most) reads at once per gateway, so it can never take the connections admission needs; more get a retryable `503`. One key can still take all of them. Per-key rate limits come in milestone 7.
+- **The organisation's cap can refuse while the headers show money left.** Garmr never shows the org's budget to a developer, so a `403` naming the organisation can follow a response that showed dollars left. That is by design; see [connecting clients](docs/clients.md#seeing-what-is-left).
+- **Remaining-budget headers are estimates.** They are taken at admission, and under `strict` they already exclude the request's own hold, so they err low. Settlement corrects spend later, and a response is never updated after it starts.
 - **Strict reserves the most a request could cost.** Every request holds its full `max_tokens` (and the estimate of its input) until it settles, so near a cap a large request can be refused even when its real cost would fit. Loose never refuses for that, but can overshoot a cap by whatever is in flight when it runs out.
 - **Prices change only with releases.** The built-in catalog is updated by hand from Anthropic's pricing page; until the pricing API exists, a price change needs a new release or an org price override.
 
@@ -193,11 +199,13 @@ Records never contain prompts, responses or keys. Requests with a bad gateway ke
 | Route | Auth | Notes |
 |---|---|---|
 | `POST /v1/messages` | gateway key | Anthropic Messages API, streaming and non-streaming. |
+| `GET /garmr/v1/budget` | gateway key | The caller's own and team budgets: what is left, in dollars and tokens, and the tightest of each. Never the org's. Bounded to a quarter of the database pool (four at most) per gateway. See [connecting clients](docs/clients.md#seeing-what-is-left). |
 | `GET /healthz` | none | Returns `ok`. |
 | anything else | none | `404 not_found_error`. Logged as "no such route" with the method and path (never the query; a segment that looks like a key, or is over 32 bytes, is `<redacted>`), at most one line a second, so you can see what clients ask for. |
+| `GET /metrics` | none, or `GARMR_METRICS_TOKEN` | Only on the metrics listener (`[metrics] listen_addr`, default `127.0.0.1:9464`, off unless configured). Prometheus text format, from memory, so it works while Postgres is down. See [metrics](docs/operations.md#metrics). |
 | `/admin/v1/…` | admin token or admin key | Only on the admin listener (`[admin] listen_addr`). Orgs, teams, developers, memberships, keys, admin keys, budgets, policies and price overrides; current spend, the price catalog and the audit log. Described in [`docs/admin-api.openapi.yaml`](docs/admin-api.openapi.yaml); see [operations](docs/operations.md#admin-api). |
 
-Errors use Anthropic's error shape (`{"type":"error","error":{"type":…,"message":…}}`), so SDKs handle them as usual. Every response carries `x-garmr-request-id`, and Anthropic's own `request-id` header is passed through.
+Errors use Anthropic's error shape (`{"type":"error","error":{"type":…,"message":…}}`), so SDKs handle them as usual. Every response carries `x-garmr-request-id`, and Anthropic's own `request-id` header is passed through. An admitted response also carries `x-garmr-budget-remaining-usd` and related headers for the caller's tightest own or team budget. A budget refusal sends `x-should-retry: false`; a briefly unavailable store sends `x-should-retry: true` with `retry-after: 1`.
 
 ## How it works
 
@@ -230,7 +238,7 @@ Re-prioritised 2026-11-06 around any provider behind one budget model; the full 
 
 1. Anthropic passthrough with usage records *(done)*
 2. Dollar and token budgets per developer and team *(done: 2a budgets, 2b admin service keys)*
-3. Developer visibility: remaining budget in headers and an endpoint, metrics
+3. Developer visibility: remaining budget in headers and an endpoint, metrics *(done)*
 4. A second provider: OpenAI-compatible upstreams (OpenAI, vLLM, Ollama and others)
 5. An OpenAI-compatible endpoint for clients
 6. Reconciliation against each provider's own usage and cost reports

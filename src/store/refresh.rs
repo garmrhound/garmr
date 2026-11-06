@@ -31,7 +31,7 @@ use tokio::{
 };
 
 use super::PgStore;
-use crate::{control::ControlCache, pricing::Catalog};
+use crate::{control::ControlCache, metrics::Event, pricing::Catalog};
 
 /// The channel the control tables' triggers notify (`migrations/`).
 const CONTROL_CHANNEL: &str = "garmr_control";
@@ -76,7 +76,8 @@ impl Refresher {
         let listener = tokio::spawn(supervise("listener", {
             let pool = store.pool().clone();
             let wanted = Arc::clone(&wanted);
-            move || listen(pool.clone(), Arc::clone(&wanted))
+            let cache = Arc::clone(&cache);
+            move || listen(pool.clone(), Arc::clone(&wanted), Arc::clone(&cache))
         }));
         let reloader = tokio::spawn(supervise("reloader", move || {
             reload(
@@ -114,7 +115,7 @@ where
     }
 }
 
-async fn listen(pool: PgPool, wanted: Arc<Notify>) {
+async fn listen(pool: PgPool, wanted: Arc<Notify>, cache: Arc<ControlCache>) {
     let mut wait = RETRY_FIRST_WAIT;
     loop {
         match subscribe(&pool).await {
@@ -128,6 +129,7 @@ async fn listen(pool: PgPool, wanted: Arc<Notify>) {
                         return;
                     }
                     Err(error) => {
+                        cache.event(Event::ListenerReconnect);
                         tracing::warn!(%error, "lost the control-change listener; reconnecting");
                     }
                 }
@@ -137,6 +139,7 @@ async fn listen(pool: PgPool, wanted: Arc<Notify>) {
             }
             Err(sqlx::Error::PoolClosed) => return,
             Err(error) => {
+                cache.event(Event::ListenerReconnect);
                 tracing::warn!(%error, retry_in = ?wait, "cannot listen for control changes");
             }
         }
@@ -225,6 +228,7 @@ async fn reload(
             Err(_) => "timed out".to_string(),
         };
         let wait = next_wait(retry, every);
+        cache.event(Event::SnapshotReloadFailed);
         tracing::warn!(
             error = failure,
             snapshot_age_secs = last_loaded.elapsed().as_secs(),

@@ -48,7 +48,10 @@ use super::{
     outage::{Buffered, Health, Outage},
     probe,
 };
-use crate::policy::Enforcement;
+use crate::{auth::LogThrottle, metrics::Event as Metric, policy::Enforcement};
+
+/// At most one "replay keeps failing as busy" warning a second.
+static REPLAY_BUSY_LOG: LogThrottle = LogThrottle::new();
 
 /// Waits before each retry of a transient failure.
 const RETRY_WAITS: [Duration; 2] = [Duration::from_millis(100), Duration::from_millis(500)];
@@ -287,6 +290,7 @@ impl Writer {
                     settlements = batch.len(),
                     "a batch of settlements was refused; writing them one by one"
                 );
+                self.outage.event(Metric::BatchFallback);
                 self.settle_each(batch, false).await;
             }
             Err(failure) => {
@@ -305,6 +309,7 @@ impl Writer {
                         settlements = batch.len(),
                         "a batch of settlements timed out; writing them one by one"
                     );
+                    self.outage.event(Metric::BatchFallback);
                     self.settle_each(batch, true).await;
                 }
             }
@@ -328,7 +333,11 @@ impl Writer {
                 .is_some_and(|deadline| Instant::now() >= deadline)
             {
                 self.outage.release(&pending.admission);
-                lost(&pending, "shutdown came before the settlement was written");
+                lost(
+                    &self.outage,
+                    &pending,
+                    "shutdown came before the settlement was written",
+                );
                 continue;
             }
             if seen.insert(pending.record.request_id.clone()) {
@@ -352,7 +361,8 @@ impl Writer {
         } else {
             &RETRY_WAITS[..]
         };
-        match write_with_retries(&self.store, &pending, retries, failed_before).await {
+        match write_with_retries(&self.store, &self.outage, &pending, retries, failed_before).await
+        {
             Ok(counted) => {
                 if counted {
                     let (micros, tokens) = pending.delta();
@@ -363,7 +373,11 @@ impl Writer {
             Err(failure) if failure.fault() == Fault::Other => {
                 tracing::error!(error = %failure, "cannot write a settlement");
                 self.outage.release(&pending.admission);
-                lost(&pending, "the settlement could not be written");
+                lost(
+                    &self.outage,
+                    &pending,
+                    "the settlement could not be written",
+                );
             }
             Err(failure) => {
                 if failure.fault() == Fault::Down || !self.probe().await {
@@ -372,7 +386,11 @@ impl Writer {
                 } else {
                     tracing::error!(error = %failure, "a settlement timed out repeatedly");
                     self.outage.release(&pending.admission);
-                    lost(&pending, "the settlement could not be written");
+                    lost(
+                        &self.outage,
+                        &pending,
+                        "the settlement could not be written",
+                    );
                 }
             }
         }
@@ -380,7 +398,7 @@ impl Writer {
 
     fn buffer(&self, pending: Box<Pending>) {
         if let Err(pending) = self.outage.buffer(pending) {
-            lost(&pending, "the outage buffer is full");
+            lost(&self.outage, &pending, "the outage buffer is full");
         }
     }
 
@@ -401,7 +419,11 @@ impl Writer {
             Err(failure) if failure.fault() == Fault::Other => {
                 self.outage.replayed();
                 tracing::error!(error = %failure, "cannot replay a buffered ledger write");
-                abandoned(&entry, "the buffered write could not be replayed");
+                abandoned(
+                    &self.outage,
+                    &entry,
+                    "the buffered write could not be replayed",
+                );
                 self.outage.try_up();
             }
             Err(failure) => {
@@ -409,6 +431,18 @@ impl Writer {
                 if failure.fault() == Fault::Down || !self.probe().await {
                     self.outage.mark_down(&failure);
                 } else {
+                    // The store answers probes but this write keeps failing:
+                    // replay is stuck. Counted and logged (throttled) so an
+                    // operator can see it; the entry is retried.
+                    self.outage.event(Metric::ReplayBusy);
+                    if let Some(suppressed) = REPLAY_BUSY_LOG.allow() {
+                        tracing::warn!(
+                            error = %failure,
+                            suppressed,
+                            "a buffered ledger write keeps failing as busy while the store \
+                             answers; retrying"
+                        );
+                    }
                     tokio::time::sleep(REPLAY_BACKOFF).await;
                 }
             }
@@ -433,12 +467,17 @@ fn log_lost(outage: &Outage, queued: Vec<Pending>) {
     let mut count = 0_usize;
     let mut micros = 0_i64;
     for pending in queued {
-        lost(&pending, "shutdown came before the settlement was written");
+        lost(
+            outage,
+            &pending,
+            "shutdown came before the settlement was written",
+        );
         count += 1;
         micros = micros.saturating_add(pending.settlement.amount.get());
     }
     for entry in outage.abandon() {
         abandoned(
+            outage,
             &entry,
             "shutdown came before the buffered write was replayed",
         );
@@ -454,11 +493,12 @@ fn log_lost(outage: &Outage, queued: Vec<Pending>) {
     }
 }
 
-/// Logs a buffered write that won't be made.
-fn abandoned(entry: &Buffered, why: &'static str) {
+/// Logs a buffered write that won't be made, and counts it lost.
+fn abandoned(outage: &Outage, entry: &Buffered, why: &'static str) {
     match entry {
-        Buffered::Settle(pending) => lost(pending, why),
+        Buffered::Settle(pending) => lost(outage, pending, why),
         Buffered::Hold(hold) => {
+            outage.event(Metric::SettlementLost);
             let identity = &hold.identity;
             let admission = &hold.admission;
             tracing::error!(
@@ -524,6 +564,7 @@ async fn limited<T>(
 /// single instance settles each request once).
 async fn write_with_retries(
     store: &PgStore,
+    outage: &Outage,
     pending: &Pending,
     retries: &[Duration],
     mut failed_before: bool,
@@ -533,6 +574,7 @@ async fn write_with_retries(
         match &result {
             Err(failure) if failure.fault() != Fault::Other => {
                 failed_before = true;
+                outage.event(Metric::WriteRetry);
                 tokio::time::sleep(wait).await;
                 result = limited(write(store, pending)).await;
             }

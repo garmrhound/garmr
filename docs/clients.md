@@ -86,24 +86,70 @@ client = anthropic.Anthropic(
 
 The TypeScript, Java, Go and other SDKs take the same two settings (`baseURL`/`base_url` and the API key, or the `ANTHROPIC_BASE_URL` and `ANTHROPIC_API_KEY` environment variables). Garmr's errors use Anthropic's error shape, so SDKs handle them as usual:
 
-- **403 `permission_error`**: a budget is used up (the message names it), or the model has no price under `on_unknown_model = block`. SDKs don't retry it.
-- **503 `api_error`**: Garmr is busy or Postgres is unreachable. SDKs retry it with backoff.
+- **403 `permission_error`**: a budget is used up (the message names it), or the model has no price under `on_unknown_model = block`. Sent with `x-should-retry: false`, so SDKs don't retry it.
+- **500 `api_error`** ("the request's cost cannot be estimated"): the estimate can't be priced. The same request would fail the same way, so `x-should-retry: false`.
+- **503 `api_error`**: Garmr is busy or Postgres is unreachable. Sent with `x-should-retry: true` and `retry-after: 1`.
 - **401 `authentication_error`**: the key is unknown, revoked or expired.
+
+Anthropic's SDKs read `x-should-retry` before the status code. Other errors (502, 504 and the rest) carry neither header, so the client's own defaults apply.
+
+## Seeing what is left
+
+Every admitted response carries the tightest of your own and your team's budgets, in dollars and in tokens:
+
+| Header | Example | Meaning |
+|---|---|---|
+| `x-garmr-budget-remaining-usd` | `41.25` | Dollars left. Decimal, with at least two places, and exact to a millionth (`41.250001`). |
+| `x-garmr-budget-remaining-usd-for` | `developer/daily` | Whose budget that is (`developer` or `team`) and its period. |
+| `x-garmr-budget-remaining-tokens` | `1200000` | Tokens left of the tightest token budget. |
+| `x-garmr-budget-remaining-tokens-for` | `team/weekly` | Whose token budget that is, and its period. |
+| `x-garmr-budget-over-limit` | `true` | An `alert` policy let this request past one of your own or your team's budgets. |
+
+A measure that no budget limits has no header. The headers are on streamed responses and on upstream errors after admission, and they are set by Garmr only: an upstream response can't set them.
+
+They are estimates made at admission. Under `strict` the request's own hold is already taken off, so the figure errs low. Settlement corrects the spend afterwards, and a response only shows the figure as it stood when the request was admitted.
+
+A budget refusal (403) carries only `x-garmr-budget-exhausted: team/daily` (or `developer/…`), naming the team or developer budget that is used up. It carries nothing for the organisation's budget, and no remaining amounts.
+
+**The organisation's budget is never shown.** Not its value, and not as the tightest budget. So you can see money left and still get a 403 that says "daily budget exhausted for this organization". The refusal names the organisation; ask your admin about its budget.
+
+The same budgets are on `GET /garmr/v1/budget`, with your gateway key. It holds nothing, so under strict enforcement it can show more than the last response's headers, which also subtract that request's own hold:
+
+```sh
+curl -s http://127.0.0.1:8080/garmr/v1/budget -H "x-api-key: sk-garmr-…"
+```
+
+```json
+{
+  "as_of": "2026-11-06T10:00:00Z",
+  "budgets": [
+    { "scope": "developer", "period": "daily", "limit_usd": "5.00",
+      "remaining_usd": "4.10", "limit_tokens": null, "remaining_tokens": null },
+    { "scope": "team", "period": "monthly", "limit_usd": "1000.00",
+      "remaining_usd": "412.75", "limit_tokens": null, "remaining_tokens": null }
+  ],
+  "tightest": {
+    "usd": { "scope": "developer", "period": "daily", "remaining_usd": "4.10" },
+    "tokens": null
+  }
+}
+```
+
+(The figures above are an example.) `budgets` lists your own and your team's budgets, in the order admission applies them. `null` means no limit. `tightest` is the budget with the least left, per measure, and is `null` when no budget limits that measure. The endpoint holds nothing and writes nothing. It reads Postgres while the store is up, and the gateway's memory while the store is down or recovering. At most four of these reads run at once on one gateway; a fifth gets a 503 with `x-should-retry: true` and `retry-after: 1`, so retry it after a second.
 
 ## Agents
 
 - **One identity per agent.** Register each agent as a developer in the team that owns it, with its own key and budget (`scope = developer`), so its spend is counted and capped on its own. A daily cap is the brake on a runaway loop.
-- **Decide what a spent budget does.** Under `on_budget_exhausted = block` the agent's next request gets a 403 and its task stops partway. `alert` lets it finish and flags the overrun (`over_limit`). Handle 403 in the agent as final; don't retry it.
+- **Decide what a spent budget does.** Under `on_budget_exhausted = block` the agent's next request gets a 403 and its task stops partway. `alert` lets it finish and flags the overrun (`x-garmr-budget-over-limit: true`). Handle 403 in the agent as final; don't retry it. An agent can read `x-garmr-budget-remaining-usd` on each response to stop before the cap, or call `GET /garmr/v1/budget`.
 - **Keep the key in a secret manager** and inject it at run time; never bake it into an image or a prompt.
 - **Reach Garmr privately, behind TLS.** Garmr speaks plain HTTP; put a TLS-terminating proxy in front and keep both on a private network the agent runtime can reach.
 - **Sizing:** agents keep many requests open at once. See [capacity](operations.md#capacity) and the [sizing example](operations.md#sizing-example).
 
-An agent on a managed platform that calls Claude through the Anthropic SDK works as above. One that reaches Claude through its cloud's own model service (Vertex AI, Bedrock), with that cloud's credentials, doesn't go through Garmr: those providers come in milestone 6.
+An agent on a managed platform that calls Claude through the Anthropic SDK works as above. One that reaches Claude through its cloud's own model service (Vertex AI, Bedrock), with that cloud's credentials, doesn't go through Garmr: those providers come in milestones 8 and 9.
 
 ## What doesn't work yet
 
-- **OpenAI-format clients** (Chat Completions): milestone 3b.
+- **OpenAI-format clients** (Chat Completions): milestone 5.
 - **Tools that send requests from their vendor's cloud**, not from the developer's machine: they can't reach a Garmr on a private network.
-- **Claude through Vertex AI or Bedrock**, and other providers: milestone 6.
-- **Endpoints other than `POST /v1/messages`**: token counting, the model list, Message Batches and Files get `404`.
-- **Remaining budget in responses**: milestone 3.
+- **Claude through Vertex AI or Bedrock** (milestones 8 and 9), and other providers, including OpenAI-compatible upstreams (milestone 4).
+- **Endpoints other than `POST /v1/messages`** and `GET /garmr/v1/budget`: token counting, the model list, Message Batches and Files get `404`.

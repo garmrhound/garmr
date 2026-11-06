@@ -69,6 +69,15 @@ impl Backlog {
         if full && may_refuse { None } else { Some(slot) }
     }
 
+    /// Settlements queued, requests in flight, and the high-water mark.
+    pub(super) fn stats(&self) -> (usize, usize, usize) {
+        (
+            self.queued.load(Ordering::Relaxed),
+            self.in_flight.load(Ordering::Relaxed),
+            self.high_water,
+        )
+    }
+
     /// A request's settlement was handed to the queue (or given up on).
     /// Never below zero: a ticket the gate didn't count (a test stand-in
     /// gate) moves nothing.

@@ -24,11 +24,15 @@ use url::{Host, Url};
 
 use crate::{
     AppState,
-    budget::{AdmitRequest, BudgetGate, RequestFacts},
+    budget::{
+        AdmitRequest, BudgetGate, BudgetView, RequestFacts,
+        headers::{refusal_headers, view_headers},
+    },
     config::UpstreamConfig,
     error::GatewayError,
     identity::Identity,
     metering::{Meter, MeteredBody},
+    metrics::Metrics,
     record::UsageRecorder,
     request_id::RequestId,
 };
@@ -173,16 +177,17 @@ pub async fn messages(
         Err(error) => return recorder.fail(error, None, false),
     };
     let recorder = recorder.with_model(facts.model.clone());
-    let admission = Admission {
+    let admission = AdmissionTask {
         gate: Arc::clone(&state.budget),
+        metrics: Arc::clone(&state.metrics),
         request_id,
         identity,
         facts,
         body_len: body.len(),
         started_at,
     };
-    let recorder = match admission.run(recorder).await {
-        Ok(recorder) => recorder.sent_upstream(),
+    let (recorder, view) = match admission.run(recorder).await {
+        Ok((recorder, view)) => (recorder.sent_upstream(), view),
         Err(refused) => return *refused,
     };
 
@@ -198,7 +203,7 @@ pub async fn messages(
         Ok(response) => response,
         Err(error) => {
             let (error, usage_uncertain) = upstream_send_error(error);
-            return recorder.fail(error, None, usage_uncertain);
+            return with_view(recorder.fail(error, None, usage_uncertain), &view);
         }
     };
 
@@ -206,7 +211,7 @@ pub async fn messages(
     let status = response.status();
     if let Err(error) = check_upstream_status(status) {
         // Anthropic answered with a status it does not bill for.
-        return recorder.fail(error, Some(status), false);
+        return with_view(recorder.fail(error, Some(status), false), &view);
     }
 
     let headers = client_response_headers(response.headers());
@@ -217,7 +222,14 @@ pub async fn messages(
     let mut client_response = Response::new(Body::from_stream(metered));
     *client_response.status_mut() = status;
     *client_response.headers_mut() = headers;
-    client_response
+    // After the upstream allowlist, so only Garmr sets these.
+    with_view(client_response, &view)
+}
+
+/// Adds the remaining-budget headers for an admitted request.
+fn with_view(mut response: Response, view: &BudgetView) -> Response {
+    response.headers_mut().extend(view_headers(view));
+    response
 }
 
 /// The request's facts, parsed on a blocking thread if the body is large.
@@ -236,8 +248,9 @@ async fn read_facts(body: &Bytes) -> Result<RequestFacts, GatewayError> {
 }
 
 /// Everything the gate needs, owned, so admission can run in its own task.
-struct Admission {
+struct AdmissionTask {
     gate: Arc<dyn BudgetGate>,
+    metrics: Arc<Metrics>,
     request_id: RequestId,
     identity: Arc<Identity>,
     facts: RequestFacts,
@@ -245,16 +258,21 @@ struct Admission {
     started_at: UtcDateTime,
 }
 
-impl Admission {
+impl AdmissionTask {
     /// Asks the gate, in a task that owns the recorder. If the client leaves
     /// while the gate decides, the handler is dropped but the task finishes:
     /// a ticket the gate issued (a strict hold already written) still lands
     /// in the recorder, whose record then settles it. Returns the recorder,
-    /// ticket attached, or the refusal response (record written).
-    async fn run(self, recorder: UsageRecorder) -> Result<UsageRecorder, Box<Response>> {
+    /// ticket attached, with what the caller has left; or the refusal
+    /// response (record written).
+    async fn run(
+        self,
+        recorder: UsageRecorder,
+    ) -> Result<(UsageRecorder, BudgetView), Box<Response>> {
         // In the request's span, so the gate's log lines carry its ID.
         let task = tokio::spawn(tracing::Instrument::instrument(
             async move {
+                let asked = std::time::Instant::now();
                 let admitted = self
                     .gate
                     .admit(AdmitRequest {
@@ -265,10 +283,18 @@ impl Admission {
                         started_at: self.started_at,
                     })
                     .await;
+                self.metrics.admission_took(asked.elapsed());
                 match admitted {
-                    Ok(admission) => Ok(recorder.with_admission(admission)),
+                    Ok(admission) => {
+                        let view = admission.view.clone();
+                        Ok((recorder.with_admission(admission), view))
+                    }
                     // No ticket: nothing was held, so nothing is settled.
-                    Err(error) => Err(Box::new(recorder.fail(error.into(), None, false))),
+                    Err(error) => {
+                        let mut refused = recorder.fail(error.into(), None, false);
+                        refused.headers_mut().extend(refusal_headers(&error));
+                        Err(Box::new(refused))
+                    }
                 }
             },
             tracing::Span::current(),

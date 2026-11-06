@@ -15,10 +15,12 @@ flowchart LR
     subgraph Garmr["Garmr (one container)"]
         GW["HTTP server<br/>:8080 plain HTTP"]
         AdminAPI["Admin API<br/>:8081 loopback, plain HTTP"]
+        MetricsAPI["Metrics<br/>:9464 loopback, plain HTTP<br/>GET /metrics, memory only"]
     end
 
     Anthropic["Anthropic API<br/>api.anthropic.com"]
     PG[("Postgres<br/>keys, org/team/developer,<br/>audit log")]
+    Prom["Prometheus<br/>(scrapes /metrics)"]
 
     subgraph Operator["Operator"]
         Config["gateway.toml<br/>settings, no secrets"]
@@ -38,15 +40,17 @@ flowchart LR
     Admin -- "HTTP, private network" --> AdminAPI
     AdminAPI -- "changes + audit row,<br/>reads" --> PG
     GW -- "usage records<br/>+ operational logs" --> Logs
+    Prom -- "GET /metrics<br/>(bearer token if set)" --> MetricsAPI
 ```
 
 What crosses each boundary:
 
 | Boundary | Allowed through |
 |---|---|
-| Client → Garmr | Any request. Only `POST /v1/messages` with a valid gateway key is forwarded. |
+| Client → Garmr | Any request. Only `POST /v1/messages` and `GET /garmr/v1/budget` with a valid gateway key are served; the budget endpoint shows only the caller's own and team budgets. |
 | Garmr → Anthropic | The body unchanged. Headers from an allowlist only: `content-type`, `accept`, `anthropic-version`, `anthropic-beta`. Plus `x-api-key` set to the operator key. Redirects are never followed. |
-| Anthropic → client | Status and body unchanged, except that 401, 403 and 3xx become 502. Headers from an allowlist only: `content-type`, `content-encoding`, `retry-after`, `request-id`, `x-should-retry`, `anthropic-ratelimit-*`. |
+| Anthropic → client | Status and body unchanged, except that 401, 403 and 3xx become 502. Headers from an allowlist only: `content-type`, `content-encoding`, `retry-after`, `request-id`, `x-should-retry`, `anthropic-ratelimit-*`. Garmr then adds its own `x-garmr-budget-*` headers, which upstream can't set and which never describe the org's budget. Garmr's own errors add `x-should-retry` and `retry-after` where they apply. |
+| Prometheus → metrics listener | `GET /metrics` only, on its own port (`[metrics] listen_addr`). Optional bearer token (`GARMR_METRICS_TOKEN`). Counters and gauges from memory; never Postgres. Team and model labels only, developer only if enabled. |
 | Operator → admin API | Only on the admin listener, only with the admin token or an active admin key (looked up by SHA-256 in Postgres on each request). JSON bodies up to 64 KiB, unknown fields refused. Responses never include a key hash; a new key's secret only in its create response. |
 | Garmr ↔ Postgres | Reads the key snapshot (hashes, ids, slugs) and listens on `garmr_control`. Applies migrations and the seed file at startup. Never touched by a request: authentication reads memory only. |
 | Garmr → logs | One usage record per authenticated request, plus operational events. Never prompts, responses, keys or the database URL. |
@@ -65,25 +69,32 @@ flowchart TB
     auth["auth<br/>key extraction, middleware"]
     identity["identity<br/>Identity, KeyStore"]
     control["control<br/>ControlSnapshot, ControlCache"]
-    store["store<br/>PgStore, snapshot load,<br/>Refresher"]
+    store["store<br/>PgStore, snapshot load,<br/>Refresher, Outage"]
     proxy["proxy<br/>/v1/messages handler"]
-    budget["budget<br/>facts, estimate,<br/>BudgetGate, Admission"]
+    mybudget["my_budget<br/>GET /garmr/v1/budget"]
+    budget["budget<br/>facts, estimate, BudgetGate,<br/>Admission, view, headers"]
     pricing["pricing<br/>catalog, PriceBook"]
     metering["metering<br/>Meter, MeteredBody"]
     record["record<br/>UsageRecord, UsageSink,<br/>UsageRecorder"]
     usage["usage<br/>JSON + SSE usage parser"]
+    metrics["metrics<br/>registry, MetricsSink,<br/>text exposition"]
+    metricsapi["metrics_api<br/>GET /metrics"]
     error["error<br/>GatewayError"]
 
-    main --> cli & keygen & logging & config & lib & control & store & proxy
+    main --> cli & keygen & logging & config & lib & control & store & proxy & metrics & metricsapi
     keygen --> identity
-    control --> identity
-    store --> control
-    lib --> reqid & auth & proxy & record & identity
+    control --> identity & metrics
+    store --> control & metrics
+    lib --> reqid & auth & proxy & mybudget & record & identity
     auth --> identity & error
     auth -.->|AppState| lib
     proxy -.->|AppState| lib
-    proxy --> metering & record & config & error & identity & reqid
+    proxy --> metering & record & config & error & identity & reqid & metrics
+    mybudget -.->|AppState| lib
+    mybudget --> budget & identity & error
+    metricsapi --> metrics & store & control
     metering --> record & usage
+    metrics --> record & budget & pricing
     record --> usage & identity & error & reqid
     record --> budget
     proxy --> budget
@@ -103,7 +114,10 @@ The dotted edges are the one deliberate cycle. `lib.rs` defines `AppState` and b
 | `provider` | Provider names. Only Anthropic so far; prices, overrides and spend are keyed by provider. |
 | `auth` | Strict key extraction rules and the `require_identity` middleware. Rejected requests get a throttled warning. |
 | `proxy` | The `POST /v1/messages` handler: reads the body's facts, asks the budget gate to admit the request, then forwards it with header allowlists to the fixed upstream URL, and maps statuses. Keeps Anthropic's `request-id` for the record. |
-| `budget` | Admission before send: `RequestFacts` (one parse of `model`, `max_tokens`, tool `max_uses`), the estimate and its price, the `BudgetGate` trait and the `Admission` ticket (strict holds the estimate; loose holds nothing). `rules` works out the limits and policies in force from the snapshot. `AllowAll` admits everything (tests). |
+| `budget` | Admission before send: `RequestFacts` (one parse of `model`, `max_tokens`, tool `max_uses`), the estimate and its price, the `BudgetGate` trait and the `Admission` ticket (strict holds the estimate; loose holds nothing). `rules` works out the limits and policies in force from the snapshot. `view` is what the caller has left, own and team budgets only, and `headers` turns it into the `x-garmr-budget-*` headers. `AllowAll` admits everything (tests). |
+| `my_budget` | `GET /garmr/v1/budget`: the caller's view as JSON, from the same `BudgetGate::remaining` read, sent `Cache-Control: no-store`. At most a quarter of the database pool reads at once (four at most); more get a retryable 503. |
+| `metrics` | Counters and gauges Garmr keeps while it runs (`registry`), the sink that counts finished requests (`sink`, wrapping the usage sink), and the Prometheus text format (`exposition`). Bounded label sets. Served only when `[metrics]` is configured. |
+| `metrics_api` | The metrics listener: `GET /metrics`, optional bearer token, memory only. |
 | `metering` | Picks a meter from the upstream response and wraps the body so every chunk is metered on its way out. |
 | `record` | The usage record, the sink trait, and the guard that writes exactly one record per request. |
 | `usage` | Reads token counts, pricing details and the response model from JSON bodies (`mod.rs`) and from SSE streams, incrementally (`sse.rs`). `dimension.rs` holds the tier, region and speed enums. |
@@ -124,10 +138,23 @@ flowchart TB
     rid --> route{"Route?"}
     route -- "GET /healthz" --> health["healthz → 200 ok<br/>(no key needed)"]
     route -- "POST /v1/messages" --> authmw
+    route -- "GET /garmr/v1/budget" --> budgetauth
     route -- "other" --> notfound["404 / 405"]
-    authmw["auth::require_identity<br/>(route layer on /v1)<br/>401 / 400 / 503 on failure"]
+    authmw["auth::require_identity<br/>(route layer on /v1 and /garmr/v1)<br/>401 / 400 / 503 on failure"]
     authmw --> limit["DefaultBodyLimit<br/>32 MiB"]
     limit --> handler["proxy::messages<br/>owns the UsageRecorder"]
+    budgetauth["auth::require_identity"] --> mybudget["my_budget::my_budget<br/>at most a quarter of the pool at once, else 503"]
+```
+
+The metrics listener is a third router, with no key. Its one route is `GET /metrics`, and anything else is a 404:
+
+```mermaid
+flowchart TB
+    req(["Incoming request on the metrics listener"]) --> route{"GET /metrics?"}
+    route -- "no" --> notfound["404 not found"]
+    route -- "yes" --> tok{"GARMR_METRICS_TOKEN set?"}
+    tok -- "yes, and not matching" --> unauth["401 with WWW-Authenticate: Bearer"]
+    tok -- "no token, or matching" --> render["metrics::render<br/>memory only: counters, outage state,<br/>snapshot age (never Postgres)"]
 ```
 
 The admin API is a separate router (`admin_api::build_admin_app`) on its own listener, so neither router can serve the other's routes:
@@ -153,7 +180,9 @@ classDiagram
         +Arc~Upstream~ upstream
         +Arc~UsageSink~ usage_sink
         +Arc~BudgetGate~ budget
+        +Arc~Metrics~ metrics
         +with_usage_sink(sink) AppState
+        +with_metrics(metrics) AppState
     }
     class KeyStore {
         <<trait>>
@@ -266,7 +295,7 @@ sequenceDiagram
 
 - **Revocation lands within about 0.1 s** of the commit, and a test holds it under a second. A missed notice is caught by the timer, so the worst case while Postgres is reachable is `refresh_interval_secs` (30 s by default, at most 300). A failed reload is retried after 1 s, doubling to 30 s, not left to the timer. A listener silent for 5 minutes reconnects, in case its connection died without a word. Reloads run read-only, with an 8 s statement and 2 s lock timeout, at least 250 ms apart. Both tasks restart if they panic.
 - **Expiry needs no reload:** each lookup compares the key's `expires_at` with the clock.
-- **While Postgres is down, existing keys keep working** on the last snapshot, and a warning says how old it is. No key that is not in the snapshot can work. A key revoked during the outage works until the database is back: there is no maximum snapshot age yet.
+- **While Postgres is down, existing keys keep working** on the last snapshot, and a warning says how old it is. No key that is not in the snapshot can work. A key revoked during the outage works until the database is back: there is no maximum snapshot age yet. With metrics on, `garmr_snapshot_age_seconds` shows the age.
 
 ## Where milestone 2 plugs in
 

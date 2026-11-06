@@ -17,3 +17,10 @@ listen_addr = "0.0.0.0:8081"
 # (config/seed.example.toml, mounted here). It holds no keys: issue them
 # through the admin API (docs/admin-api.md).
 seed_file = "/etc/garmr/seed.toml"
+
+[metrics]
+# Published on 127.0.0.1:9464 only, with no token (local demo). Garmr warns
+# that it listens beyond loopback: inside the container that is expected.
+listen_addr = "0.0.0.0:9464"
+# Compose publishes it on loopback only, so no token is needed here.
+allow_unauthenticated = true

@@ -1,0 +1,190 @@
+//! `GET /garmr/v1/budget`: the caller's own and team budgets, what is left
+//! of each, and the tightest; never the org's. Bounded, so a client looping
+//! on it can't starve admission.
+
+mod common;
+
+use std::time::Duration;
+
+use axum::{
+    Router,
+    body::Body,
+    http::{Request, StatusCode, header},
+};
+use common::{
+    ALICE_KEY,
+    gate::{FakeGate, allow_all},
+    gateway_with_gate,
+};
+use garmr::{money::Micros, policy::Enforcement};
+use http_body_util::BodyExt;
+use serde_json::{Value, json};
+use tower::ServiceExt;
+use wiremock::{Mock, MockServer, ResponseTemplate, matchers::method};
+
+const BUDGET: &str = "/garmr/v1/budget";
+/// $1,000.
+const PLENTY: Micros = Micros::new(1_000_000_000);
+
+fn get(path: &str, key: Option<&str>) -> Request<Body> {
+    let builder = Request::get(path);
+    let builder = match key {
+        Some(key) => builder.header("x-api-key", key),
+        None => builder,
+    };
+    builder.body(Body::empty()).unwrap()
+}
+
+async fn send(app: Router, request: Request<Body>) -> (StatusCode, axum::http::HeaderMap, Value) {
+    let response = app.oneshot(request).await.unwrap();
+    let status = response.status();
+    let headers = response.headers().clone();
+    let bytes = response.into_body().collect().await.unwrap().to_bytes();
+    (
+        status,
+        headers,
+        serde_json::from_slice(&bytes).unwrap_or(Value::Null),
+    )
+}
+
+/// No upstream is needed to read a budget.
+fn app_with(gate: std::sync::Arc<dyn garmr::budget::BudgetGate>) -> Router {
+    gateway_with_gate("http://127.0.0.1:9", gate).0
+}
+
+#[tokio::test]
+async fn the_caller_sees_what_is_left_of_their_budget_in_decimal_dollars() {
+    // Arrange: $3 of the developer's $1,000 daily budget spent.
+    let gate = FakeGate::new(Enforcement::Strict, PLENTY);
+    gate.set_spent(Micros::new(3_000_000));
+
+    // Act
+    let (status, _, body) = send(app_with(gate), get(BUDGET, Some(ALICE_KEY))).await;
+
+    // Assert
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(
+        body["budgets"],
+        json!([{
+            "scope": "developer",
+            "period": "daily",
+            "limit_usd": "1000.00",
+            "remaining_usd": "997.00",
+            "limit_tokens": null,
+            "remaining_tokens": null,
+        }])
+    );
+    assert_eq!(
+        body["tightest"]["usd"],
+        json!({"scope": "developer", "period": "daily", "remaining_usd": "997.00"})
+    );
+    assert_eq!(body["tightest"]["tokens"], Value::Null);
+    assert!(
+        body["as_of"].as_str().is_some_and(|at| at.ends_with('Z')),
+        "{body}"
+    );
+}
+
+#[tokio::test]
+async fn no_team_or_developer_budget_is_an_empty_list() {
+    // Act
+    let (status, _, body) = send(app_with(allow_all()), get(BUDGET, Some(ALICE_KEY))).await;
+
+    // Assert
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["budgets"], json!([]));
+    assert_eq!(body["tightest"], json!({"usd": null, "tokens": null}));
+}
+
+#[tokio::test]
+async fn the_endpoint_needs_a_gateway_key() {
+    for (case, key) in [("no key", None), ("wrong key", Some("sk-garmr-not-a-key"))] {
+        // Act
+        let (status, _, body) = send(app_with(allow_all()), get(BUDGET, key)).await;
+
+        // Assert
+        assert_eq!(status, StatusCode::UNAUTHORIZED, "{case}");
+        assert_eq!(body["error"]["type"], "authentication_error", "{case}");
+    }
+}
+
+#[tokio::test]
+async fn the_endpoint_and_the_headers_agree() {
+    // Arrange: one request, then the endpoint, on the same gate.
+    let upstream = MockServer::start().await;
+    Mock::given(method("POST"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "type": "message",
+            "model": "claude-sonnet-5-5",
+            "usage": {"input_tokens": 3, "output_tokens": 2},
+        })))
+        .mount(&upstream)
+        .await;
+    let gate = FakeGate::new(Enforcement::Strict, PLENTY);
+    let (app, _) = gateway_with_gate(&upstream.uri(), gate);
+    let request = Request::post("/v1/messages")
+        .header("x-api-key", ALICE_KEY)
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from(
+            json!({
+                "model": "claude-sonnet-5-5",
+                "max_tokens": 1_000,
+                "messages": [{"role": "user", "content": "hi"}],
+            })
+            .to_string(),
+        ))
+        .unwrap();
+
+    // Act
+    let (_, headers, _) = send(app.clone(), request).await;
+    let (_, _, body) = send(app, get(BUDGET, Some(ALICE_KEY))).await;
+
+    // Assert
+    assert_eq!(
+        body["tightest"]["usd"]["remaining_usd"],
+        headers["x-garmr-budget-remaining-usd"].to_str().unwrap()
+    );
+}
+
+#[tokio::test]
+async fn a_burst_beyond_the_read_limit_is_turned_away_not_queued() {
+    // Arrange: every read takes a while.
+    let gate = FakeGate::slow(Enforcement::Strict, PLENTY, Duration::from_millis(300));
+    let app = app_with(gate);
+
+    // Act: more reads at once than the endpoint allows.
+    let replies = futures_util::future::join_all(
+        (0..8).map(|_| send(app.clone(), get(BUDGET, Some(ALICE_KEY)))),
+    )
+    .await;
+
+    // Assert
+    let busy: Vec<_> = replies
+        .iter()
+        .filter(|(status, _, _)| *status == StatusCode::SERVICE_UNAVAILABLE)
+        .collect();
+    assert_eq!(busy.len(), 4, "four read, four are turned away");
+    for (_, headers, body) in busy {
+        assert_eq!(headers["x-should-retry"], "true");
+        assert_eq!(body["error"]["type"], "api_error");
+    }
+}
+
+#[tokio::test]
+async fn other_garmr_paths_and_methods_are_not_served() {
+    // Act
+    let (other, _, _) = send(
+        app_with(allow_all()),
+        get("/garmr/v1/other", Some(ALICE_KEY)),
+    )
+    .await;
+    let post = Request::post(BUDGET)
+        .header("x-api-key", ALICE_KEY)
+        .body(Body::empty())
+        .unwrap();
+    let (posted, _, _) = send(app_with(allow_all()), post).await;
+
+    // Assert
+    assert_eq!(other, StatusCode::NOT_FOUND);
+    assert_eq!(posted, StatusCode::METHOD_NOT_ALLOWED);
+}

@@ -52,7 +52,7 @@ async fn a_spent_agent_is_refused_for_good_with_an_error_sdks_do_not_retry(
     );
     assert_eq!(refusal.status, StatusCode::FORBIDDEN);
     assert_eq!(refusal.error_type.as_deref(), Some("permission_error"));
-    assert_ne!(refusal.should_retry.as_deref(), Some("true"));
+    assert_eq!(refusal.should_retry.as_deref(), Some("false"));
     assert!(
         retries.iter().all(|r| r.status == StatusCode::FORBIDDEN),
         "nothing is admitted after the refusal"

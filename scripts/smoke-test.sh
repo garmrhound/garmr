@@ -27,6 +27,7 @@ done
 MODEL="${SMOKE_MODEL:-claude-haiku-5-5}"
 GATEWAY="http://127.0.0.1:8080"
 ADMIN="http://127.0.0.1:8081/admin/v1"
+METRICS="http://127.0.0.1:9464/metrics"
 RUN="smoke-$(date +%s)"
 
 cd "$(dirname "$0")/.."
@@ -49,7 +50,7 @@ fail() {
 
 # Never send requests to some other process that owns the ports.
 if ! docker compose ps --status running --services 2>/dev/null | grep -qx garmr; then
-  for port in 8080 8081; do
+  for port in 8080 8081 9464; do
     if curl -s --noproxy '*' -o /dev/null "http://127.0.0.1:$port/"; then
       echo "FAIL: something other than the compose gateway is on port $port" >&2
       exit 1
@@ -105,8 +106,8 @@ probe() {
 for _ in $(seq 30); do [[ "$(probe)" == 400 ]] && break; sleep 0.1; done
 [[ "$(probe)" == 400 ]] || fail "the new key was not live within 3 s"
 
-request() { # $1 = "true" or "false" for stream
-  curl -sS --noproxy '*' -w '\n%{http_code}' "$GATEWAY/v1/messages" \
+request() { # $1 = "true" or "false" for stream; headers land in $work/headers-$1
+  curl -sS --noproxy '*' -w '\n%{http_code}' -D "$work/headers-$1" "$GATEWAY/v1/messages" \
     -H @"$work/key-header" -H "anthropic-version: 2023-06-01" \
     -H "content-type: application/json" \
     -d "{\"model\":\"$MODEL\",\"max_tokens\":16,\"stream\":$1,\"messages\":[{\"role\":\"user\",\"content\":\"Say hi\"}]}"
@@ -122,6 +123,13 @@ out="$(request true)"
 grep -q 'message_stop' <<<"$out" || fail "stream did not finish with message_stop"
 echo "stream ok ($(grep -c '^event:' <<<"$out") events)"
 
+echo "== remaining-budget headers"
+for kind in false true; do
+  grep -qi '^x-garmr-budget-remaining-usd-for: developer/daily' "$work/headers-$kind" \
+    || fail "no remaining-budget header on the stream=$kind response"
+done
+echo "ok: $(grep -i '^x-garmr-budget-remaining-usd:' "$work/headers-false" | tr -d '\r')"
+
 echo "== ledger and spend"
 ledger() {
   docker compose exec -T postgres psql -U garmr -d garmr -qtAc \
@@ -136,6 +144,23 @@ spent="$(admin GET "/orgs/$org/spend" | jq --arg m "$membership" \
    | .periods[] | select(.period == "daily") | .spent_micros] | first')"
 [[ "$spent" =~ ^[0-9]+$ && "$spent" -gt 0 ]] || fail "spend endpoint shows $spent for the developer today"
 echo "ok: reserve and settle for both; spent today: $spent micro-USD"
+
+echo "== my budget"
+mine="$(curl -sS --noproxy '*' "$GATEWAY/garmr/v1/budget" -H @"$work/key-header")"
+[[ "$(jq -r '.tightest.usd.scope + "/" + .tightest.usd.period' <<<"$mine")" == developer/daily ]] \
+  || fail "the budget endpoint answered: $mine"
+left="$(jq -r .tightest.usd.remaining_usd <<<"$mine")"
+jq -e '.tightest.usd.remaining_usd | tonumber < 1' <<<"$mine" >/dev/null \
+  || fail "\$$left left of \$1.00 after two requests"
+jq -e 'tostring | test("org") | not' <<<"$mine" >/dev/null || fail "the budget endpoint mentions the org"
+echo "ok: \$$left left today"
+
+echo "== metrics"
+scrape="$(curl -sS --noproxy '*' "$METRICS")"
+grep -q '^garmr_requests_total{.*status="200".*} 2$' <<<"$scrape" \
+  || fail "the scrape does not count the two requests"
+grep -q '^garmr_store_health 0$' <<<"$scrape" || fail "the scrape does not show the store up"
+echo "ok: $(grep -c '^# TYPE' <<<"$scrape") metric families"
 
 echo "== bad key"
 code="$(curl -s --noproxy '*' -o /dev/null -w '%{http_code}' "$GATEWAY/v1/messages" -H 'x-api-key: sk-garmr-nope' -d '{}')"
