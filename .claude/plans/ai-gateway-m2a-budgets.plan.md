@@ -919,13 +919,14 @@ Each task is test-first: RED, then GREEN, with Arrange-Act-Assert tests. 🔒 ma
   - **Added for the client check (2026-11-06):** Garmr didn't log 404s, so the check couldn't be read from its logs.
     - Unknown paths now get an Anthropic-style `404 not_found_error` (it was axum's empty body), and the line "no such route" is logged at info. The line carries the method and path, never the query. Segments starting `sk-`, or over 32 bytes, are `<redacted>`, and the path is capped at 128 bytes. It has its own one-line-a-second throttle.
     - Tested first (`tests/not_found.rs`, plus unit tests for the path). A security review found nothing above LOW; the key-in-path LOW is fixed.
-  - **Claude Code client check (in progress, 2026-11-06, the user's run):**
+  - **Claude Code client check (done, 2026-11-06, the user's run):**
     - Claude Code reached Anthropic through Garmr, but every request was refused (400, "Your credit balance is too low to access the Anthropic API") on an org with about $200 of credit. Garmr passed the error through and counted nothing (`upstream_error`).
     - A trace through mitmproxy showed one request: `claude-haiku-5-5`, `max_tokens` 128000, thinking on, and 13 betas.
     - Bisecting with tiny requests through Garmr: plain, `max_tokens` 128000 and thinking all succeed; any request carrying `anthropic-beta: claude-code-20250219` is refused, alone or with the others. The other 12 betas succeed alone.
-    - So the cause is on Anthropic's side, for this account's Claude Code traffic (unconfirmed: workspace limits, or access, or support; Anthropic request ID `req_011CgkyTh3HdRLYwQMrceb5G`). Garmr is right to forward the header unchanged.
-    - Still to record: the paths Garmr answered with 404 ("no such route" log lines).
-  - **Not done (the user's):** finish the Claude Code client check once the account accepts Claude Code traffic.
+    - So the cause was on Anthropic's side: buying credits fixed it. The org's existing ~$200 balance was accepted for plain API calls but not for Claude Code traffic (possibly a restricted or promotional grant; not confirmed). Garmr is right to forward the header unchanged.
+    - **Paths:** Claude Code called only `POST /v1/messages?beta=true` (200 through Garmr) and `HEAD /api/hello` (Garmr's 404, harmless; once per session). There was no `count_tokens` and no `/v1/models`, so no pass-through items for milestone 3 from Claude Code.
+    - **Metering:** every successful request had certain usage, one of them streamed. Claude Code makes many small non-streaming Haiku calls besides the conversation. The 400s (refusals) counted nothing.
+    - **Spend:** `alice` was counted 61,590 tokens and $0.007427 today (Claude Code, plus 15 bisect requests and one tiny Opus test), about $0.12 per million tokens, plausible for input-heavy Haiku 5.5 traffic at $0.10 in and $0.50 out.
   - **Skipped:** the optional ADR 0005 (money unit and estimate rules); `docs/usage-accounting.md` and the code comments already state both.
 
 ## Validation

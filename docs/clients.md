@@ -62,13 +62,15 @@ Garmr logs each path it doesn't serve as "no such route" (method and path; at mo
 | `POST /v1/messages?beta=true` | Proxied and metered. The query isn't forwarded (Garmr's upstream URL is fixed); betas travel in the `anthropic-beta` header, which is. |
 | `POST /v1/messages/count_tokens` | `404`. Optional: Claude Code falls back to an estimate, so `/context` shows approximate counts. |
 | `GET /v1/models` | Only with `CLAUDE_CODE_ENABLE_GATEWAY_MODEL_DISCOVERY=1`; `404`, so leave it off. |
-| `HEAD /api/hello` | `404`; a connection warmer, harmless to refuse. |
+| `HEAD /api/hello` | `404`; a connection warmer, harmless to refuse. Once per session. |
+
+Seen in practice (November 2026): a session sends only `POST /v1/messages?beta=true` and `HEAD /api/hello`. Many of its requests are small non-streaming calls to the fast model (titles, summaries), besides the conversation itself.
 
 `anthropic-version` and `anthropic-beta` are forwarded unchanged. A beta that changes prices is priced from the response's usage; one Garmr can't price is charged its reservation, never zero.
 
 ### Troubleshooting
 
-- **"Credit balance too low" from Claude Code, while other requests on the same Anthropic key work.** Claude Code marks its requests with `anthropic-beta: claude-code-20250219`, and Anthropic can refuse those for an account that accepts the same request without the header. The cause is the Anthropic account's settings for Claude Code traffic, not Garmr, which forwards betas unchanged and counts nothing for a refused request. Check the organisation's and workspace's limits in the Console, or ask Anthropic support with the `request-id` from the response.
+- **"Credit balance too low" from Claude Code, while other requests on the same Anthropic key work.** Claude Code marks its requests with `anthropic-beta: claude-code-20250219`, and Anthropic can refuse those for an account that accepts the same request without the header. The cause is the Anthropic account, not Garmr, which forwards betas unchanged and counts nothing for a refused request. In one case an org's existing balance was accepted for plain API calls but not for Claude Code traffic, and buying credits fixed it. Otherwise check the organisation's and workspace's limits in the Console, or ask Anthropic support with the `request-id` from the response.
 - **`/status` shows a claude.ai subscription, not the base URL.** No credential variable is set, so Claude Code is using your login and bypassing Garmr: set `ANTHROPIC_AUTH_TOKEN`.
 
 ## Anthropic SDKs
