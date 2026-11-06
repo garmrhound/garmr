@@ -81,12 +81,17 @@ sequenceDiagram
     M->>M: parse args (no args = serve)
     M->>L: log_filter(RUST_LOG) + force usage=info
     M->>C: Config::load(GATEWAY_CONFIG or config/gateway.toml)
-    C->>C: TOML → validate: unknown fields, timeouts,<br/>database settings, no [[keys]] table
-    C->>C: ANTHROPIC_API_KEY and DATABASE_URL<br/>from env or *_FILE (required, trimmed)
+    C->>C: TOML → validate: unknown fields, timeouts,<br/>database settings, no [[keys]] table,<br/>[[providers]] (slugs, models, cleartext, key variables)
+    C->>C: the Anthropic key, each provider's api_key_env<br/>and DATABASE_URL from env or *_FILE (trimmed)
     alt invalid config or missing secret
         C-->>M: error → log + exit 1
     end
-    M->>M: warn if base_url is plain http to a non-local host<br/>warn if DATABASE_URL lets TLS be skipped to a non-local host
+    M->>U: Providers::from_config: a client per provider: no redirects,<br/>no env proxy, connect + read timeouts, key marked sensitive
+    alt key not a valid header value, base_url has query/fragment,<br/>or a hand-built config breaks a registry rule
+        U-->>M: error → exit 1
+    end
+    M->>M: log each provider (slug and format, never its URL)<br/>warn if a base_url is plain http to a non-local host
+    M->>M: warn if DATABASE_URL lets TLS be skipped to a non-local host
     M->>PG: connect (pool), migrate (unless migrate_on_start = false)
     M->>PG: apply seed_file, if set and the database has no orgs
     M->>PG: load the key snapshot
@@ -97,10 +102,6 @@ sequenceDiagram
     M->>M: spawn Refresher (LISTEN + timer)
     M->>N: bind listen_addr, [admin] listen_addr and [metrics] listen_addr if set<br/>(warn if the admin or metrics address isn't loopback)
     M->>M: info "admin API listening", "metrics listening", "gateway listening" with the key count
-    M->>U: build client: no redirects, no env proxy,<br/>connect + read timeouts, key marked sensitive
-    alt key not a valid header value, or base_url has query/fragment
-        U-->>M: error → exit 1
-    end
     M->>S: serve build_app(state), build_admin_app(admin state) and<br/>build_metrics_app(metrics state), with peer addresses
 ```
 

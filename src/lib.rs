@@ -46,7 +46,7 @@ use crate::{
     error::GatewayError,
     identity::KeyStore,
     metrics::Metrics,
-    proxy::Upstream,
+    provider::{Providers, ProvidersError, Upstream},
     record::{LogUsageSink, UsageSink},
 };
 
@@ -55,8 +55,9 @@ use crate::{
 pub struct AppState {
     /// Resolves gateway keys to identities.
     pub keys: Arc<dyn KeyStore>,
-    /// The Anthropic API, with the operator's key.
-    pub upstream: Arc<Upstream>,
+    /// Every provider, with the operator's keys. `/v1/messages` goes to
+    /// `anthropic`.
+    pub providers: Arc<Providers>,
     /// Receives one usage record per authenticated request.
     pub usage_sink: Arc<dyn UsageSink>,
     /// Admits (or refuses) each request before it is sent.
@@ -68,16 +69,31 @@ pub struct AppState {
 }
 
 impl AppState {
+    /// Anthropic at `upstream`, the only provider.
+    ///
     /// `budget` is required, so the gateway can't run without a budget gate
     /// by accident; `budget::AllowAll` admits everything, deliberately.
+    ///
+    /// # Errors
+    /// `upstream` isn't in the Anthropic Messages format.
     pub fn new(
         keys: Arc<dyn KeyStore>,
         upstream: Arc<Upstream>,
         budget: Arc<dyn BudgetGate>,
+    ) -> Result<Self, ProvidersError> {
+        let providers = Providers::anthropic_only(Arc::unwrap_or_clone(upstream))?;
+        Ok(Self::from_providers(keys, Arc::new(providers), budget))
+    }
+
+    /// Every configured provider, as `main` builds them.
+    pub fn from_providers(
+        keys: Arc<dyn KeyStore>,
+        providers: Arc<Providers>,
+        budget: Arc<dyn BudgetGate>,
     ) -> Self {
         Self {
             keys,
-            upstream,
+            providers,
             usage_sink: Arc::new(LogUsageSink),
             budget,
             budget_reads: Arc::new(Semaphore::new(my_budget::MAX_CONCURRENT_BUDGET_READS)),

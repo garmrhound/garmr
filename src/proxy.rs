@@ -1,10 +1,11 @@
-//! Forwards `POST /v1/messages` to Anthropic with the operator's key.
+//! Forwards `POST /v1/messages` to the `anthropic` provider with the
+//! operator's key.
 //!
-//! Security rules (from the review of Tasks 3–4):
+//! Security rules (from the review of Tasks 3–4; the upstream's own, such as
+//! never following redirects, are in [`crate::provider::Upstream`]):
 //! - The upstream URL is fixed at startup; nothing from the client changes it.
 //! - Only allowlisted request headers go upstream, so the gateway key, cookies
 //!   and proxy headers never leave the gateway.
-//! - Redirects are never followed: the operator's key would follow them.
 //! - Upstream 401/403 means the *operator's* key is wrong, so clients get 502.
 //! - Only allowlisted response headers come back, so operator details (such as
 //!   the Anthropic organisation id) stay private.
@@ -20,7 +21,6 @@ use axum::{
 };
 use futures_util::TryStreamExt;
 use time::UtcDateTime;
-use url::{Host, Url};
 
 use crate::{
     AppState,
@@ -28,7 +28,6 @@ use crate::{
         AdmitRequest, BudgetGate, BudgetView, RequestFacts,
         headers::{refusal_headers, view_headers},
     },
-    config::UpstreamConfig,
     error::GatewayError,
     identity::Identity,
     metering::{Meter, MeteredBody},
@@ -41,9 +40,6 @@ use crate::{
 /// PDFs make requests far bigger than axum's 2 MB default.
 pub const MAX_REQUEST_BODY_BYTES: usize = 32 * 1024 * 1024;
 
-const USER_AGENT: &str = concat!("garmr/", env!("CARGO_PKG_VERSION"));
-const MESSAGES_PATH: &str = "v1/messages";
-const X_API_KEY: HeaderName = HeaderName::from_static("x-api-key");
 const UPSTREAM_REQUEST_ID: HeaderName = HeaderName::from_static("request-id");
 const ANTHROPIC_BETA: HeaderName = HeaderName::from_static("anthropic-beta");
 /// Bodies bigger than this are parsed on a blocking thread, so a 32 MiB
@@ -70,79 +66,6 @@ const RETURNED_RESPONSE_HEADERS: [HeaderName; 5] = [
     HeaderName::from_static("x-should-retry"),
 ];
 const RATE_LIMIT_HEADER_PREFIX: &str = "anthropic-ratelimit-";
-
-#[derive(Debug, thiserror::Error)]
-pub enum UpstreamInitError {
-    #[error("ANTHROPIC_API_KEY contains characters that are not allowed in an HTTP header")]
-    InvalidApiKey,
-    #[error("upstream.base_url cannot carry a query or fragment")]
-    InvalidBaseUrl,
-    #[error("cannot build the upstream HTTP client")]
-    Client(#[source] reqwest::Error),
-}
-
-/// The Anthropic API as seen by the gateway: one HTTP client (connection pool),
-/// one fixed URL and the operator's key.
-pub struct Upstream {
-    client: reqwest::Client,
-    messages_url: Url,
-    api_key: HeaderValue,
-}
-
-impl Upstream {
-    /// # Errors
-    /// The API key is not a valid header value, or the TLS stack fails to
-    /// initialise.
-    pub fn new(config: &UpstreamConfig) -> Result<Self, UpstreamInitError> {
-        let mut api_key = HeaderValue::from_str(config.api_key.expose())
-            .map_err(|_| UpstreamInitError::InvalidApiKey)?;
-        api_key.set_sensitive(true);
-
-        let client = reqwest::Client::builder()
-            .redirect(reqwest::redirect::Policy::none())
-            // Ignore HTTP(S)_PROXY: a proxy would see the operator's key.
-            .no_proxy()
-            .user_agent(USER_AGENT)
-            .connect_timeout(config.connect_timeout)
-            .read_timeout(config.read_timeout)
-            .build()
-            .map_err(UpstreamInitError::Client)?;
-
-        Ok(Self {
-            client,
-            messages_url: messages_url(&config.base_url)?,
-            api_key,
-        })
-    }
-}
-
-/// `base_url` + `/v1/messages`, keeping any path prefix on `base_url`
-/// (e.g. `https://proxy.internal/anthropic`).
-fn messages_url(base_url: &Url) -> Result<Url, UpstreamInitError> {
-    // A query or fragment would be silently dropped by `join`; refuse instead.
-    if base_url.query().is_some() || base_url.fragment().is_some() {
-        return Err(UpstreamInitError::InvalidBaseUrl);
-    }
-    let mut base = base_url.clone();
-    if !base.path().ends_with('/') {
-        let with_slash = format!("{}/", base.path());
-        base.set_path(&with_slash);
-    }
-    base.join(MESSAGES_PATH)
-        .map_err(|_| UpstreamInitError::InvalidBaseUrl)
-}
-
-/// True when `url` sends traffic, and the operator's key, unencrypted to
-/// another machine. `main` warns about this at startup.
-pub fn is_cleartext_remote(url: &Url) -> bool {
-    let is_loopback = match url.host() {
-        Some(Host::Domain(domain)) => domain.eq_ignore_ascii_case("localhost"),
-        Some(Host::Ipv4(ip)) => ip.is_loopback(),
-        Some(Host::Ipv6(ip)) => ip.is_loopback(),
-        None => false,
-    };
-    url.scheme() == "http" && !is_loopback
-}
 
 /// `POST /v1/messages`. Runs after [`crate::auth::require_identity`], so the
 /// identity and request ID are in the request extensions.
@@ -191,11 +114,11 @@ pub async fn messages(
         Err(refused) => return *refused,
     };
 
-    let upstream = &state.upstream;
+    let upstream = state.providers.anthropic().upstream();
     let sent = upstream
-        .client
-        .post(upstream.messages_url.clone())
-        .headers(upstream_request_headers(&headers, &upstream.api_key))
+        .client()
+        .post(upstream.endpoint().clone())
+        .headers(upstream_request_headers(&headers, upstream.auth_header()))
         .body(body)
         .send()
         .await;
@@ -331,14 +254,20 @@ fn upstream_request_id(headers: &HeaderMap) -> Option<String> {
     )
 }
 
-fn upstream_request_headers(client_headers: &HeaderMap, api_key: &HeaderValue) -> HeaderMap {
+/// The allowlisted client headers, plus the operator's key.
+fn upstream_request_headers(
+    client_headers: &HeaderMap,
+    auth: Option<(&HeaderName, &HeaderValue)>,
+) -> HeaderMap {
     let mut headers = HeaderMap::new();
     for name in &FORWARDED_REQUEST_HEADERS {
         for value in client_headers.get_all(name) {
             headers.append(name, value.clone());
         }
     }
-    headers.insert(X_API_KEY, api_key.clone());
+    if let Some((name, value)) = auth {
+        headers.insert(name, value.clone());
+    }
     headers
 }
 
@@ -399,8 +328,10 @@ fn upstream_send_error(error: reqwest::Error) -> (GatewayError, bool) {
 pub(crate) mod test_support {
     use std::sync::Arc;
 
-    use super::Upstream;
-    use crate::config::{ANTHROPIC_API_KEY_ENV, Config, DATABASE_URL_ENV};
+    use crate::{
+        config::{ANTHROPIC_API_KEY_ENV, Config, DATABASE_URL_ENV},
+        provider::Upstream,
+    };
 
     /// Config for an upstream at `base_url`, with a fake operator key.
     pub fn upstream_config(base_url: &str) -> crate::config::UpstreamConfig {
@@ -424,35 +355,10 @@ pub(crate) mod test_support {
 
 #[cfg(test)]
 mod tests {
-    use super::{test_support::upstream_config, *};
+    use super::*;
     use crate::model_name::{INVALID_MODEL_LABEL, MAX_MODEL_LEN};
 
-    fn url(s: &str) -> Url {
-        Url::parse(s).unwrap()
-    }
-
-    #[test]
-    fn messages_url_appends_fixed_path_to_host() {
-        assert_eq!(
-            messages_url(&url("https://api.anthropic.com"))
-                .unwrap()
-                .as_str(),
-            "https://api.anthropic.com/v1/messages"
-        );
-    }
-
-    #[test]
-    fn messages_url_keeps_base_path_prefix() {
-        for base in [
-            "https://proxy.internal/anthropic",
-            "https://proxy.internal/anthropic/",
-        ] {
-            assert_eq!(
-                messages_url(&url(base)).unwrap().as_str(),
-                "https://proxy.internal/anthropic/v1/messages"
-            );
-        }
-    }
+    const X_API_KEY: HeaderName = HeaderName::from_static("x-api-key");
 
     /// The model label a body yields (with `max_tokens` added).
     fn requested_model(model: &serde_json::Value) -> Option<String> {
@@ -529,55 +435,6 @@ mod tests {
     }
 
     #[test]
-    fn base_url_with_query_or_fragment_is_rejected() {
-        for base in [
-            "https://proxy.internal/?team=x",
-            "https://proxy.internal/#x",
-        ] {
-            assert!(matches!(
-                messages_url(&url(base)),
-                Err(UpstreamInitError::InvalidBaseUrl)
-            ));
-        }
-    }
-
-    #[test]
-    fn cleartext_remote_is_detected() {
-        assert!(is_cleartext_remote(&url("http://api.example.com")));
-        assert!(is_cleartext_remote(&url("http://10.0.0.5:8080")));
-    }
-
-    #[test]
-    fn https_and_loopback_are_not_cleartext_remote() {
-        for ok in [
-            "https://api.anthropic.com",
-            "http://localhost:8080",
-            "http://127.0.0.1:9",
-            "http://[::1]:9",
-        ] {
-            assert!(!is_cleartext_remote(&url(ok)), "{ok}");
-        }
-    }
-
-    #[test]
-    fn api_key_with_newline_is_rejected_at_startup() {
-        let mut config = upstream_config("https://api.anthropic.com");
-        config.api_key = crate::config::Secret::new("sk-ant\nx");
-
-        assert!(matches!(
-            Upstream::new(&config),
-            Err(UpstreamInitError::InvalidApiKey)
-        ));
-    }
-
-    #[test]
-    fn api_key_header_is_marked_sensitive() {
-        let upstream = Upstream::new(&upstream_config("https://api.anthropic.com")).unwrap();
-
-        assert!(upstream.api_key.is_sensitive());
-    }
-
-    #[test]
     fn only_allowlisted_request_headers_are_forwarded() {
         let mut client = HeaderMap::new();
         client.insert(
@@ -594,7 +451,8 @@ mod tests {
         client.append("anthropic-beta", HeaderValue::from_static("a"));
         client.append("anthropic-beta", HeaderValue::from_static("b"));
 
-        let forwarded = upstream_request_headers(&client, &HeaderValue::from_static("sk-ant"));
+        let operator_key = HeaderValue::from_static("sk-ant");
+        let forwarded = upstream_request_headers(&client, Some((&X_API_KEY, &operator_key)));
 
         assert_eq!(forwarded.len(), 4); // content-type, 2x anthropic-beta, x-api-key
         assert_eq!(forwarded[X_API_KEY], "sk-ant");

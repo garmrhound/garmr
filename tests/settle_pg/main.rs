@@ -27,7 +27,7 @@ use garmr::{
     period::Period,
     policy::Enforcement,
     pricing::Priced,
-    proxy::Upstream,
+    provider::Upstream,
     record::{BodyEnd, UsageRecord, UsageSink},
     request_id::RequestId,
     store::{Outage, PgBudgetGate, PgStore, ledger},
@@ -444,7 +444,9 @@ async fn a_request_through_the_gateway_reserves_then_settles(pool: PgPool) {
     );
     let (sink, writer) = ledger(store, 16, fresh_outage());
     let upstream = Arc::new(Upstream::new(&config.upstream).expect("upstream"));
-    let state = AppState::new(cache, upstream, Arc::new(gate)).with_usage_sink(Arc::new(sink));
+    let state = AppState::new(cache, upstream, Arc::new(gate))
+        .expect("state")
+        .with_usage_sink(Arc::new(sink));
     let app = build_app(state);
     let request = Request::post("/v1/messages")
         .header("x-api-key", ALICE_KEY)

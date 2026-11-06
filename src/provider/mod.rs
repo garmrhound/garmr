@@ -1,0 +1,181 @@
+//! Model providers: who serves a request and prices it.
+//!
+//! Providers are configuration (`[[providers]]`, with `[upstream]` as the
+//! `anthropic` provider): a slug, a wire format, an upstream and quirks.
+//! Wire formats are a closed enum, not a trait: each format's edge is code,
+//! each provider is data. Prices, price overrides and spend are keyed by
+//! provider and model, because the same model has different IDs and prices
+//! on each.
+
+mod registry;
+mod upstream;
+
+use serde::Deserialize;
+
+pub use registry::{Provider, Providers, ProvidersError};
+pub(crate) use upstream::has_query_or_fragment;
+pub use upstream::{Upstream, UpstreamInitError, is_cleartext_remote};
+
+use crate::config::Secret;
+
+/// The provider Garmr has always served, at `[upstream]`.
+pub const ANTHROPIC: &str = "anthropic";
+/// Longest provider slug (the `*_provider_format` CHECKs in `migrations/`).
+const MAX_LEN: usize = 32;
+
+/// Whether `slug` is a valid provider name: a lowercase letter, then
+/// lowercase letters, digits, `_` or `-`, up to 32 characters. The same
+/// rule as the database's `*_provider_format` CHECKs.
+#[must_use]
+pub fn is_valid(slug: &str) -> bool {
+    let mut bytes = slug.bytes();
+    slug.len() <= MAX_LEN
+        && bytes.next().is_some_and(|first| first.is_ascii_lowercase())
+        && bytes.all(|byte| {
+            byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'_' || byte == b'-'
+        })
+}
+
+/// The API a provider speaks: what its requests, responses, usage and
+/// errors look like.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Deserialize)]
+pub enum WireFormat {
+    /// Anthropic's Messages API, `POST /v1/messages`.
+    #[serde(rename = "anthropic_messages")]
+    AnthropicMessages,
+    /// OpenAI's Chat Completions API, `POST /chat/completions` under the
+    /// base URL (which usually ends in `/v1`).
+    #[serde(rename = "openai_chat")]
+    OpenAiChat,
+}
+
+impl WireFormat {
+    /// As written in the config.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::AnthropicMessages => "anthropic_messages",
+            Self::OpenAiChat => "openai_chat",
+        }
+    }
+
+    /// The endpoint, relative to the provider's base URL.
+    const fn endpoint_path(self) -> &'static str {
+        match self {
+            Self::AnthropicMessages => "v1/messages",
+            Self::OpenAiChat => "chat/completions",
+        }
+    }
+
+    /// Anthropic always reports usage in a stream; OpenAI-compatible
+    /// servers mostly do only when asked.
+    #[must_use]
+    pub const fn default_stream_usage(self) -> StreamUsage {
+        match self {
+            Self::AnthropicMessages => StreamUsage::AlwaysSent,
+            Self::OpenAiChat => StreamUsage::Inject,
+        }
+    }
+}
+
+/// How a provider's streams come to report usage.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum StreamUsage {
+    /// Garmr sets `stream_options.include_usage: true` on every streamed
+    /// request.
+    Inject,
+    /// The provider reports usage in every stream unasked.
+    AlwaysSent,
+}
+
+/// What a provider does differently from its wire format's reference API.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Quirks {
+    pub stream_usage: StreamUsage,
+    /// Ollama ignores `max_completion_tokens` and generates without limit by
+    /// default: send `max_tokens` (the client's cap, else the model's
+    /// maximum) and drop `max_completion_tokens`.
+    pub ollama_max_tokens: bool,
+}
+
+impl Quirks {
+    /// None: the format's reference behaviour.
+    #[must_use]
+    pub const fn none(format: WireFormat) -> Self {
+        Self {
+            stream_usage: format.default_stream_usage(),
+            ollama_max_tokens: false,
+        }
+    }
+}
+
+/// How Garmr authenticates to a provider, with the operator's key.
+#[derive(Debug, Clone)]
+pub enum UpstreamAuth {
+    /// `x-api-key: <key>` (Anthropic).
+    XApiKey(Secret),
+    /// `Authorization: Bearer <key>` (OpenAI and most compatible servers).
+    Bearer(Secret),
+    /// Nothing: a self-hosted server that needs no key.
+    None,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn provider_slugs_match_the_database_rule() {
+        for (slug, valid) in [
+            ("anthropic", true),
+            ("bedrock", true),
+            ("vertex-ai", true),
+            ("open_models", true),
+            ("a", true),
+            ("Anthropic", false),
+            ("", false),
+            ("9lives", false),
+            ("a b", false),
+            ("é", false),
+        ] {
+            assert_eq!(is_valid(slug), valid, "{slug}");
+        }
+        assert!(is_valid(&"a".repeat(32)));
+        assert!(!is_valid(&"a".repeat(33)));
+    }
+
+    #[test]
+    fn wire_formats_are_written_as_in_the_config() {
+        #[derive(Deserialize)]
+        struct Entry {
+            format: WireFormat,
+        }
+
+        for format in [WireFormat::AnthropicMessages, WireFormat::OpenAiChat] {
+            // Arrange
+            let text = format!("format = \"{}\"", format.as_str());
+
+            // Act
+            let parsed: Entry = toml::from_str(&text).unwrap();
+
+            // Assert
+            assert_eq!(parsed.format, format);
+        }
+    }
+
+    #[test]
+    fn only_openai_chat_injects_stream_usage_by_default() {
+        assert_eq!(
+            Quirks::none(WireFormat::AnthropicMessages),
+            Quirks {
+                stream_usage: StreamUsage::AlwaysSent,
+                ollama_max_tokens: false
+            }
+        );
+        assert_eq!(
+            Quirks::none(WireFormat::OpenAiChat).stream_usage,
+            StreamUsage::Inject
+        );
+    }
+}

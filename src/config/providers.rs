@@ -1,0 +1,412 @@
+//! `[[providers]]`: the upstreams Garmr sends to. `[upstream]` is still the
+//! `anthropic` provider; an `anthropic` entry here may replace it, never
+//! join it.
+//!
+//! Errors name the entry (`providers[2] (ollama)`) once its slug is valid,
+//! and never echo a URL or a value that failed to parse. `api_key_env` is
+//! named (when its variable is missing) only after it passes the
+//! variable-name check, so a key-shaped value is refused before any error
+//! names it.
+
+use std::{
+    collections::{BTreeMap, HashMap, HashSet},
+    fmt,
+};
+
+use serde::Deserialize;
+
+use super::{
+    ADMIN_TOKEN_ENV, ANTHROPIC_API_KEY_ENV, ConfigError, DATABASE_URL_ENV, FileUpstream,
+    METRICS_TOKEN_ENV, UpstreamConfig, base_url, secret, timeouts, validate_upstream,
+};
+use crate::{
+    model_name,
+    money::Micros,
+    provider::{
+        self, ANTHROPIC, Quirks, StreamUsage, UpstreamAuth, WireFormat, has_query_or_fragment,
+        is_cleartext_remote,
+    },
+};
+
+/// The price catalogs built into this release, with the format their
+/// prices are for.
+const BUILT_IN_CATALOGS: [(&str, WireFormat); 1] = [(ANTHROPIC, WireFormat::AnthropicMessages)];
+/// Longest `api_key_env` accepted.
+const MAX_ENV_NAME_LEN: usize = 128;
+/// Garmr's own variables start with this.
+const GARMR_PREFIX: &str = "GARMR_";
+/// `secret()` reads `<NAME>_FILE` itself, so a name ending in this would
+/// send the file's path as the key.
+const FILE_SUFFIX: &str = "_FILE";
+/// Garmr's own secrets: never sent to a provider as its key. (The
+/// `anthropic` provider may use `ANTHROPIC_API_KEY`, its default.) Any
+/// `GARMR_` variable is refused too.
+const GARMR_SECRETS: [&str; 4] = [
+    ANTHROPIC_API_KEY_ENV,
+    DATABASE_URL_ENV,
+    ADMIN_TOKEN_ENV,
+    METRICS_TOKEN_ENV,
+];
+
+/// A provider other than Anthropic, validated.
+#[derive(Debug, Clone)]
+pub struct ProviderConfig {
+    pub slug: String,
+    pub upstream: UpstreamConfig,
+    pub quirks: Quirks,
+    /// A built-in price catalog for this provider's format.
+    pub catalog: Option<String>,
+    /// Models served, by exact name, with their rates and limits.
+    pub models: BTreeMap<String, ModelConfig>,
+}
+
+/// A model listed under `[providers.models."<name>"]`. Rates may be an
+/// explicit zero: a self-hosted model can be free by policy.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ModelConfig {
+    pub input_usd_per_mtok: Micros,
+    pub output_usd_per_mtok: Micros,
+    pub context_window: u64,
+    pub max_output_tokens: u64,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct FileProvider {
+    slug: String,
+    format: WireFormat,
+    base_url: String,
+    api_key_env: Option<String>,
+    catalog: Option<String>,
+    #[serde(default)]
+    quirks: Vec<FileQuirk>,
+    stream_usage: Option<StreamUsage>,
+    connect_timeout_secs: Option<u64>,
+    read_timeout_secs: Option<u64>,
+    /// Plain `http://` beyond loopback, such as vLLM on a private network.
+    #[serde(default)]
+    allow_cleartext: bool,
+    #[serde(default)]
+    models: BTreeMap<String, FileModel>,
+}
+
+#[derive(Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+enum FileQuirk {
+    Ollama,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct FileModel {
+    input_usd_per_mtok: String,
+    output_usd_per_mtok: String,
+    context_window: u64,
+    max_output_tokens: u64,
+}
+
+/// The `anthropic` provider's upstream, and every other provider in file
+/// order. `upstream` is the `[upstream]` table, if the file has one.
+pub(super) fn validate(
+    upstream: Option<FileUpstream>,
+    entries: Vec<FileProvider>,
+    env: &impl Fn(&str) -> Option<String>,
+) -> Result<(UpstreamConfig, Vec<ProviderConfig>), ConfigError> {
+    let mut slugs = HashSet::new();
+    let mut owners = HashMap::new();
+    let mut key_owners = HashMap::new();
+    let mut anthropic = None;
+    let mut others = Vec::new();
+    for (index, raw) in entries.into_iter().enumerate() {
+        let entry = entry_name(index, &raw.slug)?;
+        if !slugs.insert(raw.slug.clone()) {
+            return Err(invalid(&entry, "the slug is already used"));
+        }
+        claim_key_env(&entry, &raw, &mut key_owners)?;
+        if raw.slug != ANTHROPIC {
+            let provider = validate_other(&entry, raw, env)?;
+            claim_models(&entry, &provider, &mut owners)?;
+            others.push(provider);
+        } else if upstream.is_some() {
+            return Err(invalid(
+                &entry,
+                "the anthropic provider is also set by [upstream]; keep one",
+            ));
+        } else {
+            anthropic = Some(validate_anthropic(&entry, raw, env)?);
+        }
+    }
+    let anthropic = match anthropic {
+        Some(anthropic) => anthropic,
+        None => validate_upstream(
+            upstream.unwrap_or_default(),
+            secret(env, ANTHROPIC_API_KEY_ENV)?,
+        )?,
+    };
+    Ok((anthropic, others))
+}
+
+/// `providers[<index>] (<slug>)`, once the slug is known to be safe to show.
+fn entry_name(index: usize, slug: &str) -> Result<String, ConfigError> {
+    if provider::is_valid(slug) {
+        Ok(format!("providers[{index}] ({slug})"))
+    } else {
+        Err(invalid(
+            &format!("providers[{index}]"),
+            "slug must be a lowercase letter, then lowercase letters, digits, _ or -, up to 32 \
+             characters",
+        ))
+    }
+}
+
+fn invalid(entry: &str, problem: impl fmt::Display) -> ConfigError {
+    ConfigError::Invalid(format!("{entry}: {problem}"))
+}
+
+/// The `anthropic` entry, as the upstream `[upstream]` gives: its key
+/// is `x-api-key`, from `api_key_env` or `ANTHROPIC_API_KEY`.
+fn validate_anthropic(
+    entry: &str,
+    raw: FileProvider,
+    env: &impl Fn(&str) -> Option<String>,
+) -> Result<UpstreamConfig, ConfigError> {
+    let fail = |problem| Err(invalid(entry, problem));
+    if raw.format != WireFormat::AnthropicMessages {
+        return fail("the anthropic provider's format is anthropic_messages");
+    }
+    if !raw.quirks.is_empty() {
+        return fail("the ollama quirk is for openai_chat");
+    }
+    if raw.stream_usage == Some(StreamUsage::Inject) {
+        return fail("stream_usage = \"inject\" is for openai_chat");
+    }
+    if !raw.models.is_empty() {
+        return fail("the anthropic provider's models and prices come from its catalog");
+    }
+    check_catalog(entry, raw.format, raw.catalog.as_deref())?;
+    let key_env = raw.api_key_env.as_deref().unwrap_or(ANTHROPIC_API_KEY_ENV);
+    check_key_env(entry, key_env, Some(ANTHROPIC_API_KEY_ENV))?;
+    let connection = connection(entry, &raw)?;
+    let key = secret(env, key_env)?;
+    Ok(connection.with_auth(UpstreamAuth::XApiKey(key)))
+}
+
+/// An OpenAI-compatible provider.
+fn validate_other(
+    entry: &str,
+    raw: FileProvider,
+    env: &impl Fn(&str) -> Option<String>,
+) -> Result<ProviderConfig, ConfigError> {
+    if raw.format == WireFormat::AnthropicMessages {
+        return Err(invalid(
+            entry,
+            "only the anthropic provider uses anthropic_messages",
+        ));
+    }
+    let catalog = check_catalog(entry, raw.format, raw.catalog.as_deref())?;
+    if let Some(name) = &raw.api_key_env {
+        check_key_env(entry, name, None)?;
+    }
+    let connection = connection(entry, &raw)?;
+    let quirks = Quirks {
+        stream_usage: raw
+            .stream_usage
+            .unwrap_or_else(|| raw.format.default_stream_usage()),
+        ollama_max_tokens: raw.quirks.contains(&FileQuirk::Ollama),
+    };
+    let models = raw
+        .models
+        .into_iter()
+        .map(|(name, model)| validate_model(entry, name, &model))
+        .collect::<Result<_, _>>()?;
+    let auth = match &raw.api_key_env {
+        Some(name) => UpstreamAuth::Bearer(secret(env, name)?),
+        None => UpstreamAuth::None,
+    };
+    Ok(ProviderConfig {
+        slug: raw.slug,
+        upstream: connection.with_auth(auth),
+        quirks,
+        catalog,
+        models,
+    })
+}
+
+/// Records which entry reads each key variable, refusing one already read
+/// by another: the same key must never go to two hosts. The `anthropic`
+/// entry reads `ANTHROPIC_API_KEY` unless it names another. (`[upstream]`
+/// reads it too, and no other provider may.) The message names the owner,
+/// never the variable.
+fn claim_key_env(
+    entry: &str,
+    raw: &FileProvider,
+    key_owners: &mut HashMap<String, String>,
+) -> Result<(), ConfigError> {
+    let name = match (&raw.api_key_env, raw.slug == ANTHROPIC) {
+        (Some(name), _) => name.as_str(),
+        (None, true) => ANTHROPIC_API_KEY_ENV,
+        (None, false) => return Ok(()),
+    };
+    match key_owners.insert(name.to_owned(), entry.to_owned()) {
+        Some(owner) => Err(invalid(
+            entry,
+            format!("api_key_env is already used by {owner}; give each provider its own key"),
+        )),
+        None => Ok(()),
+    }
+}
+
+/// Records which provider serves each of `provider`'s models, refusing one
+/// already served in the same format.
+fn claim_models(
+    entry: &str,
+    provider: &ProviderConfig,
+    owners: &mut HashMap<(WireFormat, String), String>,
+) -> Result<(), ConfigError> {
+    for model in provider.models.keys() {
+        let key = (provider.upstream.format, model.clone());
+        if let Some(owner) = owners.insert(key, provider.slug.clone()) {
+            return Err(invalid(
+                entry,
+                format!(
+                    "model \"{model}\" already belongs to {owner}; a model may belong to only \
+                     one provider per wire format"
+                ),
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// `catalog`, if it names a built-in catalog for `format`.
+fn check_catalog(
+    entry: &str,
+    format: WireFormat,
+    catalog: Option<&str>,
+) -> Result<Option<String>, ConfigError> {
+    let Some(name) = catalog else {
+        return Ok(None);
+    };
+    if BUILT_IN_CATALOGS.contains(&(name, format)) {
+        Ok(Some(name.to_owned()))
+    } else {
+        Err(invalid(
+            entry,
+            format!("catalog is not a built-in catalog for {}", format.as_str()),
+        ))
+    }
+}
+
+/// `name` must look like an environment variable, so a key-shaped value is
+/// refused before any error names it. It must not be a `_FILE` form, nor one
+/// of Garmr's own secrets except `allowed`.
+fn check_key_env(entry: &str, name: &str, allowed: Option<&str>) -> Result<(), ConfigError> {
+    let mut bytes = name.bytes();
+    let shaped = name.len() <= MAX_ENV_NAME_LEN
+        && bytes
+            .next()
+            .is_some_and(|first| first.is_ascii_uppercase() || first == b'_')
+        && bytes.all(|byte| byte.is_ascii_uppercase() || byte.is_ascii_digit() || byte == b'_');
+    if !shaped {
+        return Err(invalid(
+            entry,
+            format!(
+                "api_key_env must be an environment variable name (A-Z, 0-9 and _, up to \
+                 {MAX_ENV_NAME_LEN} characters)"
+            ),
+        ));
+    }
+    if name.ends_with(FILE_SUFFIX) {
+        return Err(invalid(
+            entry,
+            "api_key_env must name the variable itself, not its _FILE form: Garmr reads \
+             <NAME>_FILE",
+        ));
+    }
+    let garmrs = GARMR_SECRETS.contains(&name) || name.starts_with(GARMR_PREFIX);
+    if garmrs && allowed != Some(name) {
+        return Err(invalid(
+            entry,
+            "api_key_env names one of Garmr's own secrets",
+        ));
+    }
+    Ok(())
+}
+
+/// An upstream before its key is read.
+struct Connection(UpstreamConfig);
+
+impl Connection {
+    fn with_auth(self, auth: UpstreamAuth) -> UpstreamConfig {
+        UpstreamConfig { auth, ..self.0 }
+    }
+}
+
+/// The base URL and timeouts. Plain `http://` beyond loopback needs
+/// `allow_cleartext`: the prompts, and any key, would cross the network
+/// unencrypted.
+fn connection(entry: &str, raw: &FileProvider) -> Result<Connection, ConfigError> {
+    let base_url = base_url(&raw.base_url).map_err(|problem| invalid(entry, problem))?;
+    if !base_url.username().is_empty() || base_url.password().is_some() {
+        return Err(invalid(
+            entry,
+            "base_url cannot carry a user name or password; put the key in api_key_env",
+        ));
+    }
+    if has_query_or_fragment(&base_url) {
+        return Err(invalid(entry, "base_url cannot carry a query or fragment"));
+    }
+    if is_cleartext_remote(&base_url) && !raw.allow_cleartext {
+        return Err(invalid(
+            entry,
+            "base_url uses plain http beyond loopback; use https, or set allow_cleartext = \
+             true on a private network",
+        ));
+    }
+    let (connect_timeout, read_timeout) = timeouts(raw.connect_timeout_secs, raw.read_timeout_secs)
+        .map_err(|problem| invalid(entry, problem))?;
+    Ok(Connection(UpstreamConfig {
+        format: raw.format,
+        base_url,
+        auth: UpstreamAuth::None,
+        connect_timeout,
+        read_timeout,
+    }))
+}
+
+fn validate_model(
+    entry: &str,
+    name: String,
+    raw: &FileModel,
+) -> Result<(String, ModelConfig), ConfigError> {
+    if model_name::exact_label(&name) != name || name == model_name::INVALID_MODEL_LABEL {
+        return Err(invalid(
+            entry,
+            "a model name must be 1 to 128 of A-Z a-z 0-9 . _ : @ / -, and not \"invalid\"",
+        ));
+    }
+    let model_entry = format!("{entry}: model \"{name}\"");
+    let price = |field: &str, text: &str| {
+        Micros::parse_usd(text).map_err(|error| invalid(&model_entry, format!("{field}: {error}")))
+    };
+    let model = ModelConfig {
+        input_usd_per_mtok: price("input_usd_per_mtok", &raw.input_usd_per_mtok)?,
+        output_usd_per_mtok: price("output_usd_per_mtok", &raw.output_usd_per_mtok)?,
+        context_window: raw.context_window,
+        max_output_tokens: raw.max_output_tokens,
+    };
+    if model.context_window == 0
+        || model.max_output_tokens == 0
+        || model.max_output_tokens > model.context_window
+    {
+        return Err(invalid(
+            &model_entry,
+            "limits must be above 0, with max_output_tokens within the context window",
+        ));
+    }
+    Ok((name, model))
+}
+
+#[cfg(test)]
+#[path = "providers_tests.rs"]
+mod tests;

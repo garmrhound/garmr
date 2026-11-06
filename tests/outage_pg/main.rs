@@ -29,7 +29,7 @@ use garmr::{
     money::Micros,
     period::Period,
     policy::{Enforcement, StoreUnavailable},
-    proxy::Upstream,
+    provider::Upstream,
     record::{BodyEnd, UsageRecord, UsageSink},
     request_id::RequestId,
     store::{Health, LedgerSink, LedgerWriter, Outage, PgBudgetGate, PgStore, ledger},
@@ -484,7 +484,9 @@ async fn keys_keep_working_through_an_outage(pool: PgPool) {
         writer,
     } = Rig::start(&pool, 64).await;
     let upstream = Arc::new(Upstream::new(&config.upstream).expect("upstream"));
-    let state = AppState::new(cache, upstream, Arc::new(gate)).with_usage_sink(Arc::new(sink));
+    let state = AppState::new(cache, upstream, Arc::new(gate))
+        .expect("state")
+        .with_usage_sink(Arc::new(sink));
     let app = build_app(state);
     let send = async |app: axum::Router| {
         let request = Request::post("/v1/messages")

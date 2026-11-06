@@ -1,0 +1,286 @@
+# Plan: Milestone 4: A second provider (OpenAI-compatible upstreams)
+
+**Source PRD**: `.claude/prds/ai-gateway.prd.md`
+**Selected Milestone**: 4. Second provider: OpenAI-compatible upstreams
+**Complexity**: Large. This milestone introduces the provider layer, a second client endpoint, a second usage parser and a second price model, and touches the proxy, pricing, the snapshot, the ledger and metrics.
+**Status**: IN PROGRESS. Confirmed by the user, 2026-11-06. Task 1 done; see Progress.
+
+## Summary
+
+Garmr only talks to Anthropic. Milestone 4 adds providers that speak OpenAI's Chat Completions API, with the same budgets, headers, metrics and ledger as today:
+
+- **The provider layer.** Providers become configuration (`[[providers]]`: slug, wire format, URL, auth, quirks, prices) in a registry. There is a closed `WireFormat` enum (Anthropic Messages, OpenAI Chat) rather than a trait.
+- **A pass-through `POST /v1/chat/completions`.** OpenAI format comes in and goes out to an OpenAI-compatible upstream, routed by model name, with no translation. Errors come back in OpenAI's shape.
+- **Exact metering of OpenAI responses**, streamed or not. Streamed usage is forced on. A stream with no usage is flagged uncertain and charged its estimate.
+- **Prices per provider.** OpenAI gets a hand-maintained catalog, with service tiers and long-context rates as price dimensions. Self-hosted providers (vLLM, Ollama) take their rates from config, and an explicit $0 is allowed.
+- **Launch set: OpenAI, vLLM and Ollama.** DeepSeek is next. Groq, Fireworks, Mistral, xAI, Together and Azure follow one at a time, each with its quirks handled and a live test (see "After milestone 4").
+
+## Decisions (confirmed by the user, 2026-11-06)
+
+1. **`/v1/chat/completions` ships in milestone 4** as a same-format pass-through. Milestone 5 becomes cross-format translation only: OpenAI-format clients to Anthropic, and Anthropic-format clients to OpenAI-compatible providers.
+2. **Streamed usage is forced on.** For a streamed request, Garmr sets `stream_options.include_usage: true`, overriding a client's `false`. The extra usage chunk (empty `choices`) passes through: the OpenAI SDKs handle it, and stripping it would mean rewriting the stream. A stream that ends without usage is `usage_uncertain` and charged its estimate. Each provider's config says whether to inject (`stream_usage = "inject" | "always_sent"`); Mistral, later, may need a third mode.
+3. **Launch set: OpenAI, vLLM, Ollama.** DeepSeek is the next candidate.
+4. **Bounded estimates.**
+   - Output cap: `max_completion_tokens`, else `max_tokens`, else the model's maximum output.
+   - Output is multiplied by `n`.
+   - **Ollama ignores `max_completion_tokens`**, verified live: 53 tokens for a cap of 3. Ollama also generates without limit by default. So for providers with the `ollama` quirk, Garmr sends `max_tokens` (the client's cap, else the model's configured maximum) and removes `max_completion_tokens`.
+5. **Self-hosted prices come from config.** Explicit $0 is allowed there, and token budgets still apply. **Changed from the earlier discussion:** because self-hosted rates are config, not price overrides, no migration is needed. Overrides keep their above-zero rule, and hosted catalogs still refuse $0.
+6. **The tier and context length in the response are price dimensions.** OpenAI's reported `service_tier` (default, flex, priority/fast) and its long-context rates (over 272K input) are in the catalog. An unrecognised tier is unknown: the request is priced at the dearest rate the model has, flagged, and never counted as $0. The reservation always uses the dearest rates.
+
+**Live check, 2026-11-06, Ollama 0.40.15 (`llama3.1`):**
+- Usage appears in non-streamed responses, with `cached_tokens` inside `prompt_tokens`.
+- A stream without `stream_options` has **no** usage.
+- With it, a separate final chunk (`choices: []`, usage) arrives before `[DONE]`, after the `finish_reason` chunk.
+- `max_completion_tokens` is ignored.
+- `n=2` is silently ignored (one choice). Multiplying by `n` overestimates, which is safe.
+
+## Design
+
+### Modules
+
+- **`src/provider/mod.rs`** (today's `provider.rs` grows):
+  - `WireFormat { AnthropicMessages, OpenAiChat }`.
+  - `Provider { slug, format, base_url, auth: UpstreamAuth, quirks: Quirks, prices: Arc<ProviderPrices>, client }`.
+  - `UpstreamAuth { XApiKey(Secret), Bearer(Secret), None }`.
+  - `Quirks { stream_usage, max_tokens_field }`.
+  - `Providers`, the registry: `get(slug)` and `route(format, model)`.
+- **`src/provider/anthropic/`**: today's Messages edge moves here (facts, SSE and JSON usage, header allowlists, request URL, request-id header), with no behaviour change.
+- **`src/provider/openai/`**:
+  - `facts.rs`: one streaming pass, as the Anthropic one. It reads model, `max_completion_tokens`/`max_tokens`, `n`, `stream`, `stream_options`, tool types, and content parts that pull input from outside the body (`image_url`, `input_audio`, `file`). Repeated fields are a 400.
+  - `rewrite.rs`: the only change Garmr makes to a body (decisions 2 and 4).
+  - `usage.rs`: JSON usage.
+  - `sse.rs`: `chat.completion.chunk` events, the last non-null top-level `usage`, `[DONE]`, and error data events.
+  - The header allowlists and the error body.
+- **The proxy core stays shared.** Recorder, admission task, budget headers, metering body and retry headers. Only the edge calls dispatch on `WireFormat`.
+- **`usage::Usage`** keeps the common counts: input (uncached), output, cache read, cache write. Format-specific fields move to `UsageDetail::{Anthropic{…today's tier, geo, speed, 5m/1h split, web}, OpenAi{reasoning, cache_write, audio, service_tier, long_context}}`. Pricing matches on the detail. The ledger writes the OpenAI detail to the existing `usage_detail` column.
+- **Pricing per provider.**
+  - `PriceBook` is per (org, provider); `OrgRules` holds a map by provider slug.
+  - The snapshot loads every provider's overrides.
+  - Overrides on OpenAI-format providers support `discount_ppm` only in milestone 4, since the rate-override columns are Anthropic-shaped. Rate overrides for them come later.
+
+### Config
+
+```toml
+[[providers]]
+slug = "openai"
+format = "openai_chat"
+base_url = "https://api.openai.com/v1"
+api_key_env = "OPENAI_API_KEY"      # *_FILE honoured; wrapped in Secret
+catalog = "openai"                  # built-in catalog/openai.toml
+
+[[providers]]
+slug = "ollama"
+format = "openai_chat"
+base_url = "http://127.0.0.1:11434/v1"   # cleartext allowed on loopback only, as today
+quirks = ["ollama"]                      # max_tokens rewrite and cap
+[providers.models."llama3.1:latest"]
+input_usd_per_mtok = "0"                 # explicit: free by policy
+output_usd_per_mtok = "0"
+context_window = 131072
+max_output_tokens = 8192
+```
+
+- `[upstream]` stays as the `anthropic` provider, so existing configs keep working.
+- Slugs are validated (`provider::is_valid`). A model name may belong to only one provider per wire format, checked at load.
+- An unrouted model gets OpenAI's 404 `model_not_found`. It never falls back to another provider (fallback is milestone 10).
+- A self-hosted model not listed in config is unknown, and follows `on_unknown_model`. Setting `default_model = { input_usd_per_mtok = "0", … }` makes every model on a provider free.
+
+### `/v1/chat/completions` request flow
+
+1. **Authenticate.** `require_identity` checks the gateway key as today (the OpenAI SDK sends Bearer). The 401 comes back in OpenAI's shape on this route.
+2. **Parse the facts.** Route the model to a provider; an unknown model gets 404.
+3. **Refuse what can't be priced or bounded yet**, with a 400 naming the field: `audio` output, `modalities` with audio, `web_search_options`, `prediction`. Image, file and audio input parts count as input from outside the body and reserve the whole context window, as Anthropic file inputs do.
+4. **Admit.** The same `BudgetGate` runs, with an estimate of input bytes ÷ 3 plus the cap × `n`, at the dearest rates.
+5. **Rewrite the body (`rewrite.rs`) on a copy.** Set `include_usage` on streams, and apply the Ollama cap. Nothing else changes. The client's `OpenAI-Organization` and `OpenAI-Project` headers are never forwarded.
+6. **Send** with the provider's auth. Requests forward `content-type` and `accept`. Responses return `content-type`, `x-request-id`, `retry-after`, `x-should-retry` and `x-ratelimit-*`. An upstream 401 or 403 becomes 502.
+7. **Meter** the JSON or SSE response. Price by the model and tier in the response. Settle and record exactly once, as today. The budget headers apply.
+
+## Progress (2026-11-06)
+
+- **Task 1 done.**
+  - `src/provider.rs` is now `src/provider/mod.rs`: `WireFormat`, `StreamUsage`, `Quirks` (`stream_usage`, `ollama_max_tokens`) and `UpstreamAuth`. `upstream.rs` holds `Upstream`, moved out of `proxy`: one client per provider (no redirects, no proxy), the fixed endpoint for its format (`v1/messages`, or `chat/completions` under a base URL ending in `/v1`), and the key as a sensitive header (`x-api-key`, or `Authorization: Bearer`). `is_cleartext_remote` moved with it. `registry.rs` holds `Provider` and `Providers` (`anthropic()`, `get`, `route`, `iter`).
+  - `[[providers]]` is in `src/config/providers.rs`, with its tests in `providers_tests.rs` beside it. `Config.upstream` is still the Anthropic provider's `UpstreamConfig`, which now carries `format` and `auth`, and `Config.providers` holds the others. `ConfigError::MissingEnv` and `SecretFile` hold a `String`, because `api_key_env` names a variable at run time.
+  - `AppState.providers: Arc<Providers>`. `AppState::new(keys, upstream, budget)` keeps its call shape (Anthropic alone), and `AppState::from_providers` is what `main` uses. `/v1/messages` sends to `providers.anthropic()`. `main` builds every provider right after loading the config, before Postgres, logs each one without its URL, and warns about cleartext as before.
+  - Tests: 24 config, 6 registry, 9 upstream (7 of them moved from `proxy`), 2 in `provider`, and 2 integration tests in `tests/providers.rs`: `/v1/messages` reaches Anthropic and not Ollama, and the registry built from config text. A mutation check broke the cleartext, reserved-key, duplicate-model, set-twice and `invalid`-name rules one at a time, and a test failed each time. Integration tests changed only in the `Upstream` import path. Suite: 741 passed (705 before).
+  - **Decisions the plan left open:**
+    - The `anthropic` provider always exists. With neither `[upstream]` nor an `anthropic` entry, it takes today's defaults and needs `ANTHROPIC_API_KEY`, as before. An `anthropic` entry may set `api_key_env` (default `ANTHROPIC_API_KEY`), `base_url`, timeouts, `catalog = "anthropic"`, `stream_usage = "always_sent"` and `allow_cleartext`. It refuses `models`, the `ollama` quirk and `inject`.
+    - Only `anthropic` may use `anthropic_messages`, and `anthropic` must use it. A second Messages provider would never be routed to, because `/v1/messages` doesn't route.
+    - `route(AnthropicMessages, _)` is always `anthropic`, so unknown models still follow `on_unknown_model`, as today. The Anthropic catalog's models are therefore not in the route table. The rule "one provider per model per format" is checked across the `[providers.models]` tables. **Task 4** must extend it to catalog models when `catalog = "openai"` exists.
+    - `catalog` must name a built-in catalog for the provider's format. Only `anthropic` exists, so `catalog = "openai"` is refused until Task 4.
+    - Cleartext: `[[providers]]` refuses `http://` beyond loopback unless `allow_cleartext = true`, a new per-provider switch: none existed, and the Risks table says "unless explicitly allowed". `[upstream]` keeps today's startup warning, so existing configs load unchanged.
+    - `api_key_env` must look like a variable name (`[A-Z_][A-Z0-9_]*`, up to 128 characters), so a key-shaped value is refused before any error names it. The error for a missing variable still names it, because operators need that. It may not name `DATABASE_URL`, `GARMR_ADMIN_TOKEN` or `GARMR_METRICS_TOKEN`, nor `ANTHROPIC_API_KEY` for a provider other than `anthropic`. Without `api_key_env`, an OpenAI Chat provider sends no auth header (Ollama, local vLLM).
+    - Configured model names must pass `model_name::exact_label` unchanged and may not be `invalid`, because a malformed requested model is labelled `invalid` and must never route. Limits: both above 0, with `max_output_tokens` ≤ `context_window`. Prices are strings parsed by `Micros::parse_usd`. A provider with no models is allowed (it is never routed to), so Task 4's `default_model` design stays open.
+    - Error text names entries as the seed does (`providers[1] (ollama)`, plus model names once they are valid labels), and never echoes a URL, key or bad value. The startup errors for a bad key or base URL now read `failed to set up the providers: provider <slug>: …` instead of naming `ANTHROPIC_API_KEY` or `upstream.base_url`.
+
+- **Task 1 review fixes** (Rust and security reviews: no CRITICAL or HIGH):
+  - `Providers::from_config` and `anthropic_only` refuse an Anthropic upstream in another format, and the registry re-checks slugs with `provider::is_valid`. `Provider::anthropic` and `Provider::new` are private to the registry. `anthropic_only` now returns a `Result`, so `AppState::new` does too, and its six call sites (tests, `auth.rs`) gained an `.expect`.
+  - `api_key_env` may not end in `_FILE` (Garmr reads `<NAME>_FILE` itself, so the path would be sent as the key) or start with `GARMR_`, and no two providers may read the same variable. The `anthropic` provider counts as reading `ANTHROPIC_API_KEY` unless its entry names another.
+  - A `[[providers]]` `base_url` may not carry a user name or password (`[upstream]` still may). `UpstreamConfig`'s `Debug` shows the URL with any userinfo as `***`.
+  - Regression tests for `is_cleartext_remote`: IPv4-mapped loopback, `0.0.0.0`, `[::]`, `localhost.` and userinfo tricks count as remote; an uppercase scheme or host as loopback. `tests/example_config.rs` uncomments the `[[providers]]` example and parses it.
+  - `main`'s Anthropic cleartext warning names "the anthropic provider's base URL". `docs/architecture.md` (module graph, table, class diagram) and the `docs/operations.md` startup sequence describe the registry.
+
+## Review follow-ups
+
+- **Deferred (Rust LOW 9):** `AppState::new` should take `Upstream` by value, not an `Arc` it unwraps with `unwrap_or_clone`. Do it the next time its test call sites change for another reason.
+- **Accepted (Rust LOW 6):** some `pub` items in `provider` (`Provider::quirks`, `catalog`, `model`, `Quirks`, `ModelConfig`) have no caller until Tasks 4–6.
+- **For Task 8:** `route()` must get the raw requested model name, never `model_name::label()`. `label()` cuts at 128 bytes, so a longer name could match a configured 128-byte name while the full name goes upstream. A name that isn't a valid label should get the 404.
+- **For Task 8:** `/v1/chat/completions` needs its own request-header allowlist; today's (`anthropic-version`, `anthropic-beta`) is Anthropic's.
+- **For Task 4:** extend "one provider per model per format" to catalog models (`catalog = "openai"`), not just `[providers.models]` tables.
+
+## Patterns to Mirror
+
+| Category | Source | Pattern |
+|---|---|---|
+| Streaming body facts | `src/budget/facts.rs:104` `RequestFacts::parse` | One serde pass keeping no values; repeated fields are 400s |
+| Incremental SSE usage | `src/usage/sse.rs` | Monotonic counts; an `error` event or a missing end means uncertain |
+| Header allowlists | `src/proxy.rs:54-72` | Allowlists both ways; Garmr headers added after the upstream filter |
+| Status mapping | `src/proxy.rs:360-370` | An upstream 401/403 becomes 502 (it means the operator key is wrong) |
+| Catalog validation | `src/pricing/catalog.rs:259-380` | Validate at load; refuse what can't be priced; numbers from the pricing page |
+| Secrets from env | `src/config.rs` `secret()` and `optional_secret()` | `<NAME>_FILE`, trimmed, `Secret` with redacted `Debug` |
+| Retry and budget headers | `src/error.rs` `retry_headers`, `src/budget/headers.rs` | Same headers on the new endpoint |
+| Fake upstreams | `tests/budget_headers.rs` (wiremock), `tests/common` `scripted_upstream` | No real API in tests |
+
+## Files to Change
+
+| File | Action | Why |
+|---|---|---|
+| `src/provider.rs` → `src/provider/mod.rs` | UPDATE | `WireFormat`, `Provider`, `Providers`, `UpstreamAuth`, `Quirks` |
+| `src/provider/anthropic/*` | CREATE (moved) | Today's facts, usage, SSE and allowlists, unchanged |
+| `src/provider/openai/{facts,rewrite,usage,sse,headers,error}.rs` | CREATE | The OpenAI Chat edge |
+| `src/usage/mod.rs` | UPDATE | Common `Usage` plus `UsageDetail` |
+| `src/pricing/{mod,catalog}.rs`, `catalog/openai.toml` | UPDATE/CREATE | Per-provider catalogs; tiers and long context; self-hosted rates from config |
+| `src/budget/{estimate,rules}.rs`, `src/store/{rules,snapshot}.rs` | UPDATE | Estimates by format; price books by provider |
+| `src/proxy.rs`, `src/lib.rs` | UPDATE | Shared core; `/v1/chat/completions`; `AppState.providers` |
+| `src/error.rs`, `src/auth.rs` | UPDATE | OpenAI error shape by route |
+| `src/record.rs`, `src/store/ledger.rs`, `src/metrics/{registry,sink}.rs` | UPDATE | `provider` on records; `usage_detail`; a `provider` label |
+| `src/config.rs`, `src/config_tests.rs`, `src/main.rs` | UPDATE | `[[providers]]`; `[upstream]` alias |
+| `tests/openai_*.rs`, `tests/common/openai.rs` | CREATE | Fake OpenAI (JSON and scripted SSE), routing, budgets, errors |
+| `scripts/live-openai-compatible.sh` | CREATE | Manual live check: Ollama (local, free) and OpenAI (needs a key) |
+| `docs/*`, `README.md`, `CLAUDE.md`, PRD | UPDATE | Providers, the new endpoint, quirks, pricing, gaps |
+
+## Tasks
+
+Each task is test-first (RED, then GREEN) with Arrange-Act-Assert tests. 🔒 marks a task that also gets the `security-reviewer` pass. Tasks 1 to 3 are refactors with **no behaviour change**: the whole suite must stay green before and after, untouched except for paths.
+
+### Task 1: The provider registry and `[[providers]]` config 🔒
+- **Action**: `Provider` and `Providers`; the `[[providers]]` config with `[upstream]` as the `anthropic` alias; per-provider key env vars (`Secret`, `*_FILE`); slug and model uniqueness; cleartext allowed only on loopback (reuse `is_cleartext_remote`). `AppState` holds `Arc<Providers>`, and the Anthropic path looks up `anthropic`.
+- **Mirror**: `config` `[admin]` and `[metrics]`; `proxy::Upstream`.
+- **Validate**: config tests (alias, duplicate slug, duplicate model, bad slug, missing key env, remote cleartext refused, unknown field); the full suite unchanged.
+
+### Task 2: Move the Anthropic edge under `provider/anthropic` (refactor)
+- **Action**: move facts, usage parsing, allowlists and URL building there. The proxy core dispatches on `WireFormat` with one arm.
+- **Validate**: the full suite unchanged; `cargo doc` links fixed; CLAUDE.md module map updated.
+
+### Task 3: Common usage and per-provider price books (refactor)
+- **Action**: `Usage` plus `UsageDetail::Anthropic`. `PriceBook` per provider; `OrgRules` maps price books by provider; the snapshot loads all providers' overrides; `Admission` carries the provider's book.
+- **Validate**: the full suite unchanged; Postgres tests that overrides of two providers load into separate books.
+
+### Task 4: The OpenAI catalog and self-hosted prices
+- **Action**:
+  - Write `catalog/openai.toml` from <https://developers.openai.com/api/docs/pricing.md> on the day, never from memory, with its date. Each model has input, cached input, 30m cache write, output, max output tokens and context window. Tier multipliers are keyed by the reported `service_tier` (flex = 0.5×, priority/fast per model), plus a long-context threshold and multipliers. The launch set covers the current main models only.
+  - Catalog validation for this shape: rates above $0, cache read ≤ input ≤ cache write.
+  - Self-hosted per-model and default rates in config, where explicit `"0"` is allowed. A `configured_free` flag reaches the ledger's `usage_detail`.
+- **Validate**: catalog unit tests (bad order, $0 refused in a hosted catalog, unknown tier); pricing tests for each tier, long context, cache write, reasoning (inside `completion_tokens`), an unknown tier priced at the dearest and flagged; self-hosted $0 and non-zero; the reservation at the dearest rates.
+
+### Task 5: OpenAI request facts and the estimate 🔒
+- **Action**: `provider::openai::facts`: the cap precedence, `n`, stream and `stream_options`, tool types (function tools are client-side and add no rounds), external-input parts, and the refusals in the request flow above. `estimate` by format.
+- **Mirror**: `budget::facts`.
+- **Validate**: unit tests for each field and refusal; repeated `model` or `max_tokens` gives 400; `n` multiplies the reserved output; no cap reserves the model's maximum output; an image part reserves the context window; a body that isn't JSON gives 400 in OpenAI's shape.
+
+### Task 6: The body rewrite 🔒
+- **Action**: `rewrite.rs` parses the body once (on a blocking thread when it's large, as `read_facts` does) and changes only:
+  - `stream_options.include_usage = true` when `stream` is true and the provider's `stream_usage = "inject"`;
+  - for the `ollama` quirk, `max_tokens` = the client's cap, else the configured maximum, and `max_completion_tokens` removed.
+
+  Everything else is passed through as parsed. `stream_options` is never added to a non-streamed request (vLLM rejects that with 400).
+- **Validate**: property-style tests that every other field survives unchanged; `include_usage: false` from the client becomes `true`; a non-streamed request gets no `stream_options`; the Ollama cap is set and `max_completion_tokens` removed; the body size limit still applies first.
+
+### Task 7: OpenAI response metering 🔒
+- **Action**:
+  - JSON: `usage.prompt_tokens`, `completion_tokens`, `prompt_tokens_details.{cached_tokens, cache_write_tokens, audio_tokens}`, `completion_tokens_details.{reasoning_tokens, audio_tokens}`, plus `model` and `service_tier`. Input uncached = prompt − cached − cache write. Reasoning is inside `completion_tokens` for these providers: never add it twice.
+  - SSE: take the last non-null top-level `usage` before `[DONE]`. An `error` data event after a 200, a missing usage chunk, or a stream cut short is `usage_uncertain`. The request ID comes from `x-request-id`.
+  - Non-zero audio tokens are Unpriced, flagged and never $0.
+- **Mirror**: `usage/sse.rs`, `metering.rs`.
+- **Validate**: unit tests on captured shapes (OpenAI's documented examples and the live Ollama stream above); a stream without a usage chunk is uncertain; a cut-off stream is uncertain; usage split across chunks takes only the last; a cached subset is priced at the cached rate; an error event mid-stream is handled.
+
+### Task 8: `POST /v1/chat/completions` 🔒
+- **Action**:
+  - The route, with errors in OpenAI's shape (`{"error":{"message","type","param","code"}}`), keeping the retry headers. Auth failures on this route come back in OpenAI's shape too.
+  - Admission, the budget headers and the recorder as on `/v1/messages`.
+  - Provider auth: Bearer, or none for self-hosted.
+  - Header allowlists. Upstream 401/403 becomes 502.
+  - `UsageRecord.provider`.
+- **Validate**: integration tests against a fake OpenAI: a 200 JSON response metered; a stream metered and the usage chunk passed through; budget refusal gets 403 in OpenAI's shape with `x-should-retry: false`; an unknown model gets 404 `model_not_found`; a Claude model on this route gets 404 (translation is milestone 5); a client `OpenAI-Organization` header is not forwarded; an upstream `x-garmr-*` header is dropped; the operator key never appears in a log or the response.
+
+### Task 9: Ledger, records and metrics
+- **Action**: the ledger writes `provider` and the OpenAI `usage_detail`. Metrics get a `provider` label on requests, spend and tokens, bounded by config. The model label is bounded by that provider's catalog or config, else `other`. The admin spend views are unchanged (spend is provider-neutral).
+- **Validate**: a Postgres test that an OpenAI settle row has the provider and detail; metrics tests with two providers; the `usage_detail` shape constraint is satisfied.
+
+### Task 10: Live checks (manual)
+- **Action**: `scripts/live-openai-compatible.sh` runs the gateway with an Ollama provider pointed at the local Ollama. It checks a normal request, a stream, the budget headers, the ledger, the Ollama cap and a scrape, and is free. With `OPENAI_API_KEY` set, it repeats the run against OpenAI on a small model, at a cost of a few tokens.
+- **Validate**: the user runs it; results are recorded here, as the smoke test's were. vLLM can't run locally without a GPU, so it is covered by fake-server tests built from its source and docs, with a live check when an instance is available.
+
+### Task 11: Docs
+- **Action**:
+  - Clients: OpenAI SDK clients point `base_url` at Garmr's `/v1` and use their gateway key.
+  - Operations: `[[providers]]`, quirks, self-hosted pricing, keys.
+  - Usage accounting: OpenAI usage and pricing rules.
+  - Request flow and architecture diagrams.
+  - README: API surface, roadmap, known gaps (the launch set only; overrides on OpenAI providers are discount-only).
+  - CLAUDE.md: the module map and the provider-neutral rule (the trait question is closed: an enum).
+  - PRD rows.
+- **Validate**: every route is in the README table; docs mention no provider outside the launch set as supported.
+
+### Task 12: Review and checkpoint
+- **Action**: `/rust-review` and `security-reviewer` in parallel. Security focuses on: routing by a client-chosen model name; the body rewrite; per-provider keys and auth headers; cleartext to self-hosted servers; header allowlists; the error shape; metrics labels. Fix CRITICAL and HIGH, and record deferrals here. Then the full validation and the smoke test (Anthropic unchanged).
+
+## Validation
+
+```bash
+docker compose up -d --wait postgres
+cargo fmt --check
+cargo clippy --all-targets -- -D warnings
+cargo test
+cargo llvm-cov --ignore-filename-regex 'src/main\.rs' --fail-under-lines 80
+cargo deny check
+ANTHROPIC_API_KEY=... scripts/smoke-test.sh          # Anthropic unchanged
+scripts/live-openai-compatible.sh                    # local Ollama; add OPENAI_API_KEY=... for OpenAI
+```
+
+## Risks
+
+| Risk | Likelihood | Mitigation |
+|---|---|---|
+| A provider's usage is misread and spend is undercounted | Medium | Per-provider parsers from documented shapes and live captures; anything missing or unknown is uncertain or Unpriced, never $0; the reservation is at the dearest rates |
+| The client-chosen model routes somewhere unintended | Low | Routes only to configured providers by exact model name; uniqueness checked at load; no fallback; the URL never comes from the request |
+| The body rewrite changes something the client relied on | Medium | Rewrites only two fields; tests check every other field survives |
+| Tiers or context length the response doesn't fully report (OpenAI project-default Fast, regional hosts +10%) | Medium | The reservation at the dearest rates; the response tier decides the price; a per-provider multiplier for regional hosts; documented |
+| Refactors (Tasks 1–3) break the Anthropic path | Medium | No behaviour change, the full suite green before and after, then the smoke test |
+| Catalog numbers go stale | High | Dated catalog, from the pricing page only; reconciliation (milestone 6) checks against the provider's own reports |
+| Self-hosted servers on cleartext beyond loopback | Low | Refused, as today, unless explicitly allowed |
+
+## Acceptance
+
+- [ ] OpenAI, vLLM and Ollama reachable through `/v1/chat/completions` with budgets, headers, metrics and ledger as for Anthropic
+- [ ] Streams always metered: usage forced on; missing usage is uncertain and charged its estimate
+- [ ] Ollama cap enforced (verified live)
+- [ ] Self-hosted $0 only when configured; hosted catalogs refuse $0; unknown tier or model never $0
+- [ ] Anthropic behaviour unchanged (suite and smoke test)
+- [ ] Coverage ≥ 80%; `cargo deny` passes
+- [ ] Docs, README, CLAUDE.md, PRD updated; reviews done; CRITICAL and HIGH fixed
+
+## After milestone 4
+
+Each further OpenAI-compatible provider is a small follow-up: a catalog, its quirks, tests from its documented shapes, and a live check.
+
+| Provider | Quirk to handle |
+|---|---|
+| DeepSeek (next) | `prompt_cache_hit_tokens`; peak and off-peak prices by wall clock (price at peak) |
+| Groq | `x_groq.usage` in streams |
+| Fireworks | Usage on by default but can be turned off; priority tier not reported |
+| Mistral | No `stream_options`; usage on the final chunk |
+| xAI | Reasoning outside `completion_tokens`; the cap doesn't bound reasoning |
+| Together | The cached field moves between models; streamed usage undocumented |
+| Azure | Deployment-based pricing not in the response |
+
+Gemini waits for Vertex (milestone 8).

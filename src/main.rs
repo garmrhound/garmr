@@ -22,7 +22,7 @@ use garmr::{
     metrics::{Metrics, MetricsSink},
     metrics_api::{MetricsState, build_metrics_app},
     pricing::Catalog,
-    proxy::{Upstream, is_cleartext_remote},
+    provider::{ANTHROPIC, Providers},
     record::UsageSink,
     store::{self, Outage, PgBudgetGate, PgStore, PoolSettings, Refresher, ledger},
 };
@@ -101,11 +101,11 @@ async fn serve() -> ExitCode {
 
 async fn run(config_path: &Path) -> anyhow::Result<()> {
     let config = Config::load(config_path).context("failed to load configuration")?;
-    if is_cleartext_remote(&config.upstream.base_url) {
-        tracing::warn!(
-            "upstream.base_url uses plain http to a non-local host: the Anthropic key is sent unencrypted"
-        );
-    }
+    let providers = Arc::new(
+        Providers::from_config(&config.upstream, &config.providers)
+            .context("failed to set up the providers")?,
+    );
+    log_providers(&providers);
 
     let catalog = Arc::new(Catalog::built_in().context("the built-in price catalog is invalid")?);
     tracing::info!(
@@ -166,7 +166,6 @@ async fn run(config_path: &Path) -> anyhow::Result<()> {
     };
     tracing::info!(addr = %config.listen_addr, keys, "gateway listening");
 
-    let upstream = Arc::new(Upstream::new(&config.upstream).context("failed to set up upstream")?);
     let (sink, writer) = ledger(
         store.clone(),
         config.database.settle_queue_entries,
@@ -201,7 +200,7 @@ async fn run(config_path: &Path) -> anyhow::Result<()> {
         );
         build_admin_app(state)
     });
-    let state = AppState::new(cache, upstream, budget)
+    let state = AppState::from_providers(cache, providers, budget)
         .with_usage_sink(sink)
         .with_budget_reads(garmr::my_budget::budget_reads_for(
             config.database.max_connections,
@@ -223,6 +222,31 @@ async fn run(config_path: &Path) -> anyhow::Result<()> {
     // they record from now on is refused and logged for replay.
     writer.finish(SETTLE_FLUSH_TIMEOUT).await;
     served
+}
+
+/// One line per provider (never its URL, which may hold credentials), and a
+/// warning for any that sends in the clear beyond loopback.
+fn log_providers(providers: &Providers) {
+    for provider in providers.iter() {
+        tracing::info!(
+            provider = provider.slug(),
+            format = provider.format().as_str(),
+            "provider ready"
+        );
+        if !provider.is_cleartext_remote() {
+            continue;
+        }
+        if provider.slug() == ANTHROPIC {
+            tracing::warn!(
+                "the anthropic provider's base URL uses plain http to a non-local host: the Anthropic key is sent unencrypted"
+            );
+        } else {
+            tracing::warn!(
+                provider = provider.slug(),
+                "base_url uses plain http to a non-local host (allow_cleartext): prompts and any key are sent unencrypted"
+            );
+        }
+    }
 }
 
 /// Serves the gateway, and the admin API if configured, until a shutdown

@@ -23,7 +23,7 @@ use garmr::{
     control::ControlCache,
     identity::Identity,
     pricing::Catalog,
-    proxy::Upstream,
+    provider::Upstream,
     store::{LedgerWriter, Outage, PgBudgetGate, PgStore, ledger},
 };
 use http_body_util::BodyExt;
@@ -235,7 +235,9 @@ impl Gateway {
         };
         let (sink, writer) = ledger(store, config.database.settle_queue_entries, outage);
         let upstream = Arc::new(Upstream::new(&config.upstream).expect("upstream"));
-        let state = AppState::new(cache, upstream, Arc::new(gate)).with_usage_sink(Arc::new(sink));
+        let state = AppState::new(cache, upstream, Arc::new(gate))
+            .expect("state")
+            .with_usage_sink(Arc::new(sink));
         Self {
             app: build_app(state),
             admits,

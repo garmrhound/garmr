@@ -1,9 +1,9 @@
 use super::*;
 
-const DB_URL: &str = "postgres://garmr:pw@db.internal/garmr";
+pub(super) const DB_URL: &str = "postgres://garmr:pw@db.internal/garmr";
 
 /// Both required secrets, set directly.
-fn env_with_secrets(name: &str) -> Option<String> {
+pub(super) fn env_with_secrets(name: &str) -> Option<String> {
     match name {
         ANTHROPIC_API_KEY_ENV => Some("sk-ant-test".to_string()),
         DATABASE_URL_ENV => Some(DB_URL.to_string()),
@@ -11,11 +11,11 @@ fn env_with_secrets(name: &str) -> Option<String> {
     }
 }
 
-fn config_toml(extra: &str) -> String {
+pub(super) fn config_toml(extra: &str) -> String {
     format!("[server]\nlisten_addr = \"127.0.0.1:8080\"\n{extra}")
 }
 
-fn assert_invalid(source: &str) -> String {
+pub(super) fn assert_invalid(source: &str) -> String {
     let result = Config::parse(source, env_with_secrets);
     match result {
         Err(error @ ConfigError::Invalid(_)) => error.to_string(),
@@ -24,18 +24,26 @@ fn assert_invalid(source: &str) -> String {
 }
 
 /// A file in the scratch directory for this test, removed on drop.
-struct TempFile(PathBuf);
+pub(super) struct TempFile(PathBuf);
 
 impl TempFile {
-    fn with(name: &str, contents: &[u8]) -> Self {
+    pub(super) fn with(name: &str, contents: &[u8]) -> Self {
         let path =
             std::env::temp_dir().join(format!("garmr-config-test-{}-{name}", std::process::id()));
         std::fs::write(&path, contents).unwrap();
         Self(path)
     }
 
-    fn path(&self) -> String {
+    pub(super) fn path(&self) -> String {
         self.0.to_str().unwrap().to_string()
+    }
+}
+
+/// The Anthropic key in `upstream`.
+fn anthropic_key(upstream: &UpstreamConfig) -> &str {
+    match &upstream.auth {
+        UpstreamAuth::XApiKey(key) => key.expose(),
+        other => panic!("expected x-api-key auth, got {other:?}"),
     }
 }
 
@@ -54,8 +62,10 @@ fn parses_valid_config_with_defaults() {
         config.upstream.base_url.as_str(),
         "https://api.anthropic.com/"
     );
-    assert_eq!(config.upstream.api_key.expose(), "sk-ant-test");
+    assert_eq!(anthropic_key(&config.upstream), "sk-ant-test");
+    assert_eq!(config.upstream.format, WireFormat::AnthropicMessages);
     assert_eq!(config.upstream.read_timeout, Duration::from_secs(600));
+    assert!(config.providers.is_empty());
     let database = &config.database;
     assert_eq!(database.url.expose(), DB_URL);
     assert_eq!(database.max_connections, 16);
@@ -176,7 +186,7 @@ fn each_missing_secret_is_named() {
         let result = Config::parse(&config_toml(""), env);
 
         assert!(
-            matches!(result, Err(ConfigError::MissingEnv(name)) if name == missing),
+            matches!(&result, Err(ConfigError::MissingEnv(name)) if name == missing),
             "{missing}: {result:?}"
         );
     }
@@ -198,7 +208,7 @@ fn secret_from_env_is_trimmed() {
 
     let config = Config::parse(&config_toml(""), env).unwrap();
 
-    assert_eq!(config.upstream.api_key.expose(), "sk-ant-test");
+    assert_eq!(anthropic_key(&config.upstream), "sk-ant-test");
     assert_eq!(config.database.url.expose(), DB_URL);
 }
 
@@ -217,7 +227,7 @@ fn secrets_can_come_from_files() {
     let config = Config::parse(&config_toml(""), env).unwrap();
 
     // Assert
-    assert_eq!(config.upstream.api_key.expose(), "sk-ant-from-file");
+    assert_eq!(anthropic_key(&config.upstream), "sk-ant-from-file");
     assert_eq!(config.database.url.expose(), "postgres://from-file/garmr");
 }
 
@@ -249,11 +259,8 @@ fn an_unreadable_secret_file_names_the_variable_not_the_contents() {
 
     assert!(
         matches!(
-            error,
-            ConfigError::SecretFile {
-                var: DATABASE_URL_ENV,
-                ..
-            }
+            &error,
+            ConfigError::SecretFile { var, .. } if var == DATABASE_URL_ENV
         ),
         "{error:?}"
     );
@@ -399,7 +406,7 @@ fn the_admin_api_needs_a_token() {
 
     // Assert
     assert!(
-        matches!(error, ConfigError::MissingEnv(ADMIN_TOKEN_ENV)),
+        matches!(&error, ConfigError::MissingEnv(name) if name == ADMIN_TOKEN_ENV),
         "{error}"
     );
 }

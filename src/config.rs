@@ -12,7 +12,13 @@ use std::{
 use serde::Deserialize;
 use url::Url;
 
-use crate::toml_error::RedactedParseError;
+pub use self::providers::{ModelConfig, ProviderConfig};
+use crate::{
+    provider::{UpstreamAuth, WireFormat},
+    toml_error::RedactedParseError,
+};
+
+mod providers;
 
 pub const ANTHROPIC_API_KEY_ENV: &str = "ANTHROPIC_API_KEY";
 pub const DATABASE_URL_ENV: &str = "DATABASE_URL";
@@ -88,10 +94,10 @@ pub enum ConfigError {
     #[error("invalid config file at line {line}: {message}")]
     Parse { line: usize, message: String },
     #[error("environment variable {0} (or {0}_FILE) is missing or empty")]
-    MissingEnv(&'static str),
+    MissingEnv(String),
     #[error("cannot read the file named by {var}_FILE ({})", path.display())]
     SecretFile {
-        var: &'static str,
+        var: String,
         path: PathBuf,
         #[source]
         source: std::io::Error,
@@ -127,7 +133,11 @@ impl fmt::Debug for Secret {
 #[derive(Debug, Clone)]
 pub struct Config {
     pub listen_addr: SocketAddr,
+    /// The `anthropic` provider: `[upstream]`, its `[[providers]]` entry, or
+    /// the defaults.
     pub upstream: UpstreamConfig,
+    /// Every other `[[providers]]` entry, in file order.
+    pub providers: Vec<ProviderConfig>,
     pub database: DatabaseConfig,
     pub budget: BudgetConfig,
     /// The admin API; `None` when the file has no `[admin]` section.
@@ -162,14 +172,40 @@ pub struct BudgetConfig {
     pub default_server_tool_uses: u64,
 }
 
-#[derive(Debug, Clone)]
+/// How to reach one provider. `Debug` hides any `user:password` in the URL.
+#[derive(Clone)]
 pub struct UpstreamConfig {
+    pub format: WireFormat,
+    /// May hold `user:password`: never log or display it.
     pub base_url: Url,
-    pub api_key: Secret,
+    pub auth: UpstreamAuth,
     pub connect_timeout: Duration,
     /// Longest silence from upstream, not a total deadline: a stream that keeps
     /// sending may run as long as it needs.
     pub read_timeout: Duration,
+}
+
+impl fmt::Debug for UpstreamConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("UpstreamConfig")
+            .field("format", &self.format)
+            .field("base_url", &without_userinfo(&self.base_url).as_str())
+            .field("auth", &self.auth)
+            .field("connect_timeout", &self.connect_timeout)
+            .field("read_timeout", &self.read_timeout)
+            .finish()
+    }
+}
+
+/// `url` with any user name and password replaced by `***`, for display.
+fn without_userinfo(url: &Url) -> Url {
+    let mut shown = url.clone();
+    if !url.username().is_empty() || url.password().is_some() {
+        // Only fails for URLs that can't have userinfo, which this one has.
+        let _ = shown.set_username("***");
+        let _ = shown.set_password(None);
+    }
+    shown
 }
 
 /// Postgres: the control plane and the ledger.
@@ -202,8 +238,11 @@ pub struct DatabaseConfig {
 #[serde(deny_unknown_fields)]
 struct FileConfig {
     server: FileServer,
+    /// Kept apart from the defaults, so a `[[providers]]` entry for
+    /// `anthropic` can be refused when it is also set.
+    upstream: Option<FileUpstream>,
     #[serde(default)]
-    upstream: FileUpstream,
+    providers: Vec<providers::FileProvider>,
     #[serde(default)]
     database: FileDatabase,
     #[serde(default)]
@@ -282,7 +321,7 @@ impl Config {
         if file.keys.is_some() {
             return Err(ConfigError::Invalid(KEYS_MOVED.to_string()));
         }
-        let api_key = secret(&env, ANTHROPIC_API_KEY_ENV)?;
+        let (upstream, providers) = providers::validate(file.upstream, file.providers, &env)?;
         let database_url = secret(&env, DATABASE_URL_ENV)?;
         let admin = file
             .admin
@@ -296,7 +335,8 @@ impl Config {
 
         Ok(Self {
             listen_addr: file.server.listen_addr,
-            upstream: validate_upstream(file.upstream, api_key)?,
+            upstream,
+            providers,
             database: validate_database(file.database, database_url)?,
             budget: BudgetConfig {
                 default_server_tool_uses: in_range(
@@ -376,7 +416,7 @@ fn validate_metrics(
 /// Like [`secret`], but `None` when neither `name` nor `<name>_FILE` is set.
 fn optional_secret(
     env: &impl Fn(&str) -> Option<String>,
-    name: &'static str,
+    name: &str,
 ) -> Result<Option<Secret>, ConfigError> {
     let file_var = format!("{name}{FILE_SUFFIX}");
     if env(name).is_none() && env(&file_var).is_none() {
@@ -393,10 +433,7 @@ fn overlaps(a: SocketAddr, b: SocketAddr) -> bool {
 
 /// The secret in `name`, or in the file `<name>_FILE` names; never both.
 /// Trimmed, because secret mounts often end in a newline.
-fn secret(
-    env: &impl Fn(&str) -> Option<String>,
-    name: &'static str,
-) -> Result<Secret, ConfigError> {
+fn secret(env: &impl Fn(&str) -> Option<String>, name: &str) -> Result<Secret, ConfigError> {
     let file_var = format!("{name}{FILE_SUFFIX}");
     let value = match (env(name), env(&file_var)) {
         (Some(_), Some(_)) => {
@@ -406,18 +443,18 @@ fn secret(
         }
         (Some(value), None) => value,
         (None, Some(path)) => read_secret_file(name, Path::new(&path))?,
-        (None, None) => return Err(ConfigError::MissingEnv(name)),
+        (None, None) => return Err(ConfigError::MissingEnv(name.to_owned())),
     };
     let value = value.trim();
     if value.is_empty() {
-        return Err(ConfigError::MissingEnv(name));
+        return Err(ConfigError::MissingEnv(name.to_owned()));
     }
     Ok(Secret(value.to_string()))
 }
 
-fn read_secret_file(var: &'static str, path: &Path) -> Result<String, ConfigError> {
+fn read_secret_file(var: &str, path: &Path) -> Result<String, ConfigError> {
     let failed = |source| ConfigError::SecretFile {
-        var,
+        var: var.to_owned(),
         path: path.to_path_buf(),
         source,
     };
@@ -440,38 +477,88 @@ fn read_secret_file(var: &'static str, path: &Path) -> Result<String, ConfigErro
     Ok(value)
 }
 
+/// `[upstream]`: the `anthropic` provider, as it has always been set.
 fn validate_upstream(raw: FileUpstream, api_key: Secret) -> Result<UpstreamConfig, ConfigError> {
-    // Error messages never echo the URL: it may contain user:password.
     let raw_url = raw.base_url.as_deref().unwrap_or(DEFAULT_UPSTREAM_BASE_URL);
-    let base_url = Url::parse(raw_url)
-        .map_err(|e| ConfigError::Invalid(format!("upstream.base_url is not a valid URL ({e})")))?;
-    if !matches!(base_url.scheme(), "http" | "https") {
-        return Err(ConfigError::Invalid(
-            "upstream.base_url must use http or https".to_string(),
-        ));
-    }
+    let base_url =
+        base_url(raw_url).map_err(|problem| ConfigError::Invalid(format!("upstream.{problem}")))?;
+    let (connect_timeout, read_timeout) = timeouts(raw.connect_timeout_secs, raw.read_timeout_secs)
+        .map_err(|problem| {
+            ConfigError::Invalid(match problem {
+                TimeoutProblem::Zero => format!("upstream {problem}"),
+                TimeoutProblem::ConnectOverRead => format!("upstream.{problem}"),
+            })
+        })?;
+    Ok(UpstreamConfig {
+        format: WireFormat::AnthropicMessages,
+        base_url,
+        auth: UpstreamAuth::XApiKey(api_key),
+        connect_timeout,
+        read_timeout,
+    })
+}
 
-    let connect_secs = raw
-        .connect_timeout_secs
-        .unwrap_or(DEFAULT_CONNECT_TIMEOUT_SECS);
-    let read_secs = raw.read_timeout_secs.unwrap_or(DEFAULT_READ_TIMEOUT_SECS);
+/// Why a base URL is refused. Never holds the URL: it may contain
+/// `user:password`.
+#[derive(Debug)]
+enum BaseUrlProblem {
+    Unparsable(url::ParseError),
+    Scheme,
+}
+
+impl fmt::Display for BaseUrlProblem {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            // `ParseError` describes the problem without quoting the input.
+            Self::Unparsable(error) => write!(f, "base_url is not a valid URL ({error})"),
+            Self::Scheme => f.write_str("base_url must use http or https"),
+        }
+    }
+}
+
+/// An `http` or `https` URL.
+fn base_url(raw: &str) -> Result<Url, BaseUrlProblem> {
+    let url = Url::parse(raw).map_err(BaseUrlProblem::Unparsable)?;
+    if matches!(url.scheme(), "http" | "https") {
+        Ok(url)
+    } else {
+        Err(BaseUrlProblem::Scheme)
+    }
+}
+
+#[derive(Debug)]
+enum TimeoutProblem {
+    Zero,
+    ConnectOverRead,
+}
+
+impl fmt::Display for TimeoutProblem {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::Zero => "timeouts must be greater than 0",
+            Self::ConnectOverRead => "connect_timeout_secs must not exceed read_timeout_secs",
+        })
+    }
+}
+
+/// The connect and read timeouts, defaulted: both above 0, connect within
+/// read.
+fn timeouts(
+    connect_secs: Option<u64>,
+    read_secs: Option<u64>,
+) -> Result<(Duration, Duration), TimeoutProblem> {
+    let connect_secs = connect_secs.unwrap_or(DEFAULT_CONNECT_TIMEOUT_SECS);
+    let read_secs = read_secs.unwrap_or(DEFAULT_READ_TIMEOUT_SECS);
     if connect_secs == 0 || read_secs == 0 {
-        return Err(ConfigError::Invalid(
-            "upstream timeouts must be greater than 0".to_string(),
-        ));
+        return Err(TimeoutProblem::Zero);
     }
     if connect_secs > read_secs {
-        return Err(ConfigError::Invalid(
-            "upstream.connect_timeout_secs must not exceed read_timeout_secs".to_string(),
-        ));
+        return Err(TimeoutProblem::ConnectOverRead);
     }
-
-    Ok(UpstreamConfig {
-        base_url,
-        api_key,
-        connect_timeout: Duration::from_secs(connect_secs),
-        read_timeout: Duration::from_secs(read_secs),
-    })
+    Ok((
+        Duration::from_secs(connect_secs),
+        Duration::from_secs(read_secs),
+    ))
 }
 
 fn validate_database(raw: FileDatabase, url: Secret) -> Result<DatabaseConfig, ConfigError> {

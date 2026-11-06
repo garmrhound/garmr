@@ -16,7 +16,7 @@ use garmr::{
     config::{ANTHROPIC_API_KEY_ENV, Config, DATABASE_URL_ENV},
     control::{ControlCache, ControlSnapshot, KeyRecord},
     identity::{Identity, hash_key},
-    proxy::Upstream,
+    provider::Upstream,
     record::{UsageRecord, UsageSink},
 };
 use tokio::{
@@ -95,7 +95,7 @@ base_url = "{base_url}"
 
     let keys = Arc::new(alice_store());
     let upstream = Arc::new(Upstream::new(&config.upstream).expect("upstream builds"));
-    AppState::new(keys, upstream, budget)
+    AppState::new(keys, upstream, budget).expect("state builds")
 }
 
 /// Alice's laptop key in Payments at Acme, with fixed ids.

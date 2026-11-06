@@ -16,6 +16,24 @@ listen_addr = "127.0.0.1:8080"
 # keep sending may run as long as they need).
 # read_timeout_secs = 600
 
+# Other providers, besides Anthropic (whose models and prices come from the
+# built-in catalog). A [[providers]] entry with slug = "anthropic" may
+# replace [upstream] above, but not join it. Each model name belongs to one
+# provider. Requests to these providers aren't served yet: the
+# /v1/chat/completions route comes later in milestone 4.
+# [[providers]]
+# slug = "ollama"
+# format = "openai_chat"                    # or "anthropic_messages" (anthropic only)
+# base_url = "http://127.0.0.1:11434/v1"    # plain http beyond loopback needs allow_cleartext = true
+# api_key_env = "OLLAMA_API_KEY"            # optional: sent as a Bearer token; *_FILE works too
+# quirks = ["ollama"]                       # send max_tokens; Ollama ignores max_completion_tokens
+# stream_usage = "inject"                   # default for openai_chat; "always_sent" if it reports unasked
+# [providers.models."llama3.1:latest"]
+# input_usd_per_mtok = "0"                  # exact decimal strings; "0" means free by policy
+# output_usd_per_mtok = "0"
+# context_window = 131072
+# max_output_tokens = 8192
+
 # The admin API (docs/admin-api.openapi.yaml): orgs, teams, developers,
 # keys, budgets, policies and price overrides, plus spend and the audit log.
 # Off unless this section is present. Its own port, never the gateway's.

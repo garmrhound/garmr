@@ -378,11 +378,10 @@ mod tests {
     }
 
     fn alice_app() -> Router {
-        protected_app(AppState::new(
-            Arc::new(alice_store()),
-            unused_upstream(),
-            allow_all(),
-        ))
+        protected_app(
+            AppState::new(Arc::new(alice_store()), unused_upstream(), allow_all())
+                .expect("an Anthropic upstream"),
+        )
     }
 
     async fn call(app: Router, header: Option<(&str, &str)>) -> (StatusCode, String) {
@@ -425,11 +424,10 @@ mod tests {
 
     #[tokio::test]
     async fn key_store_outage_gets_503_not_401() {
-        let app = protected_app(AppState::new(
-            Arc::new(FailingStore),
-            unused_upstream(),
-            allow_all(),
-        ));
+        let app = protected_app(
+            AppState::new(Arc::new(FailingStore), unused_upstream(), allow_all())
+                .expect("an Anthropic upstream"),
+        );
 
         let (status, body) = call(app, Some(("x-api-key", ALICE_KEY))).await;
 
