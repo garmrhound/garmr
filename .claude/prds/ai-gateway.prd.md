@@ -34,14 +34,14 @@ We'll know we're right when **3 design partners from the author's customer conve
 |---|---|---|
 | Design partners in production | 3 | Direct confirmation from partners |
 | Added latency from the gateway | loose: under 5 ms p99; strict: under 20 ms p99 (decided 2026-11-06: strict makes a durable reservation before sending). Excluding provider time; Postgres round trip ≤ 1 ms | Load test against a mock provider (`tests/overshoot`) |
-| Budget overshoot, default mode | no more than 5% over the cap | Concurrency test with simultaneous requests at the cap |
-| Budget overshoot, strict mode | 0% | Same test with strict mode enabled |
+| Budget overshoot, strict (the default) | no more than 5% over the cap; only usage above the estimate can overshoot (measured 1.042× with input 20% over the estimate) | Concurrency test with simultaneous requests at the cap (`tests/overshoot`) |
+| Budget overshoot, loose | not bounded: everything in flight when the budget runs out still counts. Recorded, not a target (measured 10–11× with 200 requests at once on a $1 cap) | Same test under loose |
 | Admission throughput per org | TBD. Needs validation: the request rate of a realistic agent fleet | Load test with many keys in one org against a mock provider |
 | Container image size | TBD. Needs validation via benchmark against LiteLLM | Image registry |
 | Security patch burden | TBD. Needs a baseline: CVE count and dependency count vs LiteLLM | Dependency audit |
 
 ### Capacity (one instance, Postgres round trip ≤ 1 ms)
-Proposed 2026-11-06 from the 2a Task 13 measurements (`docs/operations.md#capacity`); several instances come in milestone 4.
+Decided 2026-11-06 from the 2a Task 13 measurements (`docs/operations.md#capacity`). Several instances come in milestone 4. Adding instances raises settlement and loose throughput, but not strict admissions per org: those take turns on the org's counter rows in Postgres, whatever the instance count.
 
 | Commitment | Target | Measured (2a) |
 |---|---|---|
@@ -67,9 +67,10 @@ Proposed 2026-11-06 from the 2a Task 13 measurements (`docs/operations.md#capaci
   - soft limit, which allows the request but alerts;
   - switch to a cheaper model;
   - other actions such as approval or top-up workflows: TBD for post-MVP.
-- Enforcement modes:
-  - **Default**: fast, best-effort. Simultaneous requests may overshoot slightly, within the target above.
-  - **Strict**: optional, with zero overshoot. Not the default.
+- Enforcement strategies, chosen per organisation; a team can only tighten (ADR 0004):
+  - **Strict** (the default): reserve the request's estimate before sending, refuse if it doesn't fit. Overshoot comes only from usage above the estimate, within the target above. Adds one durable write per request.
+  - **Loose**: refuse only once a budget is used up; count the real cost after the response. Faster (one read), but everything in flight when the budget runs out still counts.
+- Spend is corrected only through the admin API (refunds, write-offs), never by editing Postgres directly, so every running gateway's counters stay consistent with the ledger.
 - Budget limits must hold when several copies of the container run at once.
 - Organisations, teams, developers, keys and budgets are managed through Garmr's own **admin API** and stored in Postgres. Each gateway keeps them in an in-memory cache. See ADR 0003.
 - Two policies are selectable per organisation, with team overrides (ADR 0004):
@@ -125,7 +126,6 @@ Proposed 2026-11-06 from the 2a Task 13 measurements (`docs/operations.md#capaci
 - Billing, invoicing, chargeback exports: post-MVP.
 - OIDC/JWT and identity-provider groups: v2.
 - Providers other than Anthropic: next milestone.
-- Strict zero-overshoot enforcement as the *default*. It's available only as an option.
 
 ## Delivery Milestones
 <!-- Status: pending | in-progress | complete -->
@@ -139,7 +139,7 @@ Proposed 2026-11-06 from the 2a Task 13 measurements (`docs/operations.md#capaci
 | 3 | Budget visibility | Remaining budget appears in response headers and from the "my budget" endpoint. Prometheus metrics. Provider reconciliation: a report-only job (hourly or daily) compares Garmr's ledger with Anthropic's usage and cost reports and warns on drift; the provider's cost is shown beside Garmr's in the dashboard. | pending | — |
 | 3b | OpenAI-compatible endpoint | OpenAI SDK clients call Claude through `/v1/chat/completions`, streaming included. Budgets apply the same way. | pending | — |
 | 4 | Multiple instances | Budgets stay consistent across several running containers. Image published. | pending | — |
-| 5 | Configurable actions | Soft limit and switch-to-cheaper-model actions. Strict enforcement mode. | pending | — |
+| 5 | Configurable actions | Switch to a cheaper model; approval or top-up workflows. (Soft limits and both enforcement strategies shipped in 2a.) | pending | — |
 | 6 | More providers | Amazon Bedrock, Google Vertex AI (including Model Garden), OpenAI, and self-hosted open models (OpenAI-compatible, such as vLLM or Ollama), with routing and fallback between providers. Budgets, the ledger and policies are provider-neutral from milestone 2a; prices and spend are keyed by provider and model. | pending | — |
 | 7 | Enterprise identity | OIDC/JWT; teams taken from identity-provider groups. | pending | — |
 
@@ -166,7 +166,8 @@ Proposed 2026-11-06 from the 2a Task 13 measurements (`docs/operations.md#capaci
 |---|---|---|---|
 | agentgateway or TensorZero add OSS hierarchical dollar budgets first | Medium | High | Ship a narrow MVP fast; differentiate on accuracy, the pricing catalog and leanness |
 | Provider prices change or the pricing source breaks | High | Medium | Store prices with versions; use last-known prices as a fallback; allow manual overrides |
-| Overshoot in default mode upsets FinOps users | Medium | Medium | Publish the overshoot limit; offer strict mode |
+| Overshoot under loose upsets FinOps users | Medium | Medium | Strict is the default; publish loose's overshoot; teams can only tighten |
+| One org's strict admissions take turns on its counters (~300/s at a 1 ms round trip), however many instances run | Medium | High | One-statement reservation next; leases in milestone 4; loose for very large orgs |
 | Personal / legal constraints on the maintainer | TBD | High | Tracked privately in `.claude/private/` (git-ignored). Resolve before public release or commercialisation. |
 | Clients go around the gateway (personal subscriptions, a tool's Vertex AI or Bedrock mode, direct API keys) | High | High | Document managed settings that pin Garmr; recommend that the provider's API keys are held only by Garmr, plus egress rules |
 | Agent fleets exceed one org's admission throughput | Medium | High | Measure in 2a Task 13; batch settlements, shard the org counter or use loose; leases in milestone 4 |
