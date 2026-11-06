@@ -21,7 +21,10 @@ For one developer, in the shell or in `~/.claude/settings.json`'s `env` block (n
 ```sh
 export ANTHROPIC_BASE_URL=https://garmr.internal.example   # behind your TLS proxy
 export ANTHROPIC_AUTH_TOKEN=sk-garmr-…                     # sent as Authorization: Bearer
+unset ANTHROPIC_API_KEY   # an Anthropic key here would bypass Garmr's key
 ```
+
+Never start Claude Code in a shell that also holds your organisation's Anthropic API key (say, the one you exported to run Garmr): only Garmr should hold it.
 
 `ANTHROPIC_AUTH_TOKEN` is the one to use: `ANTHROPIC_API_KEY` works too (sent as `x-api-key`), but Claude Code asks once to approve it. A base URL alone isn't enough: a developer signed in with a claude.ai subscription stays on it, with its own billing, until a credential variable is set.
 
@@ -62,6 +65,11 @@ Garmr logs each path it doesn't serve as "no such route" (method and path; at mo
 | `HEAD /api/hello` | `404`; a connection warmer, harmless to refuse. |
 
 `anthropic-version` and `anthropic-beta` are forwarded unchanged. A beta that changes prices is priced from the response's usage; one Garmr can't price is charged its reservation, never zero.
+
+### Troubleshooting
+
+- **"Credit balance too low" from Claude Code, while other requests on the same Anthropic key work.** Claude Code marks its requests with `anthropic-beta: claude-code-20250219`, and Anthropic can refuse those for an account that accepts the same request without the header. The cause is the Anthropic account's settings for Claude Code traffic, not Garmr, which forwards betas unchanged and counts nothing for a refused request. Check the organisation's and workspace's limits in the Console, or ask Anthropic support with the `request-id` from the response.
+- **`/status` shows a claude.ai subscription, not the base URL.** No credential variable is set, so Claude Code is using your login and bypassing Garmr: set `ANTHROPIC_AUTH_TOKEN`.
 
 ## Anthropic SDKs
 
