@@ -868,6 +868,18 @@ Each task is test-first: RED, then GREEN, with Arrange-Act-Assert tests. 🔒 ma
       - catalog prices update only with releases;
       - no rate limiting;
       - the admin API is plain HTTP, for private networks only.
+  - **Capacity follow-ups from Task 13 (added 2026-11-06):**
+    - raise the default `database.settle_queue_entries` from 4,096 to 16,384 (about 16 MB). Streamed replies last 10–60 s, so an enterprise at ~200 requests/s has ~4,000 requests in flight, more than today's cap of ~3,000 (three quarters of the queue);
+    - `docs/operations.md`, "Running more than one instance":
+      - what holds: budgets, because counters and reservations live in Postgres; and key changes reach every instance;
+      - what scales with instances: settlements, loose admissions and the in-flight cap. What doesn't: strict admissions per org (~320/s in total);
+      - recommendations:
+        - `on_store_unavailable = block` (each instance's in-memory counters see only its own spend);
+        - PgBouncer, with a direct connection for `LISTEN`;
+        - a stop grace period of at least 10 s, and long streams cut at scale-in are charged at their estimate;
+        - expose one admin API;
+        - scale on requests in flight and the 503 rate, not CPU;
+    - an enterprise sizing example in the capacity section: one org, 2,000 developers and 300 agents, about 210 requests/s at peak, checked against each limit.
   - **Also:** update the CLAUDE.md module map, and mark PRD row 2a complete with a link to this plan.
 - **Validate**: `docker compose up` from clean works following the README; the smoke test passes; every doc claim is checked against the code.
 
