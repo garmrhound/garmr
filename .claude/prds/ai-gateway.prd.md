@@ -33,12 +33,23 @@ We'll know we're right when **3 design partners from the author's customer conve
 | Metric | Target | How measured |
 |---|---|---|
 | Design partners in production | 3 | Direct confirmation from partners |
-| Added latency from the gateway | under 5ms p99 (excluding provider time) | Load test against a mock provider |
+| Added latency from the gateway | loose: under 5 ms p99; strict: under 20 ms p99 (decided 2026-11-06: strict makes a durable reservation before sending). Excluding provider time; Postgres round trip ≤ 1 ms | Load test against a mock provider (`tests/overshoot`) |
 | Budget overshoot, default mode | no more than 5% over the cap | Concurrency test with simultaneous requests at the cap |
 | Budget overshoot, strict mode | 0% | Same test with strict mode enabled |
 | Admission throughput per org | TBD. Needs validation: the request rate of a realistic agent fleet | Load test with many keys in one org against a mock provider |
 | Container image size | TBD. Needs validation via benchmark against LiteLLM | Image registry |
 | Security patch burden | TBD. Needs a baseline: CVE count and dependency count vs LiteLLM | Dependency audit |
+
+### Capacity (one instance, Postgres round trip ≤ 1 ms)
+Proposed 2026-11-06 from the 2a Task 13 measurements (`docs/operations.md#capacity`); several instances come in milestone 4.
+
+| Commitment | Target | Measured (2a) |
+|---|---|---|
+| Sustained requests per second with no lost spend | 500 | ~1,800 settlements/s |
+| Strict admissions per second for one org | 250 | ~320 |
+| Requests at once on one key, nearly all admitted | 100 | 100: 98%; 50: all |
+| Requests in flight | ~3,000 (three quarters of the settlement queue; configurable) | enforced |
+| Past any limit | a retryable 503, never silently lost spend | holds while Postgres is up |
 
 ## Requirements
 

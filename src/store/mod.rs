@@ -3,6 +3,8 @@
 //! Every query is a runtime `sqlx::query`, so building needs no database.
 //! Migrations are embedded in the binary and applied at startup.
 
+mod backlog;
+mod batch;
 mod check;
 mod counters;
 mod gate;
@@ -38,6 +40,10 @@ const ADMIN_ACQUIRE_TIMEOUT: Duration = Duration::from_secs(2);
 /// Longest any admin statement may run, as a Postgres interval.
 pub const ADMIN_STATEMENT_TIMEOUT: &str = "5s";
 const ADMIN_LOCK_TIMEOUT: &str = "2s";
+/// Connections in the settlement writer's own pool
+/// ([`PgStore::writer_store`]): it writes one transaction at a time.
+const WRITER_CONNECTIONS: u32 = 2;
+const WRITER_ACQUIRE_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// How big the pool is, and how long to wait for a connection.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -141,6 +147,19 @@ impl PgStore {
             .connect_lazy_with(options)
     }
 
+    /// The same database through a small pool of its own, for the
+    /// settlement writer: requests queueing for the gateway's connections
+    /// can't hold up settlements (whose backlog would turn every org's
+    /// requests away). Connects lazily.
+    #[must_use]
+    pub fn writer_store(&self) -> Self {
+        let pool = PgPoolOptions::new()
+            .max_connections(WRITER_CONNECTIONS)
+            .acquire_timeout(WRITER_ACQUIRE_TIMEOUT)
+            .connect_lazy_with((*self.pool.connect_options()).clone());
+        Self { pool }
+    }
+
     /// Applies any migrations not yet applied. sqlx holds a Postgres advisory
     /// lock while it runs, so replicas starting together don't race.
     ///
@@ -230,6 +249,14 @@ async fn probe(store: &PgStore, within: Duration) -> bool {
         conn.close().await
     };
     matches!(tokio::time::timeout(within, check).await, Ok(Ok(())))
+}
+
+/// A `BEGIN` that also sets the transaction's statement and lock timeouts,
+/// sent as one simple query: one round trip instead of two. The value is a
+/// whole number of milliseconds, never text from outside.
+fn begin_with_timeouts(timeout: Duration) -> String {
+    let ms = timeout.as_millis().max(1);
+    format!("BEGIN; SET LOCAL statement_timeout = {ms}; SET LOCAL lock_timeout = {ms}")
 }
 
 /// Bounds the current transaction's statements and lock waits on the

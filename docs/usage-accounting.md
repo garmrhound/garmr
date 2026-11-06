@@ -103,6 +103,10 @@ The budget ticket (`Admission`) rides in the same guard, so every record of an a
 
 `store::LedgerSink` is the gateway's sink. It logs each record, works out its settlement (`budget::settle::budget_spend`), and queues it without blocking; a writer task applies it in one transaction: a `settle` ledger entry (a loose ticket also gets its zero `reserve`), then the nine counters, locked in the same order admission locks them, move by `final − held` (strict) or `final` (loose).
 
+When several settlements are waiting, the writer takes them all (up to 100, never waiting for more) and writes them in one transaction (`store::batch`): one multi-row insert of the entries, then each counter moved once by the sum of its settlements' moves. The result is the same as writing them one by one. If the batch fails, they are written one by one, so one bad settlement can't hold back the rest; if Postgres is down, the whole batch goes to the outage buffer.
+
+Admission keeps room in the queue for every request it lets in (`store::backlog`): while queued settlements plus requests in flight are at three quarters of the queue, new requests get a retryable `503` instead of a settlement that might not fit.
+
 | How the request ended | Counted |
 |---|---|
 | No ticket (refused, or never admitted) | nothing |

@@ -59,6 +59,9 @@ struct Rig {
     writer: LedgerWriter,
 }
 
+/// The rig's settlement queue: more than any test sends at once.
+const SETTLE_QUEUE: usize = 1_024;
+
 impl Rig {
     async fn start(pool: &PgPool, buffer: usize) -> Self {
         let options = pool.connect_options();
@@ -85,7 +88,9 @@ impl Rig {
             Duration::from_millis(250),
             Arc::clone(&outage),
         );
-        let (sink, writer) = ledger(store, 64, Arc::clone(&outage));
+        // Room for every test's burst: while the writer probes a down
+        // store, settlements queue up, and past 75% admission pushes back.
+        let (sink, writer) = ledger(store, SETTLE_QUEUE, Arc::clone(&outage));
         Self {
             relay,
             gate,

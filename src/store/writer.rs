@@ -1,9 +1,12 @@
 //! The one task that writes settlements, and during an outage buffers
 //! them, probes Postgres, and replays the buffer in order.
 //!
-//! - **Up**: each settlement is written in its own transaction
-//!   (`ledger::write`). Transient failures are retried. If they persist, a
-//!   broken connection marks the store down; a busy one (a timeout) is
+//! - **Up**: the writer takes whatever settlements are queued, up to
+//!   `batch::MAX_BATCH`, never waiting for more. One is written in its own
+//!   transaction (`ledger::write`); several in one (`batch::write_batch`),
+//!   and if that fails, one by one, so a bad one can't stop the rest.
+//!   Transient failures are retried. If they persist, a broken connection
+//!   marks the store down; a busy one (a timeout) is
 //!   probed on a fresh connection, and only a failed probe marks it down.
 //!   Either way the settlement is buffered if the store is down, logged
 //!   as lost if not. A permanent failure is logged at once, so one bad
@@ -22,6 +25,7 @@
 //! silently can't hold the writer past shutdown.
 
 use std::{
+    collections::HashSet,
     sync::{
         Arc,
         atomic::{AtomicUsize, Ordering},
@@ -36,7 +40,9 @@ use tokio::{
 };
 
 use super::{
-    Fault, PgStore, fault,
+    Fault, PgStore,
+    batch::{MAX_BATCH, write_batch},
+    fault,
     gate::write_hold,
     ledger::{Pending, lost, write},
     outage::{Buffered, Health, Outage},
@@ -217,14 +223,126 @@ impl Writer {
         probe(&self.store, PROBE_EVERY).await
     }
 
-    async fn settle(&mut self, pending: Box<Pending>) {
-        self.queued.fetch_sub(1, Ordering::SeqCst);
-        // A strict outage ticket's hold may still be buffered; a loose
-        // one's reserve is written with its settle.
-        let behind_its_hold = self.outage.health() == Health::Recovering
+    /// Takes `first` and whatever else is already queued (up to
+    /// [`MAX_BATCH`]) and writes them: one alone as before, several in one
+    /// transaction. Never waits for a batch to fill.
+    async fn settle(&mut self, first: Box<Pending>) {
+        let mut batch = vec![first];
+        while batch.len() < MAX_BATCH {
+            match self.receiver.try_recv() {
+                Ok(pending) => batch.push(pending),
+                Err(_) => break,
+            }
+        }
+        self.queued.fetch_sub(batch.len(), Ordering::SeqCst);
+        if batch.len() == 1 {
+            for pending in batch {
+                self.settle_one(pending, false).await;
+            }
+            return;
+        }
+        let (held_back, direct): (Vec<_>, Vec<_>) = batch
+            .into_iter()
+            .partition(|pending| self.must_buffer(pending));
+        for pending in held_back {
+            self.buffer(pending);
+        }
+        if !direct.is_empty() {
+            self.settle_batch(direct).await;
+        }
+    }
+
+    /// Down, or (recovering) a strict outage ticket whose hold may still be
+    /// buffered: the settlement goes to the buffer, behind its hold. A loose
+    /// one's reserve is written with its settle.
+    fn must_buffer(&self, pending: &Pending) -> bool {
+        let health = self.outage.health();
+        let behind_its_hold = health == Health::Recovering
             && pending.admission.during_outage
             && pending.admission.enforcement == Enforcement::Strict;
-        if self.outage.health() == Health::Down || behind_its_hold {
+        health == Health::Down || behind_its_hold
+    }
+
+    #[allow(
+        clippy::vec_box,
+        reason = "the queue and the outage buffer carry boxed settlements"
+    )]
+    async fn settle_batch(&mut self, batch: Vec<Box<Pending>>) {
+        match limited(write_batch(&self.store, &batch)).await {
+            Ok(new) => {
+                for (pending, new) in batch.iter().zip(new) {
+                    if new {
+                        let (micros, tokens) = pending.delta();
+                        self.outage.counted(&pending.counters(), micros, tokens);
+                    }
+                    self.outage.release(&pending.admission);
+                }
+            }
+            Err(failure) if failure.fault() == Fault::Other => {
+                // A refused row (say, a settle whose reserve is missing)
+                // rolled the batch back: write them one by one, so only
+                // that one is refused.
+                tracing::warn!(
+                    error = %failure,
+                    settlements = batch.len(),
+                    "a batch of settlements was refused; writing them one by one"
+                );
+                self.settle_each(batch, false).await;
+            }
+            Err(failure) => {
+                // A timeout or lost connection. If the store is down, the
+                // whole batch waits in the outage buffer; if not, each is
+                // written on its own, and one found already written is ours
+                // (the batch may have committed before its answer was lost).
+                if failure.fault() == Fault::Down || !self.probe().await {
+                    self.outage.mark_down(&failure);
+                    for pending in batch {
+                        self.buffer(pending);
+                    }
+                } else {
+                    tracing::warn!(
+                        error = %failure,
+                        settlements = batch.len(),
+                        "a batch of settlements timed out; writing them one by one"
+                    );
+                    self.settle_each(batch, true).await;
+                }
+            }
+        }
+    }
+
+    /// The batch's settlements one by one, each request once: a repeat
+    /// within the batch (a bug upstream) is only released, so the
+    /// in-memory counters can't count it twice.
+    #[allow(
+        clippy::vec_box,
+        reason = "the queue and the outage buffer carry boxed settlements"
+    )]
+    async fn settle_each(&mut self, batch: Vec<Box<Pending>>, failed_before: bool) {
+        let mut seen = HashSet::new();
+        for pending in batch {
+            // Out of time at shutdown: log the rest for replay by hand, as
+            // `give_up` does for those still queued.
+            if self
+                .deadline
+                .is_some_and(|deadline| Instant::now() >= deadline)
+            {
+                self.outage.release(&pending.admission);
+                lost(&pending, "shutdown came before the settlement was written");
+                continue;
+            }
+            if seen.insert(pending.record.request_id.clone()) {
+                self.settle_one(pending, failed_before).await;
+            } else {
+                self.outage.release(&pending.admission);
+            }
+        }
+    }
+
+    /// Writes one settlement, with retries. `failed_before`: an earlier
+    /// attempt (a batch) may have written it already.
+    async fn settle_one(&mut self, pending: Box<Pending>, failed_before: bool) {
+        if self.must_buffer(&pending) {
             self.buffer(pending);
             return;
         }
@@ -234,7 +352,7 @@ impl Writer {
         } else {
             &RETRY_WAITS[..]
         };
-        match write_with_retries(&self.store, &pending, retries).await {
+        match write_with_retries(&self.store, &pending, retries, failed_before).await {
             Ok(counted) => {
                 if counted {
                     let (micros, tokens) = pending.delta();
@@ -408,9 +526,9 @@ async fn write_with_retries(
     store: &PgStore,
     pending: &Pending,
     retries: &[Duration],
+    mut failed_before: bool,
 ) -> Result<bool, WriteFailure> {
     let mut result = limited(write(store, pending)).await;
-    let mut failed_before = false;
     for &wait in retries {
         match &result {
             Err(failure) if failure.fault() != Fault::Other => {

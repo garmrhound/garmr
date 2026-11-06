@@ -274,7 +274,7 @@ sequenceDiagram
 flowchart LR
     subgraph done["Done"]
         Cache["ControlCache<br/>key snapshot from Postgres"]
-        Ledger["LedgerSink + writer<br/>settle real cost per record"]
+        Ledger["LedgerSink + writer<br/>settle real cost, batched"]
         Catalog["Price catalog<br/>built-in + org overrides"]
         AdminSvc["Admin service + audit log,<br/>seed file"]
         Reserve["PgBudgetGate<br/>strict reserve / loose check"]

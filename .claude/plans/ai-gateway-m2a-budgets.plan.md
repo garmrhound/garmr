@@ -789,6 +789,56 @@ Each task is test-first: RED, then GREEN, with Arrange-Act-Assert tests. 🔒 ma
     - nothing is admitted after it;
     - under `on_budget_exhausted = alert` the run continues, flagged `over_limit`.
 - **Validate**: passes 10 runs in a row.
+- **Done (2026-11-06)**:
+  - `tests/overshoot/` (not one file: `harness`, `tenants`, `cap`, `agent`, `fleet`, `backlog`, `capacity`, `latency_proxy`). The real router, Postgres gate and ledger writer on the production defaults, against a wiremock Anthropic.
+    - **Cap** ($1 developer cap inside a $2 team cap, 200 at once): usage = estimate, input at 120%, no usage, cut-short stream, under strict and loose. The 120% case reports all input as 1h cache writes, US-only and fast, so it is the estimate's own dearest rates.
+    - **Long agent run**: a $1 cap in a sequential loop ends in a 403 `permission_error` (no `x-should-retry: true`), and the retries after it are refused too. Alert runs on, flagged.
+    - **Fleet**: one org, 5 teams, 50 keys, 5,000 requests 64 at a time, under both strategies. Every 200 is reserved and settled, the queue never fills, and the ledger equals the counters (`mismatched_counters`, the reconciliation query asked for in the Task 10/14 follow-up). A few retryable 503s are allowed on a loaded machine.
+    - **Burst**: 200 at once on one key; at least 95% admitted.
+    - **Back-pressure**: with the writer stalled, a 64-entry queue turns requests away with 503 and loses nothing; admission resumes once it drains.
+    - **Capacity sweep** (`#[ignore]`, release build, by hand): concurrency, orgs and bursts, with `GARMR_TEST_PG_DELAY_US` adding delay to every Postgres round trip through a thread-based proxy (tokio's timer rounds to whole milliseconds).
+  - **Overshoot results** (strict, $1 cap): usage = estimate, no usage and cut short all spend exactly their holds, 0.986× the cap (16 admitted). Input at 120% reaches 1.042× (within the 5% target). The bound is about 20% × input's share of the estimate, which is 29% here; a request whose estimate is mostly input can go further. Loose, 200 at once, spends 10–11× the cap (as designed: everything in flight completes).
+  - **Found by the measurements** (before the fixes, at a 1.1 ms round trip):
+    - the writer settled one at a time, ~200/s locally and ~70/s at 1 ms, so under fleet load the queue filled and about 850 of 5,000 settlements were lost (loose spend undercounted, strict overcounted);
+    - the 250 ms reservation timeout included the wait for a pool connection, so a burst of 200 on one key got about a third 503s;
+    - strict admission took 7 round trips (pool ping, BEGIN, timeouts, counter insert, lock, hold, commit).
+  - **Fixed in this task:**
+    - **Settlement batching** (`store::batch`): the writer takes whatever is queued, up to `MAX_BATCH` = 100, never waiting. Multi-row inserts via `unnest` (flags as comma-joined text), counter moves summed per counter, zero moves locked but not rewritten. A refused batch is rewritten one by one; a timeout or lost connection probes, then buffers the whole batch if the store is down. The writer has its own 2-connection pool (`PgStore::writer_store`).
+    - **Back-pressure** (`store::backlog`): a slot is reserved as admission starts (count first, then check), given back if the request isn't admitted, and released when the sink hands the settlement over. Refused at 75% of the queue, except while the store is down. This caps one instance at ~3,000 requests in flight by default.
+    - **Connection wait**: no longer inside the 250 ms reservation timeout; bounded at 2 s (`CONNECTION_WAIT`), a 503 past that.
+    - **One round trip saved**: `BEGIN; SET LOCAL statement_timeout …; SET LOCAL lock_timeout …` as one simple query (gate, single settle, batch).
+  - **After** (release build, 1.06 ms round trip; tables in `docs/operations.md#capacity`):
+
+    | | Before | After |
+    |---|---|---|
+    | Settlements/s | ~70 | ~1,800 |
+    | Strict admissions/s, one org | ~320 | ~320 |
+    | Strict, one at a time (p50 / p99) | 8.7 / 12 ms | 8.6 / 17 ms |
+    | Loose, one at a time (p50 / p99) | 2.2 / 8.1 ms | 2.3 / 5.0 ms |
+    | 200 at once on one strict key | 129 of 200 got 503 | 8 got 503 |
+    | Fleet of 5,000 | ~850 settlements lost | none lost |
+
+    Strict p99 rose because settlement batches now hold an org's counters while strict reservations wait.
+  - **Decisions:** latency targets split. Loose stays under 5 ms p99; strict is under 20 ms p99, because it makes a durable reservation before sending. The PRD gains a capacity section (one instance, Postgres round trip ≤ 1 ms), with targets proposed from these numbers.
+  - **Review** (Rust, security, database in parallel, then a verification round). No CRITICAL. Fixed:
+    - **Lock-order inversion** (all three; HIGH). An attempt to skip the counter insert, by locking existing counters first and inserting missing ones after, could deadlock against the batch, which inserts then locks, at a period rollover. Reverted to insert-then-lock everywhere; this also undid a regression the sweep had shown (503s on a cold start).
+    - **Back-pressure overrode `on_store_unavailable = allow`** (HIGH): now off while the store is down, on while recovering.
+    - **Headroom not tied to requests in flight** (HIGH): in-flight requests are now counted, not only queued ones. The verification round then found the check wasn't atomic with the count (HIGH), so the slot is now reserved first.
+    - **One key's flood could starve the writer** on the shared pool (HIGH): the writer now has its own pool, and admission's connection wait is bounded.
+    - **Batch fallback** (MEDIUM): only a refused row is rewritten without "may have committed". Duplicates are released, not counted twice in memory. Past the shutdown deadline, the rest of a batch is logged as lost.
+    - Zero moves skipped, misplaced doc comments fixed, and a test that proves batches form (`count(DISTINCT at)`).
+  - **Review follow-ups (deferred):**
+    - **Strict per-org throughput** (~320/s at 1 ms) is the next limit. Options, in order: reserve in one statement (a SQL function that locks, checks and holds, so the lock is held only for the commit); `SET LOCAL synchronous_commit = off` for the writer's transactions only (the database reviewer advised never for the gate); then leases (milestone 4). Redis (atomic counters in one round trip) only if leases fall short, behind a counter-store interface with the Postgres ledger kept as the record. ADR 0002 rejected it as a dependency, and it fixes neither settlement nor durability.
+    - **Loose could check the in-memory counters** (ADR 0002 as written) instead of reading Postgres: under 1 ms. That needs a way for hand corrections made in Postgres to reach memory. A decision for the user.
+    - **No per-org fairness**: the in-flight cap, the pool and the writer are shared, so one org's flood can 503 the others. Per-org concurrency limits come with rate limiting.
+    - The skipped pool ping (`test_before_acquire(false)`, one round trip) was not taken: a stale connection would then look like an outage.
+    - `src/store/outage.rs` is 928 lines (was 892 before this task, mostly tests); split its tests out.
+    - Batches cross orgs, so one hot org's counters can hold a batch, and so other orgs' settlements, for up to the 2 s lock timeout. Group by org if that shows up.
+    - `WRITE_LIMIT` (2.5 s) is less than the sum of a batch's statement timeouts, so a slow batch is cut off client-side and redone one by one. That is safe, but slow.
+    - The back-pressure 503 has no `Retry-After` header.
+    - Generic plans for the `unnest` joins on a large `spend_counters` table (a seq scan risk): `EXPLAIN` at about 1M rows.
+    - Tests not written: a shutdown with a batch in flight; the `CONNECTION_WAIT` 503; concurrent admissions racing the mark.
+    - One full-suite run (of about 20) had an extra failure that didn't come back; watch for flakiness in `tests/overshoot`.
 
 ### Task 14: Compose, seed, image, docs, README, PRD
 - **Action**:

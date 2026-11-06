@@ -221,9 +221,30 @@ stateDiagram-v2
 - **Replay** writes each entry exactly as it would have been written, flagged `during_outage`. A request ID already in the ledger (say, a reservation that committed just as the connection dropped) adds nothing twice. Tested: after replay, the ledger and counters match those of the same requests sent with no outage.
 - **Stopping mid-outage loses the buffer.** At shutdown Garmr gives Postgres the 2 s flush window to come back; past that it logs every buffered write with its replay fields, then the count and amount lost.
 - **A busy counter is not an outage.** A reservation that waits longer than `database.reserve_timeout_ms` for a counter's lock gets a `503`; the probe finds Postgres up, and nothing else changes. A connection lost silently (no reset) shows up the same way at first: requests get `503` for up to a second, until the probe fails.
-- **Replay speed.** One writer replays about 240 writes a second on a local database (fewer with network latency), alongside new settlements; 50 000 buffered writes take a few minutes. New requests don't add to the buffer once Postgres is back, so it always drains.
+- **Replay speed.** One writer replays buffered writes one by one, about 240 a second on a local database (fewer with network latency), alongside new settlements (which are batched); 50 000 buffered writes take a few minutes. New requests don't add to the buffer once Postgres is back, so it always drains.
 - **The in-memory counters aren't re-read from Postgres** after startup. A settlement lost (and logged) or a hand-made change to the counters leaves them off until the next restart.
 - **Keys keep working throughout:** authentication reads the in-memory key snapshot, never the database.
+
+## Capacity
+
+One instance's limits, measured by the capacity sweep (`tests/overshoot/capacity.rs`, run by hand in a release build) against a fake Anthropic that answers at once, with a proxy adding delay to every Postgres round trip. Docker for Mac, default pool of 16 connections.
+
+| Postgres round trip | 0.4 ms | **1.1 ms** | 1.75 ms |
+|---|---|---|---|
+| Settlements written per second (whole gateway, batched) | ~2,000 | **~1,800** | ~1,500 |
+| Strict admissions per second, one org | ~450 | **~320** | ~185 |
+| Strict admissions per second, 8 orgs at once | ~1,650 | ~1,300 | ~1,050 |
+| Loose admissions per second (whole gateway) | ~5,000 | ~3,500 | ~2,500 |
+| Strict admission, one at a time (p50 / p99) | 4.1 / 11 ms | **8.6 / 17 ms** | 15 / 24 ms |
+| Loose admission, one at a time (p50 / p99) | 0.9 / 1.8 ms | **2.3 / 5.0 ms** | 3.8 / 12 ms |
+
+What sets each limit:
+
+- **Settlements** are written by one task on its own two connections, up to 100 per transaction. Under load each batch takes about as long as one settlement used to (about 8 round trips plus a disk flush), so throughput grows with the batch.
+- **Strict admissions in one org take turns.** Each holds the org's counter rows from its lock to its commit (two round trips plus the flush), about 5 round trips in all. More orgs add throughput until the pool's 16 connections run out.
+- **Bursts queue for connections.** Admission waits up to 2 s for one of the pool's connections (`503` past that), then has `database.reserve_timeout_ms` (250 ms) for the reservation itself, including the wait for the org's counter lock. Up to 50 requests at once on one key are all admitted; at 100 to 400 at once a few percent wait past the lock timeout and get `503`, which SDKs retry.
+- **In flight:** at most three quarters of `database.settle_queue_entries` (about 3,000 by default) requests at once, shared by every org. Past that, new requests get `503` until settlements catch up.
+- **Connections:** the gateway opens up to `database.max_connections` (16) for admission, 2 for the settlement writer, 4 for the admin API and 1 for change notices. Size Postgres's `max_connections` for that per instance.
 
 ## Container build
 

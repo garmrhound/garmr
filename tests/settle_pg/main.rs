@@ -506,3 +506,201 @@ async fn shutdown_writes_what_was_queued_even_while_a_sink_lives_on(pool: PgPool
     let settles = "SELECT count(*) FROM ledger_entries WHERE kind = 'settle'";
     assert_eq!(count(&pool, settles).await, 1);
 }
+
+/// Holds `who`'s nine counter rows locked in a transaction of its own, so
+/// the writer's next write waits and later settlements pile up behind it.
+/// The rows must exist (a strict admission or an earlier settle made them).
+async fn hold_counters(
+    pool: &PgPool,
+    who: &Identity,
+) -> sqlx::Transaction<'static, sqlx::Postgres> {
+    let mut tx = pool.begin().await.expect("begin");
+    sqlx::query("SELECT 1 FROM spend_counters WHERE subject_id IN ($1, $2, $3) FOR NO KEY UPDATE")
+        .bind(who.org_id)
+        .bind(who.team_id)
+        .bind(who.membership_id)
+        .execute(&mut *tx)
+        .await
+        .expect("lock");
+    tx
+}
+
+/// How long the counters stay held: the writer's first write waits on
+/// them (well inside its 2 s lock timeout) while the rest queue up.
+const HOLD_FOR: Duration = Duration::from_millis(300);
+
+const BATCHED: usize = 20;
+
+#[sqlx::test]
+async fn settlements_queued_together_move_the_counters_by_their_sum(pool: PgPool) {
+    // Arrange
+    let mut conn = conn(&pool).await;
+    tenant(&mut conn, "acme", ALICE_KEY).await;
+    let gate = gate(&pool).await;
+    let who = identity(&pool, ALICE_KEY).await;
+    let now = UtcDateTime::now();
+    let mut tickets = Vec::new();
+    for _ in 0..BATCHED {
+        let id = RequestId::generate();
+        let ticket = admit_at(&gate, &who, &id, now).await.expect("admitted");
+        tickets.push((id, ticket));
+    }
+    let cost = actual(&tickets[0].1, &usage(40, 12));
+    let (sink, writer) = ledger(PgStore::from_pool(pool.clone()), 64, fresh_outage());
+    let held = hold_counters(&pool, &who).await;
+
+    // Act
+    for (id, ticket) in tickets {
+        sink.record(completed(&who, &id, ticket, usage(40, 12)));
+    }
+    tokio::time::sleep(HOLD_FOR).await;
+    held.commit().await.expect("release");
+    writer.finish(Duration::from_secs(5)).await;
+
+    // Assert
+    let settles = "SELECT count(*) FROM ledger_entries WHERE kind = 'settle'";
+    assert_eq!(count(&pool, settles).await, BATCHED as i64);
+    let (micros, tokens) = spent_on(&pool, &who, now).await.expect("counter");
+    assert_eq!(
+        micros,
+        cost * BATCHED as i64,
+        "every hold settled to the real cost"
+    );
+    assert_eq!(tokens, 52 * BATCHED as i64);
+    // `at` is each transaction's start time, so settles written together
+    // share it: far fewer distinct values than settlements means batches.
+    let transactions = count(
+        &pool,
+        "SELECT count(DISTINCT at) FROM ledger_entries WHERE kind = 'settle'",
+    )
+    .await;
+    assert!(
+        transactions < BATCHED as i64 / 2,
+        "{transactions} transactions"
+    );
+}
+
+#[sqlx::test]
+async fn one_bad_settlement_among_queued_ones_does_not_stop_the_others(pool: PgPool) {
+    // Arrange: one settlement whose reserve was never written (an orphan,
+    // which the ledger refuses), queued among good ones.
+    let mut conn = conn(&pool).await;
+    tenant(&mut conn, "acme", ALICE_KEY).await;
+    let gate = gate(&pool).await;
+    let who = identity(&pool, ALICE_KEY).await;
+    let now = UtcDateTime::now();
+    let mut tickets = Vec::new();
+    for _ in 0..BATCHED {
+        let id = RequestId::generate();
+        let ticket = admit_at(&gate, &who, &id, now).await.expect("admitted");
+        tickets.push((id, ticket));
+    }
+    let orphan_ticket = tickets[0].1.clone();
+    let cost = actual(&tickets[0].1, &usage(40, 12));
+    let (sink, writer) = ledger(PgStore::from_pool(pool.clone()), 64, fresh_outage());
+    let held = hold_counters(&pool, &who).await;
+
+    // Act
+    for (i, (id, ticket)) in tickets.into_iter().enumerate() {
+        if i == BATCHED / 2 {
+            let orphan = RequestId::generate();
+            sink.record(completed(
+                &who,
+                &orphan,
+                orphan_ticket.clone(),
+                usage(40, 12),
+            ));
+        }
+        sink.record(completed(&who, &id, ticket, usage(40, 12)));
+    }
+    tokio::time::sleep(HOLD_FOR).await;
+    held.commit().await.expect("release");
+    writer.finish(Duration::from_secs(5)).await;
+
+    // Assert: the good ones settled, the orphan was refused.
+    let settles = "SELECT count(*) FROM ledger_entries WHERE kind = 'settle'";
+    assert_eq!(count(&pool, settles).await, BATCHED as i64);
+    let (micros, _) = spent_on(&pool, &who, now).await.expect("counter");
+    assert_eq!(micros, cost * BATCHED as i64);
+}
+
+#[sqlx::test]
+async fn loose_settlements_queued_together_write_their_reserves_and_counts(pool: PgPool) {
+    // Arrange: one loose settlement first, so the counters exist to hold.
+    let mut conn = conn(&pool).await;
+    let tenant = tenant(&mut conn, "acme", ALICE_KEY).await;
+    budget(&pool, tenant.org, 100 * 1_000_000).await;
+    loose(&pool, tenant.org).await;
+    let gate = gate(&pool).await;
+    let who = identity(&pool, ALICE_KEY).await;
+    let now = UtcDateTime::now();
+    let mut tickets = Vec::new();
+    for _ in 0..=BATCHED {
+        let id = RequestId::generate();
+        let ticket = admit_at(&gate, &who, &id, now).await.expect("admitted");
+        assert_eq!(ticket.enforcement, Enforcement::Loose);
+        tickets.push((id, ticket));
+    }
+    let cost = actual(&tickets[0].1, &usage(40, 12));
+    let (sink, writer) = ledger(PgStore::from_pool(pool.clone()), 64, fresh_outage());
+    let (first_id, first) = tickets.remove(0);
+    sink.record(completed(&who, &first_id, first, usage(40, 12)));
+    while spent_on(&pool, &who, now).await.is_none() {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let held = hold_counters(&pool, &who).await;
+
+    // Act
+    for (id, ticket) in tickets {
+        sink.record(completed(&who, &id, ticket, usage(40, 12)));
+    }
+    tokio::time::sleep(HOLD_FOR).await;
+    held.commit().await.expect("release");
+    writer.finish(Duration::from_secs(5)).await;
+
+    // Assert
+    let total = BATCHED as i64 + 1;
+    let reserves =
+        "SELECT count(*) FROM ledger_entries WHERE kind = 'reserve' AND amount_micros = 0";
+    assert_eq!(count(&pool, reserves).await, total);
+    let settles = "SELECT count(*) FROM ledger_entries WHERE kind = 'settle'";
+    assert_eq!(count(&pool, settles).await, total);
+    let (micros, tokens) = spent_on(&pool, &who, now).await.expect("counter");
+    assert_eq!(micros, cost * total);
+    assert_eq!(tokens, 52 * total);
+}
+
+#[sqlx::test]
+async fn a_settlement_queued_twice_counts_once(pool: PgPool) {
+    // Arrange
+    let mut conn = conn(&pool).await;
+    tenant(&mut conn, "acme", ALICE_KEY).await;
+    let gate = gate(&pool).await;
+    let who = identity(&pool, ALICE_KEY).await;
+    let now = UtcDateTime::now();
+    let mut tickets = Vec::new();
+    for _ in 0..BATCHED {
+        let id = RequestId::generate();
+        let ticket = admit_at(&gate, &who, &id, now).await.expect("admitted");
+        tickets.push((id, ticket));
+    }
+    let cost = actual(&tickets[0].1, &usage(40, 12));
+    let (repeat_id, repeat_ticket) = (tickets[3].0.clone(), tickets[3].1.clone());
+    let (sink, writer) = ledger(PgStore::from_pool(pool.clone()), 64, fresh_outage());
+    let held = hold_counters(&pool, &who).await;
+
+    // Act
+    for (id, ticket) in tickets {
+        sink.record(completed(&who, &id, ticket, usage(40, 12)));
+    }
+    sink.record(completed(&who, &repeat_id, repeat_ticket, usage(40, 12)));
+    tokio::time::sleep(HOLD_FOR).await;
+    held.commit().await.expect("release");
+    writer.finish(Duration::from_secs(5)).await;
+
+    // Assert
+    let settles = "SELECT count(*) FROM ledger_entries WHERE kind = 'settle'";
+    assert_eq!(count(&pool, settles).await, BATCHED as i64);
+    let (micros, _) = spent_on(&pool, &who, now).await.expect("counter");
+    assert_eq!(micros, cost * BATCHED as i64, "the repeat moved nothing");
+}

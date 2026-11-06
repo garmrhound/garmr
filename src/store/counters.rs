@@ -165,6 +165,12 @@ impl Counters {
 
     /// Creates any counter not yet written (in key order), then locks all
     /// nine in key order and returns their spend.
+    ///
+    /// Insert first, then lock, as the settlement batch does: a session
+    /// that waited on another's uncommitted insert while already holding
+    /// counter locks could deadlock with it (at a period rollover, or a new
+    /// subject's first requests). The insert takes no lock on rows that
+    /// already exist.
     pub(super) async fn lock(&self, conn: &mut PgConnection) -> Result<SpentBy, sqlx::Error> {
         sqlx::query(
             "INSERT INTO spend_counters (subject_kind, subject_id, period, period_start)

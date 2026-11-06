@@ -29,7 +29,7 @@
 use std::{
     collections::{HashMap, VecDeque},
     fmt::Display,
-    sync::{Arc, Mutex, MutexGuard, PoisonError},
+    sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError, atomic::AtomicUsize},
     time::Instant,
 };
 
@@ -39,6 +39,7 @@ use uuid::Uuid;
 
 use super::{
     PgStore,
+    backlog::{Backlog, Slot},
     check::{Charge, Check},
     counters::{CounterKey, Counters, Spent, SpentBy},
     ledger::Pending,
@@ -95,6 +96,8 @@ pub struct Outage {
     /// up, or a busy error needs a probe.
     wake: Notify,
     capacity: usize,
+    /// The settlement queue's backlog, once the ledger has registered it.
+    backlog: OnceLock<Backlog>,
 }
 
 struct Inner {
@@ -186,6 +189,7 @@ impl Outage {
             }),
             wake: Notify::new(),
             capacity: capacity.max(MIN_OUTAGE_BUFFER),
+            backlog: OnceLock::new(),
         }
     }
 
@@ -238,6 +242,34 @@ impl Outage {
     #[must_use]
     pub fn kept_slots(&self) -> usize {
         self.lock().promised
+    }
+
+    /// Watches the settlement queue (`queued` of `capacity`), so admission
+    /// can push back before it fills. The ledger calls this once.
+    pub(super) fn watch_settle_queue(&self, queued: Arc<AtomicUsize>, capacity: usize) {
+        if self.backlog.set(Backlog::new(queued, capacity)).is_err() {
+            tracing::error!("a second settlement queue was registered; ignoring it");
+        }
+    }
+
+    /// Keeps room in the settlement queue for a request about to be
+    /// admitted (`backlog`), or refuses (a retryable 503) when settlements
+    /// are backing up: a settlement that might not fit in the queue would
+    /// lose a loose request's spend. Never refused while the store is down:
+    /// the writer pauses to probe, settlements wait for it, and the outage
+    /// policy (and the buffer's own slots) decide.
+    pub(super) fn reserve_settlement(&self) -> Option<Slot<'_>> {
+        let Some(backlog) = self.backlog.get() else {
+            return Some(Slot::NONE);
+        };
+        backlog.reserve(self.health() != Health::Down)
+    }
+
+    /// A request's settlement was queued, or given up on.
+    pub(super) fn settlement_handed_over(&self) {
+        if let Some(backlog) = self.backlog.get() {
+            backlog.handed_over();
+        }
     }
 
     /// Sets counters' spend outright (startup only).

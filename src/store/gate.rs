@@ -31,11 +31,11 @@
 use std::{sync::Arc, time::Duration};
 
 use futures_util::future::BoxFuture;
-use sqlx::{Postgres, Transaction};
+use sqlx::{AssertSqlSafe, Connection, Postgres, Transaction, pool::PoolConnection};
 use time::UtcOffset;
 
 use super::{
-    Fault, PgStore,
+    Fault, PgStore, begin_with_timeouts,
     check::{Charge, Check, exhausted},
     counters::{Counters, Spent},
     fault,
@@ -58,6 +58,10 @@ const OVER_LIMIT_FLAG: &str = "over_limit";
 /// The gateway waits this much longer than the server-side timeouts, so the
 /// server gives up first and the transaction ends cleanly.
 const CLIENT_TIMEOUT_MARGIN: Duration = Duration::from_millis(50);
+/// The longest admission waits for a free connection. Queueing for one is
+/// how a burst is absorbed, so this is longer than the reservation's own
+/// timeout, but shorter than the pool's: past it the request gets a 503.
+const CONNECTION_WAIT: Duration = Duration::from_secs(2);
 
 /// Admits requests against the budgets in Postgres.
 pub struct PgBudgetGate {
@@ -66,6 +70,9 @@ pub struct PgBudgetGate {
     default_tool_uses: u64,
     /// The longest a reservation (or loose check) may take on the server.
     timeout: Duration,
+    /// `BEGIN` with `timeout` as the statement and lock timeouts: one round
+    /// trip instead of two.
+    begin: String,
     outage: Arc<Outage>,
 }
 
@@ -83,6 +90,7 @@ impl PgBudgetGate {
             cache,
             default_tool_uses,
             timeout,
+            begin: begin_with_timeouts(timeout),
             outage,
         }
     }
@@ -270,12 +278,15 @@ impl PgBudgetGate {
         // bound and is never cut short by the prepare timeout. The client
         // leaving can't cancel any of this: the proxy runs admission in its
         // own task, which hands the ticket to the request's recorder.
+        //
+        // Waiting for a connection isn't part of that: it is bounded by the
+        // pool's own acquire timeout, so a burst queues for connections
+        // instead of failing with 503s.
         let in_memory = judge_in_memory.then_some(&*self.outage);
+        let mut conn = self.connection().await?;
         let prepare = async {
-            let mut tx = self.store.pool().begin().await?;
-            let outcome =
-                prepare_reservation(&mut tx, request, admission, check, self.timeout, in_memory)
-                    .await;
+            let mut tx = conn.begin_with(AssertSqlSafe(self.begin.clone())).await?;
+            let outcome = prepare_reservation(&mut tx, request, admission, check, in_memory).await;
             Ok::<_, sqlx::Error>((tx, outcome))
         };
         let (tx, outcome) =
@@ -318,15 +329,24 @@ impl PgBudgetGate {
         }
     }
 
+    /// A connection for admission: waits at most [`CONNECTION_WAIT`]
+    /// (busy: a 503) or the pool's own timeout, whichever is shorter.
+    async fn connection(&self) -> Result<PoolConnection<Postgres>, Failure> {
+        match tokio::time::timeout(CONNECTION_WAIT, self.store.pool().acquire()).await {
+            Ok(Ok(conn)) => Ok(conn),
+            Ok(Err(error)) => Err(Failure::from(error)),
+            Err(_) => Err(Failure::Busy("no free database connection".into())),
+        }
+    }
+
     /// Loose: refuses only a budget already used up. Writes nothing.
     async fn check_loosely(&self, check: &Check) -> Result<bool, Failure> {
         if check.limits.is_empty() {
             return Ok(false);
         }
-        let read = async {
-            let mut conn = self.store.pool().acquire().await?;
-            check.counters.spent(&mut conn, false).await
-        };
+        // As for a reservation, the wait for a connection isn't timed here.
+        let mut conn = self.connection().await?;
+        let read = check.counters.spent(&mut conn, false);
         let spent = match tokio::time::timeout(self.timeout, read).await {
             Ok(Ok(spent)) => spent,
             Ok(Err(error)) => return Err(Failure::from(error)),
@@ -351,7 +371,18 @@ impl BudgetGate for PgBudgetGate {
         &'a self,
         request: AdmitRequest<'a>,
     ) -> BoxFuture<'a, Result<Admission, AdmitError>> {
-        Box::pin(self.decide(request))
+        Box::pin(async move {
+            // Room for this request's settlement, kept from the start: no
+            // room is a retryable 503 now, never a settlement lost later.
+            let Some(slot) = self.outage.reserve_settlement() else {
+                return Err(AdmitError::StoreUnavailable);
+            };
+            let decided = self.decide(request).await;
+            if decided.is_ok() {
+                slot.keep();
+            }
+            decided
+        })
     }
 }
 
@@ -387,14 +418,12 @@ impl From<sqlx::Error> for Failure {
 
 /// Everything in the reservation transaction but the commit.
 async fn prepare_reservation(
-    tx: &mut Transaction<'static, Postgres>,
+    tx: &mut Transaction<'_, Postgres>,
     request: &AdmitRequest<'_>,
     admission: &Admission,
     check: &Check,
-    timeout: Duration,
     in_memory: Option<&Outage>,
 ) -> Result<Prepared, Failure> {
-    set_timeouts(tx, &format!("{}ms", timeout.as_millis().max(1))).await?;
     let charge = Charge {
         micros: admission.held,
         tokens: admission.held_tokens,
@@ -436,7 +465,7 @@ struct Reserve<'a> {
 /// writes the `reserve` entry, in one statement. Returns the entries
 /// written: 0 on a replay, and the caller must roll the update back.
 async fn hold_and_reserve(
-    tx: &mut Transaction<'static, Postgres>,
+    tx: &mut Transaction<'_, Postgres>,
     counters: &Counters,
     reserve: &Reserve<'_>,
 ) -> Result<u64, sqlx::Error> {
@@ -512,7 +541,7 @@ pub(super) async fn write_hold(store: &PgStore, hold: &OutageHold) -> Result<(),
 /// Ends a transaction now rather than when its connection is next used, so
 /// its counter locks don't linger. Bounded: on a dead connection, giving up
 /// drops the transaction, which Postgres rolls back when the session ends.
-async fn rollback(tx: Transaction<'static, Postgres>, timeout: Duration) {
+async fn rollback(tx: Transaction<'_, Postgres>, timeout: Duration) {
     match tokio::time::timeout(timeout, tx.rollback()).await {
         Ok(Ok(())) => {}
         Ok(Err(error)) => tracing::warn!(%error, "cannot roll back a budget reservation"),
