@@ -39,6 +39,9 @@ pub const DEFAULT_SERVER_TOOL_USES: u64 = 10;
 pub struct AdmitRequest<'a> {
     pub request_id: &'a RequestId,
     pub identity: &'a Identity,
+    /// The slug of the provider the request goes to: it is priced from
+    /// that provider's book, and refused if there is none.
+    pub provider: &'a str,
     pub facts: &'a RequestFacts,
     /// The request body's length in bytes, for the input estimate.
     pub body_len: usize,
@@ -224,7 +227,9 @@ pub trait BudgetGate: Send + Sync {
 /// gateway runs on it until the Postgres gate lands (Task 9), with a startup
 /// warning, and tests that aren't about budgets use it.
 ///
-/// Its tickets say loose (nothing held), and carry the estimate.
+/// Its tickets say loose (nothing held), and carry the estimate. Its one
+/// price book is its catalog's provider's; a request for another provider
+/// can't be priced and is refused.
 #[derive(Debug, Clone)]
 pub struct AllowAll {
     prices: Arc<PriceBook>,
@@ -246,6 +251,13 @@ impl BudgetGate for AllowAll {
         &'a self,
         request: AdmitRequest<'a>,
     ) -> BoxFuture<'a, Result<Admission, AdmitError>> {
+        if request.provider != self.prices.catalog().provider() {
+            tracing::warn!(
+                provider = request.provider,
+                "no price book for the request's provider"
+            );
+            return Box::pin(std::future::ready(Err(AdmitError::ModelNotPriced)));
+        }
         let admitted = estimate::cost(
             &self.prices,
             request.facts,
@@ -391,6 +403,7 @@ mod tests {
             .admit(AdmitRequest {
                 request_id: &request_id,
                 identity: &identity,
+                provider: crate::provider::ANTHROPIC,
                 facts: &facts,
                 body_len: 300,
                 started_at,
@@ -409,5 +422,30 @@ mod tests {
         assert!(admission.model_listed);
         assert_eq!(admission.started_at, started_at);
         assert!(Arc::ptr_eq(&admission.prices, &prices));
+    }
+
+    #[tokio::test]
+    async fn allow_all_refuses_a_provider_it_has_no_price_book_for() {
+        // Arrange
+        let gate = AllowAll::new(prices(), DEFAULT_SERVER_TOOL_USES);
+        let facts =
+            RequestFacts::parse(br#"{"model":"llama3.1","max_tokens":100}"#).expect("facts");
+        let request_id = RequestId::generate();
+        let identity = alice();
+
+        // Act
+        let refused = gate
+            .admit(AdmitRequest {
+                request_id: &request_id,
+                identity: &identity,
+                provider: "ollama",
+                facts: &facts,
+                body_len: 300,
+                started_at: utc_datetime!(2026-11-06 12:00),
+            })
+            .await;
+
+        // Assert: never admitted at $0.
+        assert_eq!(refused, Err(AdmitError::ModelNotPriced));
     }
 }

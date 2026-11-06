@@ -199,6 +199,8 @@ impl AdmissionTask {
                     .admit(AdmitRequest {
                         request_id: &self.request_id,
                         identity: &self.identity,
+                        // `/v1/messages` always goes to `anthropic`.
+                        provider: crate::provider::ANTHROPIC,
                         facts: &self.facts,
                         body_len: self.body_len,
                         started_at: self.started_at,

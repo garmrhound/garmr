@@ -4,7 +4,7 @@
 use time::macros::utc_datetime;
 
 use super::*;
-use crate::usage::{InferenceGeo, ServiceTier, Speed};
+use crate::usage::{AnthropicUsage, InferenceGeo, ServiceTier, Speed, UsageDetail};
 
 const AT: UtcDateTime = utc_datetime!(2026-11-05 12:00);
 
@@ -15,12 +15,22 @@ fn book(overrides: Vec<PriceOverride>) -> PriceBook {
 /// `usage` as a current response reports it: tier, region and speed
 /// default to standard and global where the test doesn't set them.
 fn reported(usage: Usage) -> Usage {
+    let detail = *usage.anthropic().expect("Anthropic usage");
     Usage {
-        service_tier: usage.service_tier.or(Some(ServiceTier::Standard)),
-        inference_geo: usage.inference_geo.or(Some(InferenceGeo::Global)),
-        speed: usage.speed.or(Some(Speed::Standard)),
+        detail: UsageDetail::Anthropic(AnthropicUsage {
+            service_tier: detail.service_tier.or(Some(ServiceTier::Standard)),
+            inference_geo: detail.inference_geo.or(Some(InferenceGeo::Global)),
+            speed: detail.speed.or(Some(Speed::Standard)),
+            ..detail
+        }),
         ..usage
     }
+}
+
+/// The Anthropic detail of `usage`, to change in place.
+fn anthropic(usage: &mut Usage) -> &mut AnthropicUsage {
+    let UsageDetail::Anthropic(detail) = &mut usage.detail;
+    detail
 }
 
 fn cost(model: &str, usage: Usage) -> Priced {
@@ -60,11 +70,13 @@ fn every_token_category_is_priced_at_its_own_rate() {
     let usage = Usage {
         input_tokens: 1_000,
         output_tokens: 2_000,
-        cache_read_input_tokens: 10_000,
-        cache_creation_input_tokens: 3_500,
-        cache_creation_5m_input_tokens: 3_000,
-        cache_creation_1h_input_tokens: 500,
-        ..Usage::ZERO
+        cache_read_tokens: 10_000,
+        cache_write_tokens: 3_500,
+        detail: UsageDetail::Anthropic(AnthropicUsage {
+            cache_creation_5m_input_tokens: 3_000,
+            cache_creation_1h_input_tokens: 500,
+            ..AnthropicUsage::ZERO
+        }),
     };
 
     // Act
@@ -80,7 +92,7 @@ fn the_cost_is_rounded_up_once_for_the_whole_request() {
     let usage = Usage {
         input_tokens: 1,
         output_tokens: 1,
-        ..Usage::ZERO
+        ..Usage::ANTHROPIC_ZERO
     };
 
     // Act
@@ -94,9 +106,12 @@ fn the_cost_is_rounded_up_once_for_the_whole_request() {
 fn web_searches_cost_a_cent_each_and_fetches_are_free() {
     // Arrange
     let usage = Usage {
-        web_search_requests: 3,
-        web_fetch_requests: 5,
-        ..Usage::ZERO
+        detail: UsageDetail::Anthropic(AnthropicUsage {
+            web_search_requests: 3,
+            web_fetch_requests: 5,
+            ..AnthropicUsage::ZERO
+        }),
+        ..Usage::ANTHROPIC_ZERO
     };
 
     // Act + Assert
@@ -107,8 +122,8 @@ fn web_searches_cost_a_cent_each_and_fetches_are_free() {
 fn unexplained_cache_writes_are_priced_at_the_one_hour_rate() {
     // Arrange: no breakdown, as older API versions send.
     let usage = Usage {
-        cache_creation_input_tokens: 1_000_000,
-        ..Usage::ZERO
+        cache_write_tokens: 1_000_000,
+        ..Usage::ANTHROPIC_ZERO
     };
 
     // Act + Assert: $8, not the 5-minute $5.
@@ -120,9 +135,12 @@ fn fast_mode_and_us_region_multiply_every_rate() {
     // Arrange
     let usage = Usage {
         input_tokens: 1_000_000,
-        speed: Some(Speed::Fast),
-        inference_geo: Some(InferenceGeo::Us),
-        ..Usage::ZERO
+        detail: UsageDetail::Anthropic(AnthropicUsage {
+            speed: Some(Speed::Fast),
+            inference_geo: Some(InferenceGeo::Us),
+            ..AnthropicUsage::ZERO
+        }),
+        ..Usage::ANTHROPIC_ZERO
     };
 
     // Act + Assert: $4 × 2 × 1.1.
@@ -134,10 +152,13 @@ fn standard_and_global_settings_cost_the_base_price() {
     // Arrange
     let reported = Usage {
         input_tokens: 1_000_000,
-        service_tier: Some(ServiceTier::Standard),
-        inference_geo: Some(InferenceGeo::Global),
-        speed: Some(Speed::Standard),
-        ..Usage::ZERO
+        detail: UsageDetail::Anthropic(AnthropicUsage {
+            service_tier: Some(ServiceTier::Standard),
+            inference_geo: Some(InferenceGeo::Global),
+            speed: Some(Speed::Standard),
+            ..AnthropicUsage::ZERO
+        }),
+        ..Usage::ANTHROPIC_ZERO
     };
 
     // Act + Assert
@@ -149,11 +170,11 @@ fn unreported_region_and_speed_cost_the_dearest_the_model_offers() {
     // Arrange: a response that omits them could have been `us` and `fast`.
     let opus = Usage {
         input_tokens: 1_000_000,
-        ..Usage::ZERO
+        ..Usage::ANTHROPIC_ZERO
     };
     let haiku = Usage {
         input_tokens: 100_000,
-        ..Usage::ZERO
+        ..Usage::ANTHROPIC_ZERO
     };
 
     // Act + Assert: Opus 5.5 offers both ($4 × 2 × 1.1); Haiku 4.5 neither.
@@ -187,8 +208,11 @@ fn batch_tier_halves_every_rate() {
     let usage = Usage {
         input_tokens: 1_000_000,
         output_tokens: 1_000_000,
-        service_tier: Some(ServiceTier::Batch),
-        ..Usage::ZERO
+        detail: UsageDetail::Anthropic(AnthropicUsage {
+            service_tier: Some(ServiceTier::Batch),
+            ..AnthropicUsage::ZERO
+        }),
+        ..Usage::ANTHROPIC_ZERO
     };
 
     // Act + Assert
@@ -200,13 +224,13 @@ fn long_prompts_pay_the_higher_rates() {
     // Arrange: Haiku 5.5. The prompt counts input and cache reads.
     let long = Usage {
         input_tokens: 90_000,
-        cache_read_input_tokens: 20_000,
+        cache_read_tokens: 20_000,
         output_tokens: 1_000,
-        ..Usage::ZERO
+        ..Usage::ANTHROPIC_ZERO
     };
     let at_threshold = Usage {
         input_tokens: 100_000,
-        ..Usage::ZERO
+        ..Usage::ANTHROPIC_ZERO
     };
 
     // Act + Assert: 90000×0.5 + 20000×0.05 + 1000×2.5 = 48,500 µ$.
@@ -221,7 +245,7 @@ fn requests_the_catalog_cannot_price_are_unpriced_never_free() {
     let tokens = Usage {
         input_tokens: 10,
         output_tokens: 10,
-        ..Usage::ZERO
+        ..Usage::ANTHROPIC_ZERO
     };
     let with = |change: fn(&mut Usage)| {
         let mut usage = tokens;
@@ -234,37 +258,37 @@ fn requests_the_catalog_cannot_price_are_unpriced_never_free() {
         (None, tokens, Unpriced::UnknownModel),
         (
             Some("claude-opus-5-5"),
-            with(|u| u.service_tier = Some(ServiceTier::Priority)),
+            with(|u| anthropic(u).service_tier = Some(ServiceTier::Priority)),
             Unpriced::PriorityTier,
         ),
         (
             Some("claude-opus-5-5"),
-            with(|u| u.service_tier = Some(ServiceTier::Unknown)),
+            with(|u| anthropic(u).service_tier = Some(ServiceTier::Unknown)),
             Unpriced::UnknownDimension,
         ),
         (
             Some("claude-opus-5-5"),
-            with(|u| u.inference_geo = Some(InferenceGeo::Unknown)),
+            with(|u| anthropic(u).inference_geo = Some(InferenceGeo::Unknown)),
             Unpriced::UnknownDimension,
         ),
         (
             Some("claude-opus-5-5"),
-            with(|u| u.speed = Some(Speed::Unknown)),
+            with(|u| anthropic(u).speed = Some(Speed::Unknown)),
             Unpriced::UnknownDimension,
         ),
         (
             Some("claude-haiku-4-5"),
-            with(|u| u.inference_geo = Some(InferenceGeo::Us)),
+            with(|u| anthropic(u).inference_geo = Some(InferenceGeo::Us)),
             Unpriced::UnsupportedFeature,
         ),
         (
             Some("claude-sonnet-5-5"),
-            with(|u| u.speed = Some(Speed::Fast)),
+            with(|u| anthropic(u).speed = Some(Speed::Fast)),
             Unpriced::UnsupportedFeature,
         ),
         (
             Some("claude-haiku-4-5"),
-            with(|u| u.cache_read_input_tokens = 200_000),
+            with(|u| u.cache_read_tokens = 200_000),
             Unpriced::PromptBeyondContextWindow,
         ),
     ];
@@ -283,7 +307,7 @@ fn absurd_counts_are_unpriced_rather_than_wrapping() {
     // Arrange
     let usage = Usage {
         output_tokens: u64::MAX,
-        ..Usage::ZERO
+        ..Usage::ANTHROPIC_ZERO
     };
 
     // Act + Assert
@@ -298,7 +322,7 @@ fn a_model_not_yet_in_force_is_unpriced() {
     // Arrange: the built-in entries start on 2026-11-05.
     let usage = Usage {
         input_tokens: 1,
-        ..Usage::ZERO
+        ..Usage::ANTHROPIC_ZERO
     };
     let before = utc_datetime!(2026-11-04 23:59:59);
 
@@ -314,7 +338,7 @@ fn a_model_not_yet_in_force_is_unpriced() {
 fn one_million_input() -> Usage {
     reported(Usage {
         input_tokens: 1_000_000,
-        ..Usage::ZERO
+        ..Usage::ANTHROPIC_ZERO
     })
 }
 
@@ -360,7 +384,7 @@ fn an_override_matches_any_id_of_the_model() {
         Some("claude-haiku-4-5-20251001"),
         &reported(Usage {
             input_tokens: 100_000,
-            ..Usage::ZERO
+            ..Usage::ANTHROPIC_ZERO
         }),
         AT,
     );
@@ -372,9 +396,13 @@ fn an_override_matches_any_id_of_the_model() {
 #[test]
 fn an_organisation_discount_applies_to_the_whole_cost() {
     // Arrange: 10% off; input plus one web search.
+    let base = one_million_input();
     let usage = Usage {
-        web_search_requests: 1,
-        ..one_million_input()
+        detail: UsageDetail::Anthropic(AnthropicUsage {
+            web_search_requests: 1,
+            ..*base.anthropic().unwrap()
+        }),
+        ..base
     };
 
     // Act

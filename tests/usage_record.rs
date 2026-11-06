@@ -373,11 +373,20 @@ async fn full_stream_record_carries_pricing_details_and_the_response_model() {
     assert_eq!(record.model.as_deref(), Some("claude-sonnet-5-5"));
     assert_eq!(record.response_model.as_deref(), Some("claude-opus-5-5"));
     let usage = record.usage.unwrap();
-    assert_eq!(usage.cache_creation_1h_input_tokens, 2000);
-    assert_eq!(usage.web_search_requests, 2);
-    assert_eq!(usage.service_tier, Some(ServiceTier::Standard));
-    assert_eq!(usage.inference_geo, Some(InferenceGeo::Us));
-    assert_eq!(usage.speed, Some(Speed::Fast));
+    assert_eq!(
+        usage.anthropic().unwrap().cache_creation_1h_input_tokens,
+        2000
+    );
+    assert_eq!(usage.anthropic().unwrap().web_search_requests, 2);
+    assert_eq!(
+        usage.anthropic().unwrap().service_tier,
+        Some(ServiceTier::Standard)
+    );
+    assert_eq!(
+        usage.anthropic().unwrap().inference_geo,
+        Some(InferenceGeo::Us)
+    );
+    assert_eq!(usage.anthropic().unwrap().speed, Some(Speed::Fast));
     assert!(!record.usage_uncertain);
 }
 

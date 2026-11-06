@@ -193,6 +193,7 @@ mod tests {
     use axum::http::StatusCode;
 
     use super::*;
+    use crate::usage::{AnthropicUsage, UsageDetail};
     use crate::{
         budget::test_support::admission, identity::test_support::alice, policy::Enforcement,
         record::BodyEnd, usage::InferenceGeo,
@@ -222,7 +223,7 @@ mod tests {
         Usage {
             input_tokens: input,
             output_tokens: output,
-            ..Usage::default()
+            ..Usage::ANTHROPIC_ZERO
         }
     }
 
@@ -426,7 +427,10 @@ mod tests {
             ..completed(usage(100, 20))
         };
         let unknown_region = completed(Usage {
-            inference_geo: Some(InferenceGeo::Unknown),
+            detail: UsageDetail::Anthropic(AnthropicUsage {
+                inference_geo: Some(InferenceGeo::Unknown),
+                ..AnthropicUsage::ZERO
+            }),
             ..usage(100, 20)
         });
 

@@ -12,7 +12,7 @@ use crate::{
     money::Micros,
     period::Period,
     policy::{BudgetExhausted, Enforcement, StoreUnavailable, UnknownModel},
-    pricing::{Catalog, PriceBook, PriceOverride, Rates},
+    pricing::{Catalogs, PriceBooks, PriceOverride, Rates},
 };
 
 /// Every version of every budget of a live org. Old versions are few, and
@@ -33,13 +33,13 @@ const POLICIES: &str = "
 /// whose org has none, rather than guess.
 const ORGS: &str = "SELECT id FROM orgs WHERE archived_at IS NULL";
 
-/// One provider's overrides: a `PriceBook` prices one provider's models.
+/// Every provider's overrides; each goes in its own provider's `PriceBook`.
 const OVERRIDES: &str = "
-    SELECT p.org_id, p.version, p.model, p.effective_from, p.input_micros,
+    SELECT p.org_id, p.provider, p.version, p.model, p.effective_from, p.input_micros,
            p.output_micros, p.cache_write_5m_micros, p.cache_write_1h_micros,
            p.cache_read_micros, p.discount_ppm
     FROM price_overrides p JOIN orgs o ON o.id = p.org_id
-    WHERE o.archived_at IS NULL AND p.provider = $1";
+    WHERE o.archived_at IS NULL";
 
 #[derive(sqlx::FromRow)]
 struct BudgetRow {
@@ -68,6 +68,7 @@ struct PolicyRow {
 #[derive(sqlx::FromRow)]
 struct OverrideRow {
     org_id: Uuid,
+    provider: String,
     version: i64,
     model: Option<String>,
     effective_from: OffsetDateTime,
@@ -195,17 +196,15 @@ fn utc(at: OffsetDateTime) -> UtcDateTime {
 }
 
 /// Each live org's rules; an org with no rows gets catalog prices, no
-/// budgets and the default policies.
+/// budgets and the default policies. Each org gets a price book for every
+/// provider in `catalogs`, with that provider's overrides.
 pub(super) async fn load(
     conn: &mut PgConnection,
-    catalog: &Arc<Catalog>,
+    catalogs: &Catalogs,
 ) -> Result<HashMap<Uuid, Arc<OrgRules>>, sqlx::Error> {
     let budgets: Vec<BudgetRow> = sqlx::query_as(BUDGETS).fetch_all(&mut *conn).await?;
     let policies: Vec<PolicyRow> = sqlx::query_as(POLICIES).fetch_all(&mut *conn).await?;
-    let overrides: Vec<OverrideRow> = sqlx::query_as(OVERRIDES)
-        .bind(catalog.provider())
-        .fetch_all(&mut *conn)
-        .await?;
+    let overrides: Vec<OverrideRow> = sqlx::query_as(OVERRIDES).fetch_all(&mut *conn).await?;
 
     let orgs: Vec<Uuid> = sqlx::query_scalar(ORGS).fetch_all(&mut *conn).await?;
     let mut parts: HashMap<Uuid, Parts> = orgs
@@ -222,10 +221,13 @@ pub(super) async fn load(
     }
     for row in overrides {
         let org = row.org_id;
+        let provider = row.provider.clone();
         parts
             .entry(org)
             .or_default()
             .overrides
+            .entry(provider)
+            .or_default()
             .push(row.try_into()?);
     }
     Ok(parts
@@ -234,7 +236,7 @@ pub(super) async fn load(
             let rules = OrgRules {
                 budgets: parts.budgets,
                 policies: parts.policies,
-                prices: Arc::new(PriceBook::new(Arc::clone(catalog), parts.overrides)),
+                prices: PriceBooks::build(catalogs, parts.overrides),
             };
             (org, Arc::new(rules))
         })
@@ -246,5 +248,6 @@ pub(super) async fn load(
 struct Parts {
     budgets: Vec<BudgetVersion>,
     policies: Vec<PolicyVersion>,
-    overrides: Vec<PriceOverride>,
+    /// By provider slug.
+    overrides: HashMap<String, Vec<PriceOverride>>,
 }

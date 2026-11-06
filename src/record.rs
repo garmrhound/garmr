@@ -133,7 +133,12 @@ pub struct LogUsageSink;
 macro_rules! log_usage_record {
     ($level:ident, $record:expr) => {{
         let record = $record;
-        let usage = record.usage.unwrap_or_default();
+        let usage = record.usage.unwrap_or($crate::usage::Usage::ANTHROPIC_ZERO);
+        // The Anthropic-only fields are 0 or absent for other formats.
+        let anthropic = usage
+            .anthropic()
+            .copied()
+            .unwrap_or($crate::usage::AnthropicUsage::ZERO);
         tracing::$level!(
             target: "usage",
             request_id = record.request_id.as_str(),
@@ -153,15 +158,15 @@ macro_rules! log_usage_record {
             usage_uncertain = record.usage_uncertain,
             input_tokens = usage.input_tokens,
             output_tokens = usage.output_tokens,
-            cache_creation_input_tokens = usage.cache_creation_input_tokens,
-            cache_read_input_tokens = usage.cache_read_input_tokens,
-            cache_creation_5m_input_tokens = usage.cache_creation_5m_input_tokens,
-            cache_creation_1h_input_tokens = usage.cache_creation_1h_input_tokens,
-            web_search_requests = usage.web_search_requests,
-            web_fetch_requests = usage.web_fetch_requests,
-            service_tier = usage.service_tier.map($crate::usage::ServiceTier::as_str),
-            inference_geo = usage.inference_geo.map($crate::usage::InferenceGeo::as_str),
-            speed = usage.speed.map($crate::usage::Speed::as_str),
+            cache_creation_input_tokens = usage.cache_write_tokens,
+            cache_read_input_tokens = usage.cache_read_tokens,
+            cache_creation_5m_input_tokens = anthropic.cache_creation_5m_input_tokens,
+            cache_creation_1h_input_tokens = anthropic.cache_creation_1h_input_tokens,
+            web_search_requests = anthropic.web_search_requests,
+            web_fetch_requests = anthropic.web_fetch_requests,
+            service_tier = anthropic.service_tier.map($crate::usage::ServiceTier::as_str),
+            inference_geo = anthropic.inference_geo.map($crate::usage::InferenceGeo::as_str),
+            speed = anthropic.speed.map($crate::usage::Speed::as_str),
             latency_ms = u64::try_from(record.latency.as_millis()).unwrap_or(u64::MAX),
             upstream_request_id = record.upstream_request_id.as_deref(),
             enforcement = record.admission.as_ref().map(|admission| admission.enforcement.as_str()),
@@ -366,7 +371,7 @@ mod tests {
     };
 
     use super::{test_support::*, *};
-    use crate::usage::{InferenceGeo, ServiceTier, Speed};
+    use crate::usage::{AnthropicUsage, InferenceGeo, ServiceTier, Speed, UsageDetail};
 
     #[test]
     fn dropped_recorder_writes_one_client_gone_record() {
@@ -482,15 +487,17 @@ mod tests {
             usage: Some(Usage {
                 input_tokens: 25,
                 output_tokens: 15,
-                cache_creation_input_tokens: 7,
-                cache_read_input_tokens: 10,
-                cache_creation_5m_input_tokens: 2,
-                cache_creation_1h_input_tokens: 5,
-                web_search_requests: 3,
-                web_fetch_requests: 1,
-                service_tier: Some(ServiceTier::Priority),
-                inference_geo: Some(InferenceGeo::Us),
-                speed: Some(Speed::Fast),
+                cache_write_tokens: 7,
+                cache_read_tokens: 10,
+                detail: UsageDetail::Anthropic(AnthropicUsage {
+                    cache_creation_5m_input_tokens: 2,
+                    cache_creation_1h_input_tokens: 5,
+                    web_search_requests: 3,
+                    web_fetch_requests: 1,
+                    service_tier: Some(ServiceTier::Priority),
+                    inference_geo: Some(InferenceGeo::Us),
+                    speed: Some(Speed::Fast),
+                }),
             }),
             outcome: Some(StreamOutcome::Completed),
             body_end: Some(BodyEnd::Complete),

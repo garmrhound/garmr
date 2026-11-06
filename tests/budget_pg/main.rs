@@ -86,6 +86,7 @@ async fn admit_as(
     gate.admit(AdmitRequest {
         request_id: id,
         identity: who,
+        provider: garmr::provider::ANTHROPIC,
         facts: &facts,
         body_len: body().len(),
         started_at: UtcDateTime::now(),
@@ -686,6 +687,7 @@ async fn an_unpriced_model_is_refused_only_under_the_block_policy(pool: PgPool) 
         gate.admit(AdmitRequest {
             request_id: &RequestId::generate(),
             identity: &who,
+            provider: garmr::provider::ANTHROPIC,
             facts: &facts,
             body_len: 60,
             started_at: UtcDateTime::now(),
@@ -700,6 +702,34 @@ async fn an_unpriced_model_is_refused_only_under_the_block_policy(pool: PgPool) 
     // Assert
     assert_eq!(outcome(refused), Err(AdmitError::ModelNotPriced));
     assert!(!admitted.expect("held at the dearest rates").model_listed);
+}
+
+#[sqlx::test]
+async fn a_provider_without_a_price_book_is_refused_and_holds_nothing(pool: PgPool) {
+    // Arrange: the default policy admits unknown models, but `ollama` has
+    // no book at all, so nothing could price it.
+    let mut conn = conn(&pool).await;
+    tenant(&mut conn, "acme", ALICE_KEY).await;
+    let who = identity(&pool, ALICE_KEY).await;
+    let gate = gate(&pool).await;
+    let facts = RequestFacts::parse(body().as_bytes()).expect("facts");
+
+    // Act
+    let refused = gate
+        .admit(AdmitRequest {
+            request_id: &RequestId::generate(),
+            identity: &who,
+            provider: "ollama",
+            facts: &facts,
+            body_len: body().len(),
+            started_at: UtcDateTime::now(),
+        })
+        .await;
+
+    // Assert: refused, never admitted at $0.
+    assert_eq!(outcome(refused), Err(AdmitError::ModelNotPriced));
+    assert_eq!(count(&pool, "SELECT count(*) FROM ledger_entries").await, 0);
+    assert_eq!(spent_today(&pool, &who).await, None);
 }
 
 #[sqlx::test]
@@ -1331,6 +1361,7 @@ async fn an_unpriced_model_refusal_is_counted(pool: PgPool) {
         .admit(AdmitRequest {
             request_id: &RequestId::generate(),
             identity: &who,
+            provider: garmr::provider::ANTHROPIC,
             facts: &facts,
             body_len: 60,
             started_at: UtcDateTime::now(),

@@ -27,7 +27,7 @@ use super::{
 use crate::{
     budget::settle::DURING_OUTAGE_FLAG,
     policy::Enforcement,
-    usage::{InferenceGeo, ServiceTier, Speed, Usage},
+    usage::{AnthropicUsage, InferenceGeo, ServiceTier, Speed, Usage},
 };
 
 /// The most settlements written in one transaction. Bigger batches add
@@ -132,19 +132,41 @@ async fn insert_loose_reserves(
 }
 
 /// The usage counts stored on a settle, in column order: input, output,
-/// 5m and 1h cache writes, cache reads, web searches, web fetches.
-fn counts(usage: Option<&Usage>) -> [Option<i64>; 7] {
+/// 5m and 1h cache writes, cache reads, web searches, web fetches. The
+/// server-tool counts are Anthropic's, and `NULL` for another format.
+pub(super) fn counts(usage: Option<&Usage>) -> [Option<i64>; 7] {
     let count = |pick: fn(&Usage) -> u64| usage.map(|usage| capped(pick(usage)));
     let writes = usage.map(Usage::cache_writes);
+    let anthropic = usage.and_then(Usage::anthropic);
+    let tool = |pick: fn(&AnthropicUsage) -> u64| anthropic.map(|detail| capped(pick(detail)));
     [
         count(|usage| usage.input_tokens),
         count(|usage| usage.output_tokens),
         writes.map(|writes| capped(writes.five_minute)),
         writes.map(|writes| capped(writes.one_hour)),
-        count(|usage| usage.cache_read_input_tokens),
-        count(|usage| usage.web_search_requests),
-        count(|usage| usage.web_fetch_requests),
+        count(|usage| usage.cache_read_tokens),
+        tool(|detail| detail.web_search_requests),
+        tool(|detail| detail.web_fetch_requests),
     ]
+}
+
+/// The stored `service_tier`, Anthropic's only.
+pub(super) fn tier(anthropic: Option<&AnthropicUsage>) -> Option<&'static str> {
+    anthropic
+        .and_then(|detail| detail.service_tier)
+        .map(ServiceTier::as_str)
+}
+
+/// The stored `inference_geo`, Anthropic's only.
+pub(super) fn geo(anthropic: Option<&AnthropicUsage>) -> Option<&'static str> {
+    anthropic
+        .and_then(|detail| detail.inference_geo)
+        .map(InferenceGeo::as_str)
+}
+
+/// The stored `speed`, Anthropic's only.
+pub(super) fn speed(anthropic: Option<&AnthropicUsage>) -> Option<&'static str> {
+    anthropic.and_then(|detail| detail.speed).map(Speed::as_str)
 }
 
 /// One column per `settle` field, in insert order.
@@ -206,15 +228,10 @@ impl<'a> SettleColumns<'a> {
         for (column, count) in self.counts.iter_mut().zip(counts(usage)) {
             column.push(count);
         }
-        self.tiers
-            .push(usage.and_then(|u| u.service_tier).map(ServiceTier::as_str));
-        self.geos.push(
-            usage
-                .and_then(|u| u.inference_geo)
-                .map(InferenceGeo::as_str),
-        );
-        self.speeds
-            .push(usage.and_then(|u| u.speed).map(Speed::as_str));
+        let anthropic = usage.and_then(Usage::anthropic);
+        self.tiers.push(tier(anthropic));
+        self.geos.push(geo(anthropic));
+        self.speeds.push(speed(anthropic));
         self.outcomes.push(settlement.outcome.as_str());
         self.upstream_ids
             .push(record.upstream_request_id.as_deref());

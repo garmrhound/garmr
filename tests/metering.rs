@@ -23,9 +23,9 @@ const SSE: &str = "text/event-stream";
 const COMPLETE_USAGE: Usage = Usage {
     input_tokens: 25,
     output_tokens: 15,
-    cache_creation_input_tokens: 0,
-    cache_read_input_tokens: 10,
-    ..Usage::ZERO
+    cache_write_tokens: 0,
+    cache_read_tokens: 10,
+    ..Usage::ANTHROPIC_ZERO
 };
 /// How long a test waits for something that should happen at once.
 const PROMPTLY: Duration = Duration::from_secs(5);

@@ -75,10 +75,10 @@ flowchart TB
     proxy["proxy<br/>/v1/messages handler"]
     mybudget["my_budget<br/>GET /garmr/v1/budget"]
     budget["budget<br/>estimate, BudgetGate,<br/>Admission, view, headers"]
-    pricing["pricing<br/>catalog, PriceBook"]
+    pricing["pricing<br/>catalog, PriceBook,<br/>books per provider"]
     metering["metering<br/>Meter, MeteredBody"]
     record["record<br/>UsageRecord, UsageSink,<br/>UsageRecorder"]
-    usage["usage<br/>Usage, summaries,<br/>pricing dimensions"]
+    usage["usage<br/>Usage + UsageDetail,<br/>summaries, dimensions"]
     metrics["metrics<br/>registry, MetricsSink,<br/>text exposition"]
     metricsapi["metrics_api<br/>GET /metrics"]
     error["error<br/>GatewayError"]
@@ -115,7 +115,7 @@ The dotted edges are the two deliberate cycles. `lib.rs` defines `AppState` and 
 | `config` | Parses the TOML file and secrets (from the environment, or files named by `*_FILE`) into a validated `Config`, including `[[providers]]` (`config/providers.rs`): `Config.upstream` is the `anthropic` provider (from `[upstream]` or its own entry, never both), `Config.providers` the rest. Unknown fields, out-of-range settings and an old `[[keys]]` table are errors. Errors never echo URLs, secrets or text from the file. |
 | `identity` | `Identity` (the key, its membership, and the org, team and developer, each by id and slug) and the `KeyStore` trait. |
 | `control` | `ControlSnapshot`: every usable key, indexed by SHA-256, with its expiry checked on each lookup. `ControlCache` holds the current snapshot, swaps in a new one whole, and is the gateway's `KeyStore`. |
-| `store` | `PgStore`: pool, migrations, `load_snapshot` (keys and each org's budgets, policies and price overrides), the `Refresher` that keeps the cache current, and `PgBudgetGate`, which checks the spend counters (strict: reserve in one transaction; loose: one read). |
+| `store` | `PgStore`: pool, migrations, `load_snapshot` (keys and each org's budgets, policies and every provider's price overrides, built into a price book per provider that has a catalog), the `Refresher` that keeps the cache current, and `PgBudgetGate`, which checks the spend counters (strict: reserve in one transaction; loose: one read). |
 | `provider` | Providers as configuration: `WireFormat` (Anthropic Messages, OpenAI Chat), `Upstream` (one client per provider: fixed endpoint, key as a sensitive header, no redirects or proxy) and `Providers`, the registry in `AppState` (`anthropic()`, `get(slug)`, `route(format, model)`). Prices, overrides and spend are keyed by provider. `provider::anthropic` is the Messages edge: `facts.rs` (`RequestFacts`), `headers.rs` (the allowlists both ways and the `request-id` rule), and the usage parsers for JSON bodies (`parse.rs`, `message_summary`) and SSE streams (`sse.rs`, `SseUsageParser`), with lenient wire values in `wire.rs`. |
 | `auth` | Strict key extraction rules and the `require_identity` middleware. Rejected requests get a throttled warning. |
 | `proxy` | The `POST /v1/messages` handler: reads the body's facts, asks the budget gate to admit the request, then forwards it with the provider's header allowlists to the `anthropic` provider's fixed endpoint, and maps statuses. Keeps Anthropic's `request-id` for the record. The Anthropic rules come from `provider::anthropic`, chosen by a `match` on the provider's `WireFormat`. |
@@ -125,8 +125,8 @@ The dotted edges are the two deliberate cycles. `lib.rs` defines `AppState` and 
 | `metrics_api` | The metrics listener: `GET /metrics`, optional bearer token, memory only. |
 | `metering` | Picks a meter from the upstream response and wraps the body so every chunk is metered on its way out. |
 | `record` | The usage record, the sink trait, and the guard that writes exactly one record per request. |
-| `usage` | What a response used, whatever format reported it: `Usage` (with `cache_writes` and `total_tokens`), `MessageSummary`, `StreamSummary` and `StreamOutcome`. `dimension.rs` holds the tier, region and speed enums. The parsers that fill them are at each provider's edge (`provider::anthropic`). |
-| `pricing` | The versioned price catalog and `PriceBook` (ADR 0001): costs from reported usage, reservations at the dearest rates, org overrides. Unpriced requests are flagged, never free. |
+| `usage` | What a response used, whatever format reported it: `Usage` (the four common counts, `cache_writes` and `total_tokens`) with a `UsageDetail` for what only one format reports (`Anthropic(AnthropicUsage)`: the 5m/1h cache-write split, web search and fetch counts, tier, region and speed), `MessageSummary`, `StreamSummary` and `StreamOutcome`. `dimension.rs` holds the tier, region and speed enums. The parsers that fill them are at each provider's edge (`provider::anthropic`). |
+| `pricing` | The versioned price catalog and `PriceBook` (ADR 0001): costs from reported usage (matching on its `UsageDetail`), reservations at the dearest rates, org overrides. `Catalogs` (each provider's base catalog) and `PriceBooks` (one org's book per provider, in `OrgRules`). A provider without a book is refused, and unpriced requests are flagged, never free. |
 | `model_name` | Cleans model names (requested and reported) into safe labels. |
 | `request_id` | Gives every response an `x-garmr-request-id` and opens a tracing span with it. |
 | `error` | `GatewayError`: static messages rendered in Anthropic's error shape. |
@@ -330,7 +330,7 @@ flowchart LR
     subgraph done["Done"]
         Cache["ControlCache<br/>key snapshot from Postgres"]
         Ledger["LedgerSink + writer<br/>settle real cost, batched"]
-        Catalog["Price catalog<br/>built-in + org overrides"]
+        Catalog["Price books per provider<br/>catalog + org overrides"]
         AdminSvc["Admin service + audit log,<br/>seed file"]
         Reserve["PgBudgetGate<br/>strict reserve / loose check"]
         Outage["Outage state<br/>in-memory counters + buffer + replay"]

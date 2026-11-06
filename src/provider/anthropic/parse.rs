@@ -22,7 +22,7 @@ use serde::Deserialize;
 use super::wire::{CacheCreationKeys, PairCounts, PairKeys, Scalar, ServerToolKeys};
 use crate::{
     model_name,
-    usage::{Dimension, MessageSummary, Usage},
+    usage::{AnthropicUsage, Dimension, MessageSummary, Usage, UsageDetail},
 };
 
 /// Longest line or event kept in memory; longer ones are skipped and flagged.
@@ -47,7 +47,9 @@ pub fn message_summary(body: &[u8]) -> MessageSummary {
         };
     };
     let mut merger = Merger::default();
-    let usage = body.usage.map(|raw| merger.usage(&raw, Usage::ZERO));
+    let usage = body
+        .usage
+        .map(|raw| merger.usage(&raw, Usage::ANTHROPIC_ZERO));
     let response_model = merger.model(None, body.model.as_ref());
     let usage_uncertain = merger.finish(usage.as_ref(), response_model.as_deref());
     MessageSummary {
@@ -93,26 +95,28 @@ impl Merger {
         self.saw_cache_breakdown |= raw.cache_creation.as_ref().is_some_and(|c| !c.not_object);
         let (five_minute, one_hour) = self.pair(raw.cache_creation.as_ref());
         let (web_search, web_fetch) = self.pair(raw.server_tool_use.as_ref());
+        // This parser only ever builds Anthropic usage, so `base` has its detail.
+        let detail = base.anthropic().copied().unwrap_or(AnthropicUsage::ZERO);
         Usage {
             input_tokens: self.count(raw.input_tokens.as_ref(), base.input_tokens),
             output_tokens: self.count(raw.output_tokens.as_ref(), base.output_tokens),
-            cache_creation_input_tokens: self.count(
+            cache_write_tokens: self.count(
                 raw.cache_creation_input_tokens.as_ref(),
-                base.cache_creation_input_tokens,
+                base.cache_write_tokens,
             ),
-            cache_read_input_tokens: self.count(
-                raw.cache_read_input_tokens.as_ref(),
-                base.cache_read_input_tokens,
-            ),
-            cache_creation_5m_input_tokens: self
-                .count(five_minute, base.cache_creation_5m_input_tokens),
-            cache_creation_1h_input_tokens: self
-                .count(one_hour, base.cache_creation_1h_input_tokens),
-            web_search_requests: self.count(web_search, base.web_search_requests),
-            web_fetch_requests: self.count(web_fetch, base.web_fetch_requests),
-            service_tier: self.dimension(raw.service_tier.as_ref(), base.service_tier),
-            inference_geo: self.dimension(raw.inference_geo.as_ref(), base.inference_geo),
-            speed: self.dimension(raw.speed.as_ref(), base.speed),
+            cache_read_tokens: self
+                .count(raw.cache_read_input_tokens.as_ref(), base.cache_read_tokens),
+            detail: UsageDetail::Anthropic(AnthropicUsage {
+                cache_creation_5m_input_tokens: self
+                    .count(five_minute, detail.cache_creation_5m_input_tokens),
+                cache_creation_1h_input_tokens: self
+                    .count(one_hour, detail.cache_creation_1h_input_tokens),
+                web_search_requests: self.count(web_search, detail.web_search_requests),
+                web_fetch_requests: self.count(web_fetch, detail.web_fetch_requests),
+                service_tier: self.dimension(raw.service_tier.as_ref(), detail.service_tier),
+                inference_geo: self.dimension(raw.inference_geo.as_ref(), detail.inference_geo),
+                speed: self.dimension(raw.speed.as_ref(), detail.speed),
+            }),
         }
     }
 
@@ -207,10 +211,12 @@ impl Merger {
         let model_valid =
             response_model.is_some_and(|model| model != model_name::INVALID_MODEL_LABEL);
         let breakdown_disagrees = self.saw_cache_breakdown
-            && usage
-                .cache_creation_5m_input_tokens
-                .saturating_add(usage.cache_creation_1h_input_tokens)
-                != usage.cache_creation_input_tokens;
+            && usage.anthropic().is_none_or(|detail| {
+                detail
+                    .cache_creation_5m_input_tokens
+                    .saturating_add(detail.cache_creation_1h_input_tokens)
+                    != usage.cache_write_tokens
+            });
         self.uncertain || !self.saw_input || !self.saw_output || !model_valid || breakdown_disagrees
     }
 
@@ -224,7 +230,7 @@ impl Merger {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::usage::{InferenceGeo, ServiceTier, Speed};
+    use crate::usage::{AnthropicUsage, InferenceGeo, ServiceTier, Speed, UsageDetail};
 
     // --- JSON (non-streaming) ---
 
@@ -240,9 +246,9 @@ mod tests {
             Usage {
                 input_tokens: 3,
                 output_tokens: 2,
-                cache_creation_input_tokens: 5,
-                cache_read_input_tokens: 7,
-                ..Usage::ZERO
+                cache_write_tokens: 5,
+                cache_read_tokens: 7,
+                ..Usage::ANTHROPIC_ZERO
             }
         );
     }
@@ -254,8 +260,8 @@ mod tests {
 
         let usage = message_summary(body).usage.unwrap();
 
-        assert_eq!(usage.cache_creation_input_tokens, 0);
-        assert_eq!(usage.cache_read_input_tokens, 0);
+        assert_eq!(usage.cache_write_tokens, 0);
+        assert_eq!(usage.cache_read_tokens, 0);
     }
 
     #[test]
@@ -298,15 +304,17 @@ mod tests {
             Some(Usage {
                 input_tokens: 2095,
                 output_tokens: 503,
-                cache_creation_input_tokens: 2051,
-                cache_read_input_tokens: 1800,
-                cache_creation_5m_input_tokens: 51,
-                cache_creation_1h_input_tokens: 2000,
-                web_search_requests: 3,
-                web_fetch_requests: 2,
-                service_tier: Some(ServiceTier::Priority),
-                inference_geo: Some(InferenceGeo::Global),
-                speed: Some(Speed::Standard),
+                cache_write_tokens: 2051,
+                cache_read_tokens: 1800,
+                detail: UsageDetail::Anthropic(AnthropicUsage {
+                    cache_creation_5m_input_tokens: 51,
+                    cache_creation_1h_input_tokens: 2000,
+                    web_search_requests: 3,
+                    web_fetch_requests: 2,
+                    service_tier: Some(ServiceTier::Priority),
+                    inference_geo: Some(InferenceGeo::Global),
+                    speed: Some(Speed::Standard),
+                }),
             })
         );
         assert_eq!(summary.response_model.as_deref(), Some("claude-opus-5-5"));
@@ -349,9 +357,15 @@ mod tests {
         let usage = message_summary(body).usage.unwrap();
 
         // Assert
-        assert_eq!(usage.service_tier, Some(ServiceTier::Unknown));
-        assert_eq!(usage.inference_geo, Some(InferenceGeo::Unknown));
-        assert_eq!(usage.speed, Some(Speed::Unknown));
+        assert_eq!(
+            usage.anthropic().unwrap().service_tier,
+            Some(ServiceTier::Unknown)
+        );
+        assert_eq!(
+            usage.anthropic().unwrap().inference_geo,
+            Some(InferenceGeo::Unknown)
+        );
+        assert_eq!(usage.anthropic().unwrap().speed, Some(Speed::Unknown));
         assert!(!format!("{usage:?}").contains("secret"));
         assert!(message_summary(body).usage_uncertain);
     }
@@ -366,7 +380,7 @@ mod tests {
 
         // Assert
         assert_eq!(
-            summary.usage.unwrap().service_tier,
+            summary.usage.unwrap().anthropic().unwrap().service_tier,
             Some(ServiceTier::Unknown)
         );
         assert!(summary.usage_uncertain);
@@ -381,9 +395,9 @@ mod tests {
         let usage = message_summary(body).usage.unwrap();
 
         // Assert
-        assert_eq!(usage.service_tier, None);
-        assert_eq!(usage.inference_geo, None);
-        assert_eq!(usage.speed, None);
+        assert_eq!(usage.anthropic().unwrap().service_tier, None);
+        assert_eq!(usage.anthropic().unwrap().inference_geo, None);
+        assert_eq!(usage.anthropic().unwrap().speed, None);
     }
 
     #[test]

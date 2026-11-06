@@ -33,7 +33,7 @@ impl Tokens {
             output: usage.output_tokens,
             cache_write_5m: writes.five_minute,
             cache_write_1h: writes.one_hour,
-            cache_read: usage.cache_read_input_tokens,
+            cache_read: usage.cache_read_tokens,
         }
     }
 

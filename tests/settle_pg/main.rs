@@ -85,6 +85,7 @@ async fn admit_at(
     gate.admit(AdmitRequest {
         request_id: id,
         identity: who,
+        provider: garmr::provider::ANTHROPIC,
         facts: &facts,
         body_len: BODY.len(),
         started_at: at,
@@ -121,7 +122,7 @@ fn usage(input: u64, output: u64) -> Usage {
     Usage {
         input_tokens: input,
         output_tokens: output,
-        ..Usage::default()
+        ..Usage::ANTHROPIC_ZERO
     }
 }
 

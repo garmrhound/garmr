@@ -23,6 +23,7 @@
 //!
 //! Unpriced requests are charged their reservation and flagged.
 
+mod books;
 mod catalog;
 mod cost;
 
@@ -30,6 +31,7 @@ use std::sync::Arc;
 
 use time::UtcDateTime;
 
+pub use books::{Catalogs, PriceBooks};
 pub use catalog::{Catalog, CatalogError, LongPrompt, ModelPrice, Rates};
 
 use catalog::{MAX_RATE, ONE_X_PPM};
@@ -37,7 +39,7 @@ use cost::{Tokens, ToolUses};
 
 use crate::{
     money::Micros,
-    usage::{InferenceGeo, ServiceTier, Speed, Usage},
+    usage::{AnthropicUsage, InferenceGeo, ServiceTier, Speed, Usage, UsageDetail},
 };
 
 /// The largest discount: 99.9999%. A free model needs no gateway budget.
@@ -211,16 +213,37 @@ impl PriceBook {
         &self.catalog
     }
 
+    /// This organisation's overrides for the catalog's provider.
+    #[must_use]
+    pub fn overrides(&self) -> &[PriceOverride] {
+        &self.overrides
+    }
+
     /// The cost of a finished request, from what Anthropic reported.
     pub fn price(&self, response_model: Option<&str>, usage: &Usage, at: UtcDateTime) -> Priced {
         self.try_price(response_model, usage, at)
             .unwrap_or_else(Priced::Unpriced)
     }
 
+    /// Each wire format's usage is priced by its own rules.
     fn try_price(
         &self,
         response_model: Option<&str>,
         usage: &Usage,
+        at: UtcDateTime,
+    ) -> Result<Priced, Unpriced> {
+        match &usage.detail {
+            UsageDetail::Anthropic(detail) => {
+                self.price_anthropic(response_model, usage, detail, at)
+            }
+        }
+    }
+
+    fn price_anthropic(
+        &self,
+        response_model: Option<&str>,
+        usage: &Usage,
+        detail: &AnthropicUsage,
         at: UtcDateTime,
     ) -> Result<Priced, Unpriced> {
         let model = response_model
@@ -230,7 +253,7 @@ impl PriceBook {
         if tokens.prompt() > model.context_window {
             return Err(Unpriced::PromptBeyondContextWindow);
         }
-        let multipliers = self.multipliers(model, usage)?;
+        let multipliers = self.multipliers(model, detail)?;
         let chosen = self.override_for(&model.ids, at);
         let base = chosen
             .and_then(|chosen| chosen.rates)
@@ -239,7 +262,7 @@ impl PriceBook {
         let amount = cost::total(
             &tokens,
             &rates,
-            &self.server_tools(usage.web_search_requests, usage.web_fetch_requests),
+            &self.server_tools(detail.web_search_requests, detail.web_fetch_requests),
             chosen.map_or(0, |chosen| chosen.discount_ppm),
         )
         .ok_or(Unpriced::Overflow)?;
@@ -250,14 +273,18 @@ impl PriceBook {
     }
 
     /// Tier, region and speed multipliers for `model`, or why one can't be priced.
-    fn multipliers(&self, model: &ModelPrice, usage: &Usage) -> Result<[i64; 3], Unpriced> {
-        let tier = match usage.service_tier {
+    fn multipliers(
+        &self,
+        model: &ModelPrice,
+        detail: &AnthropicUsage,
+    ) -> Result<[i64; 3], Unpriced> {
+        let tier = match detail.service_tier {
             None | Some(ServiceTier::Standard) => ONE_X_PPM,
             Some(ServiceTier::Batch) => self.catalog.batch_multiplier_ppm,
             Some(ServiceTier::Priority) => return Err(Unpriced::PriorityTier),
             Some(ServiceTier::Unknown) => return Err(Unpriced::UnknownDimension),
         };
-        let region = match usage.inference_geo {
+        let region = match detail.inference_geo {
             None => model.us_multiplier_ppm.unwrap_or(ONE_X_PPM),
             Some(InferenceGeo::Global) => ONE_X_PPM,
             Some(InferenceGeo::Us) => model
@@ -265,7 +292,7 @@ impl PriceBook {
                 .ok_or(Unpriced::UnsupportedFeature)?,
             Some(InferenceGeo::Unknown) => return Err(Unpriced::UnknownDimension),
         };
-        let speed = match usage.speed {
+        let speed = match detail.speed {
             None => model.fast_multiplier_ppm.unwrap_or(ONE_X_PPM),
             Some(Speed::Standard) => ONE_X_PPM,
             Some(Speed::Fast) => model

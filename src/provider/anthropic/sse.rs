@@ -238,7 +238,10 @@ impl SseUsageParser {
             EventType::Other => (None, None),
         };
         if let Some(raw) = raw {
-            self.usage = Some(self.merger.usage(&raw, self.usage.unwrap_or_default()));
+            self.usage = Some(
+                self.merger
+                    .usage(&raw, self.usage.unwrap_or(Usage::ANTHROPIC_ZERO)),
+            );
         }
         self.response_model = self
             .merger
@@ -253,7 +256,7 @@ fn strip_leading_space(value: &[u8]) -> &[u8] {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::usage::{InferenceGeo, ServiceTier, Speed};
+    use crate::usage::{AnthropicUsage, InferenceGeo, ServiceTier, Speed, UsageDetail};
 
     const COMPLETE: &str = include_str!("../../../tests/fixtures/stream_complete.sse");
     const ERROR_MIDWAY: &str = include_str!("../../../tests/fixtures/stream_error_midway.sse");
@@ -264,9 +267,9 @@ mod tests {
     const COMPLETE_USAGE: Usage = Usage {
         input_tokens: 25,
         output_tokens: 15,
-        cache_creation_input_tokens: 0,
-        cache_read_input_tokens: 10,
-        ..Usage::ZERO
+        cache_write_tokens: 0,
+        cache_read_tokens: 10,
+        ..Usage::ANTHROPIC_ZERO
     };
 
     fn summarize(chunks: &[&[u8]]) -> StreamSummary {
@@ -406,7 +409,7 @@ mod tests {
         let usage = summarize_str(&stream).usage.unwrap();
 
         assert_eq!((usage.input_tokens, usage.output_tokens), (9, 4));
-        assert_eq!(usage.cache_read_input_tokens, 2);
+        assert_eq!(usage.cache_read_tokens, 2);
     }
 
     #[test]
@@ -504,16 +507,18 @@ mod tests {
         let expected = Usage {
             input_tokens: 2095,
             output_tokens: 503,
-            cache_creation_input_tokens: 2051,
-            cache_read_input_tokens: 1800,
-            cache_creation_5m_input_tokens: 51,
-            cache_creation_1h_input_tokens: 2000,
+            cache_write_tokens: 2051,
+            cache_read_tokens: 1800,
             // Cumulative in message_delta: 2 searches, 1 fetch.
-            web_search_requests: 2,
-            web_fetch_requests: 1,
-            service_tier: Some(ServiceTier::Standard),
-            inference_geo: Some(InferenceGeo::Us),
-            speed: Some(Speed::Fast),
+            detail: UsageDetail::Anthropic(AnthropicUsage {
+                cache_creation_5m_input_tokens: 51,
+                cache_creation_1h_input_tokens: 2000,
+                web_search_requests: 2,
+                web_fetch_requests: 1,
+                service_tier: Some(ServiceTier::Standard),
+                inference_geo: Some(InferenceGeo::Us),
+                speed: Some(Speed::Fast),
+            }),
         };
         let bytes = FULL.as_bytes();
 
@@ -546,7 +551,7 @@ mod tests {
 
         // Assert
         assert_eq!(
-            summary.usage.unwrap().service_tier,
+            summary.usage.unwrap().anthropic().unwrap().service_tier,
             Some(ServiceTier::Unknown)
         );
         assert!(summary.usage_uncertain);
@@ -567,7 +572,10 @@ mod tests {
         let summary = summarize_str(&stream);
 
         // Assert
-        assert_eq!(summary.usage.unwrap().speed, Some(Speed::Fast));
+        assert_eq!(
+            summary.usage.unwrap().anthropic().unwrap().speed,
+            Some(Speed::Fast)
+        );
         assert!(!summary.usage_uncertain);
     }
 
@@ -588,7 +596,7 @@ mod tests {
         let usage = summarize_str(&stream).usage.unwrap();
 
         // Assert
-        assert_eq!(usage.web_search_requests, 3);
+        assert_eq!(usage.anthropic().unwrap().web_search_requests, 3);
     }
 
     #[test]

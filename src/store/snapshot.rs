@@ -9,7 +9,7 @@ use super::PgStore;
 use crate::{
     control::{ControlSnapshot, KeyRecord},
     identity::Identity,
-    pricing::Catalog,
+    pricing::Catalogs,
 };
 
 /// One statement, so the result is a consistent view even while admin
@@ -88,21 +88,24 @@ const LOAD_LIMITS: [&str; 3] = [
 
 impl PgStore {
     /// Reads the whole control snapshot (keys, and each org's budgets,
-    /// policies and `catalog`'s provider's price overrides) in one read-only
-    /// transaction with a statement and lock timeout.
+    /// policies and every provider's price overrides) in one read-only
+    /// transaction with a statement and lock timeout. Each org gets a price
+    /// book for every provider in `catalogs` (one catalog converts), with
+    /// that provider's overrides; a provider without a catalog has no book.
     ///
     /// # Errors
     /// Postgres is unreachable or too slow, or a row doesn't decode.
     pub async fn load_snapshot(
         &self,
-        catalog: &Arc<Catalog>,
+        catalogs: impl Into<Catalogs>,
     ) -> Result<ControlSnapshot, sqlx::Error> {
+        let catalogs = catalogs.into();
         let mut tx = self.pool().begin().await?;
         for limit in LOAD_LIMITS {
             sqlx::query(limit).execute(&mut *tx).await?;
         }
         let rows: Vec<KeyRow> = sqlx::query_as(USABLE_KEYS).fetch_all(&mut *tx).await?;
-        let rules = super::rules::load(&mut tx, catalog).await?;
+        let rules = super::rules::load(&mut tx, &catalogs).await?;
         tx.commit().await?;
         let keys = rows
             .into_iter()

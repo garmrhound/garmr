@@ -117,6 +117,8 @@ Admission keeps room in the queue for every request it lets in (`store::backlog`
 
 A replayed settlement changes nothing (the ledger's key), spend counts against the periods the request started in, and the price is as of its start.
 
+Prices come from the ticket's price book. Each org has one book per provider (`pricing::PriceBooks`, in `OrgRules`): that provider's base catalog with the org's overrides for that provider only. Admission takes the book of the provider the request goes to (`AdmitRequest::provider`; `/v1/messages` always goes to `anthropic`) and the ticket keeps it, so settlement prices with the same book. Only `anthropic` has a catalog today, so it is the only provider with a book. A provider with no book is refused with `ModelNotPriced` (403) whatever `on_unknown_model` says, and nothing is held: a missing book never means $0.
+
 While Postgres is down, settlements go to the outage buffer instead, flagged `during_outage`, and are replayed in order once it is back (see [operations](operations.md#budget-store-outages)). The same table decides what each counts.
 
 ## Remaining budget in headers
@@ -151,11 +153,13 @@ Uncertain records are logged at `warn`. Settlement charges an uncertain, `trunca
 
 ## Pricing details in the record
 
+`usage::Usage` holds the four counts every provider has (uncached input, output, cache writes and cache reads, as `input_tokens`, `output_tokens`, `cache_write_tokens` and `cache_read_tokens`) and a `detail` for what only one wire format reports. The Anthropic parsers build `UsageDetail::Anthropic(AnthropicUsage)`, which holds every field in the table below except the response model. Pricing matches on the detail, so one format's usage is never priced by another's rules. The record's log line and the ledger's columns are unchanged: `cache_write_tokens` is still logged as `cache_creation_input_tokens` and `cache_read_tokens` as `cache_read_input_tokens`.
+
 Besides the four token meters, the parser reads what changes the price:
 
 | Wire field | Record field | Rule |
 |---|---|---|
-| `usage.cache_creation.ephemeral_5m_input_tokens` / `ephemeral_1h_input_tokens` | `cache_creation_5m_input_tokens` / `cache_creation_1h_input_tokens` | Counts, like the meters. They are a breakdown of `cache_creation_input_tokens`, not extra tokens. A breakdown that doesn't add up to the total sets `uncertain`. `Usage::cache_writes()` gives pricing the split, with anything unexplained at the dearer 1-hour rate. |
+| `usage.cache_creation.ephemeral_5m_input_tokens` / `ephemeral_1h_input_tokens` | `cache_creation_5m_input_tokens` / `cache_creation_1h_input_tokens` | Counts, like the meters. They are a breakdown of `cache_creation_input_tokens` (`Usage::cache_write_tokens`), not extra tokens. A breakdown that doesn't add up to the total sets `uncertain`. `Usage::cache_writes()` gives pricing the split, with anything unexplained at the dearer 1-hour rate. |
 | `usage.server_tool_use.web_search_requests` / `web_fetch_requests` | `web_search_requests` / `web_fetch_requests` | Counts, cumulative in `message_delta`. |
 | `usage.service_tier`, `usage.inference_geo`, `usage.speed` | the same names | Small enums. An unrecognised value, a wrong type, or a value that changes between events is `Unknown` and sets `uncertain`. Raw values are never stored or logged. |
 | `message.model` (JSON body) or `message_start.message.model` (stream) | `response_model` | Same character rule as the requested model, but a name over 128 bytes is `invalid` rather than cut (a cut name could match a cheaper model). A different model later in the same response makes it `invalid` and sets `uncertain`. |

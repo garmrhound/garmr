@@ -42,7 +42,7 @@ use crate::{
     period::PeriodStarts,
     policy::Enforcement,
     record::{LogUsageSink, UsageRecord, UsageSink},
-    usage::{InferenceGeo, ServiceTier, Speed, Usage},
+    usage::Usage,
 };
 
 /// The ledger's cap on amounts and token counts (`migrations/0002`).
@@ -284,8 +284,16 @@ async fn insert_settle(
     let settlement = &pending.settlement;
     let identity = &record.identity;
     let usage = record.usage.as_ref();
-    let count = |pick: fn(&Usage) -> u64| usage.map(|usage| capped(pick(usage)));
-    let writes = usage.map(Usage::cache_writes);
+    let [
+        input,
+        output,
+        write_5m,
+        write_1h,
+        read,
+        web_searches,
+        web_fetches,
+    ] = super::batch::counts(usage);
+    let anthropic = usage.and_then(Usage::anthropic);
     let written = sqlx::query(
         "INSERT INTO ledger_entries (request_id, kind, started_at, org_id, team_id,
              membership_id, key_id, amount_micros, tokens, requested_model, catalog_version,
@@ -312,24 +320,16 @@ async fn insert_settle(
     .bind(settlement.override_version)
     .bind(&settlement.flags[..])
     .bind(record.response_model.as_deref())
-    .bind(count(|usage| usage.input_tokens))
-    .bind(count(|usage| usage.output_tokens))
-    .bind(writes.map(|writes| capped(writes.five_minute)))
-    .bind(writes.map(|writes| capped(writes.one_hour)))
-    .bind(count(|usage| usage.cache_read_input_tokens))
-    .bind(count(|usage| usage.web_search_requests))
-    .bind(count(|usage| usage.web_fetch_requests))
-    .bind(
-        usage
-            .and_then(|usage| usage.service_tier)
-            .map(ServiceTier::as_str),
-    )
-    .bind(
-        usage
-            .and_then(|usage| usage.inference_geo)
-            .map(InferenceGeo::as_str),
-    )
-    .bind(usage.and_then(|usage| usage.speed).map(Speed::as_str))
+    .bind(input)
+    .bind(output)
+    .bind(write_5m)
+    .bind(write_1h)
+    .bind(read)
+    .bind(web_searches)
+    .bind(web_fetches)
+    .bind(super::batch::tier(anthropic))
+    .bind(super::batch::geo(anthropic))
+    .bind(super::batch::speed(anthropic))
     .bind(settlement.outcome.as_str())
     .bind(record.upstream_request_id.as_deref())
     .execute(&mut **tx)

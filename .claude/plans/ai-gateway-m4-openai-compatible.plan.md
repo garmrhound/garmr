@@ -3,7 +3,7 @@
 **Source PRD**: `.claude/prds/ai-gateway.prd.md`
 **Selected Milestone**: 4. Second provider: OpenAI-compatible upstreams
 **Complexity**: Large. This milestone introduces the provider layer, a second client endpoint, a second usage parser and a second price model, and touches the proxy, pricing, the snapshot, the ledger and metrics.
-**Status**: IN PROGRESS. Confirmed by the user, 2026-11-06. Tasks 1–2 done; see Progress.
+**Status**: IN PROGRESS. Confirmed by the user, 2026-11-06. Tasks 1–3 done; see Progress.
 
 ## Summary
 
@@ -128,6 +128,21 @@ max_output_tokens = 8192
     - One new unit test (`metering`: an OpenAI Chat response is unmetered and uncertain). Suite: 750 passed, 5 ignored (749 before). Integration tests unchanged.
     - `cargo doc` with `-D warnings` passes: the two private intra-doc links at HEAD (`admin_api`'s `Actor`, `store`'s `ADMIN_LOCK_TIMEOUT`) are now plain code text.
 
+- **Task 3 done** (refactor, no behaviour change for Anthropic).
+  - `usage::Usage` is now the four common counts, `input_tokens`, `output_tokens`, `cache_write_tokens` (was `cache_creation_input_tokens`) and `cache_read_tokens` (was `cache_read_input_tokens`), plus `detail: UsageDetail`. `UsageDetail::Anthropic(AnthropicUsage)` holds the 5m/1h cache-write split, web search and fetch counts, tier, region and speed, with their old field names. `Usage::ANTHROPIC_ZERO` replaces `Usage::ZERO`; `Usage` no longer derives `Default` (a default would have to pick a format). `Usage::anthropic()` gives the detail; `cache_writes()` matches on it. The Anthropic parsers (`provider::anthropic::parse`'s `Merger`) build the Anthropic detail.
+  - `PriceBook::price` matches on the detail (`price_anthropic`); `multipliers` and the server-tool counts read `AnthropicUsage`. `reservation` and `limits` are unchanged (they take the estimate, not usage).
+  - `pricing::books`: `Catalogs` (each provider's base catalog, keyed by `Catalog::provider`; `From<&Arc<Catalog>>`, `From<Arc<Catalog>>`) and `PriceBooks` (one org's books by provider slug; `build(catalogs, overrides_by_provider)`, `get`, `providers`). `OrgRules.prices` is a `PriceBooks`; `OrgRules::unrestricted` still takes one book. `PriceBook::overrides()` is new (tests and the snapshot test read it).
+  - The snapshot's override query no longer filters by provider: it reads every provider's rows with their `provider`, groups them per org and provider, and builds a book for each provider in `Catalogs`. `load_snapshot` and `Refresher::spawn` take `impl Into<Catalogs>`, so every `load_snapshot(&catalog)` caller (main, refresher, ~15 tests) compiles unchanged.
+  - `AdmitRequest` gained `provider: &str` (the proxy passes `provider::ANTHROPIC` for `/v1/messages`). `PgBudgetGate::plan` takes `rules.prices.get(provider)`; `Admission.prices` is that book, so `Admission::provider()`, settlement and the ledger's `catalog_version` and `provider` columns are as before.
+  - **Evidence of no change:** the usage log keeps its field names (`cache_creation_input_tokens = usage.cache_write_tokens`, and so on), and `record`'s test asserting every logged field passes unchanged in its expected JSON. The ledger writes the same columns from the same values (`batch::counts`, `tier`, `geo`, `speed` are now shared by `ledger.rs` and `batch.rs`); the `usage_detail` column stays `NULL` for Anthropic (nothing writes it yet; `ledger_entries_usage_detail_shape` is untouched). The schema, settle, outage, overshoot, metrics and usage-record tests pass with only the type moves. Suite: 757 passed, 5 ignored (750 before, plus 7 new).
+  - New tests: `pricing::books` (4: separate books with only their own overrides; no book for a provider without a catalog even with overrides; no catalogs, no books; one catalog converts), `AllowAll` refuses a provider it has no book for, `budget_pg`: a provider without a book is refused and holds nothing (no ledger entry, no counter), and `control::snapshot`: anthropic and bedrock overrides (one via the admin service, one inserted directly) load into separate books when both have catalogs. A mutation check (the old `p.provider = 'anthropic'` filter; a gate falling back to the anthropic book) failed the new Postgres tests.
+  - **Decisions:**
+    - `UsageDetail::Anthropic` is a newtype variant over `AnthropicUsage`, not a struct variant, so the parser and tests can build and copy the detail as a value. Only one variant exists; Task 7 adds `OpenAi`, and every `match` (and the irrefutable `let` in the pricing test helper) will then need its arm.
+    - The common cache-write count is the reported total; the 5m/1h split stays in the Anthropic detail, and `cache_writes()` keeps today's rule (the larger of the total and its breakdown, the remainder at 1 hour). The ledger's `web_search_requests`/`web_fetch_requests`, `service_tier`, `inference_geo` and `speed` come from the Anthropic detail and are `NULL` for any other format.
+    - **A provider with no price book is refused** (`AdmitError::ModelNotPriced`, 403, `x-should-retry: false`) whatever `on_unknown_model` says, because with no catalog there is not even a dearest rate to reserve at. It is logged at `warn` with the slug. Unreachable today (`/v1/messages` only goes to `anthropic`); Task 4 gives every routed provider a book.
+    - Overrides for a provider without a catalog are loaded but left out of every book (`PriceBooks::build`). The admin service already accepts any valid provider slug.
+    - `main` still passes the one built-in catalog (`Catalogs::from(&catalog)`); the registry's only catalog is `anthropic`'s. **Task 4** builds `Catalogs` from the registry (`Provider::catalog()`) once `catalog = "openai"` and config prices exist. `AllowAll` and `tests/common/gate.rs`'s `FakeGate` keep one book; `AllowAll` refuses another provider.
+
 ## Review follow-ups
 
 - **Deferred (Rust LOW 9):** `AppState::new` should take `Upstream` by value, not an `Arc` it unwraps with `unwrap_or_clone`. Do it the next time its test call sites change for another reason.
@@ -135,7 +150,9 @@ max_output_tokens = 8192
 - **For Task 8:** `route()` must get the raw requested model name, never `model_name::label()`. `label()` cuts at 128 bytes, so a longer name could match a configured 128-byte name while the full name goes upstream. A name that isn't a valid label should get the 404.
 - **For Task 8:** `/v1/chat/completions` needs its own request-header allowlist; today's (`anthropic-version`, `anthropic-beta`) is Anthropic's.
 - **For Task 8 (security LOW, Task 2):** remove the placeholder `OpenAiChat` arms in `proxy::messages` and `Meter::for_response`. The meter arm logs `tracing::error!` on every response, so it would flood the logs once the route exists.
+- **For Task 8 (Task 3 reviews, LOW):** a request refused because its provider has no price book (`store/gate.rs` `plan`, `AllowAll`) logs a warning but isn't counted in `outage.refused` or the metrics. Add a refusal reason for it when a second provider is routed.
 - **For Task 4:** extend "one provider per model per format" to catalog models (`catalog = "openai"`), not just `[providers.models]` tables.
+- **For Task 4 (Task 3):** build `Catalogs` from the registry in `main` (each provider's `catalog()` plus its configured prices), so every routed provider has a price book; today `main` passes only the built-in Anthropic catalog.
 
 ## Patterns to Mirror
 

@@ -162,8 +162,16 @@ impl PgBudgetGate {
             return Err(AdmitError::StoreUnavailable);
         };
         let team_policies = rules.policies(identity.team_id, at);
+        // No book means no price: refuse, never admit at $0.
+        let Some(prices) = rules.prices.get(request.provider) else {
+            tracing::warn!(
+                provider = request.provider,
+                "no price book for the request's provider"
+            );
+            return Err(AdmitError::ModelNotPriced);
+        };
         let costed = estimate::cost(
-            &rules.prices,
+            prices,
             request.facts,
             request.body_len,
             at,
@@ -200,7 +208,7 @@ impl PgBudgetGate {
                 held: charge.micros,
                 held_tokens: charge.tokens,
                 model_listed: costed.model_listed,
-                prices: Arc::clone(&rules.prices),
+                prices: Arc::clone(prices),
                 over_limit: false,
                 during_outage: false,
                 view: BudgetView::default(),

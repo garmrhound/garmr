@@ -20,7 +20,7 @@ use crate::{
     money::Micros,
     period::Period,
     policy::{BudgetExhausted, Enforcement, StoreUnavailable, UnknownModel},
-    pricing::PriceBook,
+    pricing::{PriceBook, PriceBooks},
 };
 
 /// Whose spend a budget limits.
@@ -96,18 +96,20 @@ pub struct Limit {
 pub struct OrgRules {
     pub budgets: Vec<BudgetVersion>,
     pub policies: Vec<PolicyVersion>,
-    /// The catalog with this org's overrides.
-    pub prices: Arc<PriceBook>,
+    /// A book per provider, by slug: its catalog with this org's overrides
+    /// for it. A provider with no book can't be priced, and is refused.
+    pub prices: PriceBooks,
 }
 
 impl OrgRules {
-    /// An org with no budgets or policies, at catalog prices.
+    /// An org with no budgets or policies, at catalog prices: one book, for
+    /// its catalog's provider.
     #[must_use]
     pub fn unrestricted(prices: Arc<PriceBook>) -> Self {
         Self {
             budgets: Vec::new(),
             policies: Vec::new(),
-            prices,
+            prices: PriceBooks::new([prices]),
         }
     }
 
@@ -285,10 +287,10 @@ mod tests {
         OrgRules {
             budgets,
             policies,
-            prices: Arc::new(PriceBook::new(
+            prices: PriceBooks::new([Arc::new(PriceBook::new(
                 Arc::new(Catalog::built_in().expect("catalog")),
                 Vec::new(),
-            )),
+            ))]),
         }
     }
 

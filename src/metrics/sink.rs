@@ -104,7 +104,7 @@ mod tests {
             usage: Some(Usage {
                 input_tokens: 100,
                 output_tokens: 20,
-                ..Usage::default()
+                ..Usage::ANTHROPIC_ZERO
             }),
             outcome: Some(StreamOutcome::Completed),
             body_end: Some(BodyEnd::Complete),

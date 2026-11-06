@@ -31,7 +31,7 @@ use tokio::{
 };
 
 use super::PgStore;
-use crate::{control::ControlCache, metrics::Event, pricing::Catalog};
+use crate::{control::ControlCache, metrics::Event, pricing::Catalogs};
 
 /// The channel the control tables' triggers notify (`migrations/`).
 const CONTROL_CHANNEL: &str = "garmr_control";
@@ -64,13 +64,15 @@ impl Refresher {
     /// Starts listening and reloading every `interval` (at least 1 s).
     /// `cache` should already hold a fresh snapshot; the first subscription
     /// triggers one more reload, to cover changes made before the listener
-    /// was ready.
+    /// was ready. Each reload builds every org's price books from
+    /// `catalogs` (one catalog converts), as `PgStore::load_snapshot` does.
     pub fn spawn(
         store: PgStore,
         cache: Arc<ControlCache>,
-        catalog: Arc<Catalog>,
+        catalogs: impl Into<Catalogs>,
         interval: Duration,
     ) -> Self {
+        let catalogs = Arc::new(catalogs.into());
         let interval = interval.max(Duration::from_secs(1));
         let wanted = Arc::new(Notify::new());
         let listener = tokio::spawn(supervise("listener", {
@@ -83,7 +85,7 @@ impl Refresher {
             reload(
                 store.clone(),
                 Arc::clone(&cache),
-                Arc::clone(&catalog),
+                Arc::clone(&catalogs),
                 Arc::clone(&wanted),
                 interval,
             )
@@ -184,7 +186,7 @@ async fn forward_notices(listener: &mut PgListener, wanted: &Notify) -> Result<(
 async fn reload(
     store: PgStore,
     cache: Arc<ControlCache>,
-    catalog: Arc<Catalog>,
+    catalogs: Arc<Catalogs>,
     wanted: Arc<Notify>,
     every: Duration,
 ) {
@@ -213,7 +215,11 @@ async fn reload(
         }
         last_start = Some(Instant::now());
 
-        let failure = match tokio::time::timeout(LOAD_TIMEOUT, store.load_snapshot(&catalog)).await
+        let failure = match tokio::time::timeout(
+            LOAD_TIMEOUT,
+            store.load_snapshot(catalogs.as_ref()),
+        )
+        .await
         {
             Ok(Ok(snapshot)) => {
                 tracing::debug!(keys = snapshot.key_count(), "control snapshot reloaded");

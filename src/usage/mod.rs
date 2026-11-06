@@ -4,26 +4,92 @@
 
 mod dimension;
 
-use serde::Serialize;
-
 pub(crate) use dimension::Dimension;
 pub use dimension::{InferenceGeo, ServiceTier, Speed};
 
-/// What one request used, as Anthropic reported it. Missing or `null`
-/// counts are 0; missing or `null` dimensions are `None`.
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize)]
+/// What one request used, whatever wire format reported it: the counts
+/// every provider has, plus what only its format reports ([`UsageDetail`]).
+/// Missing or `null` counts are 0; missing or `null` dimensions are `None`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Usage {
     /// Uncached input tokens.
     pub input_tokens: u64,
     /// Generated tokens, including thinking.
     pub output_tokens: u64,
-    /// Input tokens written to the prompt cache (all durations).
-    pub cache_creation_input_tokens: u64,
+    /// Input tokens written to the prompt cache, as reported (all
+    /// durations). [`Usage::cache_writes`] is what pricing counts.
+    pub cache_write_tokens: u64,
     /// Input tokens read from the prompt cache.
-    pub cache_read_input_tokens: u64,
-    /// The part of `cache_creation_input_tokens` written for 5 minutes.
+    pub cache_read_tokens: u64,
+    /// What only this response's wire format reports.
+    pub detail: UsageDetail,
+}
+
+impl Usage {
+    /// No usage at all, in Anthropic's shape; also the base for
+    /// `Usage { .., ..Usage::ANTHROPIC_ZERO }`.
+    pub const ANTHROPIC_ZERO: Self = Self {
+        input_tokens: 0,
+        output_tokens: 0,
+        cache_write_tokens: 0,
+        cache_read_tokens: 0,
+        detail: UsageDetail::Anthropic(AnthropicUsage::ZERO),
+    };
+
+    /// The Anthropic detail, if Anthropic reported this usage.
+    #[must_use]
+    pub fn anthropic(&self) -> Option<&AnthropicUsage> {
+        match &self.detail {
+            UsageDetail::Anthropic(detail) => Some(detail),
+        }
+    }
+
+    /// Every token billed: input, output, cache writes and cache reads.
+    /// Excludes server-tool requests, which are billed per use.
+    #[must_use]
+    pub fn total_tokens(&self) -> u64 {
+        self.input_tokens
+            .saturating_add(self.output_tokens)
+            .saturating_add(self.cache_writes().total())
+            .saturating_add(self.cache_read_tokens)
+    }
+
+    /// Cache writes split by duration, for pricing. For Anthropic, the total
+    /// is the larger of `cache_write_tokens` and its breakdown; anything the
+    /// breakdown doesn't explain (older API versions send none) is charged at
+    /// the dearer 1-hour rate.
+    #[must_use]
+    pub fn cache_writes(&self) -> CacheWrites {
+        match &self.detail {
+            UsageDetail::Anthropic(detail) => {
+                let five_minute = detail.cache_creation_5m_input_tokens;
+                let listed = five_minute.saturating_add(detail.cache_creation_1h_input_tokens);
+                let total = self.cache_write_tokens.max(listed);
+                CacheWrites {
+                    five_minute,
+                    // total >= listed >= five_minute, so this cannot underflow.
+                    one_hour: total - five_minute,
+                }
+            }
+        }
+    }
+}
+
+/// What only one wire format reports. Pricing matches on it, so a format
+/// is never priced by another's rules.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UsageDetail {
+    /// Anthropic Messages.
+    Anthropic(AnthropicUsage),
+}
+
+/// What Anthropic reports beyond the common counts: the cache-write split,
+/// server-tool uses, and the dimensions that scale its prices.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AnthropicUsage {
+    /// The part of `cache_write_tokens` written for 5 minutes.
     pub cache_creation_5m_input_tokens: u64,
-    /// The part of `cache_creation_input_tokens` written for 1 hour.
+    /// The part of `cache_write_tokens` written for 1 hour.
     pub cache_creation_1h_input_tokens: u64,
     /// Web searches run by the server tool.
     pub web_search_requests: u64,
@@ -34,13 +100,9 @@ pub struct Usage {
     pub speed: Option<Speed>,
 }
 
-impl Usage {
-    /// No usage at all; also the base for `Usage { .., ..Usage::ZERO }`.
+impl AnthropicUsage {
+    /// Nothing reported beyond the common counts.
     pub const ZERO: Self = Self {
-        input_tokens: 0,
-        output_tokens: 0,
-        cache_creation_input_tokens: 0,
-        cache_read_input_tokens: 0,
         cache_creation_5m_input_tokens: 0,
         cache_creation_1h_input_tokens: 0,
         web_search_requests: 0,
@@ -49,32 +111,6 @@ impl Usage {
         inference_geo: None,
         speed: None,
     };
-
-    /// Every token billed: input, output, cache writes and cache reads.
-    /// Excludes server-tool requests, which are billed per use.
-    #[must_use]
-    pub fn total_tokens(&self) -> u64 {
-        self.input_tokens
-            .saturating_add(self.output_tokens)
-            .saturating_add(self.cache_writes().total())
-            .saturating_add(self.cache_read_input_tokens)
-    }
-
-    /// Cache writes split by duration, for pricing. The total is the larger
-    /// of `cache_creation_input_tokens` and its breakdown; anything the
-    /// breakdown doesn't explain (older API versions send none) is charged at
-    /// the dearer 1-hour rate.
-    #[must_use]
-    pub fn cache_writes(&self) -> CacheWrites {
-        let five_minute = self.cache_creation_5m_input_tokens;
-        let listed = five_minute.saturating_add(self.cache_creation_1h_input_tokens);
-        let total = self.cache_creation_input_tokens.max(listed);
-        CacheWrites {
-            five_minute,
-            // total >= listed >= five_minute, so this cannot underflow.
-            one_hour: total - five_minute,
-        }
-    }
 }
 
 /// Cache-write tokens to price at each duration's rate.
@@ -104,8 +140,7 @@ pub struct MessageSummary {
 }
 
 /// How a stream ended, as far as the parser could tell.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "snake_case")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum StreamOutcome {
     /// `message_stop` arrived.
     Completed,
@@ -143,22 +178,30 @@ pub struct StreamSummary {
 mod tests {
     use super::*;
 
+    /// An Anthropic detail with this cache-write split and nothing else.
+    fn anthropic(five_minute: u64, one_hour: u64) -> UsageDetail {
+        UsageDetail::Anthropic(AnthropicUsage {
+            cache_creation_5m_input_tokens: five_minute,
+            cache_creation_1h_input_tokens: one_hour,
+            ..AnthropicUsage::ZERO
+        })
+    }
+
     #[test]
     fn total_tokens_adds_the_four_meters_and_saturates() {
         // Arrange
         let usage = Usage {
             input_tokens: 1,
             output_tokens: 2,
-            cache_creation_input_tokens: 3,
-            cache_read_input_tokens: 4,
-            // The breakdown is part of cache_creation_input_tokens, not extra.
-            cache_creation_5m_input_tokens: 3,
-            ..Usage::ZERO
+            cache_write_tokens: 3,
+            cache_read_tokens: 4,
+            // The breakdown is part of cache_write_tokens, not extra.
+            detail: anthropic(3, 0),
         };
         let huge = Usage {
             input_tokens: u64::MAX,
             output_tokens: 1,
-            ..Usage::ZERO
+            ..Usage::ANTHROPIC_ZERO
         };
 
         // Act + Assert
@@ -181,10 +224,9 @@ mod tests {
 
         for (total, five_minute, one_hour, expected) in cases {
             let usage = Usage {
-                cache_creation_input_tokens: total,
-                cache_creation_5m_input_tokens: five_minute,
-                cache_creation_1h_input_tokens: one_hour,
-                ..Usage::ZERO
+                cache_write_tokens: total,
+                detail: anthropic(five_minute, one_hour),
+                ..Usage::ANTHROPIC_ZERO
             };
 
             // Act
@@ -199,10 +241,9 @@ mod tests {
     fn total_tokens_counts_the_larger_of_the_cache_total_and_its_breakdown() {
         // Arrange
         let usage = Usage {
-            cache_creation_input_tokens: 10,
-            cache_creation_5m_input_tokens: 600,
-            cache_creation_1h_input_tokens: 400,
-            ..Usage::ZERO
+            cache_write_tokens: 10,
+            detail: anthropic(600, 400),
+            ..Usage::ANTHROPIC_ZERO
         };
 
         // Act + Assert
@@ -210,7 +251,12 @@ mod tests {
     }
 
     #[test]
-    fn zero_matches_default() {
-        assert_eq!(Usage::ZERO, Usage::default());
+    fn anthropic_zero_reports_nothing_and_has_the_anthropic_detail() {
+        // Act
+        let zero = Usage::ANTHROPIC_ZERO;
+
+        // Assert
+        assert_eq!(zero.total_tokens(), 0);
+        assert_eq!(zero.anthropic(), Some(&AnthropicUsage::ZERO));
     }
 }
