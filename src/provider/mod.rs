@@ -7,6 +7,7 @@
 //! provider and model, because the same model has different IDs and prices
 //! on each.
 
+pub mod anthropic;
 mod registry;
 mod upstream;
 

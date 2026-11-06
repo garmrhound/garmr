@@ -9,7 +9,6 @@
 //! "spend" here are amounts in Garmr's own ledger.
 
 pub mod estimate;
-pub mod facts;
 pub mod headers;
 pub mod rules;
 pub mod settle;
@@ -20,10 +19,8 @@ use std::sync::Arc;
 use futures_util::future::BoxFuture;
 use time::UtcDateTime;
 
-pub use self::{
-    facts::{FactsError, RequestFacts, ToolUses},
-    view::{BudgetView, Remaining, Tightest},
-};
+pub use self::view::{BudgetView, Remaining, Tightest};
+pub use crate::provider::anthropic::facts::{FactsError, RequestFacts, ToolUses};
 use crate::{
     error::GatewayError,
     identity::Identity,

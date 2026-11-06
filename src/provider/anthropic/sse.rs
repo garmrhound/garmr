@@ -1,8 +1,12 @@
 //! The incremental SSE parser for streamed responses.
 
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
 
-use super::{MAX_EVENT_BYTES, Merger, RawUsage, Usage, wire::Scalar};
+use super::{
+    parse::{MAX_EVENT_BYTES, Merger, RawUsage},
+    wire::Scalar,
+};
+use crate::usage::{StreamOutcome, StreamSummary, Usage};
 
 const UTF8_BOM: &[u8] = b"\xEF\xBB\xBF";
 /// Events whose payload can matter for usage or for the stream's outcome.
@@ -12,41 +16,6 @@ const RELEVANT_EVENTS: [&[u8]; 4] = [
     b"message_stop",
     b"error",
 ];
-
-/// How a stream ended, as far as the parser could tell.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "snake_case")]
-pub enum StreamOutcome {
-    /// `message_stop` arrived.
-    Completed,
-    /// Upstream sent an `error` event.
-    Errored,
-    /// The stream ended without either, e.g. the client disconnected.
-    Truncated,
-}
-
-impl StreamOutcome {
-    #[must_use]
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::Completed => "completed",
-            Self::Errored => "errored",
-            Self::Truncated => "truncated",
-        }
-    }
-}
-
-/// What a stream used, produced by [`SseUsageParser::finish`].
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct StreamSummary {
-    /// `None` if no usage-bearing event arrived.
-    pub usage: Option<Usage>,
-    /// The model named in `message_start`, as a [`crate::model_name::label`].
-    pub response_model: Option<String>,
-    pub outcome: StreamOutcome,
-    /// Something was skipped or unreadable, so `usage` may be too low.
-    pub usage_uncertain: bool,
-}
 
 #[derive(Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -286,11 +255,11 @@ mod tests {
     use super::*;
     use crate::usage::{InferenceGeo, ServiceTier, Speed};
 
-    const COMPLETE: &str = include_str!("../../tests/fixtures/stream_complete.sse");
-    const ERROR_MIDWAY: &str = include_str!("../../tests/fixtures/stream_error_midway.sse");
-    const NO_USAGE: &str = include_str!("../../tests/fixtures/stream_no_usage.sse");
+    const COMPLETE: &str = include_str!("../../../tests/fixtures/stream_complete.sse");
+    const ERROR_MIDWAY: &str = include_str!("../../../tests/fixtures/stream_error_midway.sse");
+    const NO_USAGE: &str = include_str!("../../../tests/fixtures/stream_no_usage.sse");
 
-    const FULL: &str = include_str!("../../tests/fixtures/stream_full_usage.sse");
+    const FULL: &str = include_str!("../../../tests/fixtures/stream_full_usage.sse");
 
     const COMPLETE_USAGE: Usage = Usage {
         input_tokens: 25,

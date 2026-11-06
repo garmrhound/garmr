@@ -6,7 +6,7 @@
 use serde::Serialize;
 
 /// Parsing shared by the three enums.
-pub(super) trait Dimension: Copy + Eq {
+pub(crate) trait Dimension: Copy + Eq {
     /// The value for anything unrecognised or contradictory.
     const UNKNOWN: Self;
     fn from_wire(value: &str) -> Self;

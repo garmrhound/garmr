@@ -3,7 +3,7 @@
 **Source PRD**: `.claude/prds/ai-gateway.prd.md`
 **Selected Milestone**: 4. Second provider: OpenAI-compatible upstreams
 **Complexity**: Large. This milestone introduces the provider layer, a second client endpoint, a second usage parser and a second price model, and touches the proxy, pricing, the snapshot, the ledger and metrics.
-**Status**: IN PROGRESS. Confirmed by the user, 2026-11-06. Task 1 done; see Progress.
+**Status**: IN PROGRESS. Confirmed by the user, 2026-11-06. Tasks 1–2 done; see Progress.
 
 ## Summary
 
@@ -119,20 +119,30 @@ max_output_tokens = 8192
   - Regression tests for `is_cleartext_remote`: IPv4-mapped loopback, `0.0.0.0`, `[::]`, `localhost.` and userinfo tricks count as remote; an uppercase scheme or host as loopback. `tests/example_config.rs` uncomments the `[[providers]]` example and parses it.
   - `main`'s Anthropic cleartext warning names "the anthropic provider's base URL". `docs/architecture.md` (module graph, table, class diagram) and the `docs/operations.md` startup sequence describe the registry.
 
+- **Task 2 done** (refactor, no behaviour change).
+  - `src/provider/anthropic/`: `facts.rs` (from `budget/facts.rs`), `sse.rs` and `wire.rs` (from `usage/`), `parse.rs` (the JSON and shared parsing from `usage/mod.rs`: `RawUsage`, `Merger`, `MAX_EVENT_BYTES`, and its tests), and `headers.rs` (from `proxy`: both allowlists, `anthropic-ratelimit-*`, `anthropic-beta`, the `request-id` rule and its three tests). Moved with `git mv`; only paths, `use` lines and visibility changed, except as below.
+  - `usage` keeps the neutral types: `Usage`, `CacheWrites`, `MessageSummary`, `StreamSummary` and `StreamOutcome` (the last two moved up from `sse.rs`, as `metering`, `record` and `budget::settle` use them), `dimension.rs`, and `Usage`'s own four tests. `Dimension` is now `pub(crate)` for the parser. `budget` re-exports `FactsError`, `RequestFacts` and `ToolUses`, so their paths are unchanged; `budget::facts` as a module path is gone (nothing used it).
+  - `proxy` matches on the provider's `WireFormat` once, after reading the body: `AnthropicMessages` goes on with the Anthropic facts, headers and request ID; `OpenAiChat` logs and returns `GatewayError::Internal` (unreachable: the registry refuses it for `anthropic`). `Meter::for_response` takes the format: `OpenAiChat` logs and is `Unmetered { uncertain: true }`, so it could never report 0.
+  - **Decisions:**
+    - `MessageSummary::from_json` became the free function `provider::anthropic::message_summary`, so the neutral type carries no Anthropic method. The function body is unchanged.
+    - One new unit test (`metering`: an OpenAI Chat response is unmetered and uncertain). Suite: 750 passed, 5 ignored (749 before). Integration tests unchanged.
+    - `cargo doc` with `-D warnings` passes: the two private intra-doc links at HEAD (`admin_api`'s `Actor`, `store`'s `ADMIN_LOCK_TIMEOUT`) are now plain code text.
+
 ## Review follow-ups
 
 - **Deferred (Rust LOW 9):** `AppState::new` should take `Upstream` by value, not an `Arc` it unwraps with `unwrap_or_clone`. Do it the next time its test call sites change for another reason.
 - **Accepted (Rust LOW 6):** some `pub` items in `provider` (`Provider::quirks`, `catalog`, `model`, `Quirks`, `ModelConfig`) have no caller until Tasks 4–6.
 - **For Task 8:** `route()` must get the raw requested model name, never `model_name::label()`. `label()` cuts at 128 bytes, so a longer name could match a configured 128-byte name while the full name goes upstream. A name that isn't a valid label should get the 404.
 - **For Task 8:** `/v1/chat/completions` needs its own request-header allowlist; today's (`anthropic-version`, `anthropic-beta`) is Anthropic's.
+- **For Task 8 (security LOW, Task 2):** remove the placeholder `OpenAiChat` arms in `proxy::messages` and `Meter::for_response`. The meter arm logs `tracing::error!` on every response, so it would flood the logs once the route exists.
 - **For Task 4:** extend "one provider per model per format" to catalog models (`catalog = "openai"`), not just `[providers.models]` tables.
 
 ## Patterns to Mirror
 
 | Category | Source | Pattern |
 |---|---|---|
-| Streaming body facts | `src/budget/facts.rs:104` `RequestFacts::parse` | One serde pass keeping no values; repeated fields are 400s |
-| Incremental SSE usage | `src/usage/sse.rs` | Monotonic counts; an `error` event or a missing end means uncertain |
+| Streaming body facts | `src/provider/anthropic/facts.rs` `RequestFacts::parse` | One serde pass keeping no values; repeated fields are 400s |
+| Incremental SSE usage | `src/provider/anthropic/sse.rs` | Monotonic counts; an `error` event or a missing end means uncertain |
 | Header allowlists | `src/proxy.rs:54-72` | Allowlists both ways; Garmr headers added after the upstream filter |
 | Status mapping | `src/proxy.rs:360-370` | An upstream 401/403 becomes 502 (it means the operator key is wrong) |
 | Catalog validation | `src/pricing/catalog.rs:259-380` | Validate at load; refuse what can't be priced; numbers from the pricing page |
@@ -184,7 +194,7 @@ Each task is test-first (RED, then GREEN) with Arrange-Act-Assert tests. 🔒 ma
 
 ### Task 5: OpenAI request facts and the estimate 🔒
 - **Action**: `provider::openai::facts`: the cap precedence, `n`, stream and `stream_options`, tool types (function tools are client-side and add no rounds), external-input parts, and the refusals in the request flow above. `estimate` by format.
-- **Mirror**: `budget::facts`.
+- **Mirror**: `provider::anthropic::facts`.
 - **Validate**: unit tests for each field and refusal; repeated `model` or `max_tokens` gives 400; `n` multiplies the reserved output; no cap reserves the model's maximum output; an image part reserves the context window; a body that isn't JSON gives 400 in OpenAI's shape.
 
 ### Task 6: The body rewrite 🔒
@@ -200,7 +210,7 @@ Each task is test-first (RED, then GREEN) with Arrange-Act-Assert tests. 🔒 ma
   - JSON: `usage.prompt_tokens`, `completion_tokens`, `prompt_tokens_details.{cached_tokens, cache_write_tokens, audio_tokens}`, `completion_tokens_details.{reasoning_tokens, audio_tokens}`, plus `model` and `service_tier`. Input uncached = prompt − cached − cache write. Reasoning is inside `completion_tokens` for these providers: never add it twice.
   - SSE: take the last non-null top-level `usage` before `[DONE]`. An `error` data event after a 200, a missing usage chunk, or a stream cut short is `usage_uncertain`. The request ID comes from `x-request-id`.
   - Non-zero audio tokens are Unpriced, flagged and never $0.
-- **Mirror**: `usage/sse.rs`, `metering.rs`.
+- **Mirror**: `provider/anthropic/sse.rs` and `parse.rs`, `metering.rs`.
 - **Validate**: unit tests on captured shapes (OpenAI's documented examples and the live Ollama stream above); a stream without a usage chunk is uncertain; a cut-off stream is uncertain; usage split across chunks takes only the last; a cached subset is priced at the cached rate; an error event mid-stream is handled.
 
 ### Task 8: `POST /v1/chat/completions` 🔒

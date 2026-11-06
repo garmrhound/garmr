@@ -2,8 +2,9 @@
 //! and reports it exactly once (through the request's [`UsageRecorder`]), when the body ends or is dropped (client
 //! disconnect, upstream failure, shutdown).
 //!
-//! The parser is chosen from what *upstream* sent (`Content-Type`), never from
-//! what the client asked for, so a client cannot steer how it is metered.
+//! The parser is chosen from the provider's wire format and what *upstream*
+//! sent (`Content-Type`), never from what the client asked for, so a client
+//! cannot steer how it is metered.
 
 use std::{
     fmt::Debug,
@@ -16,31 +17,33 @@ use bytes::Bytes;
 use futures_util::Stream;
 
 use crate::{
+    provider::{
+        WireFormat,
+        anthropic::{self, SseUsageParser},
+    },
     record::{BodyEnd, BodyReport, UsageRecorder},
-    usage::{MessageSummary, SseUsageParser, StreamOutcome},
+    usage::StreamOutcome,
 };
 
 /// Largest non-streaming response body kept for reading usage. Larger bodies
 /// still pass through, but their usage is reported as uncertain.
 pub const MAX_METERED_JSON_BYTES: usize = 8 * 1024 * 1024;
 
-/// How a response body is metered, chosen from upstream's status and headers.
+/// How a response body is metered, chosen from the provider's wire format
+/// and upstream's status and headers.
 #[derive(Debug)]
 pub enum Meter {
+    /// An Anthropic Messages stream.
     Sse(SseUsageParser),
-    Json {
-        body: Vec<u8>,
-        overflowed: bool,
-    },
+    /// An Anthropic Messages JSON body, kept whole to read at the end.
+    Json { body: Vec<u8>, overflowed: bool },
     /// Nothing to read. `uncertain` when tokens may still have been used.
-    Unmetered {
-        uncertain: bool,
-    },
+    Unmetered { uncertain: bool },
 }
 
 impl Meter {
     #[must_use]
-    pub fn for_response(status: StatusCode, headers: &HeaderMap) -> Self {
+    pub fn for_response(format: WireFormat, status: StatusCode, headers: &HeaderMap) -> Self {
         if !status.is_success() {
             // Not metered: an error response carries no usage. Settlement
             // counts it as 0, flagged `upstream_error` (Anthropic's docs
@@ -50,13 +53,21 @@ impl Meter {
         if is_encoded(headers) {
             return Self::Unmetered { uncertain: true };
         }
-        match media_type(headers).as_deref() {
-            Some("text/event-stream") => Self::Sse(SseUsageParser::new()),
-            Some("application/json") => Self::Json {
-                body: Vec::new(),
-                overflowed: false,
+        match format {
+            WireFormat::AnthropicMessages => match media_type(headers).as_deref() {
+                Some("text/event-stream") => Self::Sse(SseUsageParser::new()),
+                Some("application/json") => Self::Json {
+                    body: Vec::new(),
+                    overflowed: false,
+                },
+                _ => Self::Unmetered { uncertain: true },
             },
-            _ => Self::Unmetered { uncertain: true },
+            WireFormat::OpenAiChat => {
+                // No route sends to an OpenAI Chat provider yet (Task 8 adds
+                // its meter). Tokens may have been used, so never report 0.
+                tracing::error!("no usage meter for the OpenAI Chat format");
+                Self::Unmetered { uncertain: true }
+            }
         }
     }
 
@@ -98,7 +109,7 @@ impl Meter {
             }
             Self::Json { body, overflowed } => {
                 let summary =
-                    (!overflowed && body_complete).then(|| MessageSummary::from_json(&body));
+                    (!overflowed && body_complete).then(|| anthropic::message_summary(&body));
                 let usage = summary.as_ref().and_then(|summary| summary.usage);
                 let uncertain = summary
                     .as_ref()
@@ -228,6 +239,7 @@ mod tests {
 
     fn json_meter() -> Meter {
         Meter::for_response(
+            WireFormat::AnthropicMessages,
             StatusCode::OK,
             &headers(&[(header::CONTENT_TYPE, "application/json")]),
         )
@@ -252,6 +264,7 @@ mod tests {
     #[test]
     fn sse_is_chosen_from_content_type_with_parameters_and_any_case() {
         let meter = Meter::for_response(
+            WireFormat::AnthropicMessages,
             StatusCode::OK,
             &headers(&[(header::CONTENT_TYPE, "Text/Event-Stream; charset=utf-8")]),
         );
@@ -262,6 +275,7 @@ mod tests {
     #[test]
     fn identity_encoding_is_still_metered() {
         let meter = Meter::for_response(
+            WireFormat::AnthropicMessages,
             StatusCode::OK,
             &headers(&[
                 (header::CONTENT_TYPE, "application/json"),
@@ -274,7 +288,22 @@ mod tests {
 
     #[test]
     fn missing_content_type_on_success_is_uncertain() {
-        let meter = Meter::for_response(StatusCode::OK, &HeaderMap::new());
+        let meter = Meter::for_response(
+            WireFormat::AnthropicMessages,
+            StatusCode::OK,
+            &HeaderMap::new(),
+        );
+
+        assert!(matches!(meter, Meter::Unmetered { uncertain: true }));
+    }
+
+    #[test]
+    fn openai_chat_responses_are_unmetered_and_uncertain_until_their_meter_exists() {
+        let meter = Meter::for_response(
+            WireFormat::OpenAiChat,
+            StatusCode::OK,
+            &headers(&[(header::CONTENT_TYPE, "application/json")]),
+        );
 
         assert!(matches!(meter, Meter::Unmetered { uncertain: true }));
     }

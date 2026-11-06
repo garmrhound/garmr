@@ -17,7 +17,7 @@
 
 use time::UtcDateTime;
 
-use super::facts::RequestFacts;
+use super::RequestFacts;
 use crate::{
     money::Micros,
     pricing::{Estimate, Limits, PriceBook, Unpriced},

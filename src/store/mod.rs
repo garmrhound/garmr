@@ -130,7 +130,7 @@ impl PgStore {
     /// A small pool of its own for the admin API, on the same database: a
     /// busy or abusive admin client can't take connections the gateway
     /// needs. Every statement on it is bounded by [`ADMIN_STATEMENT_TIMEOUT`]
-    /// and every lock wait by [`ADMIN_LOCK_TIMEOUT`]. Connects lazily.
+    /// and every lock wait by `ADMIN_LOCK_TIMEOUT`. Connects lazily.
     #[must_use]
     pub fn admin_pool(&self) -> PgPool {
         let options = (*self.pool.connect_options()).clone().options([

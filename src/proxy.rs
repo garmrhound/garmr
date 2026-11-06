@@ -16,7 +16,7 @@ use axum::{
     Extension,
     body::{Body, Bytes},
     extract::{State, rejection::BytesRejection},
-    http::{HeaderMap, HeaderName, HeaderValue, StatusCode, header},
+    http::{HeaderMap, StatusCode},
     response::{IntoResponse, Response},
 };
 use futures_util::TryStreamExt;
@@ -32,6 +32,12 @@ use crate::{
     identity::Identity,
     metering::{Meter, MeteredBody},
     metrics::Metrics,
+    provider::{
+        WireFormat,
+        anthropic::headers::{
+            ANTHROPIC_BETA, client_response_headers, upstream_request_headers, upstream_request_id,
+        },
+    },
     record::UsageRecorder,
     request_id::RequestId,
 };
@@ -40,32 +46,9 @@ use crate::{
 /// PDFs make requests far bigger than axum's 2 MB default.
 pub const MAX_REQUEST_BODY_BYTES: usize = 32 * 1024 * 1024;
 
-const UPSTREAM_REQUEST_ID: HeaderName = HeaderName::from_static("request-id");
-const ANTHROPIC_BETA: HeaderName = HeaderName::from_static("anthropic-beta");
 /// Bodies bigger than this are parsed on a blocking thread, so a 32 MiB
 /// body doesn't stall other requests on the same worker.
 const INLINE_PARSE_MAX_BYTES: usize = 1024 * 1024;
-
-/// Client headers forwarded to Anthropic. Everything else is dropped.
-const FORWARDED_REQUEST_HEADERS: [HeaderName; 4] = [
-    header::CONTENT_TYPE,
-    header::ACCEPT,
-    HeaderName::from_static("anthropic-version"),
-    ANTHROPIC_BETA,
-];
-
-/// Anthropic headers returned to the client, plus any rate-limit header
-/// (`anthropic-ratelimit-*`), which SDKs use for backoff.
-/// `content-encoding` is returned because the body is passed through as-is
-/// (reqwest has no decompression features enabled).
-const RETURNED_RESPONSE_HEADERS: [HeaderName; 5] = [
-    header::CONTENT_TYPE,
-    header::CONTENT_ENCODING,
-    header::RETRY_AFTER,
-    UPSTREAM_REQUEST_ID,
-    HeaderName::from_static("x-should-retry"),
-];
-const RATE_LIMIT_HEADER_PREFIX: &str = "anthropic-ratelimit-";
 
 /// `POST /v1/messages`. Runs after [`crate::auth::require_identity`], so the
 /// identity and request ID are in the request extensions.
@@ -91,6 +74,21 @@ pub async fn messages(
         Ok(body) => body,
         Err(rejection) => return recorder.fail(body_rejection(rejection), None, false),
     };
+    let provider = state.providers.anthropic();
+    let format = provider.format();
+    match format {
+        // The facts, header rules and request ID below are Anthropic's.
+        WireFormat::AnthropicMessages => {}
+        WireFormat::OpenAiChat => {
+            // The registry refuses this, so it can't happen today: the
+            // OpenAI edge arrives with `/v1/chat/completions`.
+            tracing::error!(
+                provider = provider.slug(),
+                "no OpenAI Chat edge for /v1/messages"
+            );
+            return recorder.fail(GatewayError::Internal, None, false);
+        }
+    }
     let facts = match read_facts(&body).await {
         // `anthropic-beta` can raise a model's limits.
         Ok(facts) => RequestFacts {
@@ -114,7 +112,7 @@ pub async fn messages(
         Err(refused) => return *refused,
     };
 
-    let upstream = state.providers.anthropic().upstream();
+    let upstream = provider.upstream();
     let sent = upstream
         .client()
         .post(upstream.endpoint().clone())
@@ -138,7 +136,7 @@ pub async fn messages(
     }
 
     let headers = client_response_headers(response.headers());
-    let meter = Meter::for_response(status, response.headers());
+    let meter = Meter::for_response(format, status, response.headers());
     // Stream the body through as it arrives, metering each chunk on the way.
     let upstream_body = Box::pin(response.bytes_stream().map_err(reqwest::Error::without_url));
     let metered = MeteredBody::new(upstream_body, meter, status, recorder);
@@ -230,58 +228,6 @@ impl AdmissionTask {
     }
 }
 
-/// Longest Anthropic `request-id` kept; theirs are about 30 characters.
-const MAX_UPSTREAM_REQUEST_ID_LEN: usize = 128;
-/// Kept in place of a malformed `request-id`.
-const INVALID_UPSTREAM_REQUEST_ID: &str = "invalid";
-
-/// Anthropic's `request-id` header, to store with the record. Upstream
-/// controls it, so anything but a short `[A-Za-z0-9_-]` value is replaced by
-/// `invalid` before it reaches logs or the ledger.
-fn upstream_request_id(headers: &HeaderMap) -> Option<String> {
-    let value = headers.get(UPSTREAM_REQUEST_ID)?;
-    let well_formed = value.to_str().ok().filter(|id| {
-        !id.is_empty()
-            && id.len() <= MAX_UPSTREAM_REQUEST_ID_LEN
-            && id
-                .bytes()
-                .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_' || byte == b'-')
-    });
-    Some(
-        well_formed
-            .unwrap_or(INVALID_UPSTREAM_REQUEST_ID)
-            .to_string(),
-    )
-}
-
-/// The allowlisted client headers, plus the operator's key.
-fn upstream_request_headers(
-    client_headers: &HeaderMap,
-    auth: Option<(&HeaderName, &HeaderValue)>,
-) -> HeaderMap {
-    let mut headers = HeaderMap::new();
-    for name in &FORWARDED_REQUEST_HEADERS {
-        for value in client_headers.get_all(name) {
-            headers.append(name, value.clone());
-        }
-    }
-    if let Some((name, value)) = auth {
-        headers.insert(name, value.clone());
-    }
-    headers
-}
-
-fn client_response_headers(upstream_headers: &HeaderMap) -> HeaderMap {
-    upstream_headers
-        .iter()
-        .filter(|(name, _)| {
-            RETURNED_RESPONSE_HEADERS.contains(name)
-                || name.as_str().starts_with(RATE_LIMIT_HEADER_PREFIX)
-        })
-        .map(|(name, value)| (name.clone(), value.clone()))
-        .collect()
-}
-
 /// Rejects upstream statuses that must not reach the client as-is.
 ///
 /// 403 is mapped too, although Anthropic sometimes uses it for request-level
@@ -358,8 +304,6 @@ mod tests {
     use super::*;
     use crate::model_name::{INVALID_MODEL_LABEL, MAX_MODEL_LEN};
 
-    const X_API_KEY: HeaderName = HeaderName::from_static("x-api-key");
-
     /// The model label a body yields (with `max_tokens` added).
     fn requested_model(model: &serde_json::Value) -> Option<String> {
         let body = serde_json::json!({ "model": model, "max_tokens": 1 }).to_string();
@@ -398,80 +342,5 @@ mod tests {
             Some(INVALID_MODEL_LABEL)
         );
         assert_eq!(requested_model(&serde_json::Value::Null), None);
-    }
-
-    #[test]
-    fn upstream_request_ids_are_kept_only_when_well_formed() {
-        // Arrange
-        let header = |value: &str| {
-            let mut headers = HeaderMap::new();
-            headers.insert(UPSTREAM_REQUEST_ID, HeaderValue::from_str(value).unwrap());
-            headers
-        };
-        let cases = [
-            ("req_011CUpstream-1", "req_011CUpstream-1"),
-            ("req 1", "invalid"),
-            ("req_1\"x", "invalid"),
-            ("", "invalid"),
-        ];
-
-        for (value, expected) in cases {
-            // Act + Assert
-            assert_eq!(
-                upstream_request_id(&header(value)).as_deref(),
-                Some(expected),
-                "{value}"
-            );
-        }
-        assert_eq!(
-            upstream_request_id(&header(&"a".repeat(129))).as_deref(),
-            Some("invalid")
-        );
-        assert_eq!(
-            upstream_request_id(&header(&"a".repeat(128))).map(|id| id.len()),
-            Some(128)
-        );
-        assert_eq!(upstream_request_id(&HeaderMap::new()), None);
-    }
-
-    #[test]
-    fn only_allowlisted_request_headers_are_forwarded() {
-        let mut client = HeaderMap::new();
-        client.insert(
-            header::CONTENT_TYPE,
-            HeaderValue::from_static("application/json"),
-        );
-        client.insert(header::HOST, HeaderValue::from_static("gateway.internal"));
-        client.insert(
-            header::PROXY_AUTHORIZATION,
-            HeaderValue::from_static("Basic x"),
-        );
-        client.insert("forwarded", HeaderValue::from_static("for=1.2.3.4"));
-        client.insert(X_API_KEY, HeaderValue::from_static("sk-garmr-client"));
-        client.append("anthropic-beta", HeaderValue::from_static("a"));
-        client.append("anthropic-beta", HeaderValue::from_static("b"));
-
-        let operator_key = HeaderValue::from_static("sk-ant");
-        let forwarded = upstream_request_headers(&client, Some((&X_API_KEY, &operator_key)));
-
-        assert_eq!(forwarded.len(), 4); // content-type, 2x anthropic-beta, x-api-key
-        assert_eq!(forwarded[X_API_KEY], "sk-ant");
-        assert_eq!(forwarded.get_all("anthropic-beta").iter().count(), 2);
-    }
-
-    #[test]
-    fn hop_by_hop_response_headers_are_dropped() {
-        let mut upstream = HeaderMap::new();
-        upstream.insert(header::CONNECTION, HeaderValue::from_static("close"));
-        upstream.insert(
-            header::TRANSFER_ENCODING,
-            HeaderValue::from_static("chunked"),
-        );
-        upstream.insert("request-id", HeaderValue::from_static("req_1"));
-
-        let returned = client_response_headers(&upstream);
-
-        assert_eq!(returned.len(), 1);
-        assert_eq!(returned["request-id"], "req_1");
     }
 }

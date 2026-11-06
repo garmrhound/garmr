@@ -33,7 +33,7 @@ flowchart TB
 
 ## The SSE parser
 
-`usage::SseUsageParser` is fed raw network chunks, which may split a line or event anywhere. It keeps at most one line and one event in memory, each capped at 64 KiB.
+`provider::anthropic::SseUsageParser` is fed raw network chunks, which may split a line or event anywhere. It keeps at most one line and one event in memory, each capped at 64 KiB.
 
 ```mermaid
 flowchart TB

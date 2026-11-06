@@ -1,6 +1,6 @@
 //! The admin HTTP API (`/admin/v1`), on its own listener. Every change goes
 //! through the admin service (`admin`), so it is validated by the schema
-//! and audited, with the caller as actor (see [`Actor`]) and the request's
+//! and audited, with the caller as actor (see `Actor`) and the request's
 //! ID.
 //!
 //! - **Login:** the bootstrap admin token or an admin key, as a bearer
