@@ -20,6 +20,9 @@ Enterprises letting developers use LLMs have no reliable way to say "this develo
 - **Primary**: Enterprise platform / FinOps teams who give developers access to LLMs and must control and attribute spend per developer and per team.
 - **Secondary**: Individual developers, who need to see their own remaining budget.
 - **Initial user**: The author, as a solo developer learning Rust and dogfooding the gateway.
+- **Clients** (the software that calls Garmr, on behalf of the users above):
+  - **Developer tools**: coding assistants and IDE integrations such as Claude Code, run by a person, one key per developer per team.
+  - **Agents**: autonomous workloads with no person behind each request, on managed agent platforms (Google Cloud's agent platform, Amazon Bedrock AgentCore) or self-hosted agent frameworks. Their traffic is sustained and parallel, and a refusal fails a task partway with no one watching.
 - **Not for (MVP)**: Consumer apps billing their own end customers, or teams that need a hosted SaaS. It is also not for LLM experimentation or optimization, which is TensorZero's space.
 
 ## Hypothesis
@@ -33,6 +36,7 @@ We'll know we're right when **3 design partners from the author's customer conve
 | Added latency from the gateway | under 5ms p99 (excluding provider time) | Load test against a mock provider |
 | Budget overshoot, default mode | no more than 5% over the cap | Concurrency test with simultaneous requests at the cap |
 | Budget overshoot, strict mode | 0% | Same test with strict mode enabled |
+| Admission throughput per org | TBD. Needs validation: the request rate of a realistic agent fleet | Load test with many keys in one org against a mock provider |
 | Container image size | TBD. Needs validation via benchmark against LiteLLM | Image registry |
 | Security patch burden | TBD. Needs a baseline: CVE count and dependency count vs LiteLLM | Dependency audit |
 
@@ -82,6 +86,13 @@ We'll know we're right when **3 design partners from the author's customer conve
 ### Provider API
 - The MVP supports **Anthropic models only**, including streaming responses.
 - The gateway accepts **both** request formats: Anthropic's native Messages API and the OpenAI-compatible Chat Completions API.
+
+### Clients
+- A client connects by changing only its base URL and key. No Garmr-specific SDK.
+- Developer tools: the docs show how to pin Garmr in a tool's managed settings, so spend can't go around it (a personal subscription, or the tool's own Vertex AI or Bedrock mode). Garmr can't enforce this itself.
+- Agents: each agent gets its own key and budget. In the MVP an agent is registered as a developer.
+- A refused request returns an error that clients treat as not retryable, so agents stop rather than retry a spent budget.
+- Agents that reach Claude through their cloud's own model service (Vertex AI, Bedrock) need those providers (milestone 6).
 
 ### Tenancy
 - **One company per deployment**: each company runs its own gateway.
@@ -133,6 +144,11 @@ We'll know we're right when **3 design partners from the author's customer conve
 - [x] Do developers belong to exactly one team, or can they be in several? Decided: a developer can be in several teams, with one key per team. The team charged is the key's team (ADR 0003).
 - [x] When does the admin UI land? Decided: milestone 2c, after 2b. It manages everything the admin API does, including ADR 0004's policies.
 - [ ] Should budgets also apply at organisation level and per project or app, or only per developer and per team?
+- [ ] Should the **Vertex AI provider** move ahead of milestone 6? Agents on Google Cloud's agent platform usually reach Claude through Vertex AI, which Garmr can't meter until then.
+- [ ] Should agents get a **first-class non-human identity** (a service principal with its own key rotation and audit name), instead of being registered as developers?
+- [ ] Should spend be **attributable below the key**, per end user or per agent run? A client-sent label could be used for reporting, but never for enforcement (the weakness noted in Evidence).
+- [ ] Where does **rate limiting** land? Runaway agent loops and leaked keys make it more urgent than for people.
+- [ ] Which endpoints besides `POST /v1/messages` should pass through (token counting, model list, batches, files)? Decided by what Claude Code and the agent SDKs actually call.
 
 ## Risks
 | Risk | Likelihood | Impact | Mitigation |
@@ -141,6 +157,8 @@ We'll know we're right when **3 design partners from the author's customer conve
 | Provider prices change or the pricing source breaks | High | Medium | Store prices with versions; use last-known prices as a fallback; allow manual overrides |
 | Overshoot in default mode upsets FinOps users | Medium | Medium | Publish the overshoot limit; offer strict mode |
 | Personal / legal constraints on the maintainer | TBD | High | Tracked privately in `.claude/private/` (git-ignored). Resolve before public release or commercialisation. |
+| Clients go around the gateway (personal subscriptions, a tool's Vertex AI or Bedrock mode, direct API keys) | High | High | Document managed settings that pin Garmr; recommend that the provider's API keys are held only by Garmr, plus egress rules |
+| Agent fleets exceed one org's admission throughput | Medium | High | Measure in 2a Task 13; batch settlements, shard the org counter or use loose; leases in milestone 4 |
 | Learning Rust slows delivery | High | Medium | Keep the MVP narrow; Anthropic only |
 | Solo-maintainer bandwidth | High | Medium | Narrow scope; recruit contributors after the OSS release |
 

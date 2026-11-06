@@ -773,6 +773,21 @@ Each task is test-first: RED, then GREEN, with Arrange-Act-Assert tests. 🔒 ma
     - alert mode lets everything through and flags the overrun;
     - the ledger sum equals the counters.
   - Measure the added latency (p50 and p99) of strict's reserve transaction and loose's counter read against local Postgres, and record both in this plan. Not a CI gate.
+  - **Agent-fleet profile** (see "Client types" below). The cap test above is one developer's key; agent fleets are many keys in one org, all queuing on the same org counter rows. Set one org with 5 teams and 50 keys, each with budgets far from their caps, and send 5,000 requests at 64 concurrent, under both strategies. Assert:
+    - every request is admitted and settled: no settlement is lost or dead-lettered, and the ledger sum equals the counters;
+    - the settlement queue never fills.
+
+    Record, in this plan:
+    - admissions per second for the org;
+    - settlements per second;
+    - the largest settlement-queue depth;
+    - p50 and p99 added latency.
+
+    If admissions or settlements fall short of the fleet's request rate, this task also takes on settlement batching (the Task 10 and 11 follow-ups). If the org counter is the limit, shard it or recommend loose for big orgs.
+  - **Long agent run.** A key with a $1.00 cap sends sequential tool-loop requests until it is refused. Assert:
+    - the refusal is a 403 whose error type SDKs treat as not retryable;
+    - nothing is admitted after it;
+    - under `on_budget_exhausted = alert` the run continues, flagged `over_limit`.
 - **Validate**: passes 10 runs in a row.
 
 ### Task 14: Compose, seed, image, docs, README, PRD
@@ -785,6 +800,11 @@ Each task is test-first: RED, then GREEN, with Arrange-Act-Assert tests. 🔒 ma
   - **Docs:**
     - architecture, request flow, usage accounting and operations;
     - new `docs/admin-api.md`;
+    - new `docs/clients.md`, connecting clients (see "Client types" below):
+      - developer tools: Claude Code (`ANTHROPIC_BASE_URL`, plus `ANTHROPIC_AUTH_TOKEN` or `apiKeyHelper`; managed settings that pin both, so developers can't sign in with a personal subscription or switch to Vertex or Bedrock mode), the Anthropic SDKs, and other Anthropic-format tools;
+      - agents: register each agent as its own developer with its own key and budget, keep the key in a secret manager, and reach Garmr over a private network behind TLS;
+      - what doesn't work yet: OpenAI-format tools (milestone 3b), tools that send requests from their vendor's cloud, Claude through Vertex AI or Bedrock (milestone 6), and endpoints other than `POST /v1/messages`;
+  - **Client check (manual, real API, run by the user):** run Claude Code through Garmr for a short session, then list the paths Garmr answered with 404 (from its logs). Record them in this plan; any path Claude Code needs becomes a pass-through item for milestone 3.
     - optional ADR 0005 for the money unit and the estimate rules.
   - **README "Not there yet":**
     - remove "no budgets", "revocation needs a restart" and "records are not durable";
@@ -843,6 +863,30 @@ docker compose up --build && scripts/smoke-test.sh
 | `DATABASE_URL` or the admin token leaks through logs | Medium | `Secret`, no `Display` of connect options, log-scan tests |
 | sqlx's weight conflicts with the "lean" pitch | Medium | Dependency delta measured in Task 1; tokio-postgres fallback isolated in `store/` |
 | Catalog numbers wrong or stale | Medium | Sourced at implementation; consistency tests; overrides |
+
+## Client types (2026-11-06)
+
+Two kinds of client will call Garmr. They need different things.
+
+| | Developer tools (Claude Code, Cline, Zed and similar) | Agents (managed agent platforms such as Google Cloud's agent platform or Amazon Bedrock AgentCore; self-hosted agent frameworks) |
+|---|---|---|
+| Who holds the key | A person: one key per developer per team | A workload: no person behind it |
+| Traffic | Bursty, a few requests at a time; large contexts and `max_tokens`; heavy prompt caching | Sustained and parallel; many keys in one org; long tool loops |
+| How it reaches Claude | Anthropic's API with a custom base URL: works today | Often through the cloud provider's own model service (Claude on Vertex AI or Bedrock), with that cloud's credentials: **not supported until milestone 6** |
+| A refusal (403) | A person reads the message | The task fails partway, with no one watching |
+| Main risks | Going around Garmr (personal subscription, Vertex or Bedrock mode); strict refusals near the cap because of large reservations | Org counter throughput; runaway loops (no rate limiting yet); spend not attributable below the agent |
+
+**In 2a:**
+- An agent is registered as a developer (a membership with its own key and budget). That gives per-agent budgets with no schema change.
+- Task 13 measures the agent-fleet load shape.
+- Task 14 documents how to connect both kinds of client.
+
+**Open (PRD open questions):**
+- whether the Vertex AI provider moves ahead of milestone 6;
+- a first-class non-human identity;
+- spend attribution below the key (per end user or per agent run);
+- where rate limiting lands;
+- which endpoints besides `POST /v1/messages` to pass through.
 
 ## Provider neutrality (2026-11-06)
 
