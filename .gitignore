@@ -3,6 +3,8 @@
 /config/*.toml
 !/config/gateway.example.toml
 !/config/seed.example.toml
+# The compose stack's config holds no secrets.
+!/config/gateway.compose.toml
 .env
 # Personal notes that must never be published (identity, employer, legal).
 /.claude/private/

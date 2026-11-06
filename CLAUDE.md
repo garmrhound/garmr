@@ -11,7 +11,8 @@ cargo clippy --all-targets -- -D warnings
 cargo test
 cargo llvm-cov --ignore-filename-regex 'src/main\.rs' --fail-under-lines 80
 cargo deny check
-ANTHROPIC_API_KEY=... scripts/smoke-test.sh   # manual, real API, costs tokens; needs compose Postgres
+ANTHROPIC_API_KEY=... scripts/smoke-test.sh   # manual, real API, costs tokens; runs the compose stack
+docker compose up -d --build                  # Postgres plus the gateway (needs ANTHROPIC_API_KEY, GARMR_ADMIN_TOKEN)
 docker build -t garmr .                       # ~14 MB distroless image, non-root
 ```
 

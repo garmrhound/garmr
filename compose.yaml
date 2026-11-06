@@ -1,6 +1,11 @@
-# Local development only. Start Postgres with `docker compose up -d postgres`.
-# The password below is a throwaway for a database bound to loopback; never
-# reuse it anywhere else.
+# Local development only.
+#
+#   docker compose up -d --wait postgres     # Postgres alone (for the tests)
+#   docker compose up -d --build             # Postgres and the gateway
+#
+# The gateway needs ANTHROPIC_API_KEY and GARMR_ADMIN_TOKEN in your shell;
+# they are passed through, never written here. The Postgres password below is
+# a throwaway for a database bound to loopback; never reuse it anywhere else.
 services:
   postgres:
     # Digest-pinned so every developer gets the same image.
@@ -18,6 +23,28 @@ services:
       interval: 2s
       timeout: 3s
       retries: 15
+
+  garmr:
+    build: .
+    image: garmr:dev
+    depends_on:
+      postgres:
+        condition: service_healthy
+    environment:
+      # Passed through from your shell (unset there: Garmr refuses to start).
+      - ANTHROPIC_API_KEY
+      - GARMR_ADMIN_TOKEN
+      # The compose database, by its service name; the throwaway password.
+      - DATABASE_URL=postgres://garmr:garmr-dev-only@postgres:5432/garmr
+    volumes:
+      - ./config/gateway.compose.toml:/etc/garmr/gateway.toml:ro
+      - ./config/seed.example.toml:/etc/garmr/seed.toml:ro
+    ports:
+      - "127.0.0.1:8080:8080"   # gateway
+      - "127.0.0.1:8081:8081"   # admin API
+    # Garmr drains open requests for up to 7 s, then flushes settlements
+    # for up to 2 s; Docker must not kill it sooner.
+    stop_grace_period: 10s
 
 volumes:
   garmr-pg:

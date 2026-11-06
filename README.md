@@ -1,12 +1,24 @@
 # Garmr
 
-A lean LLM gateway, written in Rust, that will enforce **dollar and token budgets per developer and per team**.
+A lean LLM gateway, written in Rust, that enforces **dollar and token budgets per developer and per team**.
 
 Garmr sits between your developers and Anthropic. Each developer gets their own gateway key. Garmr checks the key, forwards the request with your real Anthropic key, streams the response back untouched, and writes one usage record per request saying who spent what.
 
-> **Status: milestone 2a in progress (budgets).** Garmr authenticates, proxies and meters `POST /v1/messages`, streaming included. Keys, orgs, teams, developers, budgets and policies live in Postgres, and a revoked key normally stops working within a second (at most `refresh_interval_secs`, 30 s by default, while Postgres is reachable). Requests are checked against budgets before they are sent, strictly or loosely per org (a team can only tighten its org's settings), and each response's real cost is counted against them afterwards.
+> **Status: milestone 2a complete (budgets).** Garmr authenticates, proxies and meters `POST /v1/messages`, streaming included. Keys, orgs, teams, developers, budgets and policies live in Postgres, and a revoked key normally stops working within a second (at most `refresh_interval_secs`, 30 s by default, while Postgres is reachable). Requests are checked against budgets before they are sent, strictly or loosely per org (a team can only tighten its org's settings), and each response's real cost is counted against them afterwards.
 
-## Quick start
+## Quick start with Docker Compose
+
+You need Docker and an Anthropic API key. Compose builds the image and runs it next to Postgres, with the demo org from `config/seed.example.toml` (an org, two teams, a developer, budgets, a policy and a price override; no keys).
+
+```sh
+read -rs ANTHROPIC_API_KEY && export ANTHROPIC_API_KEY   # without echo
+export GARMR_ADMIN_TOKEN="$(openssl rand -hex 32)"         # for the admin API
+docker compose up -d --build
+```
+
+This stack is for trying Garmr locally, not for production: no TLS, a throwaway database password, and secrets in the containers' environment (visible to `docker inspect`). For a deployment, see [Container](#container) and [operations](docs/operations.md#deployment-topology). The gateway is on `127.0.0.1:8080` and the admin API on `127.0.0.1:8081`. Issue a key for the demo developer through the admin API (each step in [docs/admin-api.md](docs/admin-api.md)), then point a client at the gateway as shown below. `docker compose down` stops both; add `-v` to start the database over.
+
+## Quick start without Docker for Garmr
 
 You need Rust (stable), Docker (for Postgres) and an Anthropic API key.
 
@@ -62,7 +74,7 @@ client = anthropic.Anthropic(
 )
 ```
 
-`Authorization: Bearer sk-garmr-...` works as well as `x-api-key`. Send one of them; if both are present they must carry the same key.
+`Authorization: Bearer sk-garmr-...` works as well as `x-api-key`. Send one of them; if both are present they must carry the same key. [Connecting clients](docs/clients.md) covers Claude Code (including managed settings that keep developers from going around Garmr), the SDKs and agents.
 
 ## Container
 
@@ -105,7 +117,7 @@ Settings come from a TOML file. Its path is `GATEWAY_CONFIG`, defaulting to `con
 | `database.connect_timeout_secs` | `5` | How long to wait for a database connection, 1 to 300. |
 | `database.refresh_interval_secs` | `30` | How often keys are reloaded even without a change notice, 1 to 300. Changes normally arrive within a second through `LISTEN/NOTIFY`; this catches any notice missed while the listener reconnects, so it is the worst case for a revocation to land while Postgres is reachable. |
 | `database.reserve_timeout_ms` | `250` | How long a request's budget check may take, 10 to 10000 ms; past it, the budget store counts as unavailable and the request gets `503`. |
-| `database.settle_queue_entries` | `4096` | Settlements (finished requests' real cost) waiting to be written, 64 to 1000000. Requests in flight count against it too: past three quarters, new requests get `503`. |
+| `database.settle_queue_entries` | `16384` | Settlements (finished requests' real cost) waiting to be written, 64 to 1000000. Requests in flight count against it too: past three quarters, new requests get `503`. |
 | `database.outage_buffer_entries` | `50000` | Ledger writes buffered while Postgres is down (under `on_store_unavailable = allow`), 2 to 200000, about 1–2 KB each. When full, requests get `503` until it drains. |
 | `database.migrate_on_start` | `true` | Create or update the tables at startup. Turn off if migrations run separately, with a more privileged role. |
 | `admin.listen_addr` | `127.0.0.1:8081` | The admin API's own address. The API is off unless the file has an `[admin]` section. It may not share the gateway's port; anything but loopback logs a warning. |
@@ -161,16 +173,20 @@ Records never contain prompts, responses or keys. Requests with a bad gateway ke
 
 ### Not there yet (know these before deploying)
 
-- **Spend is counted after the response, off the request path.** Settlements wait in a bounded queue (`database.settle_queue_entries`, 4096), and one writer writes up to 100 of them per transaction. While Postgres is up, the queue can't overflow: once queued settlements plus requests in flight reach three quarters of it, new requests get a retryable `503` until the writer catches up. That also caps one gateway at about 3,000 requests in flight by default. If a write fails, a strict request stays counted at its estimate (an overcount) and a loose request's spend is lost (an undercount); both are logged as errors with every field needed to apply the settlement by hand. Settlements still queued 2 seconds into shutdown are lost the same way, and logged. While Postgres is down, settlements are buffered and replayed instead (see below).
+- **Spend is counted after the response, off the request path.** Settlements wait in a bounded queue (`database.settle_queue_entries`, 16,384), and one writer writes up to 100 of them per transaction. While Postgres is up, the queue can't overflow: once queued settlements plus requests in flight reach three quarters of it, new requests get a retryable `503` until the writer catches up. That also caps one gateway at about 12,000 requests in flight by default. If a write fails, a strict request stays counted at its estimate (an overcount) and a loose request's spend is lost (an undercount); both are logged as errors with every field needed to apply the settlement by hand. Settlements still queued 2 seconds into shutdown are lost the same way, and logged. While Postgres is down, settlements are buffered and replayed instead (see below).
 - **Whether Anthropic bills errored requests isn't documented.** Garmr counts nothing for a request Anthropic answers with an error status (flagged `upstream_error`), and the estimate for one cut short mid-stream. The reconciliation job planned for milestone 3 will check this against Anthropic's own reports.
 - **A crash between a strict request's admission and its settlement leaves its hold counted at the estimate.** A cleanup job is planned.
 - **The outage buffer lives in memory.** Under `on_store_unavailable = allow`, requests admitted while Postgres is down are checked against in-memory counters and their ledger writes buffered, then replayed when it is back. If Garmr stops first, those writes are lost; each is logged with its replay fields. Overshoot during an outage isn't bounded by the 5% target. The buffer is shared: one org sending many requests during an outage can fill it, and then every org under `allow` gets `503` until Postgres is back (no per-org share or rate limiting yet).
 - **The admin API has one all-powerful token.** Anyone holding `GARMR_ADMIN_TOKEN` can issue keys and change every org's budgets; there are no per-org admins or SSO yet (milestone 2b), and no web console (2c). It speaks plain HTTP: keep it on loopback or a private network, behind TLS.
-- **Capacity is one instance's.** Measured limits, and how they fall as the round trip to Postgres grows, are in [operations](docs/operations.md#capacity). In short, at a 1 ms round trip: about 1,800 settlements a second for the whole gateway, about 300 strict admissions a second per org (each org's requests take turns on its counters), and strict admission adds about 9 ms at the median, 17 ms at p99 (loose about 2 and 5 ms). Several instances come in milestone 4.
+- **Capacity is one instance's.** Measured limits, and how they fall as the round trip to Postgres grows, are in [operations](docs/operations.md#capacity). In short, at a 1 ms round trip: about 1,800 settlements a second for the whole gateway, about 320 strict admissions a second per org (each org's requests take turns on its counters), and strict admission adds about 9 ms at the median, 17 ms at p99 (loose about 2 and 5 ms). Several instances come in milestone 4.
 - **No rate limiting.** Neither leaked keys nor unauthenticated floods are throttled. Only the rejection *log line* is limited, to one per second.
 - **A key revoked while Postgres is unreachable** keeps working on gateways that can't reach it, until the database is back. There is no maximum snapshot age yet, and `/healthz` doesn't report the snapshot's age; watch for the "cannot reload the control snapshot" warning.
 - **Code execution isn't billed by Garmr.** Anthropic charges the code execution tool by container time, which responses don't report per request. Budgets won't include it.
-- **Usage records are log lines, not durable accounting.** They can be lost to log rotation, dropped logs or a crash. Don't bill from them yet.
+- **Usage records are log lines, not durable accounting.** They can be lost to log rotation, dropped logs or a crash. The ledger in Postgres is durable: chargeback should come from it (or the admin API's spend), not the logs.
+- **One instance is what's tested.** Several share budgets correctly (counters and reservations live in Postgres), but each one's in-memory counters see only its own spend, which matters during an outage. Leases and tested scale-out come in milestone 4; until then see [running more than one instance](docs/operations.md#running-more-than-one-instance).
+- **Callers can't see their remaining budget.** No response headers and no "my budget" endpoint yet (milestone 3); a refusal names the budget that refused.
+- **Strict reserves the most a request could cost.** Every request holds its full `max_tokens` (and the estimate of its input) until it settles, so near a cap a large request can be refused even when its real cost would fit. Loose never refuses for that, but can overshoot a cap by whatever is in flight when it runs out.
+- **Prices change only with releases.** The built-in catalog is updated by hand from Anthropic's pricing page; until the pricing API exists, a price change needs a new release or an org price override.
 
 ## API surface
 
@@ -199,18 +215,18 @@ cargo llvm-cov --ignore-filename-regex 'src/main\.rs' --fail-under-lines 80
 cargo deny check   # advisories, licences, sources
 ```
 
-The database tests use `#[sqlx::test]`, which creates a fresh, throwaway database for each test. The tests never call the real API. They use `wiremock` and small scripted TCP servers as a fake Anthropic. To check against the real thing (this costs a few tokens), with the compose Postgres running:
+The database tests use `#[sqlx::test]`, which creates a fresh, throwaway database for each test. The tests never call the real API. They use `wiremock` and small scripted TCP servers as a fake Anthropic. To check against the real thing (this costs a few tokens):
 
 ```sh
 ANTHROPIC_API_KEY=sk-ant-... scripts/smoke-test.sh
 ```
 
-The script builds Garmr, creates a throwaway database, key, seed file and config, sends a normal and a streaming request, checks that a bad key gets `401`, that a key revoked in the database gets `401` a second later, and that `SIGTERM` shuts down cleanly, and verifies that no key appears in the logs. It drops the database afterwards.
+The script starts the compose stack afresh with a throwaway admin token, sets up a new org, developer, key and $1 budget through the admin API, sends a normal and a streaming request, checks the ledger and the spend endpoint, checks that a bad key gets `401` and a key revoked through the admin API gets `401` a second later, stops the gateway with `SIGTERM`, and verifies that no key or token appears in the logs. The smoke org stays in the compose database (`docker compose down -v` resets it).
 
 ## Roadmap
 
 1. Anthropic passthrough with usage records *(done)*
-2. Dollar and token budgets per developer and team *(in progress)*
+2. Dollar and token budgets per developer and team *(2a done: budgets, ledger, admin API; 2b, admin sign-on and roles, next)*
 3. Budget visibility, plus an OpenAI-compatible endpoint
 4. Multiple gateway instances sharing budgets
 5. Configurable actions when a budget runs out

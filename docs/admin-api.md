@@ -1,0 +1,126 @@
+# Admin API guide
+
+How to run Garmr's control plane through the admin API, task by task, on the Docker Compose demo (`docker compose up -d --build`; see the README). Every route, body and error is in [`admin-api.openapi.yaml`](admin-api.openapi.yaml); the rules every call follows (the token, error types, paging, limits) are in [operations](operations.md#admin-api).
+
+The examples use `curl` and `jq`, with the token in a header file so it stays out of your shell history and the process list (delete `~/.garmr-admin-header` when you are done):
+
+```sh
+A="http://127.0.0.1:8081/admin/v1"
+umask 077   # the files below hold secrets: readable by you only
+printf 'authorization: Bearer %s\n' "$GARMR_ADMIN_TOKEN" > ~/.garmr-admin-header
+admin() { # METHOD PATH [JSON]
+  curl -sS -X "$1" "$A$2" -H @"$HOME/.garmr-admin-header" \
+    -H 'content-type: application/json' ${3:+-d "$3"}
+}
+```
+
+## Find what the seed made
+
+The demo seed has one org (`acme`), two teams (`payments`, `search`), a developer (`alice`) in `payments`, budgets, a policy and a 10% price override. Lists are paged by ID (`?limit=` up to 500, `?after=` the previous page's `next_after`).
+
+```sh
+org=$(admin GET /orgs | jq -r '.data[] | select(.slug == "acme") | .id')
+team=$(admin GET "/orgs/$org/teams" | jq -r '.data[] | select(.slug == "payments") | .id')
+membership=$(admin GET "/teams/$team/memberships" | jq -r '.data[0].id')
+admin GET "/orgs/$org/budgets" | jq '.data[] | {scope, period, limit_micros}'
+```
+
+Money goes in as dollar strings (`"12.50"`) and comes out as integer micro-dollars (`12500000`).
+
+## Give a developer a key
+
+A key belongs to a membership: one developer in one team. A developer in two teams has two keys, and each request is charged to its key's team.
+
+```sh
+admin POST "/memberships/$membership/keys" '{"label":"laptop"}' > key.json   # umask 077 above
+jq -r .key.id key.json   # keep this to revoke it later
+jq -r .secret key.json   # sk-garmr-…: put it straight into your secret channel
+```
+
+The secret is in this response only (`Cache-Control: no-store`); Garmr keeps its SHA-256. Delete `key.json` once the key is handed over (`rm key.json`). Gateways accept the key within about a second. To register a key made elsewhere (`garmr keygen`), send `{"label": "…", "key_sha256": "…"}` instead.
+
+If the response is lost, the key exists but nobody has its secret: list the membership's keys (`GET /memberships/{id}/keys`), revoke the stray one and issue another.
+
+## Add people, teams and agents
+
+```sh
+team=$(admin POST "/orgs/$org/teams" '{"slug":"platform","name":"Platform"}' | jq -r .id)
+dev=$(admin POST "/orgs/$org/developers" \
+  '{"slug":"bob","display_name":"Bob","email":"bob@example.com"}' | jq -r .id)
+membership=$(admin POST "/teams/$team/memberships" "{\"developer_id\":\"$dev\"}" | jq -r .id)
+```
+
+An agent is registered the same way: a developer (say `invoice-agent`) with its own membership, key and budget, so it is counted and capped on its own. See [connecting clients](clients.md).
+
+Slugs are lowercase letters, digits and inner hyphens, unique in their org.
+
+## Set budgets
+
+A budget applies to one scope and one period, in dollars, tokens or both. Periods are `daily`, `weekly` (from Monday) and `monthly`, in UTC.
+
+```sh
+# The whole org, per month.
+admin POST "/orgs/$org/budgets" '{"scope":"org","period":"monthly","limit_usd":"10000.00"}'
+# One team's total, per month.
+admin POST "/orgs/$org/budgets" \
+  "{\"scope\":\"team\",\"team_id\":\"$team\",\"period\":\"monthly\",\"limit_usd\":\"2000.00\"}"
+# Each developer in the team who has no budget of their own, per day.
+admin POST "/orgs/$org/budgets" \
+  "{\"scope\":\"team_default_developer\",\"team_id\":\"$team\",\"period\":\"daily\",\"limit_usd\":\"50.00\"}"
+# One developer (a membership), per day, in dollars and tokens.
+admin POST "/orgs/$org/budgets" \
+  "{\"scope\":\"developer\",\"membership_id\":\"$membership\",\"period\":\"daily\",\"limit_usd\":\"100.00\",\"limit_tokens\":20000000}"
+```
+
+A request must fit every budget that applies to it: the org's, its team's, and its developer's own or the team default. Setting a budget again adds a new version from `effective_from` (default now); history is kept. To remove a limit, disable it: `POST /orgs/{id}/budgets/disable` with the same `scope`, target and `period`.
+
+## Choose how budgets are enforced
+
+```sh
+admin POST "/orgs/$org/policies" '{"enforcement":"strict","on_budget_exhausted":"block","on_store_unavailable":"block"}'
+# A team can only make its own settings stricter than the org's.
+admin POST "/orgs/$org/policies" "{\"team_id\":\"$team\",\"enforcement\":\"strict\"}"
+admin GET "/orgs/$org/policy"   # what the gateways enforce now
+```
+
+- `enforcement`: `strict` (the default) holds each request's estimated cost before sending, so spend stays within about 5% of a cap; `loose` refuses only once a budget is used up, which is faster but can overshoot by whatever is in flight.
+- `on_budget_exhausted`: `block` (403) or `alert` (let it through, flagged `over_limit`).
+- `on_store_unavailable`: `allow` (keep serving from memory during a Postgres outage) or `block` (503). Use `block` with more than one gateway instance.
+- `on_unknown_model`: `charge_reservation` or `block`.
+
+## Negotiated prices
+
+```sh
+# 15% off every Anthropic model, from now (the demo seed already set 10%).
+admin POST "/orgs/$org/price-overrides" '{"discount_ppm":150000}'
+admin GET /catalog | jq '.models[0]'   # the built-in prices it applies to
+```
+
+A discount is in parts per million (100000 = 10%). `rates_usd_per_mtok` replaces a model's rates outright instead.
+
+## Watch spend
+
+```sh
+admin GET "/orgs/$org/spend" \
+  | jq '.data[] | {subject_kind, today: (.periods[] | select(.period == "daily") | .spent_micros)}'
+```
+
+Spend is read from the counters in one consistent snapshot: for the org, each team and each membership, for the current day, week and month. The counters always equal the ledger. Bill from these numbers, not the gateway's logs.
+
+## Revoke or expire a key
+
+```sh
+key_id=$(jq -r .key.id key.json)
+admin PATCH "/keys/$key_id" '{"expires_at":"2026-12-31T23:59:59Z"}'  # stops working then
+admin POST "/keys/$key_id/revoke"                                   # stops within about a second
+```
+
+`"expires_at": null` clears an expiry. Revoking is final: a revoked key can't be changed or brought back. People and teams aren't deleted: archive them (`PATCH /developers/{id}` or `/teams/{id}` with `{"archived": true}`), which stops their keys too. Removing a membership (`DELETE /memberships/{id}`) revokes its keys, for good: adding the developer back restores the membership and its spend, not the keys.
+
+## Read the audit log
+
+Every change, from the seed or this API, is one audit row: the actor (`seed` or `bootstrap-admin`), the request ID from the response's `x-garmr-request-id`, and the row before and after (`before`, `after`).
+
+```sh
+admin GET "/audit?limit=20" | jq '.data[] | {at, actor, action, entity_kind, entity_id}'
+```

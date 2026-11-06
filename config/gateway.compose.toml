@@ -1,0 +1,19 @@
+# Garmr's config inside `docker compose up` (compose.yaml). Local only.
+# Secrets come from the environment: ANTHROPIC_API_KEY, GARMR_ADMIN_TOKEN and
+# DATABASE_URL (set by compose.yaml).
+
+[server]
+# Every interface inside the container; compose publishes it on
+# 127.0.0.1:8080 only.
+listen_addr = "0.0.0.0:8080"
+
+[admin]
+# Published on 127.0.0.1:8081 only. Garmr warns that it listens beyond
+# loopback: inside the container that is expected.
+listen_addr = "0.0.0.0:8081"
+
+[database]
+# The demo org, teams, developer, budgets, policy and price override, applied on first start
+# (config/seed.example.toml, mounted here). It holds no keys: issue them
+# through the admin API (docs/admin-api.md).
+seed_file = "/etc/garmr/seed.toml"

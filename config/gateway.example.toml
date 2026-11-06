@@ -47,8 +47,10 @@ listen_addr = "127.0.0.1:8080"
 # budget store counts as unavailable.
 # reserve_timeout_ms = 250
 # Settlements (the real cost of finished requests) waiting to be written
-# (64 to 1000000). If the queue fills, the newest are dropped and logged.
-# settle_queue_entries = 4096
+# (64 to 1000000; about 1 KB each). Requests in flight count against it too:
+# past three quarters, new requests get 503 until the writer catches up, so
+# this also caps requests in flight (about 12,000 by default).
+# settle_queue_entries = 16384
 # Ledger writes buffered while Postgres is down, under the `allow` outage
 # policy (2 to 200000; about 1-2 KB each). Each request admitted during an
 # outage keeps room for its writes; when none is left, requests get 503

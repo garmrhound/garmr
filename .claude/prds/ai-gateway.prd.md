@@ -48,7 +48,7 @@ Decided 2026-11-06 from the 2a Task 13 measurements (`docs/operations.md#capacit
 | Sustained requests per second with no lost spend | 500 | ~1,800 settlements/s |
 | Strict admissions per second for one org | 250 | ~320 |
 | Requests at once on one key, nearly all admitted | 100 | 100: 98%; 50: all |
-| Requests in flight | ~3,000 (three quarters of the settlement queue; configurable) | enforced |
+| Requests in flight | ~12,000 (three quarters of the settlement queue; configurable) | enforced |
 | Past any limit | a retryable 503, never silently lost spend | holds while Postgres is up |
 
 ## Requirements
@@ -133,7 +133,7 @@ Decided 2026-11-06 from the 2a Task 13 measurements (`docs/operations.md#capacit
 | # | Milestone | Outcome | Status | Plan |
 |---|---|---|---|---|
 | 1 | Anthropic passthrough | A developer calls Claude through the gateway with a gateway-issued key, including streaming. Usage is logged per developer and team. | complete | `.claude/plans/ai-gateway-m1-anthropic-passthrough.plan.md` |
-| 2a | Dollar & token budgets | Budgets per developer and team are enforced, with reset periods, from a Postgres ledger. Costs come from the built-in price catalog with org overrides. Admin API with a bootstrap token and an audit log. Outage and exhaustion policies are selectable, and so is the enforcement strategy: strict (reserve the estimate before sending) or loose (refuse only once a budget is used up, charge after the response). | in-progress | `.claude/plans/ai-gateway-m2a-budgets.plan.md` |
+| 2a | Dollar & token budgets | Budgets per developer and team are enforced, with reset periods, from a Postgres ledger. Costs come from the built-in price catalog with org overrides. Admin API with a bootstrap token and an audit log. Outage and exhaustion policies are selectable, and so is the enforcement strategy: strict (reserve the estimate before sending) or loose (refuse only once a budget is used up, charge after the response). | complete | `.claude/plans/ai-gateway-m2a-budgets.plan.md` |
 | 2b | Admin access & tooling | Single sign-on and roles for admins (org admin, team manager, finance). `garmr admin` command line. Budget import as code. An MCP server (`garmr mcp`) for managing Garmr from AI agents: a client of the admin API with a scoped token, read-only tools first, dry-run previews for destructive changes, agent identity in the audit log. | pending | — |
 | 2c | Control-plane UI | A web UI over the admin API: organisations, teams, developers, keys, budgets, price overrides, outage, exhaustion and enforcement policies, and the audit log. Once milestone 3 lands, a provider-cost view: Anthropic's reported cost beside Garmr's recorded spend. | pending | — |
 | 3 | Budget visibility | Remaining budget appears in response headers and from the "my budget" endpoint. Prometheus metrics. Provider reconciliation: a report-only job (hourly or daily) compares Garmr's ledger with Anthropic's usage and cost reports and warns on drift; the provider's cost is shown beside Garmr's in the dashboard. | pending | — |
@@ -175,4 +175,4 @@ Decided 2026-11-06 from the 2a Task 13 measurements (`docs/operations.md#capacit
 | Solo-maintainer bandwidth | High | Medium | Narrow scope; recruit contributors after the OSS release |
 
 ---
-*Status: DRAFT. Milestone 1 complete. Milestone 2 design decisions are in `docs/adr/`; planning for 2a next via /plan.*
+*Status: DRAFT. Milestones 1 and 2a complete. Milestone 2 design decisions are in `docs/adr/`; 2b (admin sign-on and roles) is next to plan.*

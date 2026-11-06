@@ -58,10 +58,10 @@ Every route, body and error is in [`admin-api.openapi.yaml`](admin-api.openapi.y
 - **Every change goes through the admin service**, so it follows the same rules as the seed and writes one audit row (actor `bootstrap-admin`, with the response's `x-garmr-request-id`). `GET /admin/v1/audit` pages through the log.
 - **A new key's secret is in the create response only** (`Cache-Control: no-store`); Garmr keeps its SHA-256. To move an existing key, send its `key_sha256` instead. Gateways accept a new key within about a second.
 - **Money in, dollars as strings** (`"limit_usd": "12.50"`); **money out, integer micro-dollars** (`limit_micros`).
-- **Errors** are `{"error": {"type", "message"}}`, with a stable `type`: `invalid_request` 400 (including unknown fields), `authentication_error` 401, `not_found` 404, `conflict`/`inactive`/`limit_reached`/`forbidden_change` 409, `request_too_large` 413 (over 64 KiB), `invalid_reference` 422, `busy`/`unavailable` 503 (with `Retry-After: 1`). Messages never echo the request or the database.
+- **Errors** are `{"error": {"type", "message"}}`, with a stable `type`: `invalid_request` 400 (including unknown fields), `authentication_error` 401, `not_found` 404, `conflict`/`inactive`/`limit_reached`/`forbidden_change` 409, `request_too_large` 413 (over 64 KiB), `invalid_reference` 422, `busy`/`unavailable` 503 (with `Retry-After: 1`); also `method_not_allowed` 405 and `internal` 500, and a wrong content type is `invalid_request` (415). Messages never echo the request or the database.
 - **The admin API can't starve the gateway.** It has its own pool of 4 database connections (every statement limited to 5 s, lock waits to 2 s), handles at most 8 requests at once, and gives each 10 s, body included.
 - **If the create response is lost** (the client disconnects, or gets a 503 timeout, after the key is committed), the key exists but nobody has its secret. Before retrying, list the membership's keys; revoke the stray one and issue another.
-- **Behind PgBouncer** in transaction mode, set `ignore_startup_parameters = options`: the admin pool sets its timeouts as startup options.
+- **Behind PgBouncer** (session mode only: see [running more than one instance](#running-more-than-one-instance)), set `ignore_startup_parameters = options`: the admin pool sets its timeouts as startup options.
 - **The token is all-powerful.** Treat it like the database password. Keep the port on loopback or a private network, behind TLS; Garmr warns at startup otherwise. Gateway keys never open it, and a wrong token is logged (at most once a second), never the token itself.
 - **Policies in effect** (`GET …/orgs/{id}/policy`, `…/teams/{id}/policy`) come from the gateway's own snapshot, so they show exactly what is enforced; a change appears within about a second.
 
@@ -186,7 +186,7 @@ flowchart LR
 
 Points to know:
 
-- Run **one instance** for now. Keys are shared through Postgres, and every instance picks up changes within a second, but budgets will be per instance until milestone 4 shares them.
+- Run **one instance** for now. Keys are shared through Postgres, and every instance picks up changes within a second, and several instances share budgets through Postgres (see [running more than one instance](#running-more-than-one-instance)); leases and tested scale-out come in milestone 4.
 - **Postgres outages:** a running gateway keeps accepting the keys it last loaded and logs a warning with the snapshot's age on every failed reload. Budgets follow each org's `on_store_unavailable` policy (see [budget store outages](#budget-store-outages)). It can't start without the database.
 - **Behind a load balancer, the logged peer IP is the balancer's.** `X-Forwarded-For` is deliberately ignored.
 - Garmr has **no rate limiting yet**, and a key passed in the environment is visible through `docker inspect`. The README's "Not there yet" list covers both.
@@ -216,7 +216,7 @@ stateDiagram-v2
     end note
 ```
 
-- **The in-memory counters.** Loaded for the current periods at startup, then moved by every change the gateway commits or buffers (a strict hold, a settlement). Garmr runs as one instance, so nothing else writes the counters and the copy stays exact. Strict requests hold their estimate in memory; loose ones are checked against it.
+- **The in-memory counters.** Loaded for the current periods at startup, then moved by every change the gateway commits or buffers (a strict hold, a settlement). With one instance nothing else writes the counters, so the copy stays exact; with several, each copy sees only its own instance's spend (see [running more than one instance](#running-more-than-one-instance)). Strict requests hold their estimate in memory; loose ones are checked against it.
 - **The buffer** holds up to `database.outage_buffer_entries` writes (50 000; about 1–2 KB each). It is shared by every org: one org sending many requests during an outage can fill it for all. A request admitted during an outage keeps room for its writes (two for strict: its hold and its settlement; one for loose), so its settlement always fits. When there is no room left, every request under `allow` gets `503` until the buffer drains, with one error log. A settlement of a request admitted before the outage needs a free slot, or is lost and logged.
 - **Replay** writes each entry exactly as it would have been written, flagged `during_outage`. A request ID already in the ledger (say, a reservation that committed just as the connection dropped) adds nothing twice. Tested: after replay, the ledger and counters match those of the same requests sent with no outage.
 - **Stopping mid-outage loses the buffer.** At shutdown Garmr gives Postgres the 2 s flush window to come back; past that it logs every buffered write with its replay fields, then the count and amount lost.
@@ -243,8 +243,34 @@ What sets each limit:
 - **Settlements** are written by one task on its own two connections, up to 100 per transaction. Under load each batch takes about as long as one settlement used to (about 8 round trips plus a disk flush), so throughput grows with the batch.
 - **Strict admissions in one org take turns.** Each holds the org's counter rows from its lock to its commit (two round trips plus the flush), about 5 round trips in all. More orgs add throughput until the pool's 16 connections run out.
 - **Bursts queue for connections.** Admission waits up to 2 s for one of the pool's connections (`503` past that), then has `database.reserve_timeout_ms` (250 ms) for the reservation itself, including the wait for the org's counter lock. Up to 50 requests at once on one key are all admitted; at 100 to 400 at once a few percent wait past the lock timeout and get `503`, which SDKs retry.
-- **In flight:** at most three quarters of `database.settle_queue_entries` (about 3,000 by default) requests at once, shared by every org. Past that, new requests get `503` until settlements catch up.
+- **In flight:** at most three quarters of `database.settle_queue_entries` (about 12,000 by default) requests at once, shared by every org. Past that, new requests get `503` until settlements catch up.
 - **Connections:** the gateway opens up to `database.max_connections` (16) for admission, 2 for the settlement writer, 4 for the admin API and 1 for change notices. Size Postgres's `max_connections` for that per instance.
+
+### Sizing example
+
+An enterprise is one org (one company per deployment), so every request shares the org's counters. Take 2,000 developers and 300 agents. These rates are estimates, not measurements: about 40% of developers active at once, each sending a request every 7 s or so, and each agent every 3 s.
+
+| | Estimate | Limit at a 1 ms round trip | Use |
+|---|---|---|---|
+| Requests per second at peak | ~120 (developers) + ~100 (agents) = **~220** | | |
+| Settlements | 220/s | ~1,800/s | 12% |
+| Strict admissions for the org | 220/s | ~320/s | **70%**: latency climbs as it fills (p99 past 200 ms at 16 at once); loose, or a reservation in one statement (next), for more |
+| Requests in flight | 220/s × ~20 s per streamed reply = **~4,400** | ~12,000 (three quarters of 16,384) | 37% |
+
+Requests in flight are the number to watch: streamed replies last 10–60 s, so a modest rate keeps thousands open. Raise `database.settle_queue_entries` (about 1 KB each) if long agent runs push it up.
+
+## Running more than one instance
+
+Only one instance is tested; leases and tested scale-out come in milestone 4. Several instances against one Postgres work today, with these limits:
+
+- **Budgets still hold.** Counters and strict reservations live in Postgres, locked in one order, so every instance sees one total; loose reads Postgres too. Key and policy changes reach every instance by change notice, within about a second.
+- **What grows with instances:** settlements (each has its own writer), loose admissions, and requests in flight (each has its own queue). **What doesn't:** strict admissions per org stay at about 320 a second in total at a 1 ms round trip, because every instance takes turns on the same counter rows.
+- **Use `on_store_unavailable = block`.** Each instance's in-memory counters hold its own spend only, so during an outage under `allow` each would admit against a total that leaves out the others': overshoot grows with the number of instances.
+- **Count Postgres connections.** Each instance opens up to `database.max_connections` (16), 2 for the writer, 4 for the admin API and 1 for change notices: about 23. Twenty instances need more than Postgres's default 100: raise Postgres's `max_connections`, or lower `database.max_connections` per instance. Garmr uses one `DATABASE_URL` for everything, including its change listener (`LISTEN` needs a session) and the migration lock, so a transaction-mode pooler such as PgBouncer in transaction mode doesn't work yet; session mode does, but saves no connections. A separate URL for the listener is a follow-up.
+- **Scale in gently.** On SIGTERM an instance drains for 7 s, then flushes settlements for 2 s: give it at least 10 s (`terminationGracePeriodSeconds`). Streams still open after 7 s are cut and charged at their estimate (an overcount); settlements not flushed, and anything in its outage buffer, are logged as lost.
+- **Scale out freely.** A new instance loads keys, rules and current spend at startup; migrations take an advisory lock and are expand-only, so instances of two versions can run together.
+- **Expose one admin API.** Every instance serves it with the same token; reach it on one, privately.
+- **Scale on requests in flight and the 503 rate**, not CPU: Garmr is mostly waiting on Anthropic and Postgres.
 
 ## Container build
 

@@ -44,10 +44,14 @@ const DEFAULT_DATABASE_CONNECT_TIMEOUT_SECS: u64 = 5;
 /// revocation can take while the listener is reconnecting.
 /// Server-tool uses assumed when a tool sets no `max_uses`.
 const SERVER_TOOL_USES: std::ops::RangeInclusive<u64> = 0..=1000;
-/// Settlements waiting to be written; past it, the newest are dropped
-/// (and logged): a strict hold stays at its estimate.
+/// Settlements waiting to be written. Admission keeps room for every
+/// request in flight and answers 503 past three quarters, so while Postgres
+/// is up the queue never fills.
 const SETTLE_QUEUE_ENTRIES: std::ops::RangeInclusive<usize> = 64..=1_000_000;
-const DEFAULT_SETTLE_QUEUE_ENTRIES: usize = 4096;
+/// Room for the settlements of ~12,000 requests in flight (three quarters):
+/// replies stream for 10–60 s, so a few hundred requests a second keep
+/// thousands open. About 1 KB each.
+const DEFAULT_SETTLE_QUEUE_ENTRIES: usize = 16_384;
 const OUTAGE_BUFFER_ENTRIES: std::ops::RangeInclusive<usize> = 2..=200_000;
 const DEFAULT_OUTAGE_BUFFER_ENTRIES: usize = 50_000;
 /// How long a budget check may take before the store counts as down.

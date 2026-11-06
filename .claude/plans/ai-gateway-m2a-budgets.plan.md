@@ -836,6 +836,7 @@ Each task is test-first: RED, then GREEN, with Arrange-Act-Assert tests. 🔒 ma
     - Batches cross orgs, so one hot org's counters can hold a batch, and so other orgs' settlements, for up to the 2 s lock timeout. Group by org if that shows up.
     - `WRITE_LIMIT` (2.5 s) is less than the sum of a batch's statement timeouts, so a slow batch is cut off client-side and redone one by one. That is safe, but slow.
     - The back-pressure 503 has no `Retry-After` header.
+    - One `DATABASE_URL` serves the pool, the change listener (`LISTEN`) and the migration lock, so a transaction-mode pooler (PgBouncer) can't sit in front yet. Add a separate listener and migration URL before many instances (Task 14 docs say so).
     - Generic plans for the `unnest` joins on a large `spend_counters` table (a seq scan risk): `EXPLAIN` at about 1M rows.
     - Tests not written: a shutdown with a batch in flight; the `CONNECTION_WAIT` 503; concurrent admissions racing the mark.
     - One full-suite run (of about 20) had an extra failure that didn't come back; watch for flakiness in `tests/overshoot`.
@@ -882,6 +883,41 @@ Each task is test-first: RED, then GREEN, with Arrange-Act-Assert tests. 🔒 ma
     - an enterprise sizing example in the capacity section: one org, 2,000 developers and 300 agents, about 210 requests/s at peak, checked against each limit.
   - **Also:** update the CLAUDE.md module map, and mark PRD row 2a complete with a link to this plan.
 - **Validate**: `docker compose up` from clean works following the README; the smoke test passes; every doc claim is checked against the code.
+- **Done (2026-11-06)**:
+  - **Compose:**
+    - a `garmr` service, built from the Dockerfile, started once Postgres is healthy;
+    - `ANTHROPIC_API_KEY` and `GARMR_ADMIN_TOKEN` passed through from the shell (unset means Garmr refuses to start, with the variable's name in the error);
+    - ports 8080 and 8081 on 127.0.0.1 only, and `stop_grace_period: 10s`;
+    - `config/gateway.compose.toml`, with the demo seed `config/seed.example.toml` mounted. `.gitignore` had hidden the compose config (security review, HIGH); it is now un-ignored. `.dockerignore` already allowlisted `migrations/` and `catalog/`.
+    - Checked from clean: `docker compose down -v`, then `up -d --build`; the seed applied, the admin API answered, and no error was logged.
+  - **Smoke test** (`scripts/smoke-test.sh`) rewritten for the compose stack:
+    - a throwaway admin token per run; the setup goes through the admin API (org, team, developer, membership, key, $1 budget), and the new key is probed live without reaching Anthropic;
+    - requests: one normal, one streaming;
+    - checks: the ledger has a reserve and a settle for each, the spend endpoint counts them, a bad key and a key revoked through the API get 401, SIGTERM exits 0, there are two usage records, and no key or token appears in the logs;
+    - secrets stay out of argv, inside a `umask 077` mktemp directory, and IDs are checked as UUIDs.
+    - A dry run (the Anthropic calls cut) passes; **the full run is the user's** (real key).
+  - **Capacity follow-ups:**
+    - `settle_queue_entries` now defaults to 16,384 (test first), which allows ~12,000 requests in flight;
+    - operations gains "Sizing example" and "Running more than one instance".
+  - **Docs:**
+    - `docs/admin-api.md`, the task-by-task guide; every command was run against compose, and the run fixed the audit field names and the order of expire then revoke;
+    - `docs/clients.md`: Claude Code (environment variables, `apiKeyHelper`, managed settings with `allowedProviders: ["customEndpoint"]`, egress blocking as the real enforcement), the SDKs, agents, and what doesn't work yet. The Claude Code facts were checked against its docs.
+    - the README: a compose quick start (not production), new "Not there yet" items, and the smoke test text;
+    - the docs index, the CLAUDE.md commands, the Dockerfile comment (7 s drain plus 2 s flush), and the PRD (2a complete).
+  - **Review** (security, plus a docs-accuracy check of every claim against the code). No CRITICAL. Fixed:
+    - the ignored compose config (HIGH);
+    - secrets in `grep`'s arguments;
+    - files the guide writes are now created `umask 077`;
+    - the PgBouncer advice: Garmr's one `DATABASE_URL` also serves `LISTEN` and the migration lock, so transaction mode can't work yet;
+    - stale multi-instance lines in operations;
+    - removing a membership revokes its keys;
+    - sizing arithmetic (~220/s);
+    - a 403 can also mean an unpriced model.
+  - **Found:** Claude Code posts to `/v1/messages?beta=true`. Garmr serves it, but the query isn't forwarded (betas travel in `anthropic-beta`); the client check should confirm nothing depends on it. It also tries `count_tokens` (optional; it falls back to an estimate) and `HEAD /api/hello`.
+  - **Not done (the user's):**
+    - the full smoke test;
+    - the Claude Code client check, listing the paths Garmr answered 404 and recording them here.
+  - **Skipped:** the optional ADR 0005 (money unit and estimate rules); `docs/usage-accounting.md` and the code comments already state both.
 
 ## Validation
 
