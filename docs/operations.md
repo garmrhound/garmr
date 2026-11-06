@@ -40,7 +40,7 @@ Revocation is permanent: the database refuses to un-revoke a key. Prefer the adm
 
 ## Admin API
 
-Off unless the config has an `[admin]` section. It listens on its own port (`[admin] listen_addr`, default `127.0.0.1:8081`), never the gateway's, and every request needs the admin token:
+Off unless the config has an `[admin]` section. It listens on its own port (`[admin] listen_addr`, default `127.0.0.1:8081`), never the gateway's, and every request needs the bootstrap admin token or an admin key (see [admin keys](admin-api.md#use-an-admin-key-instead-of-the-bootstrap-token)):
 
 ```sh
 export GARMR_ADMIN_TOKEN="$(openssl rand -hex 32)"   # set it for Garmr too
@@ -55,14 +55,14 @@ curl -s -H "$H" "$A/orgs/<org id>/spend"
 
 Every route, body and error is in [`admin-api.openapi.yaml`](admin-api.openapi.yaml). The essentials:
 
-- **Every change goes through the admin service**, so it follows the same rules as the seed and writes one audit row (actor `bootstrap-admin`, with the response's `x-garmr-request-id`). `GET /admin/v1/audit` pages through the log.
+- **Every change goes through the admin service**, so it follows the same rules as the seed and writes one audit row naming the caller (`bootstrap-admin`, or `admin-key:<name>`), with the response's `x-garmr-request-id`. `GET /admin/v1/audit` pages through the log.
 - **A new key's secret is in the create response only** (`Cache-Control: no-store`); Garmr keeps its SHA-256. To move an existing key, send its `key_sha256` instead. Gateways accept a new key within about a second.
 - **Money in, dollars as strings** (`"limit_usd": "12.50"`); **money out, integer micro-dollars** (`limit_micros`).
-- **Errors** are `{"error": {"type", "message"}}`, with a stable `type`: `invalid_request` 400 (including unknown fields), `authentication_error` 401, `not_found` 404, `conflict`/`inactive`/`limit_reached`/`forbidden_change` 409, `request_too_large` 413 (over 64 KiB), `invalid_reference` 422, `busy`/`unavailable` 503 (with `Retry-After: 1`); also `method_not_allowed` 405 and `internal` 500, and a wrong content type is `invalid_request` (415). Messages never echo the request or the database.
+- **Errors** are `{"error": {"type", "message"}}`, with a stable `type`: `invalid_request` 400 (including unknown fields), `authentication_error` 401, `permission_error` 403 (an admin key issuing an admin key), `not_found` 404, `conflict`/`inactive`/`limit_reached`/`forbidden_change` 409, `request_too_large` 413 (over 64 KiB), `invalid_reference` 422, `busy`/`unavailable` 503 (with `Retry-After: 1`); also `method_not_allowed` 405 and `internal` 500, and a wrong content type is `invalid_request` (415). Messages never echo the request or the database.
 - **The admin API can't starve the gateway.** It has its own pool of 4 database connections (every statement limited to 5 s, lock waits to 2 s), handles at most 8 requests at once, and gives each 10 s, body included.
 - **If the create response is lost** (the client disconnects, or gets a 503 timeout, after the key is committed), the key exists but nobody has its secret. Before retrying, list the membership's keys; revoke the stray one and issue another.
 - **Behind PgBouncer** (session mode only: see [running more than one instance](#running-more-than-one-instance)), set `ignore_startup_parameters = options`: the admin pool sets its timeouts as startup options.
-- **The token is all-powerful.** Treat it like the database password. Keep the port on loopback or a private network, behind TLS; Garmr warns at startup otherwise. Gateway keys never open it, and a wrong token is logged (at most once a second), never the token itself.
+- **The bootstrap token and every admin key are nearly all-powerful.** The only difference: just the bootstrap token can issue admin keys, so a leaked key can't create a replacement for itself; any admin key can revoke any other (refused from its next request). Treat each like the database password. Give each person or script their own admin key and revoke it when they leave; keep the bootstrap token for issuing keys and emergencies, since rotating it needs a restart. Keep the port on loopback or a private network, behind TLS; Garmr warns at startup otherwise. Gateway keys never open it, and a wrong token is logged (at most once a second), never the token itself. A token shaped exactly like an admin key costs one indexed lookup, so a flood of made-up keys can fill the admin API's 8 request slots (callers then get `503 busy`); there is no per-client limit yet (milestone 7).
 - **Policies in effect** (`GET …/orgs/{id}/policy`, `…/teams/{id}/policy`) come from the gateway's own snapshot, so they show exactly what is enforced; a change appears within about a second.
 
 ## Startup

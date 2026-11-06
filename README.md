@@ -4,7 +4,7 @@ A lean LLM gateway, written in Rust, that enforces **dollar and token budgets pe
 
 Garmr sits between your developers and Anthropic. Each developer gets their own gateway key. Garmr checks the key, forwards the request with your real Anthropic key, streams the response back untouched, and writes one usage record per request saying who spent what.
 
-> **Status: milestone 2a complete (budgets).** Garmr authenticates, proxies and meters `POST /v1/messages`, streaming included. Keys, orgs, teams, developers, budgets and policies live in Postgres, and a revoked key normally stops working within a second (at most `refresh_interval_secs`, 30 s by default, while Postgres is reachable). Requests are checked against budgets before they are sent, strictly or loosely per org (a team can only tighten its org's settings), and each response's real cost is counted against them afterwards.
+> **Status: milestones 2a and 2b complete (budgets, admin keys).** Garmr authenticates, proxies and meters `POST /v1/messages`, streaming included. Keys, orgs, teams, developers, budgets and policies live in Postgres, and a revoked key normally stops working within a second (at most `refresh_interval_secs`, 30 s by default, while Postgres is reachable). Requests are checked against budgets before they are sent, strictly or loosely per org (a team can only tighten its org's settings), and each response's real cost is counted against them afterwards.
 
 ## Quick start with Docker Compose
 
@@ -174,16 +174,16 @@ Records never contain prompts, responses or keys. Requests with a bad gateway ke
 ### Not there yet (know these before deploying)
 
 - **Spend is counted after the response, off the request path.** Settlements wait in a bounded queue (`database.settle_queue_entries`, 16,384), and one writer writes up to 100 of them per transaction. While Postgres is up, the queue can't overflow: once queued settlements plus requests in flight reach three quarters of it, new requests get a retryable `503` until the writer catches up. That also caps one gateway at about 12,000 requests in flight by default. If a write fails, a strict request stays counted at its estimate (an overcount) and a loose request's spend is lost (an undercount); both are logged as errors with every field needed to apply the settlement by hand. Settlements still queued 2 seconds into shutdown are lost the same way, and logged. While Postgres is down, settlements are buffered and replayed instead (see below).
-- **Whether Anthropic bills errored requests isn't documented.** Garmr counts nothing for a request Anthropic answers with an error status (flagged `upstream_error`), and the estimate for one cut short mid-stream. The reconciliation job planned for milestone 3 will check this against Anthropic's own reports.
+- **Whether Anthropic bills errored requests isn't documented.** Garmr counts nothing for a request Anthropic answers with an error status (flagged `upstream_error`), and the estimate for one cut short mid-stream. The reconciliation job planned for milestone 6 will check this against Anthropic's own reports.
 - **A crash between a strict request's admission and its settlement leaves its hold counted at the estimate.** A cleanup job is planned.
 - **The outage buffer lives in memory.** Under `on_store_unavailable = allow`, requests admitted while Postgres is down are checked against in-memory counters and their ledger writes buffered, then replayed when it is back. If Garmr stops first, those writes are lost; each is logged with its replay fields. Overshoot during an outage isn't bounded by the 5% target. The buffer is shared: one org sending many requests during an outage can fill it, and then every org under `allow` gets `503` until Postgres is back (no per-org share or rate limiting yet).
-- **The admin API has one all-powerful token.** Anyone holding `GARMR_ADMIN_TOKEN` can issue keys and change every org's budgets; there are no per-org admins or SSO yet (milestone 2b), and no web console (2c). It speaks plain HTTP: keep it on loopback or a private network, behind TLS.
-- **Capacity is one instance's.** Measured limits, and how they fall as the round trip to Postgres grows, are in [operations](docs/operations.md#capacity). In short, at a 1 ms round trip: about 1,800 settlements a second for the whole gateway, about 320 strict admissions a second per org (each org's requests take turns on its counters), and strict admission adds about 9 ms at the median, 17 ms at p99 (loose about 2 and 5 ms). Several instances come in milestone 4.
-- **No rate limiting.** Neither leaked keys nor unauthenticated floods are throttled. Only the rejection *log line* is limited, to one per second.
+- **Admin credentials can do almost everything.** Admin keys give each person or script their own revocable key, named in the audit log, but there are no roles: anyone with an admin key or `GARMR_ADMIN_TOKEN` can issue gateway keys and change every org's budgets. Only `GARMR_ADMIN_TOKEN` can issue admin keys. Rotating `GARMR_ADMIN_TOKEN` needs a restart. No SSO and no web console yet (parked; the UI is milestone 12). It speaks plain HTTP: keep it on loopback or a private network, behind TLS.
+- **Capacity is one instance's.** Measured limits, and how they fall as the round trip to Postgres grows, are in [operations](docs/operations.md#capacity). In short, at a 1 ms round trip: about 1,800 settlements a second for the whole gateway, about 320 strict admissions a second per org (each org's requests take turns on its counters), and strict admission adds about 9 ms at the median, 17 ms at p99 (loose about 2 and 5 ms). Several instances come in milestone 11.
+- **No rate limiting (milestone 7).** Neither leaked keys nor unauthenticated floods are throttled. On the admin port, made-up admin keys each cost one database lookup, so a flood can fill its 8 request slots. Only the rejection *log line* is limited, to one per second.
 - **A key revoked while Postgres is unreachable** keeps working on gateways that can't reach it, until the database is back. There is no maximum snapshot age yet, and `/healthz` doesn't report the snapshot's age; watch for the "cannot reload the control snapshot" warning.
 - **Code execution isn't billed by Garmr.** Anthropic charges the code execution tool by container time, which responses don't report per request. Budgets won't include it.
 - **Usage records are log lines, not durable accounting.** They can be lost to log rotation, dropped logs or a crash. The ledger in Postgres is durable: chargeback should come from it (or the admin API's spend), not the logs.
-- **One instance is what's tested.** Several share budgets correctly (counters and reservations live in Postgres), but each one's in-memory counters see only its own spend, which matters during an outage. Leases and tested scale-out come in milestone 4; until then see [running more than one instance](docs/operations.md#running-more-than-one-instance).
+- **One instance is what's tested.** Several share budgets correctly (counters and reservations live in Postgres), but each one's in-memory counters see only its own spend, which matters during an outage. Leases and tested scale-out come in milestone 11; until then see [running more than one instance](docs/operations.md#running-more-than-one-instance).
 - **Callers can't see their remaining budget.** No response headers and no "my budget" endpoint yet (milestone 3); a refusal names the budget that refused.
 - **Strict reserves the most a request could cost.** Every request holds its full `max_tokens` (and the estimate of its input) until it settles, so near a cap a large request can be refused even when its real cost would fit. Loose never refuses for that, but can overshoot a cap by whatever is in flight when it runs out.
 - **Prices change only with releases.** The built-in catalog is updated by hand from Anthropic's pricing page; until the pricing API exists, a price change needs a new release or an org price override.
@@ -195,7 +195,7 @@ Records never contain prompts, responses or keys. Requests with a bad gateway ke
 | `POST /v1/messages` | gateway key | Anthropic Messages API, streaming and non-streaming. |
 | `GET /healthz` | none | Returns `ok`. |
 | anything else | none | `404 not_found_error`. Logged as "no such route" with the method and path (never the query; a segment that looks like a key, or is over 32 bytes, is `<redacted>`), at most one line a second, so you can see what clients ask for. |
-| `/admin/v1/…` | admin token | Only on the admin listener (`[admin] listen_addr`). Orgs, teams, developers, memberships, keys, budgets, policies and price overrides; current spend, the price catalog and the audit log. Described in [`docs/admin-api.openapi.yaml`](docs/admin-api.openapi.yaml); see [operations](docs/operations.md#admin-api). |
+| `/admin/v1/…` | admin token or admin key | Only on the admin listener (`[admin] listen_addr`). Orgs, teams, developers, memberships, keys, admin keys, budgets, policies and price overrides; current spend, the price catalog and the audit log. Described in [`docs/admin-api.openapi.yaml`](docs/admin-api.openapi.yaml); see [operations](docs/operations.md#admin-api). |
 
 Errors use Anthropic's error shape (`{"type":"error","error":{"type":…,"message":…}}`), so SDKs handle them as usual. Every response carries `x-garmr-request-id`, and Anthropic's own `request-id` header is passed through.
 
@@ -226,13 +226,22 @@ The script starts the compose stack afresh with a throwaway admin token, sets up
 
 ## Roadmap
 
+Re-prioritised 2026-11-06 around any provider behind one budget model; the full table is in the PRD.
+
 1. Anthropic passthrough with usage records *(done)*
-2. Dollar and token budgets per developer and team *(2a done: budgets, ledger, admin API; 2b, admin sign-on and roles, next)*
-3. Budget visibility, plus an OpenAI-compatible endpoint
-4. Multiple gateway instances sharing budgets
-5. Configurable actions when a budget runs out
-6. More providers
-7. Enterprise identity
+2. Dollar and token budgets per developer and team *(done: 2a budgets, 2b admin service keys)*
+3. Developer visibility: remaining budget in headers and an endpoint, metrics
+4. A second provider: OpenAI-compatible upstreams (OpenAI, vLLM, Ollama and others)
+5. An OpenAI-compatible endpoint for clients
+6. Reconciliation against each provider's own usage and cost reports
+7. Rate limits per key
+8. Google Vertex AI
+9. Amazon Bedrock
+10. Routing, fallback and a cheaper-model action
+11. Separate gateway and admin deployables, and several instances sharing state
+12. A web UI for the admin API
+
+Parked: SSO and roles for admins, an admin CLI, an MCP server.
 
 ## License
 

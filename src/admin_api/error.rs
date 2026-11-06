@@ -61,6 +61,12 @@ impl ApiError {
         )
     }
 
+    /// A valid caller asking for something its credential may not do.
+    #[must_use]
+    pub fn forbidden(message: &'static str) -> Self {
+        Self::new(StatusCode::FORBIDDEN, "permission_error", message)
+    }
+
     #[must_use]
     pub fn no_route() -> Self {
         Self::new(StatusCode::NOT_FOUND, "not_found", "no such admin route")

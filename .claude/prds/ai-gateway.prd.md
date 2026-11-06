@@ -96,8 +96,11 @@ Decided 2026-11-06 from the 2a Task 13 measurements (`docs/operations.md#capacit
 - Gateway settings come from config files; organisations, budgets and keys from the admin API.
 
 ### Provider API
-- The MVP supports **Anthropic models only**, including streaming responses.
-- The gateway accepts **both** request formats: Anthropic's native Messages API and the OpenAI-compatible Chat Completions API.
+- The gateway serves **any configured LLM provider** behind one budget model, including streaming. Providers are added one at a time, in the order of the milestone table.
+- Each provider's wire format, auth, model IDs and usage dimensions stay at that provider's edge. Budgets, the ledger, policies and rate limits stay provider-neutral.
+- Requests route by model name to a configured provider. Fallback is only before the first byte of a response.
+- The gateway accepts **both** request formats from clients: Anthropic's native Messages API and the OpenAI-compatible Chat Completions API. Same-format pass-through is exact. Cross-format translation covers only the features both sides support; anything else is refused with a clear error.
+- API keys are the security model: gateway keys for developers and agents, service keys for admins. SSO is parked.
 
 ### Clients
 - A client connects by changing only its base URL and key. No Garmr-specific SDK.
@@ -125,23 +128,29 @@ Decided 2026-11-06 from the 2a Task 13 measurements (`docs/operations.md#capacit
 - Platform-specific deployment (Cloud Run, Kubernetes CRDs). The target is a generic container first.
 - Billing, invoicing, chargeback exports: post-MVP.
 - OIDC/JWT and identity-provider groups: v2.
-- Providers other than Anthropic: next milestone.
+- Providers other than Anthropic: milestones 4 to 10, in the order of the table.
 
 ## Delivery Milestones
 <!-- Status: pending | in-progress | complete -->
+
+Re-prioritised and confirmed 2026-11-06. Order: budgets stay trustworthy first, then providers are added one at a time, then the operational and UI work. Former numbers are in brackets.
 
 | # | Milestone | Outcome | Status | Plan |
 |---|---|---|---|---|
 | 1 | Anthropic passthrough | A developer calls Claude through the gateway with a gateway-issued key, including streaming. Usage is logged per developer and team. | complete | `.claude/plans/ai-gateway-m1-anthropic-passthrough.plan.md` |
 | 2a | Dollar & token budgets | Budgets per developer and team are enforced, with reset periods, from a Postgres ledger. Costs come from the built-in price catalog with org overrides. Admin API with a bootstrap token and an audit log. Outage and exhaustion policies are selectable, and so is the enforcement strategy: strict (reserve the estimate before sending) or loose (refuse only once a budget is used up, charge after the response). | complete | `.claude/plans/ai-gateway-m2a-budgets.plan.md` |
-| 2b | Admin access & tooling | Single sign-on and roles for admins (org admin, team manager, finance). `garmr admin` command line. Budget import as code. An MCP server (`garmr mcp`) for managing Garmr from AI agents: a client of the admin API with a scoped token, read-only tools first, dry-run previews for destructive changes, agent identity in the audit log. | pending | — |
-| 2c | Control-plane UI | A web UI over the admin API: organisations, teams, developers, keys, budgets, price overrides, outage, exhaustion and enforcement policies, and the audit log. Once milestone 3 lands, a provider-cost view: Anthropic's reported cost beside Garmr's recorded spend. | pending | — |
-| 3 | Budget visibility | Remaining budget appears in response headers and from the "my budget" endpoint. Prometheus metrics. Provider reconciliation: a report-only job (hourly or daily) compares Garmr's ledger with Anthropic's usage and cost reports and warns on drift; the provider's cost is shown beside Garmr's in the dashboard. | pending | — |
-| 3b | OpenAI-compatible endpoint | OpenAI SDK clients call Claude through `/v1/chat/completions`, streaming included. Budgets apply the same way. | pending | — |
-| 4 | Multiple instances | Budgets stay consistent across several running containers. Image published. | pending | — |
-| 5 | Configurable actions | Switch to a cheaper model; approval or top-up workflows. (Soft limits and both enforcement strategies shipped in 2a.) | pending | — |
-| 6 | More providers | Amazon Bedrock, Google Vertex AI (including Model Garden), OpenAI, and self-hosted open models (OpenAI-compatible, such as vLLM or Ollama), with routing and fallback between providers. Budgets, the ledger and policies are provider-neutral from milestone 2a; prices and spend are keyed by provider and model. | pending | — |
-| 7 | Enterprise identity | OIDC/JWT; teams taken from identity-provider groups. | pending | — |
+| 2b | Admin service keys (re-scoped 2026-11-06) | Admin keys issued (with the bootstrap token only), listed and revoked (by any admin credential) through the admin API; otherwise an admin key can do what the bootstrap token can. Hashed at rest, shown once. Audit rows name the key that made each change. Budget import, team-manager and finance roles, dry-run previews, SSO, the CLI and MCP all move to after milestone 12. | complete | `.claude/plans/ai-gateway-m2b-admin-access.plan.md` |
+| 3 | Developer visibility [was 3] | Remaining budget in response headers and from the "my budget" endpoint. Prometheus metrics. A refusal the client must not retry, with a clear reason. | pending | — |
+| 4 | Second provider: OpenAI-compatible upstream [was 6, first part] | The provider layer is introduced here, because a second provider is what tests it. Routing by model name from config. Each provider's usage parser and prices are keyed by (provider, model). One upstream adapter covers OpenAI, vLLM, Ollama, Groq, Together, DeepSeek, Mistral and Gemini's OpenAI endpoint, with streaming. | pending | — |
+| 5 | OpenAI-compatible client endpoint [was 3b] | OpenAI SDK clients reach any configured provider through `/v1/chat/completions`, streaming included. Cross-format translation covers the features both sides support; anything else is refused with a clear error. Budgets apply the same way. | pending | — |
+| 6 | Provider reconciliation [was part of 3] | A report-only job (hourly or daily) compares Garmr's ledger with each provider's usage and cost reports and warns on drift. Anthropic first, then each provider added so far. Provider cost shown beside Garmr's spend. | pending | — |
+| 7 | Rate limits per key | Requests and tokens per minute per key, so a runaway agent loop or a leaked key is stopped before it spends. Limits share state across instances once milestone 11 lands. | pending | — |
+| 8 | Google Vertex AI [was 6, part] | Claude and Gemini through Vertex AI with service-account auth, so agents on Google Cloud's agent platform are metered. Moved ahead of the rest of the providers (decided 2026-11-06). | pending | — |
+| 9 | Amazon Bedrock [was 6, part] | Claude and other models through Bedrock's Converse API with SigV4 signing. | pending | — |
+| 10 | Routing, fallback and cheaper-model action [was 5 and 6] | Fallback to another provider only before the first byte of a response. An org may map a model to a cheaper alias; the alias must be priced and must cost no more than the original. Approval and top-up workflows stay parked. | pending | — |
+| 11 | Deployment and scale-out [was 4] | Gateway and admin as separate binaries and images, with separate Postgres roles. `PORT` support and readiness after the snapshot loads. Cloud Run guide. Multiple instances with shared rate limits and outage counters (leases). | pending | — |
+| 12 | Control-plane UI [was 2c] | Server-rendered web UI inside the admin service: organisations, teams, developers, keys, budgets, price overrides, policies, reconciliation, and the audit log. | pending | — |
+| Parked | SSO and roles for humans [was 2b, 7]; `garmr admin` CLI; MCP server; developer-side identity (OIDC) | Not on the path to multi-provider budgets. Revisit when there are real users who need them. API keys are the security model until then. | parked | — |
 
 ## Open Questions
 - [x] **One company per deployment, or many?** Decided: one company per deployment, with an organisation level in the data model.
@@ -175,4 +184,4 @@ Decided 2026-11-06 from the 2a Task 13 measurements (`docs/operations.md#capacit
 | Solo-maintainer bandwidth | High | Medium | Narrow scope; recruit contributors after the OSS release |
 
 ---
-*Status: DRAFT. Milestones 1 and 2a complete. Milestone 2 design decisions are in `docs/adr/`; 2b (admin sign-on and roles) is next to plan.*
+*Status: DRAFT. Milestones 1, 2a and 2b complete. Design decisions are in `docs/adr/`; milestone 3 (developer visibility) is next to plan.*

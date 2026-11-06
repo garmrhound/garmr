@@ -4,6 +4,7 @@
 //! Each `#[sqlx::test]` gets a fresh database with every migration applied.
 //! Needs the compose Postgres (`docker compose up -d postgres`).
 
+mod admin_keys;
 mod directory;
 mod fixtures;
 mod keys;

@@ -12,7 +12,7 @@ use time::OffsetDateTime;
 use uuid::Uuid;
 
 use super::{
-    AdminState, change,
+    Actor, AdminState, change,
     error::ApiError,
     extract::{Body, Id, Listed, PageParams, Params},
 };
@@ -58,12 +58,13 @@ fn parse_sha256(text: &str) -> Result<[u8; 32], ApiError> {
 pub async fn create_key(
     State(state): State<AdminState>,
     Extension(id): Extension<RequestId>,
+    Extension(actor): Extension<Actor>,
     Id(membership_id): Id<Uuid>,
     Body(new): Body<NewKey>,
 ) -> Result<Response, ApiError> {
     let hash = new.key_sha256.as_deref().map(parse_sha256).transpose()?;
     let mut conn = state.conn().await?;
-    let ctx = change(&id);
+    let ctx = change(&actor, &id);
     let mut response = match hash {
         Some(hash) => {
             let key = admin::import_key(&mut conn, &ctx, membership_id, &new.label, hash).await?;
@@ -100,10 +101,11 @@ pub async fn list_keys(
 pub async fn revoke_key(
     State(state): State<AdminState>,
     Extension(id): Extension<RequestId>,
+    Extension(actor): Extension<Actor>,
     Id(key_id): Id<Uuid>,
 ) -> Result<Json<Key>, ApiError> {
     let mut conn = state.conn().await?;
-    let key = admin::revoke_key(&mut conn, &change(&id), key_id).await?;
+    let key = admin::revoke_key(&mut conn, &change(&actor, &id), key_id).await?;
     Ok(Json(key))
 }
 
@@ -118,11 +120,13 @@ pub struct KeyChange {
 pub async fn update_key(
     State(state): State<AdminState>,
     Extension(id): Extension<RequestId>,
+    Extension(actor): Extension<Actor>,
     Id(key_id): Id<Uuid>,
     Body(update): Body<KeyChange>,
 ) -> Result<Json<Key>, ApiError> {
     let mut conn = state.conn().await?;
-    let key = admin::set_key_expiry(&mut conn, &change(&id), key_id, update.expires_at).await?;
+    let key =
+        admin::set_key_expiry(&mut conn, &change(&actor, &id), key_id, update.expires_at).await?;
     Ok(Json(key))
 }
 

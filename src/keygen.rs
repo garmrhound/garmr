@@ -19,12 +19,22 @@ pub struct GeneratedKey {
 }
 
 impl GeneratedKey {
+    /// A gateway key.
+    ///
     /// # Errors
     /// The operating system's random source failed.
     pub fn generate() -> Result<Self, getrandom::Error> {
+        Self::generate_with_prefix(KEY_PREFIX)
+    }
+
+    /// A key of another kind, such as an admin key, told apart by `prefix`.
+    ///
+    /// # Errors
+    /// The operating system's random source failed.
+    pub fn generate_with_prefix(prefix: &str) -> Result<Self, getrandom::Error> {
         let mut random = [0u8; KEY_RANDOM_BYTES];
         getrandom::fill(&mut random)?;
-        let key = format!("{KEY_PREFIX}{}", hex::encode(random));
+        let key = format!("{prefix}{}", hex::encode(random));
         let sha256 = hash_key(&key);
         let sha256_hex = hex::encode(sha256);
         Ok(Self {

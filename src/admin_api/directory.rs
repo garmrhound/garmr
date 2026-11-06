@@ -5,7 +5,7 @@ use serde::Deserialize;
 use uuid::Uuid;
 
 use super::{
-    AdminState, change,
+    Actor, AdminState, change,
     error::ApiError,
     extract::{Body, Id, Listed, PageParams, Params, nullable},
 };
@@ -44,10 +44,11 @@ impl From<NameChange> for NameUpdate {
 pub async fn create_org(
     State(state): State<AdminState>,
     Extension(id): Extension<RequestId>,
+    Extension(actor): Extension<Actor>,
     Body(new): Body<NewNamed>,
 ) -> Result<Created<Org>, ApiError> {
     let mut conn = state.conn().await?;
-    let org = admin::create_org(&mut conn, &change(&id), &new.slug, &new.name).await?;
+    let org = admin::create_org(&mut conn, &change(&actor, &id), &new.slug, &new.name).await?;
     Ok((StatusCode::CREATED, Json(org)))
 }
 
@@ -64,22 +65,31 @@ pub async fn list_orgs(
 pub async fn update_org(
     State(state): State<AdminState>,
     Extension(id): Extension<RequestId>,
+    Extension(actor): Extension<Actor>,
     Id(org_id): Id<Uuid>,
     Body(update): Body<NameChange>,
 ) -> Result<Json<Org>, ApiError> {
     let mut conn = state.conn().await?;
-    let org = admin::update_org(&mut conn, &change(&id), org_id, update.into()).await?;
+    let org = admin::update_org(&mut conn, &change(&actor, &id), org_id, update.into()).await?;
     Ok(Json(org))
 }
 
 pub async fn create_team(
     State(state): State<AdminState>,
     Extension(id): Extension<RequestId>,
+    Extension(actor): Extension<Actor>,
     Id(org_id): Id<Uuid>,
     Body(new): Body<NewNamed>,
 ) -> Result<Created<Team>, ApiError> {
     let mut conn = state.conn().await?;
-    let team = admin::create_team(&mut conn, &change(&id), org_id, &new.slug, &new.name).await?;
+    let team = admin::create_team(
+        &mut conn,
+        &change(&actor, &id),
+        org_id,
+        &new.slug,
+        &new.name,
+    )
+    .await?;
     Ok((StatusCode::CREATED, Json(team)))
 }
 
@@ -97,11 +107,12 @@ pub async fn list_teams(
 pub async fn update_team(
     State(state): State<AdminState>,
     Extension(id): Extension<RequestId>,
+    Extension(actor): Extension<Actor>,
     Id(team_id): Id<Uuid>,
     Body(update): Body<NameChange>,
 ) -> Result<Json<Team>, ApiError> {
     let mut conn = state.conn().await?;
-    let team = admin::update_team(&mut conn, &change(&id), team_id, update.into()).await?;
+    let team = admin::update_team(&mut conn, &change(&actor, &id), team_id, update.into()).await?;
     Ok(Json(team))
 }
 
@@ -126,6 +137,7 @@ pub struct DeveloperChange {
 pub async fn create_developer(
     State(state): State<AdminState>,
     Extension(id): Extension<RequestId>,
+    Extension(actor): Extension<Actor>,
     Id(org_id): Id<Uuid>,
     Body(new): Body<NewDeveloperBody>,
 ) -> Result<Created<Developer>, ApiError> {
@@ -135,7 +147,7 @@ pub async fn create_developer(
         email: new.email,
     };
     let mut conn = state.conn().await?;
-    let developer = admin::create_developer(&mut conn, &change(&id), org_id, new).await?;
+    let developer = admin::create_developer(&mut conn, &change(&actor, &id), org_id, new).await?;
     Ok((StatusCode::CREATED, Json(developer)))
 }
 
@@ -155,6 +167,7 @@ pub async fn list_developers(
 pub async fn update_developer(
     State(state): State<AdminState>,
     Extension(id): Extension<RequestId>,
+    Extension(actor): Extension<Actor>,
     Id(developer_id): Id<Uuid>,
     Body(update): Body<DeveloperChange>,
 ) -> Result<Json<Developer>, ApiError> {
@@ -164,7 +177,8 @@ pub async fn update_developer(
         archived: update.archived,
     };
     let mut conn = state.conn().await?;
-    let developer = admin::update_developer(&mut conn, &change(&id), developer_id, update).await?;
+    let developer =
+        admin::update_developer(&mut conn, &change(&actor, &id), developer_id, update).await?;
     Ok(Json(developer))
 }
 
@@ -177,12 +191,13 @@ pub struct NewMembership {
 pub async fn add_membership(
     State(state): State<AdminState>,
     Extension(id): Extension<RequestId>,
+    Extension(actor): Extension<Actor>,
     Id(team_id): Id<Uuid>,
     Body(new): Body<NewMembership>,
 ) -> Result<Created<Membership>, ApiError> {
     let mut conn = state.conn().await?;
     let membership =
-        admin::add_membership(&mut conn, &change(&id), team_id, new.developer_id).await?;
+        admin::add_membership(&mut conn, &change(&actor, &id), team_id, new.developer_id).await?;
     Ok((StatusCode::CREATED, Json(membership)))
 }
 
@@ -203,9 +218,11 @@ pub async fn list_memberships(
 pub async fn remove_membership(
     State(state): State<AdminState>,
     Extension(id): Extension<RequestId>,
+    Extension(actor): Extension<Actor>,
     Id(membership_id): Id<Uuid>,
 ) -> Result<Json<Membership>, ApiError> {
     let mut conn = state.conn().await?;
-    let membership = admin::remove_membership(&mut conn, &change(&id), membership_id).await?;
+    let membership =
+        admin::remove_membership(&mut conn, &change(&actor, &id), membership_id).await?;
     Ok(Json(membership))
 }

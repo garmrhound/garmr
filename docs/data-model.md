@@ -98,7 +98,16 @@ erDiagram
         jsonb before
         jsonb after
     }
+    admin_keys {
+        uuid id PK
+        name name UK
+        bytea key_sha256 UK "32 bytes, never the key"
+        text status "active or revoked"
+        timestamptz expires_at
+    }
 ```
+
+`admin_keys` stand apart: they are credentials for the admin API, not part of any org, and the gateway never reads them.
 
 - **The team charged is the key's team.** A key belongs to a membership (one developer in one team), so a developer in two teams has a key per team and a developer budget per team.
 - **Every link carries the org.** Foreign keys such as `memberships (org_id, team_id) → teams (org_id, id)` make a cross-org link impossible: a membership, budget, policy or ledger entry always points at rows of a single org.
@@ -146,15 +155,16 @@ These hold whoever writes: the gateway, the admin API, the seed or someone in `p
 |---|---|---|
 | No row is ever deleted or truncated | `BEFORE DELETE` / `BEFORE TRUNCATE` triggers on every table | `GR001` |
 | The ledger, audit log, budgets, policies and price overrides are never updated | `BEFORE UPDATE` triggers | `GR001` |
-| Orgs, teams, developers, memberships and keys change only in listed columns (names, `archived_at`, `removed_at`, key `status`/`expires_at`/`revoked_at`) | `garmr_allow_changes_to(...)` allow-list triggers | `GR001` |
-| A revoked key stays revoked | `keys_stay_revoked` | `GR001` |
+| Orgs, teams, developers, memberships, keys and admin keys change only in listed columns (names, `archived_at`, `removed_at`, key `status`/`expires_at`/`revoked_at`, admin key `status`/`revoked_at` only) | `garmr_allow_changes_to(...)` allow-list triggers | `GR001` |
+| A revoked key or admin key stays revoked | `keys_stay_revoked`, `admin_keys_stay_revoked` | `GR001` |
 | A spend counter keeps its subject and period | `spend_counters_keep_identity` (`UPDATE OF`, so the hot path never fires it) | `GR001` |
 | No cross-org or cross-team links | Composite foreign keys | 23503 |
 | A settle matches its reserve (same org, team, membership, key, start time, provider and strategy) | `ledger_entries_settle_matches_reserve` trigger | 23503 |
 | A provider is a lowercase slug | `price_overrides_provider_format`, `ledger_entries_provider_format` | 23514 |
 | An override version starts once per provider and model | `price_overrides_one_version_per_provider_start` | 23505 |
 | A strategy is `strict` or `loose`; the provider's request ID is short and plain; usage details are one small object; both only on a settle | `policies_enforcement_known`, `ledger_entries_enforcement_known`, `ledger_entries_upstream_request_id_format`, `ledger_entries_usage_detail_shape`, `ledger_entries_settle_only_fields` | 23514 |
-| A key hash is 32 bytes and unique | `keys_sha256_length`, `keys_sha256_unique` | 23514, 23505 |
+| A key hash is 32 bytes and unique | `keys_sha256_length`, `keys_sha256_unique`, `admin_keys_sha256_length`, `admin_keys_sha256_unique` | 23514, 23505 |
+| An admin key's name is unique and a plain identifier (lowercase letters, digits, `.`, `_`, `-`; at most 100), so its audit actor can't pass for another; its revoke time matches its status; it expires after it was made | `admin_keys_name_unique`, `admin_keys_name_format`, `admin_keys_revoked_at_matches_status`, `admin_keys_expiry_after_creation` | 23505, 23514 |
 | A budget's target matches its scope | `budgets_target_matches_scope` | 23514 |
 | Amounts, token counts and limits are 0 to 10^15; spend never goes negative | Range CHECKs | 23514 |
 | Weekly counters start on a Monday, monthly ones on the 1st | `spend_counters_period_start_aligned` | 23514 |
@@ -165,11 +175,11 @@ These hold whoever writes: the gateway, the admin API, the seed or someone in `p
 
 ## Change notices
 
-A statement-level trigger on each control table runs `pg_notify('garmr_control', <table name>)`. Postgres delivers it only when the transaction commits, and folds repeats in one transaction into one. Each gateway listens and reloads its in-memory snapshot of keys, budgets, policies and overrides, so authentication never reads the database. Notices are lost while a listener is disconnected, so the gateway also reloads on reconnect and on a timer. The ledger, counters and audit log never notify: they are written on the request path.
+A statement-level trigger on each control table runs `pg_notify('garmr_control', <table name>)`. Postgres delivers it only when the transaction commits, and folds repeats in one transaction into one. Each gateway listens and reloads its in-memory snapshot of keys, budgets, policies and overrides, so authentication never reads the database. Notices are lost while a listener is disconnected, so the gateway also reloads on reconnect and on a timer. The ledger, counters and audit log never notify: they are written on the request path. Admin keys never notify either: only the admin API reads them, straight from Postgres on each request, so a revoked admin key is refused on its next use.
 
 ## Changing the control plane
 
-Every change goes through the admin service (`src/admin/`): the admin API, the seed file and the 2b CLI all call it. Each change runs in one transaction (a savepoint inside a caller's transaction) and writes exactly one `admin_audit` row in it, built from an explicit list of fields, so the audit log can never hold a key hash. The service refuses to create anything under an archived org, team or developer or a removed membership, or to restore anything under an archived org. Removing a membership revokes its keys in the same change; adding the developer back restores the same membership (its spend carries on), not its keys. A membership holds at most 100 active keys. Version writes (budgets, policies, price overrides) run one at a time per org, and a version without an explicit start begins at the moment it is written.
+Every change goes through the admin service (`src/admin/`): the admin API and the seed file both call it. Each change runs in one transaction (a savepoint inside a caller's transaction) and writes exactly one `admin_audit` row in it, built from an explicit list of fields, so the audit log can never hold a key hash. The service refuses to create anything under an archived org, team or developer or a removed membership, or to restore anything under an archived org. Removing a membership revokes its keys in the same change; adding the developer back restores the same membership (its spend carries on), not its keys. A membership holds at most 100 active keys. Version writes (budgets, policies, price overrides) run one at a time per org, and a version without an explicit start begins at the moment it is written.
 
 The seed file ([`config/seed.example.toml`](../config/seed.example.toml)) is checked in full before anything is written, then applied in one transaction, as actor `seed`, only while the database has no orgs. An advisory lock makes gateways that start together seed once.
 

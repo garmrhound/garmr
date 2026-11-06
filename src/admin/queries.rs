@@ -14,9 +14,9 @@ use uuid::Uuid;
 use super::{
     AdminError, EntityKind,
     model::{
-        Budget, Developer, Key, Membership, Org, Policy, PriceOverrideVersion, Team,
-        budget_columns, developer_columns, key_columns, membership_columns, org_columns,
-        policy_columns, price_override_columns, team_columns,
+        AdminKey, Budget, Developer, Key, Membership, Org, Policy, PriceOverrideVersion, Team,
+        admin_key_columns, budget_columns, developer_columns, key_columns, membership_columns,
+        org_columns, policy_columns, price_override_columns, team_columns,
     },
 };
 use crate::period::{Period, PeriodStarts};
@@ -95,6 +95,22 @@ pub async fn list_orgs(conn: &mut PgConnection, page: Page<Uuid>) -> Result<Vec<
         "SELECT ",
         org_columns!(),
         " FROM orgs WHERE id > COALESCE($1::uuid, '00000000-0000-0000-0000-000000000000') ORDER BY id LIMIT $2"
+    );
+    page_of(conn, SQL, None, page).await
+}
+
+/// Every admin key, revoked ones included. Never a hash.
+///
+/// # Errors
+/// [`AdminError::Store`] if the database can't be read.
+pub async fn list_admin_keys(
+    conn: &mut PgConnection,
+    page: Page<Uuid>,
+) -> Result<Vec<AdminKey>, AdminError> {
+    const SQL: &str = concat!(
+        "SELECT ",
+        admin_key_columns!(),
+        " FROM admin_keys WHERE id > COALESCE($1::uuid, '00000000-0000-0000-0000-000000000000') ORDER BY id LIMIT $2"
     );
     page_of(conn, SQL, None, page).await
 }

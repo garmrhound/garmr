@@ -9,11 +9,14 @@ info:
 
     - Served on its own listener (`[admin] listen_addr`, default
       `127.0.0.1:8081`), never on the gateway port.
-    - Every request needs `Authorization: Bearer <GARMR_ADMIN_TOKEN>`.
-      Gateway keys are never accepted.
+    - Every request needs `Authorization: Bearer <token>`: the bootstrap
+      token (`GARMR_ADMIN_TOKEN`) or an active admin key (`sk-garmr-admin-…`,
+      issued under `/admin/v1/admin-keys`). An admin key can do everything
+      the bootstrap token can except issue admin keys. Gateway keys are
+      never accepted.
     - Bodies are JSON, at most 64 KiB; unknown fields are refused (400).
-    - Every change writes one audit row (actor `bootstrap-admin`, with the
-      response's `x-garmr-request-id`).
+    - Every change writes one audit row naming the caller (`bootstrap-admin`,
+      or `admin-key:<name>`), with the response's `x-garmr-request-id`.
     - Money is sent as decimal dollar strings (`"12.50"`) and returned as
       integer micro-dollars (`*_micros`). Times are RFC 3339.
     - A version (budget, policy, price override) without `effective_from`
@@ -475,18 +478,71 @@ paths:
             application/json:
               schema: { $ref: '#/components/schemas/AuditList' }
         default: { $ref: '#/components/responses/Error' }
+  /admin/v1/admin-keys:
+    get:
+      operationId: listAdminKeys
+      summary: List admin keys, revoked ones included (metadata only, never secrets or hashes)
+      parameters:
+        - $ref: '#/components/parameters/AfterId'
+        - $ref: '#/components/parameters/Limit'
+      responses:
+        '200':
+          description: One page of admin keys
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/AdminKeyList' }
+        default: { $ref: '#/components/responses/Error' }
+    post:
+      operationId: createAdminKey
+      summary: Issue an admin key (bootstrap token only)
+      description: |
+        Only the bootstrap token may issue admin keys; an admin key gets 403
+        `permission_error`, so a leaked key can't mint another. A new admin
+        key is generated and returned once in `secret` (with
+        `Cache-Control: no-store`); only its hash is stored. It works at
+        once, with the same rights as the bootstrap token, except issuing
+        admin keys. Changes made with it are audited as `admin-key:<name>`.
+        After a 503 or a lost response, list the admin keys before
+        retrying: the key may exist without anyone holding its secret.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/NewAdminKey' }
+      responses:
+        '201':
+          description: The admin key and its secret
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/IssuedAdminKey' }
+        default: { $ref: '#/components/responses/Error' }
+  /admin/v1/admin-keys/{id}/revoke:
+    post:
+      operationId: revokeAdminKey
+      summary: Revoke an admin key for good; it is refused from its next request
+      parameters:
+        - $ref: '#/components/parameters/Id'
+      responses:
+        '200':
+          description: The revoked admin key
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/AdminKey' }
+        default: { $ref: '#/components/responses/Error' }
 components:
   securitySchemes:
     adminToken:
       type: http
       scheme: bearer
-      description: The value of GARMR_ADMIN_TOKEN (at least 32 bytes).
+      description: |
+        The value of GARMR_ADMIN_TOKEN (at least 32 bytes), or an active
+        admin key.
   parameters:
     Id:
       name: id
       in: path
       required: true
-      description: The id of the org, team, developer, membership or key the path names.
+      description: The id of the org, team, developer, membership, key or admin key the path names.
       schema: { type: string, format: uuid }
     AfterId:
       name: after
@@ -503,7 +559,7 @@ components:
       description: |
         An error. `type` is stable:
         `invalid_request` (400), `authentication_error` (401),
-        `not_found` (404), `method_not_allowed` (405), `conflict`,
+        `permission_error` (403), `not_found` (404), `method_not_allowed` (405), `conflict`,
         `inactive`, `limit_reached` or `forbidden_change` (409),
         `request_too_large` (413), `invalid_reference` (422), `internal`
         (500), `busy` or `unavailable` (503, with `Retry-After`: retry).
@@ -523,7 +579,8 @@ components:
           properties:
             type:
               type: string
-              enum: [invalid_request, authentication_error, not_found, method_not_allowed,
+              enum: [invalid_request, authentication_error, permission_error, not_found,
+                     method_not_allowed,
                      conflict, inactive,
                      limit_reached, forbidden_change, request_too_large, invalid_reference,
                      internal, busy, unavailable]
@@ -653,6 +710,37 @@ components:
         secret:
           type: string
           description: The new key, shown this once. Absent for an imported key.
+    NewAdminKey:
+      type: object
+      additionalProperties: false
+      required: [name]
+      properties:
+        name:
+          type: string
+          pattern: '^[a-z0-9][a-z0-9._-]{0,99}$'
+          description: Unique. The audit log names changes made with the key as `admin-key:<name>`.
+        expires_at:
+          $ref: '#/components/schemas/Timestamp'
+          description: Optional; must be in the future. Fixed once the key is issued.
+    AdminKey:
+      type: object
+      required: [id, name, status, created_by, created_at, expires_at, revoked_at]
+      properties:
+        id: { type: string, format: uuid }
+        name: { type: string }
+        status: { type: string, enum: [active, revoked] }
+        created_by: { type: string, description: The actor that issued it. }
+        created_at: { $ref: '#/components/schemas/Timestamp' }
+        expires_at: { $ref: '#/components/schemas/NullableTimestamp' }
+        revoked_at: { $ref: '#/components/schemas/NullableTimestamp' }
+    IssuedAdminKey:
+      type: object
+      required: [key, secret]
+      properties:
+        key: { $ref: '#/components/schemas/AdminKey' }
+        secret:
+          type: string
+          description: The new admin key, shown this once.
     BudgetScope:
       type: string
       enum: [org, team, team_default_developer, developer]
@@ -887,6 +975,12 @@ components:
       required: [data, next_after]
       properties:
         data: { type: array, items: { $ref: '#/components/schemas/Key' } }
+        next_after: { $ref: '#/components/schemas/UuidCursor' }
+    AdminKeyList:
+      type: object
+      required: [data, next_after]
+      properties:
+        data: { type: array, items: { $ref: '#/components/schemas/AdminKey' } }
         next_after: { $ref: '#/components/schemas/UuidCursor' }
     BudgetList:
       type: object

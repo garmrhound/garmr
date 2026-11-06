@@ -9,7 +9,7 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use sqlx::PgPool;
 
-use crate::fixtures::{Reply, admin, admin_with_refresher, call, tenant, within};
+use crate::fixtures::{Reply, TOKEN, admin, admin_with_refresher, call, call_as, tenant, within};
 
 async fn audit_rows(pool: &PgPool) -> i64 {
     sqlx::query_scalar("SELECT count(*) FROM admin_audit")
@@ -98,10 +98,11 @@ async fn an_imported_key_is_registered_by_hash_without_a_secret(pool: PgPool) {
     assert_eq!(created.body["key"]["label"], "moved");
 }
 
-/// Sends a change and checks it wrote exactly one audit row, as
-/// `bootstrap-admin`, with the response's request ID.
+/// Sends a change and checks it wrote exactly one audit row, as `actor`,
+/// with the response's request ID.
 async fn audited(
     pool: &PgPool,
+    actor: &str,
     action: &str,
     send: impl std::future::Future<Output = Reply>,
 ) -> Reply {
@@ -109,8 +110,8 @@ async fn audited(
     let reply = send.await;
     assert!(reply.status.is_success(), "{action}: {reply:?}");
     assert_eq!(audit_rows(pool).await, before + 1, "{action}");
-    let (actor, logged, request_id) = last_audit(pool).await;
-    assert_eq!(actor, "bootstrap-admin", "{action}");
+    let (logged_actor, logged, request_id) = last_audit(pool).await;
+    assert_eq!(logged_actor, actor, "{action}");
     assert_eq!(logged, action);
     assert_eq!(
         request_id.as_deref(),
@@ -120,15 +121,18 @@ async fn audited(
     reply
 }
 
-#[sqlx::test]
-async fn every_change_writes_one_audit_row(pool: PgPool) {
+/// One change of each kind, made with `token`: each writes one audit row
+/// naming `actor`.
+async fn every_change_writes_one_audit_row_as(pool: PgPool, token: &str, actor: &str) {
     // Arrange
     let app = admin(&pool);
     let org = audited(
         &pool,
+        actor,
         "org.create",
-        call(
+        call_as(
             &app,
+            token,
             "POST",
             "/admin/v1/orgs",
             Some(json!({"slug": "acme", "name": "Acme"})),
@@ -141,15 +145,24 @@ async fn every_change_writes_one_audit_row(pool: PgPool) {
     // Act + Assert, one change of each kind.
     audited(
         &pool,
+        actor,
         "org.update",
-        call(&app, "PATCH", &orgs, Some(json!({"name": "Acme Inc"}))),
+        call_as(
+            &app,
+            token,
+            "PATCH",
+            &orgs,
+            Some(json!({"name": "Acme Inc"})),
+        ),
     )
     .await;
     let team = audited(
         &pool,
+        actor,
         "team.create",
-        call(
+        call_as(
             &app,
+            token,
             "POST",
             &format!("{orgs}/teams"),
             Some(json!({"slug": "payments", "name": "Payments"})),
@@ -159,9 +172,11 @@ async fn every_change_writes_one_audit_row(pool: PgPool) {
     .id();
     audited(
         &pool,
+        actor,
         "team.update",
-        call(
+        call_as(
             &app,
+            token,
             "PATCH",
             &format!("/admin/v1/teams/{team}"),
             Some(json!({"name": "Pay"})),
@@ -170,9 +185,11 @@ async fn every_change_writes_one_audit_row(pool: PgPool) {
     .await;
     let developer = audited(
         &pool,
+        actor,
         "developer.create",
-        call(
+        call_as(
             &app,
+            token,
             "POST",
             &format!("{orgs}/developers"),
             Some(json!({"slug": "alice", "display_name": "Alice", "email": "alice@example.com"})),
@@ -182,9 +199,11 @@ async fn every_change_writes_one_audit_row(pool: PgPool) {
     .id();
     let updated = audited(
         &pool,
+        actor,
         "developer.update",
-        call(
+        call_as(
             &app,
+            token,
             "PATCH",
             &format!("/admin/v1/developers/{developer}"),
             Some(json!({"email": null})),
@@ -194,9 +213,11 @@ async fn every_change_writes_one_audit_row(pool: PgPool) {
     assert_eq!(updated.body["email"], Value::Null);
     let membership = audited(
         &pool,
+        actor,
         "membership.add",
-        call(
+        call_as(
             &app,
+            token,
             "POST",
             &format!("/admin/v1/teams/{team}/memberships"),
             Some(json!({"developer_id": developer})),
@@ -206,9 +227,11 @@ async fn every_change_writes_one_audit_row(pool: PgPool) {
     .id();
     let key = audited(
         &pool,
+        actor,
         "key.create",
-        call(
+        call_as(
             &app,
+            token,
             "POST",
             &format!("/admin/v1/memberships/{membership}/keys"),
             Some(json!({"label": "laptop"})),
@@ -218,9 +241,11 @@ async fn every_change_writes_one_audit_row(pool: PgPool) {
     let key = key.body["key"]["id"].as_str().unwrap().to_owned();
     audited(
         &pool,
+        actor,
         "key.set_expiry",
-        call(
+        call_as(
             &app,
+            token,
             "PATCH",
             &format!("/admin/v1/keys/{key}"),
             Some(json!({"expires_at": "2099-01-01T00:00:00Z"})),
@@ -229,16 +254,25 @@ async fn every_change_writes_one_audit_row(pool: PgPool) {
     .await;
     audited(
         &pool,
+        actor,
         "key.revoke",
-        call(&app, "POST", &format!("/admin/v1/keys/{key}/revoke"), None),
+        call_as(
+            &app,
+            token,
+            "POST",
+            &format!("/admin/v1/keys/{key}/revoke"),
+            None,
+        ),
     )
     .await;
-    audited(&pool, "budget.create", call(&app, "POST", &format!("{orgs}/budgets"), Some(json!({"scope": "developer", "membership_id": membership, "period": "monthly", "limit_usd": "12.50"})))).await;
+    audited(&pool, actor, "budget.create", call_as(&app, token, "POST", &format!("{orgs}/budgets"), Some(json!({"scope": "developer", "membership_id": membership, "period": "monthly", "limit_usd": "12.50"})))).await;
     audited(
         &pool,
+        actor,
         "budget.disable",
-        call(
+        call_as(
             &app,
+            token,
             "POST",
             &format!("{orgs}/budgets/disable"),
             Some(json!({"scope": "developer", "membership_id": membership, "period": "monthly"})),
@@ -247,9 +281,11 @@ async fn every_change_writes_one_audit_row(pool: PgPool) {
     .await;
     audited(
         &pool,
+        actor,
         "policy.set",
-        call(
+        call_as(
             &app,
+            token,
             "POST",
             &format!("{orgs}/policies"),
             Some(
@@ -260,9 +296,11 @@ async fn every_change_writes_one_audit_row(pool: PgPool) {
     .await;
     audited(
         &pool,
+        actor,
         "price_override.create",
-        call(
+        call_as(
             &app,
+            token,
             "POST",
             &format!("{orgs}/price-overrides"),
             Some(json!({"discount_ppm": 100_000})),
@@ -271,15 +309,39 @@ async fn every_change_writes_one_audit_row(pool: PgPool) {
     .await;
     audited(
         &pool,
+        actor,
         "membership.remove",
-        call(
+        call_as(
             &app,
+            token,
             "DELETE",
             &format!("/admin/v1/memberships/{membership}"),
             None,
         ),
     )
     .await;
+}
+
+#[sqlx::test]
+async fn every_change_writes_one_audit_row(pool: PgPool) {
+    every_change_writes_one_audit_row_as(pool, TOKEN, "bootstrap-admin").await;
+}
+
+#[sqlx::test]
+async fn every_change_made_with_an_admin_key_names_the_key(pool: PgPool) {
+    // Arrange: a key issued with the bootstrap token.
+    let issued = call(
+        &admin(&pool),
+        "POST",
+        "/admin/v1/admin-keys",
+        Some(json!({"name": "ci"})),
+    )
+    .await;
+    assert_eq!(issued.status, StatusCode::CREATED, "{issued:?}");
+    let secret = issued.body["secret"].as_str().unwrap().to_owned();
+
+    // Act + Assert
+    every_change_writes_one_audit_row_as(pool, &secret, "admin-key:ci").await;
 }
 
 #[sqlx::test]

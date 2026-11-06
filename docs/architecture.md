@@ -24,7 +24,7 @@ flowchart LR
         Config["gateway.toml<br/>settings, no secrets"]
         Seed["seed file<br/>first start only"]
         Env["ANTHROPIC_API_KEY, DATABASE_URL,<br/>GARMR_ADMIN_TOKEN<br/>(environment or *_FILE)"]
-        Admin["Admin (curl, later CLI / MCP)<br/>Bearer admin token"]
+        Admin["Admin (curl, scripts)<br/>Bearer admin token or admin key"]
         Logs["Log pipeline<br/>JSON lines on stdout"]
     end
 
@@ -47,7 +47,7 @@ What crosses each boundary:
 | Client → Garmr | Any request. Only `POST /v1/messages` with a valid gateway key is forwarded. |
 | Garmr → Anthropic | The body unchanged. Headers from an allowlist only: `content-type`, `accept`, `anthropic-version`, `anthropic-beta`. Plus `x-api-key` set to the operator key. Redirects are never followed. |
 | Anthropic → client | Status and body unchanged, except that 401, 403 and 3xx become 502. Headers from an allowlist only: `content-type`, `content-encoding`, `retry-after`, `request-id`, `x-should-retry`, `anthropic-ratelimit-*`. |
-| Operator → admin API | Only on the admin listener, only with the admin token. JSON bodies up to 64 KiB, unknown fields refused. Responses never include a key hash; a new key's secret only in its create response. |
+| Operator → admin API | Only on the admin listener, only with the admin token or an active admin key (looked up by SHA-256 in Postgres on each request). JSON bodies up to 64 KiB, unknown fields refused. Responses never include a key hash; a new key's secret only in its create response. |
 | Garmr ↔ Postgres | Reads the key snapshot (hashes, ids, slugs) and listens on `garmr_control`. Applies migrations and the seed file at startup. Never touched by a request: authentication reads memory only. |
 | Garmr → logs | One usage record per authenticated request, plus operational events. Never prompts, responses, keys or the database URL. |
 

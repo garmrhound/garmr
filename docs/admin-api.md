@@ -14,6 +14,24 @@ admin() { # METHOD PATH [JSON]
 }
 ```
 
+## Use an admin key instead of the bootstrap token
+
+The bootstrap token is one shared secret: rotating it needs a restart, and the audit log can't tell its users apart. Give each person or script their own admin key, and keep the bootstrap token for emergencies.
+
+```sh
+admin POST /admin-keys '{"name":"ci-pipeline"}' > admin-key.json   # umask 077 above
+jq -r .secret admin-key.json   # sk-garmr-admin-…: shown this once
+```
+
+Only the bootstrap token can issue admin keys; an admin key gets `403 permission_error`, so a leaked key can't create another for itself. Use a key exactly like the bootstrap token (`authorization: Bearer sk-garmr-admin-…` in the header file): it can do everything else the bootstrap token can, including revoking any admin key, its own included. There are no other roles yet. Changes made with it are audited as `admin-key:<name>`. Names are unique, lowercase letters, digits, `.`, `_` and `-` (starting with a letter or digit), at most 100 characters, so no name can pass for another in the audit log. Add `"expires_at": "2027-01-01T00:00:00Z"` to make a key stop working at a set time; the expiry is fixed when the key is issued.
+
+```sh
+admin GET /admin-keys | jq '.data[] | {id, name, status, expires_at}'
+admin POST "/admin-keys/<id>/revoke"   # refused from its next request
+```
+
+If a key leaks, anyone with another admin key (or the bootstrap token) can revoke it straight away. Revoking is final and takes effect from the key's next request: admin keys are checked against Postgres on every request, not cached. (A request already let in finishes, within the admin API's 10 s limit.) If a create response is lost, list the admin keys and revoke the stray one.
+
 ## Find what the seed made
 
 The demo seed has one org (`acme`), two teams (`payments`, `search`), a developer (`alice`) in `payments`, budgets, a policy and a 10% price override. Lists are paged by ID (`?limit=` up to 500, `?after=` the previous page's `next_after`).
@@ -119,7 +137,7 @@ admin POST "/keys/$key_id/revoke"                                   # stops with
 
 ## Read the audit log
 
-Every change, from the seed or this API, is one audit row: the actor (`seed` or `bootstrap-admin`), the request ID from the response's `x-garmr-request-id`, and the row before and after (`before`, `after`).
+Every change, from the seed or this API, is one audit row: the actor (`seed`, `bootstrap-admin`, or `admin-key:<name>`), the request ID from the response's `x-garmr-request-id`, and the row before and after (`before`, `after`).
 
 ```sh
 admin GET "/audit?limit=20" | jq '.data[] | {at, actor, action, entity_kind, entity_id}'

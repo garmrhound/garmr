@@ -53,10 +53,33 @@ macro_rules! price_override_columns {
     };
 }
 
+/// Never `key_sha256`.
+macro_rules! admin_key_columns {
+    () => {
+        "id, name, status, created_by, created_at, expires_at, revoked_at"
+    };
+}
+
 pub(super) use {
-    budget_columns, developer_columns, key_columns, membership_columns, org_columns,
-    policy_columns, price_override_columns, team_columns,
+    admin_key_columns, budget_columns, developer_columns, key_columns, membership_columns,
+    org_columns, policy_columns, price_override_columns, team_columns,
 };
+
+/// An admin key's metadata. Deliberately has no hash field.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, sqlx::FromRow)]
+pub struct AdminKey {
+    pub id: Uuid,
+    pub name: String,
+    /// `active` or `revoked`.
+    pub status: String,
+    pub created_by: String,
+    #[serde(with = "time::serde::rfc3339")]
+    pub created_at: OffsetDateTime,
+    #[serde(with = "time::serde::rfc3339::option")]
+    pub expires_at: Option<OffsetDateTime>,
+    #[serde(with = "time::serde::rfc3339::option")]
+    pub revoked_at: Option<OffsetDateTime>,
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, sqlx::FromRow)]
 pub struct Org {

@@ -158,9 +158,20 @@ pub async fn send(app: &Router, request: Request<Body>) -> Reply {
     }
 }
 
-/// An authorized call; `body` is sent as JSON.
+/// An authorized call with the bootstrap token; `body` is sent as JSON.
 pub async fn call(app: &Router, method: &str, path: &str, body: Option<Value>) -> Reply {
-    let bearer = format!("Bearer {TOKEN}");
+    call_as(app, TOKEN, method, path, body).await
+}
+
+/// A call with `token` as the bearer token; `body` is sent as JSON.
+pub async fn call_as(
+    app: &Router,
+    token: &str,
+    method: &str,
+    path: &str,
+    body: Option<Value>,
+) -> Reply {
+    let bearer = format!("Bearer {token}");
     let body = body.map(|body| body.to_string());
     send(app, request(method, path, Some(&bearer), body)).await
 }

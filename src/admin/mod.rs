@@ -1,6 +1,5 @@
 //! The admin service: every change to the control plane (ADR 0003). The
-//! admin API (Task 12), the seed and the 2b CLI all change things only
-//! through these functions.
+//! admin API and the seed change things only through these functions.
 //!
 //! - **One audit row per change, in the same transaction.** Each function
 //!   opens its own transaction, or a savepoint when the caller already holds
@@ -31,6 +30,7 @@
 //! Functions take `&mut PgConnection`: a pooled connection or an open
 //! transaction.
 
+mod admin_keys;
 mod audit;
 mod directory;
 mod keys;
@@ -43,6 +43,10 @@ use std::fmt;
 
 use crate::{pricing::OverrideError, request_id::RequestId, store::FORBIDDEN_CHANGE_SQLSTATE};
 
+pub use admin_keys::{
+    ADMIN_KEY_PREFIX, create_admin_key, find_active_admin_key, is_admin_key_shaped,
+    revoke_admin_key,
+};
 pub use directory::{
     DeveloperUpdate, NameUpdate, NewDeveloper, add_membership, create_developer, create_org,
     create_team, remove_membership, update_developer, update_org, update_team,
@@ -54,7 +58,9 @@ pub use limits::{
     BudgetLimit, BudgetTarget, LimitError, MAX_LIMIT_MICROS, MAX_LIMIT_TOKENS, NewBudget,
     NewPolicy, NewPriceOverride, create_budget, create_price_override, disable_budget, set_policy,
 };
-pub use model::{Budget, Developer, Key, Membership, Org, Policy, PriceOverrideVersion, Team};
+pub use model::{
+    AdminKey, Budget, Developer, Key, Membership, Org, Policy, PriceOverrideVersion, Team,
+};
 
 /// Who is making a change, for the audit log.
 #[derive(Debug, Clone)]
@@ -89,6 +95,7 @@ pub enum EntityKind {
     Budget,
     Policy,
     PriceOverride,
+    AdminKey,
 }
 
 impl EntityKind {
@@ -104,6 +111,7 @@ impl EntityKind {
             Self::Budget => "budget",
             Self::Policy => "policy",
             Self::PriceOverride => "price_override",
+            Self::AdminKey => "admin_key",
         }
     }
 }
@@ -195,6 +203,7 @@ mod tests {
             EntityKind::Budget,
             EntityKind::Policy,
             EntityKind::PriceOverride,
+            EntityKind::AdminKey,
         ];
         assert_eq!(
             kinds.map(EntityKind::as_str),
@@ -206,7 +215,8 @@ mod tests {
                 "key",
                 "budget",
                 "policy",
-                "price_override"
+                "price_override",
+                "admin_key"
             ]
         );
         assert_eq!(EntityKind::Key.to_string(), "key");

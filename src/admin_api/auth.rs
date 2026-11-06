@@ -1,12 +1,15 @@
-//! The admin login: `Authorization: Bearer <GARMR_ADMIN_TOKEN>`, exactly
-//! once. Gateway keys are never accepted (`x-api-key` is ignored, and a
-//! gateway key is simply a wrong token).
+//! The admin login: `Authorization: Bearer <token>`, exactly once, where the
+//! token is the bootstrap admin token (`GARMR_ADMIN_TOKEN`) or an active,
+//! unexpired admin key. Gateway keys are never accepted (`x-api-key` is
+//! ignored, and a gateway key is simply a wrong token).
 //!
-//! The presented token and the configured one are compared as SHA-256
+//! The presented token and the bootstrap one are compared as SHA-256
 //! digests, in constant time, so the comparison's timing says nothing about
-//! the token. Neither is ever logged.
+//! the token. Only a token shaped like an admin key is looked up, by its
+//! SHA-256. No token is ever logged. Whoever is let in is recorded as the
+//! request's [`Actor`], which every audit row it writes names.
 
-use std::{net::SocketAddr, sync::Arc};
+use std::net::SocketAddr;
 
 use axum::{
     extract::{ConnectInfo, Request, State},
@@ -16,11 +19,13 @@ use axum::{
 };
 use sha2::{Digest, Sha256};
 
-use super::error::ApiError;
-use crate::{auth::LogThrottle, config::Secret};
+use super::{Actor, AdminState, error::ApiError};
+use crate::{admin, auth::LogThrottle, config::Secret};
 
 /// The audit actor for every change made with the admin token.
 pub const ADMIN_ACTOR: &str = "bootstrap-admin";
+/// The audit actor for an admin key is this, then the key's name.
+pub const ADMIN_KEY_ACTOR_PREFIX: &str = "admin-key:";
 
 /// At most one "rejected admin request" line per second.
 static REJECTION_LOG: LogThrottle = LogThrottle::new();
@@ -64,15 +69,46 @@ fn presented(request: &Request) -> Option<&str> {
     (scheme.eq_ignore_ascii_case("bearer") && !token.is_empty()).then_some(token)
 }
 
-/// Lets a request through only with the admin token.
+/// Lets a request through only with the admin token or an active admin
+/// key, and records who is calling as its [`Actor`].
 pub async fn require_admin(
-    State(token): State<Arc<AdminToken>>,
-    request: Request,
+    State(state): State<AdminState>,
+    mut request: Request,
     next: Next,
 ) -> Response {
-    if presented(&request).is_some_and(|presented| token.matches(presented)) {
-        return next.run(request).await;
+    // Owned, so nothing borrowed from the request is held across the lookup.
+    let presented = presented(&request).map(str::to_owned);
+    match identify(&state, presented.as_deref()).await {
+        Ok(Some(actor)) => {
+            request.extensions_mut().insert(actor);
+            next.run(request).await
+        }
+        Ok(None) => reject(&request),
+        // The key can't be checked: an error, never a login.
+        Err(error) => error.into_response(),
     }
+}
+
+/// Who `presented` belongs to: the bootstrap admin, an active admin key, or
+/// no one.
+async fn identify(state: &AdminState, presented: Option<&str>) -> Result<Option<Actor>, ApiError> {
+    let Some(presented) = presented else {
+        return Ok(None);
+    };
+    if state.token.matches(presented) {
+        return Ok(Some(Actor::Bootstrap));
+    }
+    // Any other shape is refused before taking a database connection.
+    if !admin::is_admin_key_shaped(presented) {
+        return Ok(None);
+    }
+    let mut conn = state.conn().await?;
+    let key = admin::find_active_admin_key(&mut conn, presented).await?;
+    Ok(key.map(|key| Actor::AdminKey { name: key.name }))
+}
+
+/// The 401 for a request without a valid token, logged at most once a second.
+fn reject(request: &Request) -> Response {
     if let Some(suppressed) = REJECTION_LOG.allow() {
         let peer = request
             .extensions()

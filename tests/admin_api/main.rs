@@ -7,6 +7,7 @@
 #[path = "../common/mod.rs"]
 mod common;
 
+mod admin_keys;
 mod auth;
 mod fixtures;
 mod flow;

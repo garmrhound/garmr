@@ -7,7 +7,7 @@ use time::OffsetDateTime;
 use uuid::Uuid;
 
 use super::{
-    AdminState, change,
+    Actor, AdminState, change,
     error::ApiError,
     extract::{Body, Id, Listed, PageParams, Params},
 };
@@ -75,6 +75,7 @@ pub struct NewBudgetBody {
 pub async fn create_budget(
     State(state): State<AdminState>,
     Extension(id): Extension<RequestId>,
+    Extension(actor): Extension<Actor>,
     Id(org_id): Id<Uuid>,
     Body(new): Body<NewBudgetBody>,
 ) -> Result<Created<Budget>, ApiError> {
@@ -97,7 +98,7 @@ pub async fn create_budget(
         effective_from: new.effective_from,
     };
     let mut conn = state.conn().await?;
-    let budget = admin::create_budget(&mut conn, &change(&id), new).await?;
+    let budget = admin::create_budget(&mut conn, &change(&actor, &id), new).await?;
     Ok((StatusCode::CREATED, Json(budget)))
 }
 
@@ -116,6 +117,7 @@ pub struct DisableBudgetBody {
 pub async fn disable_budget(
     State(state): State<AdminState>,
     Extension(id): Extension<RequestId>,
+    Extension(actor): Extension<Actor>,
     Id(org_id): Id<Uuid>,
     Body(body): Body<DisableBudgetBody>,
 ) -> Result<Created<Budget>, ApiError> {
@@ -123,7 +125,7 @@ pub async fn disable_budget(
     let mut conn = state.conn().await?;
     let budget = admin::disable_budget(
         &mut conn,
-        &change(&id),
+        &change(&actor, &id),
         org_id,
         target,
         body.period,
@@ -161,6 +163,7 @@ pub struct NewPolicyBody {
 pub async fn set_policy(
     State(state): State<AdminState>,
     Extension(id): Extension<RequestId>,
+    Extension(actor): Extension<Actor>,
     Id(org_id): Id<Uuid>,
     Body(new): Body<NewPolicyBody>,
 ) -> Result<Created<Policy>, ApiError> {
@@ -174,7 +177,7 @@ pub async fn set_policy(
         effective_from: new.effective_from,
     };
     let mut conn = state.conn().await?;
-    let policy = admin::set_policy(&mut conn, &change(&id), new).await?;
+    let policy = admin::set_policy(&mut conn, &change(&actor, &id), new).await?;
     Ok((StatusCode::CREATED, Json(policy)))
 }
 
@@ -233,6 +236,7 @@ pub struct NewOverrideBody {
 pub async fn create_price_override(
     State(state): State<AdminState>,
     Extension(id): Extension<RequestId>,
+    Extension(actor): Extension<Actor>,
     Id(org_id): Id<Uuid>,
     Body(new): Body<NewOverrideBody>,
 ) -> Result<Created<PriceOverrideVersion>, ApiError> {
@@ -258,7 +262,7 @@ pub async fn create_price_override(
         discount_ppm: new.discount_ppm,
     };
     let mut conn = state.conn().await?;
-    let version = admin::create_price_override(&mut conn, &change(&id), new).await?;
+    let version = admin::create_price_override(&mut conn, &change(&actor, &id), new).await?;
     Ok((StatusCode::CREATED, Json(version)))
 }
 

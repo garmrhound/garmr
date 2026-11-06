@@ -42,6 +42,8 @@ A **control plane**, made of an admin API and Postgres, holds organisations, tea
 | Tooling | The API, plus a seed file applied on first start | 2b: `garmr admin …` command line and budget import as code. 2c: a web UI. Later: a Terraform provider |
 | Audit | Every change recorded | Export |
 
+**Update (2026-11-06).** The roadmap was re-prioritised around any provider behind one budget model, with API keys as the security model for now. Milestone 2b ships **admin service keys** instead: issued and revoked through the admin API, each named in the audit log (`admin-key:<name>`). An admin key can do everything the bootstrap token can except issue admin keys: only the bootstrap token issues them, so a leaked key can't mint a replacement, while any admin key can revoke one, so a leak can be shut off without the bootstrap token. SSO, roles, the CLI and budget import are parked until after the admin UI (milestone 12). See the PRD's milestone table.
+
 ## Consequences
 
 - Budgets and keys change live, and revoking a key no longer needs a restart.
