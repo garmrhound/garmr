@@ -15,6 +15,9 @@ use serde_json::json;
 pub enum GatewayError {
     #[error("missing API key: send `Authorization: Bearer <key>` or `x-api-key: <key>`")]
     MissingKey,
+    /// A path the gateway doesn't serve (it serves `POST /v1/messages`).
+    #[error("not found: this gateway serves POST /v1/messages")]
+    NotFound,
     #[error("invalid API key")]
     InvalidKey,
     #[error("invalid request: {0}")]
@@ -45,6 +48,7 @@ impl GatewayError {
         match self {
             Self::MissingKey | Self::InvalidKey => StatusCode::UNAUTHORIZED,
             Self::BadRequest(_) => StatusCode::BAD_REQUEST,
+            Self::NotFound => StatusCode::NOT_FOUND,
             Self::PayloadTooLarge => StatusCode::PAYLOAD_TOO_LARGE,
             Self::UpstreamUnavailable => StatusCode::BAD_GATEWAY,
             Self::UpstreamTimeout => StatusCode::GATEWAY_TIMEOUT,
@@ -59,6 +63,7 @@ impl GatewayError {
         match self {
             Self::MissingKey | Self::InvalidKey => "authentication_error",
             Self::BadRequest(_) => "invalid_request_error",
+            Self::NotFound => "not_found_error",
             Self::BudgetExhausted(_) | Self::ModelNotPriced => "permission_error",
             Self::PayloadTooLarge => "request_too_large",
             Self::UpstreamUnavailable

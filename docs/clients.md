@@ -52,6 +52,8 @@ Budgets only count what goes through Garmr. A developer can go around it by sign
 
 ### What Claude Code sends, and what Garmr does with it
 
+Garmr logs each path it doesn't serve as "no such route" (method and path; at most one line a second): `docker compose logs garmr | grep 'no such route'`.
+
 | Request | Garmr |
 |---|---|
 | `POST /v1/messages?beta=true` | Proxied and metered. The query isn't forwarded (Garmr's upstream URL is fixed); betas travel in the `anthropic-beta` header, which is. |

@@ -30,12 +30,15 @@ use std::sync::Arc;
 use axum::{
     Router,
     extract::DefaultBodyLimit,
+    http::{Method, Uri},
     middleware::{from_fn, from_fn_with_state},
     routing::{get, post},
 };
 
 use crate::{
+    auth::LogThrottle,
     budget::BudgetGate,
+    error::GatewayError,
     identity::KeyStore,
     proxy::Upstream,
     record::{LogUsageSink, UsageSink},
@@ -88,6 +91,7 @@ pub fn build_app(state: AppState) -> Router {
     Router::new()
         .route("/healthz", get(healthz))
         .merge(api)
+        .fallback(no_such_route)
         // Outermost, so every response (auth errors, 404, 405) carries an ID.
         .layer(from_fn(request_id::assign_request_id))
         .with_state(state)
@@ -95,4 +99,83 @@ pub fn build_app(state: AppState) -> Router {
 
 async fn healthz() -> &'static str {
     "ok"
+}
+
+/// At most one "no such route" line per second, so a scan can't flood the
+/// log.
+static NO_SUCH_ROUTE_LOG: LogThrottle = LogThrottle::new();
+/// The most of a path logged.
+const LOGGED_PATH_BYTES: usize = 128;
+/// A path segment longer than this is logged as `<redacted>`: real routes
+/// have short segments, and a long one may be a key or a token.
+const LOGGED_SEGMENT_BYTES: usize = 32;
+
+/// Any other path: an Anthropic-style 404, logged so an operator can see
+/// what clients ask for (a client needing an endpoint Garmr doesn't serve
+/// yet). The method and path only: a query can carry secrets, so it is
+/// never logged. Not authenticated: it serves nothing.
+async fn no_such_route(method: Method, uri: Uri) -> GatewayError {
+    if let Some(suppressed) = NO_SUCH_ROUTE_LOG.allow() {
+        tracing::info!(
+            %method,
+            path = loggable_path(uri.path()).as_str(),
+            suppressed,
+            "no such route"
+        );
+    }
+    GatewayError::NotFound
+}
+
+/// `path` as logged: any segment that looks like a key (`sk-…`, as a
+/// client that put its key in the URL would send) or is longer than
+/// [`LOGGED_SEGMENT_BYTES`] is `<redacted>`, then the whole is cut to
+/// [`LOGGED_PATH_BYTES`] at a character boundary.
+fn loggable_path(path: &str) -> String {
+    let redacted = path
+        .split('/')
+        .map(|segment| {
+            if segment.starts_with("sk-") || segment.len() > LOGGED_SEGMENT_BYTES {
+                "<redacted>"
+            } else {
+                segment
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("/");
+    let end = (0..=LOGGED_PATH_BYTES.min(redacted.len()))
+        .rev()
+        .find(|&i| redacted.is_char_boundary(i))
+        .unwrap_or(0);
+    redacted[..end].to_owned()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_key_shaped_or_long_path_segment_is_never_logged() {
+        // Arrange: a client that put its key in the URL.
+        let with_key = "/sk-ant-api03-abcdef/v1/messages";
+        let long = format!("/v1/{}/x", "b".repeat(40));
+
+        // Act + Assert
+        assert_eq!(loggable_path(with_key), "/<redacted>/v1/messages");
+        assert_eq!(loggable_path(&long), "/v1/<redacted>/x");
+        assert_eq!(loggable_path("/v1/models"), "/v1/models");
+    }
+
+    #[test]
+    fn a_logged_path_is_cut_at_128_bytes_on_a_character_boundary() {
+        // Arrange
+        let long = "/abcdefgh".repeat(25);
+        let multibyte = "/éééééééééé".repeat(10);
+
+        // Act + Assert
+        assert_eq!(loggable_path("/v1/models"), "/v1/models");
+        assert_eq!(loggable_path(&long).len(), LOGGED_PATH_BYTES);
+        let cut = loggable_path(&multibyte);
+        assert!(cut.len() <= LOGGED_PATH_BYTES && cut.len() >= LOGGED_PATH_BYTES - 1);
+        assert!(multibyte.starts_with(cut.as_str()));
+    }
 }

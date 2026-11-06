@@ -194,6 +194,7 @@ Records never contain prompts, responses or keys. Requests with a bad gateway ke
 |---|---|---|
 | `POST /v1/messages` | gateway key | Anthropic Messages API, streaming and non-streaming. |
 | `GET /healthz` | none | Returns `ok`. |
+| anything else | none | `404 not_found_error`. Logged as "no such route" with the method and path (never the query; a segment that looks like a key, or is over 32 bytes, is `<redacted>`), at most one line a second, so you can see what clients ask for. |
 | `/admin/v1/…` | admin token | Only on the admin listener (`[admin] listen_addr`). Orgs, teams, developers, memberships, keys, budgets, policies and price overrides; current spend, the price catalog and the audit log. Described in [`docs/admin-api.openapi.yaml`](docs/admin-api.openapi.yaml); see [operations](docs/operations.md#admin-api). |
 
 Errors use Anthropic's error shape (`{"type":"error","error":{"type":…,"message":…}}`), so SDKs handle them as usual. Every response carries `x-garmr-request-id`, and Anthropic's own `request-id` header is passed through.
