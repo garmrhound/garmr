@@ -8,3 +8,5 @@
 .env
 # Personal notes that must never be published (identity, employer, legal).
 /.claude/private/
+# Editor swap files.
+*.swp

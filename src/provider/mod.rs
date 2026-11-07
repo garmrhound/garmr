@@ -8,6 +8,8 @@
 //! on each.
 
 pub mod anthropic;
+mod json;
+pub mod openai;
 mod registry;
 mod upstream;
 

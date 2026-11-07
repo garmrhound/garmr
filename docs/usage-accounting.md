@@ -172,6 +172,23 @@ OpenAI-format usage (`UsageDetail::OpenAi`) is priced by `pricing::chat`, from o
 
 Not priced yet: Batch (its own API), 12-hour cache writes (Responses API only), and the 10% uplift for regional processing, which a response doesn't report.
 
+### The OpenAI Chat estimate
+
+Before a Chat Completions request is sent, `provider::openai::facts` reads its body in one streaming pass that keeps no prompt text, and `budget::estimate::cost_chat` sizes it. Every part aims to be an upper bound:
+
+| Part | Rule |
+|---|---|
+| The model | The exact name sent, used for routing, limits and the reservation. A name that isn't a valid model name of at most 128 bytes has no exact form and is sized as unlisted; its label (cut at 128 bytes) is for logs only, never for routing or pricing. |
+| Input | The body's bytes ÷ 3, rounded up, at most the model's context window, counted once (choices share the prompt). Any content part but `text` or `refusal` (an image, audio, a file, a video, embeddings, or a type Garmr doesn't know), a part with no `type` and any field but `text`, or an earlier audio response referred to by ID makes it the whole context window. Only a message's `content` and `audio` are read, so a tool schema or response format naming `file` is not content. Dense text (CJK, base64) can exceed bytes ÷ 3; the clamp to the window bounds it and settlement charges the real usage. |
+| Output | The cap per choice, `max_completion_tokens` else `max_tokens` (the larger when both are sent, as a provider may honour either), else the model's maximum output; at most that maximum; times `n`. |
+| `n` | 1 when not sent; 1 to 128, else a 400. |
+| Tools | Only `function` and `custom` tools, which the client runs: no rounds. Any other type is a 400. |
+| Limits and rates | The model's own, or the book's largest and dearest for an unlisted model; priced by `PriceBook::reservation` at the dearest tier Chat Completions can reach. |
+
+Refused with a 400 naming the field, because Garmr can't price or bound them yet: audio output (`audio`, or `modalities` with `audio`), `web_search_options` and `prediction`. A repeated `model`, `max_tokens`, `max_completion_tokens`, `n`, `stream`, `stream_options`, `tools`, `messages`, `audio`, `modalities`, `web_search_options` or `prediction` is a 400, as is a malformed cap, `n`, `stream` or `stream_options`, and a body that isn't one JSON object. `service_tier` is passed through unchecked: the reservation already uses the dearest reachable tier, the response's tier decides the price, and the upstream refuses values it doesn't take.
+
+Some upstreams match keys case-insensitively, the last match winning (Go's `encoding/json`, so Ollama): `{"max_tokens":1,"MAX_TOKENS":4096}` would reserve one token and generate 4,096. So a key that could be read as one of those fields, or as `stream_options.include_usage` or a tool's `type`, is a 400 (`request body spells a known field in another case`). The rule is wider than Unicode case folding: the same length in characters, each the same ASCII letter in any case or any non-ASCII character (the Kelvin sign `K` folds to `k`). Inside a message, such a spelling of `type`, `content` or `audio` counts as input from outside the body instead of being refused.
+
 ## Pricing details in the record
 
 `usage::Usage` holds the four counts every provider has (uncached input, output, cache writes and cache reads, as `input_tokens`, `output_tokens`, `cache_write_tokens` and `cache_read_tokens`) and a `detail` for what only one wire format reports. The Anthropic parsers build `UsageDetail::Anthropic(AnthropicUsage)`, which holds every field in the table below except the response model. Pricing matches on the detail, so one format's usage is never priced by another's rules. The record's log line and the ledger's columns are unchanged: `cache_write_tokens` is still logged as `cache_creation_input_tokens` and `cache_read_tokens` as `cache_read_input_tokens`.

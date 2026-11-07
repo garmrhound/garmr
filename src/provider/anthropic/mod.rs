@@ -10,6 +10,8 @@
 //! [`WireFormat::AnthropicMessages`]: crate::provider::WireFormat::AnthropicMessages
 
 pub mod facts;
+#[cfg(test)]
+mod facts_tests;
 pub(crate) mod headers;
 mod parse;
 mod sse;

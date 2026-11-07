@@ -89,7 +89,7 @@ pub async fn messages(
             return recorder.fail(GatewayError::Internal, None, false);
         }
     }
-    let facts = match read_facts(&body).await {
+    let facts = match read_facts(&body, RequestFacts::parse).await {
         // `anthropic-beta` can raise a model's limits.
         Ok(facts) => RequestFacts {
             beta: headers.contains_key(ANTHROPIC_BETA),
@@ -153,13 +153,18 @@ fn with_view(mut response: Response, view: &BudgetView) -> Response {
     response
 }
 
-/// The request's facts, parsed on a blocking thread if the body is large.
-async fn read_facts(body: &Bytes) -> Result<RequestFacts, GatewayError> {
+/// A request's facts, parsed by `parse` (one wire format's reader) on a
+/// blocking thread if the body is large.
+async fn read_facts<T, E>(body: &Bytes, parse: fn(&[u8]) -> Result<T, E>) -> Result<T, GatewayError>
+where
+    T: Send + 'static,
+    E: Into<GatewayError> + Send + 'static,
+{
     if body.len() <= INLINE_PARSE_MAX_BYTES {
-        return RequestFacts::parse(body).map_err(Into::into);
+        return parse(body).map_err(Into::into);
     }
     let body = body.clone();
-    match tokio::task::spawn_blocking(move || RequestFacts::parse(&body)).await {
+    match tokio::task::spawn_blocking(move || parse(&body)).await {
         Ok(facts) => facts.map_err(Into::into),
         Err(error) => {
             tracing::error!(%error, "request body parse task failed");
@@ -305,6 +310,7 @@ pub(crate) mod test_support {
 mod tests {
     use super::*;
     use crate::model_name::{INVALID_MODEL_LABEL, MAX_MODEL_LEN};
+    use crate::provider::openai::ChatFacts;
 
     /// The model label a body yields (with `max_tokens` added).
     fn requested_model(model: &serde_json::Value) -> Option<String> {
@@ -344,5 +350,45 @@ mod tests {
             Some(INVALID_MODEL_LABEL)
         );
         assert_eq!(requested_model(&serde_json::Value::Null), None);
+    }
+
+    #[tokio::test]
+    async fn a_large_chat_body_is_read_on_a_blocking_thread() {
+        // Arrange: past the inline limit, with an image part at the end.
+        let padding = "a".repeat(INLINE_PARSE_MAX_BYTES);
+        let body = Bytes::from(format!(
+            r#"{{"model":"gpt-6-luna","n":2,"messages":[{{"role":"user","content":[
+                {{"type":"text","text":"{padding}"}},{{"type":"image_url","image_url":{{"url":"u"}}}}
+            ]}}]}}"#
+        ));
+
+        // Act
+        let facts = read_facts(&body, ChatFacts::parse).await.expect("facts");
+
+        // Assert
+        assert!(body.len() > INLINE_PARSE_MAX_BYTES);
+        assert_eq!(facts.n(), 2);
+        assert!(facts.external_input());
+    }
+
+    #[tokio::test]
+    async fn a_bad_chat_body_is_a_bad_request_at_any_size() {
+        // Arrange
+        let small = Bytes::from_static(br#"{"n":0}"#);
+        let large = Bytes::from(format!(
+            r#"{{"web_search_options":{{}},"x":"{}"}}"#,
+            "a".repeat(INLINE_PARSE_MAX_BYTES)
+        ));
+
+        // Act
+        let small = read_facts(&small, ChatFacts::parse).await;
+        let large = read_facts(&large, ChatFacts::parse).await;
+
+        // Assert
+        assert!(matches!(small, Err(GatewayError::BadRequest(m)) if m.starts_with("n ")));
+        assert!(matches!(
+            large,
+            Err(GatewayError::BadRequest(m)) if m.starts_with("web_search_options")
+        ));
     }
 }
