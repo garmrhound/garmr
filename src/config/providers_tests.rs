@@ -888,3 +888,177 @@ fn an_anthropic_entry_may_allow_cleartext_beyond_loopback() {
         &config.upstream.base_url
     ));
 }
+
+#[test]
+fn an_openai_provider_may_use_the_built_in_openai_catalog() {
+    // Arrange
+    let source = config_toml(&provider(
+        "openai",
+        "https://api.openai.com/v1",
+        "api_key_env = \"OPENAI_API_KEY\"\ncatalog = \"openai\"",
+    ));
+
+    // Act
+    let config = Config::parse(&source, env_with_openai_key).unwrap();
+
+    // Assert
+    let openai = &config.providers[0];
+    assert_eq!(openai.catalog.as_deref(), Some("openai"));
+    assert!(openai.models.is_empty());
+    assert_eq!(openai.default_model, None);
+}
+
+#[test]
+fn a_provider_with_a_catalog_takes_no_models_or_default_model() {
+    let default = "default_model = { input_usd_per_mtok = \"1\", output_usd_per_mtok = \"1\", \
+                   context_window = 1000, max_output_tokens = 100 }";
+    for extra in [
+        format!("catalog = \"openai\"\n{default}"),
+        format!("catalog = \"openai\"\n{}", model("my-model", FREE_MODEL)),
+    ] {
+        // Arrange
+        let source = config_toml(&provider("openai", "https://api.openai.com/v1", &extra));
+
+        // Act
+        let message = assert_invalid(&source);
+
+        // Assert
+        assert_eq!(
+            message,
+            "invalid config: providers[0] (openai): a provider with a catalog takes its models \
+             and prices from it; drop models and default_model"
+        );
+    }
+}
+
+#[test]
+fn a_default_model_prices_every_model_and_may_be_free() {
+    // Arrange
+    let source = config_toml(&provider(
+        "vllm",
+        "http://127.0.0.1:8000/v1",
+        "default_model = { input_usd_per_mtok = \"0\", output_usd_per_mtok = \"0.25\", \
+         context_window = 32768, max_output_tokens = 4096 }",
+    ));
+
+    // Act
+    let config = Config::parse(&source, env_with_secrets).unwrap();
+
+    // Assert
+    let default = config.providers[0].default_model.unwrap();
+    assert_eq!(default.input_usd_per_mtok, Micros::ZERO);
+    assert_eq!(default.output_usd_per_mtok, Micros::new(250_000));
+    assert_eq!(default.context_window, 32_768);
+    assert_eq!(default.max_output_tokens, 4_096);
+}
+
+#[test]
+fn a_bad_default_model_is_refused_naming_it() {
+    let cases = [
+        (
+            "input_usd_per_mtok = \"0\", output_usd_per_mtok = \"0\", context_window = 10, \
+             max_output_tokens = 11",
+            "default_model: limits must be above 0, with max_output_tokens within the context \
+             window",
+        ),
+        (
+            "input_usd_per_mtok = \"1000.01\", output_usd_per_mtok = \"0\", \
+             context_window = 10, max_output_tokens = 1",
+            "default_model: rates must be at most $1,000 per million tokens",
+        ),
+    ];
+    for (body, problem) in cases {
+        // Arrange
+        let source = config_toml(&provider(
+            "vllm",
+            "http://127.0.0.1:8000/v1",
+            &format!("default_model = {{ {body} }}"),
+        ));
+
+        // Act
+        let message = assert_invalid(&source);
+
+        // Assert
+        assert_eq!(
+            message,
+            format!("invalid config: providers[0] (vllm): {problem}")
+        );
+    }
+}
+
+#[test]
+fn a_configured_rate_above_a_thousand_dollars_is_refused() {
+    // Arrange
+    let body = FREE_MODEL.replace(
+        "output_usd_per_mtok = \"0\"",
+        "output_usd_per_mtok = \"1000.000001\"",
+    );
+    let source = config_toml(&format!(
+        "{}{}",
+        provider("ollama", "http://127.0.0.1:1/v1", ""),
+        model("m", &body)
+    ));
+
+    // Act
+    let message = assert_invalid(&source);
+
+    // Assert
+    assert_eq!(
+        message,
+        "invalid config: providers[0] (ollama): model \"m\": rates must be at most $1,000 per \
+         million tokens"
+    );
+}
+
+#[test]
+fn catalog_models_count_toward_one_provider_per_model_per_format() {
+    let openai = |slug: &str, key: &str| {
+        provider(
+            slug,
+            "https://api.openai.com/v1",
+            &format!("api_key_env = \"{key}\"\ncatalog = \"openai\""),
+        )
+    };
+    let cases = [
+        // Two providers on the same catalog.
+        (
+            format!(
+                "{}{}",
+                openai("openai", "OPENAI_API_KEY"),
+                openai("openai-eu", "OPENAI_EU_KEY")
+            ),
+            "providers[1] (openai-eu): model \"gpt-6-astra\" already belongs to openai",
+        ),
+        // A configured model that a catalog lists.
+        (
+            format!(
+                "{}{}{}",
+                provider("vllm", "http://127.0.0.1:8000/v1", ""),
+                model("gpt-6-luna", FREE_MODEL),
+                openai("openai", "OPENAI_API_KEY"),
+            ),
+            "providers[1] (openai): model \"gpt-6-luna\" already belongs to vllm",
+        ),
+    ];
+    for (entries, problem) in cases {
+        // Arrange
+        let source = config_toml(&entries);
+
+        // Act
+        let error = Config::parse(&source, |name| match name {
+            "OPENAI_EU_KEY" => Some("sk-eu".to_owned()),
+            other => env_with_openai_key(other),
+        })
+        .err()
+        .unwrap();
+
+        // Assert
+        assert_eq!(
+            error.to_string(),
+            format!(
+                "invalid config: {problem}; a model may belong to only one provider per wire \
+                 format"
+            )
+        );
+    }
+}

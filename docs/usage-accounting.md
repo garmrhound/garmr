@@ -112,12 +112,12 @@ Admission keeps room in the queue for every request it lets in (`store::backlog`
 | No ticket (refused, or never admitted) | nothing |
 | Never reached the provider | 0 (a strict hold is released) |
 | The provider answered with an error status | 0, flagged `upstream_error` (Anthropic's docs don't say whether these are billed; reconciliation in milestone 6 will check) |
-| 2xx, complete, usage certain, model and every price dimension known | the priced actual, flagged `exceeded_estimate` if above the estimate |
+| 2xx, complete, usage certain, model and every price dimension known | the priced actual, flagged `exceeded_estimate` if above the estimate, `assumed_service_tier` if an OpenAI tier was missing or unknown, and `assumed_model` if a self-hosted response model wasn't listed (see [OpenAI Chat pricing](#openai-chat-pricing)) |
 | Anything else: cut short, errored mid-stream, client gone, usage missing or uncertain, unpriceable | the larger of the estimate and the priced known part, flagged with the reasons and `counted_estimate` |
 
 A replayed settlement changes nothing (the ledger's key), spend counts against the periods the request started in, and the price is as of its start.
 
-Prices come from the ticket's price book. Each org has one book per provider (`pricing::PriceBooks`, in `OrgRules`): that provider's base catalog with the org's overrides for that provider only. Admission takes the book of the provider the request goes to (`AdmitRequest::provider`; `/v1/messages` always goes to `anthropic`) and the ticket keeps it, so settlement prices with the same book. Only `anthropic` has a catalog today, so it is the only provider with a book. A provider with no book is refused with `ModelNotPriced` (403) whatever `on_unknown_model` says, and nothing is held: a missing book never means $0.
+Prices come from the ticket's price book. Each org has one book per provider (`pricing::PriceBooks`, in `OrgRules`): that provider's base catalog with the org's overrides for that provider only. Admission takes the book of the provider the request goes to (`AdmitRequest::provider`; `/v1/messages` always goes to `anthropic`) and the ticket keeps it, so settlement prices with the same book. `main` takes each provider's base prices from the registry (`Providers::catalogs`): Anthropic's built-in catalog, a built-in catalog named by `catalog = "…"` (kept under the provider's own slug), or a self-hosted provider's configured rates. A provider with none of these has no book and is refused with `ModelNotPriced` (403) whatever `on_unknown_model` says, and nothing is held: a missing book never means $0.
 
 While Postgres is down, settlements go to the outage buffer instead, flagged `during_outage`, and are replayed in order once it is back (see [operations](operations.md#budget-store-outages)). The same table decides what each counts.
 
@@ -150,6 +150,27 @@ The headers are computed from team and developer budgets only. The organisation'
 | A pricing dimension or the response model contradicts an earlier event | counts, dimension `unknown` | **true** | the price is unclear |
 
 Uncertain records are logged at `warn`. Settlement charges an uncertain, `truncated` or usage-less record the larger of the estimate and the known part (the table above), so Garmr fails closed, never open.
+
+## OpenAI Chat pricing
+
+OpenAI-format usage (`UsageDetail::OpenAi`) is priced by `pricing::chat`, from one of two sources:
+
+- **A hosted catalog** (`catalog/openai.toml`, `catalog = "openai"`). It is copied by hand from OpenAI's pricing page, dated, with its sources in the file. Each model has rates per `service_tier` (`default`, `flex`, `priority` for Fast mode, and `ultrafast`, marked `chat_completions = false` because only the Responses API can request it), each with input, cached input, the 30-minute cache write and output, and long-context rates above 272K input tokens. Every rate is above $0 and orders `cached_input <= input <= cache_write`; a catalog that breaks a rule stops the gateway at startup.
+- **Configured rates** for a self-hosted provider: `[providers.models."<name>"]` and `default_model`. They may be an explicit `"0"`, and are one price whatever the tier, with cached and written input at the input rate.
+
+| Rule | How |
+|---|---|
+| The model | The reported model, never the requested one. A model the book doesn't list, with no `default_model`, is `unknown_model`. For configured rates, a response model the provider doesn't list takes `default_model`, except when the request named a different model it does list: then the dearer of that model's rates and the default's, flagged `assumed_model`, so `big:latest` is never charged a free default when `big` was asked for. |
+| The tier | The reported `service_tier`; a reported `fast` reads as `priority`. A tier the model lists is priced at its own rates, `ultrafast` included. A missing tier or one Garmr doesn't know (`scale`, `auto`, anything new) is priced at the dearest tier Chat Completions can reach; a named tier the model doesn't list (`ultrafast` on Luna), at its dearest listed tier. Both are flagged `assumed_service_tier`; never $0, never the cheapest. Configured rates ignore the tier. |
+| Long context | Once the input (uncached, cached and written) is above the threshold, the whole request is at the tier's long-context rates. |
+| Reasoning | `output_tokens` is `completion_tokens`, which already includes `reasoning_tokens`: reasoning is never counted again. |
+| Audio | Any audio input or output token is `audio_tokens` (unpriced): charged its reservation and flagged. |
+| A prompt beyond the context window | `prompt_beyond_context_window` (unpriced). |
+| Overrides | Only `discount_ppm` applies. An override with rates is left out of an OpenAI Chat book whole, discount included, because the rate columns are Anthropic-shaped; the snapshot warns once per org and override version. |
+| The reservation | The model's dearest tier that Chat Completions can reach (Fast, not Ultrafast), its long-context rates once the estimate is within 75% of the threshold, and every input token at the dearest input-side rate. A model the book can't price reserves at the dearest reachable rates of every model, without overrides. |
+| $0 | Only from configured rates. When the rates applied are $0, `Priced::Cost` carries `PriceNotes::configured_free`, so the ledger can record that the zero was configured, not computed; zero tokens on a paid model are $0 but not free. |
+
+Not priced yet: Batch (its own API), 12-hour cache writes (Responses API only), and the 10% uplift for regional processing, which a response doesn't report.
 
 ## Pricing details in the record
 

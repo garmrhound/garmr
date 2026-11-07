@@ -1,0 +1,209 @@
+# Garmr's built-in OpenAI price catalog, for OpenAI Chat Completions
+# (`format = "openai_chat"`, `catalog = "openai"`).
+#
+# Sources, all read on 2026-11-07:
+# - Prices:  https://developers.openai.com/api/docs/pricing.md
+#            (Flagship models: the Standard, Flex, Fast and Ultrafast tables)
+# - Limits:  https://developers.openai.com/api/docs/models/gpt-6-astra.md,
+#            .../models/gpt-6.1-sol.md, .../models/gpt-6.1-terra.md,
+#            .../models/gpt-6-sol.md, .../models/gpt-6-luna.md (context
+#            window, max output tokens, Chat Completions support)
+# - Tiers:   https://developers.openai.com/api/reference/resources/chat/subresources/completions/methods/create.md
+#            (`service_tier`), .../guides/fast-mode.md, .../guides/flex-processing.md,
+#            .../guides/ultrafast-mode.md
+# - Caching: https://developers.openai.com/api/docs/guides/prompt-caching.md
+#
+# Never edit a published entry: add a new entry for the same IDs with a later
+# `effective_from`, and bump `version`.
+#
+# Rates are USD per million tokens, as decimal strings (exact to $0.000001),
+# copied from the pricing page's tables, never derived. Each tier is keyed by
+# the `service_tier` a response reports. Chat Completions accepts and reports
+# `auto`, `default`, `flex`, `scale`, `priority` and `fast`: `default` is
+# Standard, `flex` is Flex, and `priority` is Fast mode (the response reports
+# `priority` whether the request said `fast` or `priority`; Garmr reads a
+# reported `fast` as `priority`). `ultrafast` is a Responses API tier, not a
+# Chat Completions one: it is listed, with `chat_completions = false`, only so
+# that a response reporting it is priced exactly. The reservation uses the
+# dearest tier Chat Completions can reach.
+#
+# A missing or unknown tier (such as `scale`, which has no per-token price) is
+# priced at the dearest tier Chat Completions can reach; a named tier the
+# model doesn't list, at the dearest tier it lists. Both are flagged, never
+# $0.
+#
+# `cache_write` is the 30-minute write, the only one Chat Completions makes
+# (12-hour writes are a Responses API option). `long_context` applies to the
+# whole request once its input (uncached, cached and written) is above
+# `long_context_above_tokens`.
+#
+# Left out, because the page doesn't price them for Chat Completions or a
+# response can't show them: Batch (its own API), 12-hour cache writes
+# (Responses only), the 10% regional-processing uplift (not in the response),
+# and every model other than the five GPT-6 flagship text models (GPT-5.x,
+# o3, the Cyber, Rosalind and legal configurations, realtime, audio and image
+# models).
+
+provider = "openai"
+version = "2026-11-07"
+
+[[models]]
+name = "GPT-6 Astra"
+ids = ["gpt-6-astra"]
+effective_from = 2026-11-07
+context_window = 1_050_000
+max_output = 128_000
+long_context_above_tokens = 272_000
+
+[models.tiers.default]
+input = "10"
+cached_input = "1"
+cache_write = "12.50"
+output = "50"
+long_context = { input = "20", cached_input = "2", cache_write = "25", output = "75" }
+
+[models.tiers.flex]
+input = "5"
+cached_input = "0.50"
+cache_write = "6.25"
+output = "25"
+long_context = { input = "10", cached_input = "1", cache_write = "12.50", output = "37.50" }
+
+[models.tiers.priority]
+input = "20"
+cached_input = "2"
+cache_write = "25"
+output = "100"
+long_context = { input = "40", cached_input = "4", cache_write = "50", output = "150" }
+
+[models.tiers.ultrafast]
+chat_completions = false
+input = "60"
+cached_input = "6"
+cache_write = "75"
+output = "300"
+long_context = { input = "120", cached_input = "12", cache_write = "150", output = "450" }
+
+[[models]]
+name = "GPT-6.1 Sol"
+ids = ["gpt-6.1-sol"]
+effective_from = 2026-11-07
+context_window = 1_050_000
+max_output = 128_000
+long_context_above_tokens = 272_000
+
+[models.tiers.default]
+input = "2"
+cached_input = "0.10"
+cache_write = "2.50"
+output = "10"
+long_context = { input = "4", cached_input = "0.20", cache_write = "5", output = "15" }
+
+[models.tiers.flex]
+input = "1"
+cached_input = "0.05"
+cache_write = "1.25"
+output = "5"
+long_context = { input = "2", cached_input = "0.10", cache_write = "2.50", output = "7.50" }
+
+[models.tiers.priority]
+input = "4"
+cached_input = "0.20"
+cache_write = "5"
+output = "20"
+long_context = { input = "8", cached_input = "0.40", cache_write = "10", output = "30" }
+
+[models.tiers.ultrafast]
+chat_completions = false
+input = "12"
+cached_input = "0.60"
+cache_write = "15"
+output = "60"
+long_context = { input = "24", cached_input = "1.20", cache_write = "30", output = "90" }
+
+[[models]]
+name = "GPT-6.1 Terra"
+ids = ["gpt-6.1-terra"]
+effective_from = 2026-11-07
+context_window = 1_050_000
+max_output = 128_000
+long_context_above_tokens = 272_000
+
+[models.tiers.default]
+input = "1"
+cached_input = "0.05"
+cache_write = "1.25"
+output = "5"
+long_context = { input = "2", cached_input = "0.10", cache_write = "2.50", output = "7.50" }
+
+[models.tiers.flex]
+input = "0.50"
+cached_input = "0.025"
+cache_write = "0.625"
+output = "2.50"
+long_context = { input = "1", cached_input = "0.05", cache_write = "1.25", output = "3.75" }
+
+[models.tiers.priority]
+input = "2"
+cached_input = "0.10"
+cache_write = "2.50"
+output = "10"
+long_context = { input = "4", cached_input = "0.20", cache_write = "5", output = "15" }
+
+[[models]]
+name = "GPT-6 Sol"
+ids = ["gpt-6-sol"]
+effective_from = 2026-11-07
+context_window = 1_050_000
+max_output = 128_000
+long_context_above_tokens = 272_000
+
+[models.tiers.default]
+input = "2"
+cached_input = "0.20"
+cache_write = "2.50"
+output = "10"
+long_context = { input = "4", cached_input = "0.40", cache_write = "5", output = "15" }
+
+[models.tiers.flex]
+input = "1"
+cached_input = "0.10"
+cache_write = "1.25"
+output = "5"
+long_context = { input = "2", cached_input = "0.20", cache_write = "2.50", output = "7.50" }
+
+[models.tiers.priority]
+input = "4"
+cached_input = "0.40"
+cache_write = "5"
+output = "20"
+long_context = { input = "8", cached_input = "0.80", cache_write = "10", output = "30" }
+
+[[models]]
+name = "GPT-6 Luna"
+ids = ["gpt-6-luna"]
+effective_from = 2026-11-07
+context_window = 1_050_000
+max_output = 128_000
+long_context_above_tokens = 272_000
+
+[models.tiers.default]
+input = "0.10"
+cached_input = "0.01"
+cache_write = "0.125"
+output = "0.50"
+long_context = { input = "0.20", cached_input = "0.02", cache_write = "0.25", output = "0.75" }
+
+[models.tiers.flex]
+input = "0.05"
+cached_input = "0.005"
+cache_write = "0.0625"
+output = "0.25"
+long_context = { input = "0.10", cached_input = "0.01", cache_write = "0.125", output = "0.375" }
+
+[models.tiers.priority]
+input = "0.20"
+cached_input = "0.02"
+cache_write = "0.25"
+output = "1"
+long_context = { input = "0.40", cached_input = "0.04", cache_write = "0.50", output = "1.50" }

@@ -22,15 +22,16 @@ use super::{
 use crate::{
     model_name,
     money::Micros,
+    pricing::{BUILT_IN_CATALOGS, Catalog},
     provider::{
         self, ANTHROPIC, Quirks, StreamUsage, UpstreamAuth, WireFormat, has_query_or_fragment,
         is_cleartext_remote,
     },
 };
 
-/// The price catalogs built into this release, with the format their
-/// prices are for.
-const BUILT_IN_CATALOGS: [(&str, WireFormat); 1] = [(ANTHROPIC, WireFormat::AnthropicMessages)];
+/// The dearest configured rate accepted, as in the catalogs: $1,000 per
+/// million tokens, to catch typos.
+const MAX_MODEL_RATE: Micros = Micros::new(1_000 * 1_000_000);
 /// Longest `api_key_env` accepted.
 const MAX_ENV_NAME_LEN: usize = 128;
 /// Garmr's own variables start with this.
@@ -54,10 +55,13 @@ pub struct ProviderConfig {
     pub slug: String,
     pub upstream: UpstreamConfig,
     pub quirks: Quirks,
-    /// A built-in price catalog for this provider's format.
+    /// A built-in price catalog for this provider's format. A provider
+    /// with one has no `models` or `default_model`.
     pub catalog: Option<String>,
     /// Models served, by exact name, with their rates and limits.
     pub models: BTreeMap<String, ModelConfig>,
+    /// The rates and limits of every model `models` doesn't list.
+    pub default_model: Option<ModelConfig>,
 }
 
 /// A model listed under `[providers.models."<name>"]`. Rates may be an
@@ -88,6 +92,7 @@ pub(super) struct FileProvider {
     allow_cleartext: bool,
     #[serde(default)]
     models: BTreeMap<String, FileModel>,
+    default_model: Option<FileModel>,
 }
 
 #[derive(Deserialize, PartialEq, Eq)]
@@ -125,7 +130,13 @@ pub(super) fn validate(
         claim_key_env(&entry, &raw, &mut key_owners)?;
         if raw.slug != ANTHROPIC {
             let provider = validate_other(&entry, raw, env)?;
-            claim_models(&entry, &provider, &mut owners)?;
+            let catalog_ids = catalog_model_ids(&entry, provider.catalog.as_deref())?;
+            let ids = provider
+                .models
+                .keys()
+                .map(String::as_str)
+                .chain(catalog_ids.iter().map(String::as_str));
+            claim_models(&entry, &provider, ids, &mut owners)?;
             others.push(provider);
         } else if upstream.is_some() {
             return Err(invalid(
@@ -180,7 +191,7 @@ fn validate_anthropic(
     if raw.stream_usage == Some(StreamUsage::Inject) {
         return fail("stream_usage = \"inject\" is for openai_chat");
     }
-    if !raw.models.is_empty() {
+    if !raw.models.is_empty() || raw.default_model.is_some() {
         return fail("the anthropic provider's models and prices come from its catalog");
     }
     check_catalog(entry, raw.format, raw.catalog.as_deref())?;
@@ -204,6 +215,13 @@ fn validate_other(
         ));
     }
     let catalog = check_catalog(entry, raw.format, raw.catalog.as_deref())?;
+    if catalog.is_some() && (!raw.models.is_empty() || raw.default_model.is_some()) {
+        return Err(invalid(
+            entry,
+            "a provider with a catalog takes its models and prices from it; drop models and \
+             default_model",
+        ));
+    }
     if let Some(name) = &raw.api_key_env {
         check_key_env(entry, name, None)?;
     }
@@ -219,6 +237,11 @@ fn validate_other(
         .into_iter()
         .map(|(name, model)| validate_model(entry, name, &model))
         .collect::<Result<_, _>>()?;
+    let default_model = raw
+        .default_model
+        .as_ref()
+        .map(|model| model_config(&format!("{entry}: default_model"), model))
+        .transpose()?;
     let auth = match &raw.api_key_env {
         Some(name) => UpstreamAuth::Bearer(secret(env, name)?),
         None => UpstreamAuth::None,
@@ -229,6 +252,7 @@ fn validate_other(
         quirks,
         catalog,
         models,
+        default_model,
     })
 }
 
@@ -256,15 +280,26 @@ fn claim_key_env(
     }
 }
 
-/// Records which provider serves each of `provider`'s models, refusing one
-/// already served in the same format.
-fn claim_models(
+/// The model IDs the built-in catalog `name` lists, if there is one.
+fn catalog_model_ids(entry: &str, name: Option<&str>) -> Result<Vec<String>, ConfigError> {
+    let Some(name) = name else {
+        return Ok(Vec::new());
+    };
+    let catalog = Catalog::built_in_named(name)
+        .map_err(|_| invalid(entry, "the built-in catalog could not be loaded"))?;
+    Ok(catalog.model_ids().into_iter().map(str::to_owned).collect())
+}
+
+/// Records which provider serves each of `ids` (its configured and catalog
+/// models), refusing one already served in the same format.
+fn claim_models<'a>(
     entry: &str,
     provider: &ProviderConfig,
+    ids: impl Iterator<Item = &'a str>,
     owners: &mut HashMap<(WireFormat, String), String>,
 ) -> Result<(), ConfigError> {
-    for model in provider.models.keys() {
-        let key = (provider.upstream.format, model.clone());
+    for model in ids {
+        let key = (provider.upstream.format, model.to_owned());
         if let Some(owner) = owners.insert(key, provider.slug.clone()) {
             return Err(invalid(
                 entry,
@@ -386,8 +421,13 @@ fn validate_model(
         ));
     }
     let model_entry = format!("{entry}: model \"{name}\"");
+    Ok((name, model_config(&model_entry, raw)?))
+}
+
+/// A model's rates and limits; `model_entry` names it in errors.
+fn model_config(model_entry: &str, raw: &FileModel) -> Result<ModelConfig, ConfigError> {
     let price = |field: &str, text: &str| {
-        Micros::parse_usd(text).map_err(|error| invalid(&model_entry, format!("{field}: {error}")))
+        Micros::parse_usd(text).map_err(|error| invalid(model_entry, format!("{field}: {error}")))
     };
     let model = ModelConfig {
         input_usd_per_mtok: price("input_usd_per_mtok", &raw.input_usd_per_mtok)?,
@@ -395,16 +435,22 @@ fn validate_model(
         context_window: raw.context_window,
         max_output_tokens: raw.max_output_tokens,
     };
+    if model.input_usd_per_mtok > MAX_MODEL_RATE || model.output_usd_per_mtok > MAX_MODEL_RATE {
+        return Err(invalid(
+            model_entry,
+            "rates must be at most $1,000 per million tokens",
+        ));
+    }
     if model.context_window == 0
         || model.max_output_tokens == 0
         || model.max_output_tokens > model.context_window
     {
         return Err(invalid(
-            &model_entry,
+            model_entry,
             "limits must be above 0, with max_output_tokens within the context window",
         ));
     }
-    Ok((name, model))
+    Ok(model)
 }
 
 #[cfg(test)]

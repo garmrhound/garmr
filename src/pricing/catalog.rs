@@ -1,15 +1,25 @@
-//! The price catalog: parsing and validating `catalog/anthropic.toml`.
+//! The price catalogs: parsing and validating `catalog/anthropic.toml` here,
+//! and `catalog/openai.toml` and self-hosted prices in `pricing::chat`.
 //!
-//! Validation runs at startup (and in a unit test on the built-in file), so a
-//! mistyped price stops the gateway instead of charging the wrong amount.
+//! Validation runs at startup (and in a unit test on each built-in file), so
+//! a mistyped price stops the gateway instead of charging the wrong amount.
 
 use serde::Deserialize;
 use time::{Date, Month};
 
-use crate::{model_name, money::Micros};
+use super::chat::{ChatPrices, ConfiguredPrice};
+use crate::{model_name, money::Micros, provider::WireFormat};
 
-/// The catalog shipped in this release.
+/// The Anthropic catalog shipped in this release.
 const BUILT_IN: &str = include_str!("../../catalog/anthropic.toml");
+/// The OpenAI catalog shipped in this release.
+const BUILT_IN_OPENAI: &str = include_str!("../../catalog/openai.toml");
+/// The built-in catalogs by name (`catalog = "<name>"` in `[[providers]]`),
+/// with the wire format their prices are for.
+pub const BUILT_IN_CATALOGS: [(&str, WireFormat); 2] = [
+    ("anthropic", WireFormat::AnthropicMessages),
+    ("openai", WireFormat::OpenAiChat),
+];
 /// One million, as a multiplier in parts per million (1.0x).
 pub(super) const ONE_X_PPM: i64 = 1_000_000;
 /// Largest multiplier the catalog accepts (10x), to catch typos.
@@ -107,12 +117,25 @@ impl ModelPrice {
     }
 }
 
-/// A validated price catalog.
+/// A validated price catalog: one provider's prices, in its format's shape.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Catalog {
     /// The provider these prices are for, such as `anthropic`.
     pub(super) provider: String,
     pub(super) version: String,
+    pub(super) prices: CatalogPrices,
+}
+
+/// A catalog's prices, in the shape of the format they price.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) enum CatalogPrices {
+    Anthropic(AnthropicPrices),
+    OpenAiChat(ChatPrices),
+}
+
+/// Anthropic's prices: per-model rates, server tools and the batch tier.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct AnthropicPrices {
     /// Micro-USD per 1,000 web searches.
     pub(super) web_search_per_thousand: Micros,
     /// Micro-USD per 1,000 web fetches.
@@ -148,7 +171,16 @@ impl Catalog {
         &self.provider
     }
 
-    /// The catalog built into this release.
+    /// The wire format these prices are for.
+    #[must_use]
+    pub fn format(&self) -> WireFormat {
+        match self.prices {
+            CatalogPrices::Anthropic(_) => WireFormat::AnthropicMessages,
+            CatalogPrices::OpenAiChat(_) => WireFormat::OpenAiChat,
+        }
+    }
+
+    /// The Anthropic catalog built into this release.
     ///
     /// # Errors
     ///
@@ -157,7 +189,21 @@ impl Catalog {
         Self::from_toml(BUILT_IN)
     }
 
-    /// Parses and validates a catalog.
+    /// The built-in catalog called `name` (see [`BUILT_IN_CATALOGS`]).
+    ///
+    /// # Errors
+    ///
+    /// No built-in catalog has that name, or the shipped file is broken
+    /// (which a unit test rules out).
+    pub fn built_in_named(name: &str) -> Result<Self, CatalogError> {
+        match name {
+            "anthropic" => Self::from_toml(BUILT_IN),
+            "openai" => Self::from_openai_chat_toml(BUILT_IN_OPENAI),
+            _ => Err(CatalogError::Invalid("no built-in catalog has that name")),
+        }
+    }
+
+    /// Parses and validates an Anthropic catalog.
     ///
     /// # Errors
     ///
@@ -169,11 +215,68 @@ impl Catalog {
         Ok(catalog)
     }
 
-    /// The entry for `model_id` in force on `day`: the latest one whose
-    /// `effective_from` is not after `day`.
+    /// Parses and validates an OpenAI Chat catalog, such as
+    /// `catalog/openai.toml`. Every rate must be above $0.
+    ///
+    /// # Errors
+    ///
+    /// Malformed TOML, unknown fields, or any rule in `pricing::chat`.
+    pub fn from_openai_chat_toml(text: &str) -> Result<Self, CatalogError> {
+        let (provider, version, prices) = ChatPrices::from_toml(text)?;
+        Ok(Self {
+            provider,
+            version,
+            prices: CatalogPrices::OpenAiChat(prices),
+        })
+    }
+
+    /// A self-hosted OpenAI Chat provider's prices, from its config:
+    /// `models` by exact name, and `default_model` for every other name.
+    /// Rates may be $0.
+    ///
+    /// # Errors
+    ///
+    /// A bad provider or model name, a rate above $1,000 or below $0, bad
+    /// limits, or neither models nor a default.
+    pub fn configured(
+        provider: &str,
+        models: impl IntoIterator<Item = (String, ConfiguredPrice)>,
+        default_model: Option<ConfiguredPrice>,
+    ) -> Result<Self, CatalogError> {
+        let version = ChatPrices::configured_version();
+        check_header(provider, &version)?;
+        Ok(Self {
+            provider: provider.to_owned(),
+            version,
+            prices: CatalogPrices::OpenAiChat(ChatPrices::configured(models, default_model)?),
+        })
+    }
+
+    /// The OpenAI Chat prices, if this is an OpenAI Chat catalog.
+    #[must_use]
+    pub fn chat(&self) -> Option<&ChatPrices> {
+        match &self.prices {
+            CatalogPrices::OpenAiChat(prices) => Some(prices),
+            CatalogPrices::Anthropic(_) => None,
+        }
+    }
+
+    /// This catalog's prices for the provider `slug`, which uses it: books,
+    /// overrides and the ledger are keyed by the provider, not the file.
+    #[must_use]
+    pub fn for_provider(self, slug: &str) -> Self {
+        Self {
+            provider: slug.to_owned(),
+            ..self
+        }
+    }
+
+    /// The Anthropic entry for `model_id` in force on `day`: the latest one
+    /// whose `effective_from` is not after `day`. `None` in another format's
+    /// catalog.
     #[must_use]
     pub fn model(&self, model_id: &str, day: Date) -> Option<&ModelPrice> {
-        self.models
+        self.anthropic_models()
             .iter()
             .filter(|model| {
                 model.effective_from <= day && model.ids.iter().any(|id| id == model_id)
@@ -181,17 +284,47 @@ impl Catalog {
             .max_by_key(|model| model.effective_from)
     }
 
-    /// Every entry in force on `day`, one per model (by first ID).
+    /// Whether this catalog can price `model_id` on `day`: it lists the
+    /// model, or (for self-hosted prices) has a default for every model.
+    #[must_use]
+    pub fn lists(&self, model_id: &str, day: Date) -> bool {
+        match &self.prices {
+            CatalogPrices::Anthropic(_) => self.model(model_id, day).is_some(),
+            CatalogPrices::OpenAiChat(prices) => prices.model(model_id, day).is_some(),
+        }
+    }
+
+    /// Every Anthropic entry in force on `day`, one per model (by first
+    /// ID). Empty in another format's catalog.
     pub fn models_on(&self, day: Date) -> impl Iterator<Item = &ModelPrice> {
-        self.models.iter().filter(move |candidate| {
+        self.anthropic_models().iter().filter(move |candidate| {
             self.model(&candidate.ids[0], day)
                 .is_some_and(|in_force| std::ptr::eq(in_force, *candidate))
         })
     }
 
+    /// Every model ID this catalog lists, in any format, for routing.
+    pub fn model_ids(&self) -> Vec<&str> {
+        match &self.prices {
+            CatalogPrices::Anthropic(prices) => prices
+                .models
+                .iter()
+                .flat_map(|model| model.ids.iter().map(String::as_str))
+                .collect(),
+            CatalogPrices::OpenAiChat(prices) => prices.model_ids().collect(),
+        }
+    }
+
+    fn anthropic_models(&self) -> &[ModelPrice] {
+        match &self.prices {
+            CatalogPrices::Anthropic(prices) => &prices.models,
+            CatalogPrices::OpenAiChat(_) => &[],
+        }
+    }
+
     fn check_unique_ids(&self) -> Result<(), CatalogError> {
         let mut seen = std::collections::HashSet::new();
-        for model in &self.models {
+        for model in self.anthropic_models() {
             for id in &model.ids {
                 if !seen.insert((id.as_str(), model.effective_from)) {
                     return Err(invalid(model, "an ID is listed twice for the same date"));
@@ -200,6 +333,19 @@ impl Catalog {
         }
         Ok(())
     }
+}
+
+/// The catalog's header: who it prices, and its version.
+pub(super) fn check_header(provider: &str, version: &str) -> Result<(), CatalogError> {
+    if version.trim().is_empty() {
+        return Err(CatalogError::Invalid("version is empty"));
+    }
+    if !crate::provider::is_valid(provider) {
+        return Err(CatalogError::Invalid(
+            "provider is not a valid provider name",
+        ));
+    }
+    Ok(())
 }
 
 fn invalid(model: &ModelPrice, problem: &'static str) -> CatalogError {
@@ -257,14 +403,7 @@ struct RawLongPrompt {
 
 impl RawCatalog {
     fn validate(self) -> Result<Catalog, CatalogError> {
-        if self.version.trim().is_empty() {
-            return Err(CatalogError::Invalid("version is empty"));
-        }
-        if !crate::provider::is_valid(&self.provider) {
-            return Err(CatalogError::Invalid(
-                "provider is not a valid provider name",
-            ));
-        }
+        check_header(&self.provider, &self.version)?;
         let per_search = |text: &str| {
             Micros::parse_usd(text)
                 .map_err(|_| CatalogError::Invalid("server tool price is invalid"))
@@ -277,7 +416,7 @@ impl RawCatalog {
         if self.models.is_empty() {
             return Err(CatalogError::Invalid("no models"));
         }
-        Ok(Catalog {
+        let prices = AnthropicPrices {
             web_search_per_thousand: per_search(&self.web_search_per_thousand)?,
             web_fetch_per_thousand: per_search(&self.web_fetch_per_thousand)?,
             batch_multiplier_ppm,
@@ -286,8 +425,11 @@ impl RawCatalog {
                 .into_iter()
                 .map(RawModel::validate)
                 .collect::<Result<_, _>>()?,
+        };
+        Ok(Catalog {
             version: self.version,
             provider: self.provider,
+            prices: CatalogPrices::Anthropic(prices),
         })
     }
 }
@@ -384,12 +526,12 @@ impl RawLongPrompt {
 }
 
 /// A multiplier such as "1.1", in parts per million.
-fn parse_ppm(text: &str) -> Option<i64> {
+pub(super) fn parse_ppm(text: &str) -> Option<i64> {
     Micros::parse_usd(text).ok().map(Micros::get)
 }
 
 /// A TOML date with no time or offset.
-fn date_only(value: &toml::value::Datetime) -> Option<Date> {
+pub(super) fn date_only(value: &toml::value::Datetime) -> Option<Date> {
     if value.time.is_some() || value.offset.is_some() {
         return None;
     }
@@ -399,242 +541,5 @@ fn date_only(value: &toml::value::Datetime) -> Option<Date> {
 }
 
 #[cfg(test)]
-mod tests {
-    use time::macros::date;
-
-    use super::*;
-
-    const DAY: Date = date!(2026 - 11 - 05);
-
-    /// A small valid catalog; tests change one line to break it.
-    const MINIMAL: &str = r#"
-provider = "anthropic"
-version = "test-1"
-web_search_per_thousand = "10"
-web_fetch_per_thousand = "0"
-batch_multiplier = "0.5"
-
-[[models]]
-name = "Test"
-ids = ["test-model"]
-effective_from = 2026-11-05
-context_window = 1000
-max_output = 100
-input = "1"
-output = "5"
-cache_write_5m = "1.25"
-cache_write_1h = "2"
-cache_read = "0.10"
-"#;
-
-    fn broken(from: &str, to: &str) -> Result<Catalog, CatalogError> {
-        assert!(MINIMAL.contains(from), "{from}");
-        Catalog::from_toml(&MINIMAL.replace(from, to))
-    }
-
-    #[test]
-    fn built_in_catalog_is_valid() {
-        // Act
-        let catalog = Catalog::built_in().expect("built-in catalog");
-
-        // Assert
-        assert!(!catalog.models.is_empty());
-        assert_eq!(catalog.version, "2026-11-05");
-    }
-
-    #[test]
-    fn built_in_catalog_has_the_published_prices() {
-        // Arrange: spot checks against the pricing page (2026-11-05).
-        let catalog = Catalog::built_in().unwrap();
-        let opus = catalog.model("claude-opus-5-5", DAY).unwrap();
-        let haiku = catalog.model("claude-haiku-5-5", DAY).unwrap();
-
-        // Assert
-        assert_eq!(opus.rates.input, Micros::new(4_000_000));
-        assert_eq!(opus.rates.cache_read, Micros::new(200_000));
-        assert_eq!(opus.fast_multiplier_ppm, Some(2_000_000));
-        assert_eq!(opus.us_multiplier_ppm, Some(1_100_000));
-        assert_eq!(haiku.rates.cache_write_5m, Micros::new(125_000));
-        assert_eq!(haiku.long_prompt.unwrap().above_tokens, 100_000);
-        assert_eq!(catalog.web_search_per_thousand, Micros::new(10_000_000));
-        assert_eq!(catalog.batch_multiplier_ppm, 500_000);
-    }
-
-    #[test]
-    fn dated_snapshot_ids_resolve_to_the_same_entry() {
-        // Arrange
-        let catalog = Catalog::built_in().unwrap();
-
-        // Act + Assert
-        assert_eq!(
-            catalog.model("claude-haiku-4-5", DAY),
-            catalog.model("claude-haiku-4-5-20251001", DAY)
-        );
-        assert!(catalog.model("claude-haiku-4-5", DAY).is_some());
-    }
-
-    #[test]
-    fn minimal_catalog_parses() {
-        // Act
-        let catalog = Catalog::from_toml(MINIMAL).unwrap();
-
-        // Assert
-        let model = catalog.model("test-model", DAY).unwrap();
-        assert_eq!(model.rates.cache_write_5m, Micros::new(1_250_000));
-        assert_eq!(model.us_multiplier_ppm, None);
-        assert_eq!(model.long_prompt, None);
-    }
-
-    #[test]
-    fn invalid_catalogs_are_rejected() {
-        // Arrange: (replace, with) on the minimal catalog.
-        let cases = [
-            (r#"version = "test-1""#, r#"version = """#),
-            (r#"provider = "anthropic""#, r#"provider = "Anthropic""#),
-            (r#"input = "1""#, r#"input = "0""#),
-            (r#"input = "1""#, r#"input = "-1""#),
-            (r#"input = "1""#, r#"input = "1.0000001""#),
-            // 5m cache writes must cost at least input.
-            (r#"cache_write_5m = "1.25""#, r#"cache_write_5m = "0.5""#),
-            // 1h cache writes must cost at least 5m ones.
-            (r#"cache_write_1h = "2""#, r#"cache_write_1h = "1.2""#),
-            // Cache reads must not cost more than input.
-            (r#"cache_read = "0.10""#, r#"cache_read = "1.5""#),
-            (r#"ids = ["test-model"]"#, r#"ids = []"#),
-            (r#"ids = ["test-model"]"#, r#"ids = ["bad model"]"#),
-            ("context_window = 1000", "context_window = 0"),
-            ("max_output = 100", "max_output = 2000"),
-            (r#"batch_multiplier = "0.5""#, r#"batch_multiplier = "1.5""#),
-            (r#"batch_multiplier = "0.5""#, r#"batch_multiplier = "0""#),
-            (
-                "effective_from = 2026-11-05",
-                "effective_from = 2026-11-05T10:00:00Z",
-            ),
-            (
-                "effective_from = 2026-11-05",
-                r#"effective_from = "2026-11-05""#,
-            ),
-            (
-                r#"cache_read = "0.10""#,
-                "cache_read = \"0.10\"\nsurprise = 1",
-            ),
-            (
-                r#"cache_read = "0.10""#,
-                "cache_read = \"0.10\"\nus_multiplier = \"0.9\"",
-            ),
-            (
-                r#"cache_read = "0.10""#,
-                "cache_read = \"0.10\"\nfast_multiplier = \"11\"",
-            ),
-        ];
-
-        for (from, to) in cases {
-            // Act
-            let result = broken(from, to);
-
-            // Assert
-            assert!(result.is_err(), "accepted: {to}");
-        }
-    }
-
-    #[test]
-    fn unknown_fields_are_rejected_inside_flattened_rate_tables() {
-        // `deny_unknown_fields` with `flatten` is unusual in serde; pin it.
-        let in_model =
-            MINIMAL.replace(r#"cache_read = "0.10""#, "cache_read = \"0.10\"\nbogus = 1");
-        let in_long = format!(
-            "{MINIMAL}\n[models.long_prompt]\nabove_tokens = 500\ninput = \"2\"\noutput = \"10\"\n\
-             cache_write_5m = \"2.5\"\ncache_write_1h = \"4\"\ncache_read = \"0.2\"\nbogus = 1\n"
-        );
-
-        for text in [in_model, in_long] {
-            assert!(matches!(
-                Catalog::from_toml(&text),
-                Err(CatalogError::Toml(_))
-            ));
-        }
-    }
-
-    #[test]
-    fn implausibly_high_rates_are_rejected() {
-        // A typo such as "1000" for "10" is caught at load.
-        assert!(broken(r#"output = "5""#, r#"output = "1000.000001""#).is_err());
-        assert!(broken(r#"output = "5""#, r#"output = "1000""#).is_ok());
-    }
-
-    #[test]
-    fn each_built_in_id_belongs_to_one_model() {
-        // Arrange
-        let catalog = Catalog::built_in().unwrap();
-        let mut owner = std::collections::HashMap::new();
-
-        // Act + Assert: a price change is a new entry for the same model.
-        for model in &catalog.models {
-            for id in &model.ids {
-                let first = owner.entry(id.as_str()).or_insert(model.name.as_str());
-                assert_eq!(*first, model.name, "{id}");
-            }
-        }
-    }
-
-    #[test]
-    fn duplicate_id_on_the_same_date_is_rejected() {
-        // Arrange
-        let entry = &MINIMAL[MINIMAL.find("[[models]]").unwrap()..];
-        let text = format!("{MINIMAL}\n{entry}");
-
-        // Act + Assert
-        assert!(Catalog::from_toml(&text).is_err());
-    }
-
-    #[test]
-    fn long_prompt_rates_must_not_be_cheaper_and_must_start_inside_the_window() {
-        // Arrange
-        let long = |above: u64, input: &str| {
-            format!(
-                "{MINIMAL}\n[models.long_prompt]\nabove_tokens = {above}\ninput = \"{input}\"\n\
-                 output = \"10\"\ncache_write_5m = \"2.5\"\ncache_write_1h = \"4\"\ncache_read = \"0.2\"\n"
-            )
-        };
-
-        // Act + Assert
-        assert!(Catalog::from_toml(&long(500, "2")).is_ok());
-        assert!(
-            Catalog::from_toml(&long(500, "0.5")).is_err(),
-            "cheaper input"
-        );
-        assert!(
-            Catalog::from_toml(&long(1000, "2")).is_err(),
-            "at the window"
-        );
-    }
-
-    #[test]
-    fn the_latest_entry_in_force_wins() {
-        // Arrange: a price change on 2027-01-01.
-        let entry = &MINIMAL[MINIMAL.find("[[models]]").unwrap()..];
-        let later = entry
-            .replace("2026-11-05", "2027-01-01")
-            .replace(r#"output = "5""#, r#"output = "6""#);
-        let catalog = Catalog::from_toml(&format!("{MINIMAL}\n{later}")).unwrap();
-
-        // Act
-        let before = catalog.model("test-model", date!(2026 - 12 - 31)).unwrap();
-        let after = catalog.model("test-model", date!(2027 - 01 - 01)).unwrap();
-        let too_early = catalog.model("test-model", date!(2026 - 11 - 04));
-
-        // Assert
-        assert_eq!(before.rates.output, Micros::new(5_000_000));
-        assert_eq!(after.rates.output, Micros::new(6_000_000));
-        assert_eq!(too_early, None);
-        assert_eq!(catalog.models_on(date!(2027 - 01 - 01)).count(), 1);
-    }
-
-    #[test]
-    fn unknown_ids_are_not_found() {
-        let catalog = Catalog::built_in().unwrap();
-
-        assert_eq!(catalog.model("claude-opus-9", DAY), None);
-        assert_eq!(catalog.model("invalid", DAY), None);
-    }
-}
+#[path = "catalog_tests.rs"]
+mod tests;

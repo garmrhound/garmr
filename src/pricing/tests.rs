@@ -29,7 +29,9 @@ fn reported(usage: Usage) -> Usage {
 
 /// The Anthropic detail of `usage`, to change in place.
 fn anthropic(usage: &mut Usage) -> &mut AnthropicUsage {
-    let UsageDetail::Anthropic(detail) = &mut usage.detail;
+    let UsageDetail::Anthropic(detail) = &mut usage.detail else {
+        panic!("not Anthropic usage");
+    };
     detail
 }
 
@@ -41,6 +43,7 @@ fn micros(amount: i64) -> Priced {
     Priced::Cost {
         amount: Micros::new(amount),
         override_version: None,
+        notes: PriceNotes::NONE,
     }
 }
 
@@ -363,6 +366,7 @@ fn a_model_override_replaces_the_rates() {
         Priced::Cost {
             amount: Micros::new(2_000_000),
             override_version: Some(7),
+            notes: PriceNotes::NONE,
         }
     );
 }
@@ -414,6 +418,7 @@ fn an_organisation_discount_applies_to_the_whole_cost() {
         Priced::Cost {
             amount: Micros::new(3_609_000),
             override_version: Some(3),
+            notes: PriceNotes::NONE,
         }
     );
 }
@@ -443,6 +448,7 @@ fn a_model_override_wins_over_an_organisation_one_without_stacking() {
         Priced::Cost {
             amount: Micros::new(3_000_000),
             override_version: Some(9),
+            notes: PriceNotes::NONE,
         }
     );
 }
@@ -465,6 +471,7 @@ fn the_latest_override_in_force_is_used() {
         Priced::Cost {
             amount: Micros::new(3_600_000),
             override_version: Some(1),
+            notes: PriceNotes::NONE,
         }
     );
     assert_eq!(
@@ -472,6 +479,7 @@ fn the_latest_override_in_force_is_used() {
         Priced::Cost {
             amount: Micros::new(3_200_000),
             override_version: Some(2),
+            notes: PriceNotes::NONE,
         }
     );
 }

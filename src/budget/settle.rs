@@ -90,7 +90,8 @@ pub fn budget_spend(record: &UsageRecord) -> Option<Settlement> {
         _ => {}
     }
     let priced = record.usage.as_ref().map(|usage| {
-        let price = admission.prices.price(
+        let price = admission.prices.price_for(
+            record.model.as_deref(),
             record.response_model.as_deref(),
             usage,
             admission.started_at,
@@ -106,9 +107,11 @@ pub fn budget_spend(record: &UsageRecord) -> Option<Settlement> {
             Priced::Cost {
                 amount,
                 override_version,
+                notes,
             },
         )) = priced
     {
+        flags.extend(notes.flags());
         if amount > admission.estimated_cost {
             flags.push("exceeded_estimate");
         }
@@ -167,8 +170,12 @@ fn fallback(
             Priced::Cost {
                 amount,
                 override_version,
+                notes,
             },
-        )) => (amount, override_version),
+        )) => {
+            flags.extend(notes.flags());
+            (amount, override_version)
+        }
         _ => (Micros::ZERO, None),
     };
     let (amount, override_version) = if known > admission.estimated_cost {
@@ -234,7 +241,8 @@ mod tests {
     /// The priced cost of the record's usage, by the ticket's prices.
     fn priced(record: &UsageRecord) -> Micros {
         let admission = record.admission.as_ref().unwrap();
-        match admission.prices.price(
+        match admission.prices.price_for(
+            record.model.as_deref(),
             record.response_model.as_deref(),
             record.usage.as_ref().unwrap(),
             admission.started_at,
@@ -446,6 +454,77 @@ mod tests {
             assert!(settled.flags.contains(&why), "{why}: {:?}", settled.flags);
             assert_eq!(settled.outcome, SettleOutcome::Incomplete, "{why}");
         }
+    }
+
+    #[test]
+    fn an_openai_response_without_a_known_tier_counts_the_dearest_and_is_flagged() {
+        // Arrange: Luna with no reported tier, on an OpenAI ticket.
+        let openai = Admission {
+            started_at: time::macros::utc_datetime!(2026-11-08 12:00),
+            prices: Arc::new(crate::pricing::PriceBook::new(
+                Arc::new(crate::pricing::Catalog::built_in_named("openai").unwrap()),
+                Vec::new(),
+            )),
+            ..admission()
+        };
+        let record = UsageRecord {
+            model: Some("gpt-6-luna".into()),
+            response_model: Some("gpt-6-luna".into()),
+            admission: Some(openai),
+            ..completed(Usage {
+                input_tokens: 1_000,
+                output_tokens: 1_000,
+                ..Usage::OPENAI_ZERO
+            })
+        };
+
+        // Act
+        let settled = budget_spend(&record).unwrap();
+
+        // Assert: Fast-mode rates, $0.20 in and $1 out per million.
+        assert_eq!(settled.outcome, SettleOutcome::Completed);
+        assert_eq!(settled.amount, Micros::new(1_200));
+        assert_eq!(settled.flags, ["assumed_service_tier"]);
+    }
+
+    #[test]
+    fn a_self_hosted_response_model_it_does_not_list_never_gets_a_free_default() {
+        // Arrange: `big` costs $5 in and $15 out; everything else is free.
+        let price = |input: &str, output: &str| crate::pricing::ConfiguredPrice {
+            input: Micros::parse_usd(input).unwrap(),
+            output: Micros::parse_usd(output).unwrap(),
+            context_window: 8_192,
+            max_output: 1_024,
+        };
+        let catalog = crate::pricing::Catalog::configured(
+            "ollama",
+            [("big".to_owned(), price("5", "15"))],
+            Some(price("0", "0")),
+        )
+        .unwrap();
+        let record = UsageRecord {
+            model: Some("big".into()),
+            response_model: Some("big:latest".into()),
+            admission: Some(Admission {
+                prices: Arc::new(crate::pricing::PriceBook::new(
+                    Arc::new(catalog),
+                    Vec::new(),
+                )),
+                ..admission()
+            }),
+            ..completed(Usage {
+                input_tokens: 1_000,
+                output_tokens: 1_000,
+                ..Usage::OPENAI_ZERO
+            })
+        };
+
+        // Act
+        let settled = budget_spend(&record).unwrap();
+
+        // Assert: big's rates, 5,000 + 15,000, flagged.
+        assert_eq!(settled.amount, Micros::new(20_000));
+        assert_eq!(settled.flags, ["assumed_model"]);
     }
 
     #[test]

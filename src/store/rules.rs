@@ -1,7 +1,10 @@
 //! Loads each org's budgets, policies and price overrides into the control
 //! snapshot, as `budget::rules::OrgRules`.
 
-use std::{collections::HashMap, sync::Arc};
+use std::{
+    collections::{HashMap, HashSet},
+    sync::{Arc, LazyLock, Mutex, PoisonError},
+};
 
 use sqlx::PgConnection;
 use time::{OffsetDateTime, UtcDateTime};
@@ -190,6 +193,46 @@ impl TryFrom<OverrideRow> for PriceOverride {
     }
 }
 
+/// An ignored override: (org, provider, override version).
+type IgnoredOverride = (Uuid, String, i64);
+
+/// Overrides already warned about, so a reload doesn't warn again. Bounded
+/// by the rows in `price_overrides`.
+static WARNED_OVERRIDES: LazyLock<Mutex<HashSet<IgnoredOverride>>> =
+    LazyLock::new(|| Mutex::new(HashSet::new()));
+
+/// Warns, once per process, about each of `org`'s rate overrides that an
+/// OpenAI Chat book leaves out.
+fn warn_ignored_overrides(org: Uuid, ignored: Vec<(String, i64)>) {
+    if ignored.is_empty() {
+        return;
+    }
+    let mut warned = WARNED_OVERRIDES
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    for (provider, version) in first_seen(&mut warned, org, ignored) {
+        tracing::warn!(
+            org = %org,
+            provider,
+            override_version = version,
+            "price override ignored, its discount included: overrides on an OpenAI Chat \
+             provider support discount_ppm only; replace it with a discount-only override"
+        );
+    }
+}
+
+/// The entries of `ignored` not in `seen` yet, now added to it.
+fn first_seen(
+    seen: &mut HashSet<IgnoredOverride>,
+    org: Uuid,
+    ignored: Vec<(String, i64)>,
+) -> Vec<(String, i64)> {
+    ignored
+        .into_iter()
+        .filter(|(provider, version)| seen.insert((org, provider.clone(), *version)))
+        .collect()
+}
+
 /// Stored times are UTC instants.
 fn utc(at: OffsetDateTime) -> UtcDateTime {
     at.to_utc()
@@ -236,7 +279,13 @@ pub(super) async fn load(
             let rules = OrgRules {
                 budgets: parts.budgets,
                 policies: parts.policies,
-                prices: PriceBooks::build(catalogs, parts.overrides),
+                prices: {
+                    warn_ignored_overrides(
+                        org,
+                        PriceBooks::ignored_rate_overrides(catalogs, &parts.overrides),
+                    );
+                    PriceBooks::build(catalogs, parts.overrides)
+                },
             };
             (org, Arc::new(rules))
         })
@@ -250,4 +299,28 @@ struct Parts {
     policies: Vec<PolicyVersion>,
     /// By provider slug.
     overrides: HashMap<String, Vec<PriceOverride>>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_ignored_override_is_reported_once_per_org_and_version() {
+        // Arrange
+        let mut seen = HashSet::new();
+        let org = Uuid::from_u128(1);
+        let other = Uuid::from_u128(2);
+        let ignored = || vec![("openai".to_owned(), 3), ("openai".to_owned(), 4)];
+
+        // Act
+        let first = first_seen(&mut seen, org, ignored());
+        let reload = first_seen(&mut seen, org, ignored());
+        let other_org = first_seen(&mut seen, other, vec![("openai".to_owned(), 3)]);
+
+        // Assert
+        assert_eq!(first, ignored());
+        assert!(reload.is_empty());
+        assert_eq!(other_org, [("openai".to_owned(), 3)]);
+    }
 }

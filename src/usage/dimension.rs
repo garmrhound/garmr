@@ -111,9 +111,73 @@ impl Dimension for Speed {
     }
 }
 
+/// OpenAI's `service_tier`, as a response reports it. Fast mode is
+/// reported as `priority` (it was renamed from priority processing); a
+/// reported `fast` reads as the same tier. Anything else, such as `scale`
+/// or `auto`, is `Unknown`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OpenAiServiceTier {
+    Default,
+    Flex,
+    Priority,
+    Ultrafast,
+    Unknown,
+}
+
+impl OpenAiServiceTier {
+    /// Every tier a catalog may price.
+    pub const KNOWN: [Self; 4] = [Self::Default, Self::Flex, Self::Priority, Self::Ultrafast];
+
+    #[must_use]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Default => "default",
+            Self::Flex => "flex",
+            Self::Priority => "priority",
+            Self::Ultrafast => "ultrafast",
+            Self::Unknown => "unknown",
+        }
+    }
+}
+
+impl Dimension for OpenAiServiceTier {
+    const UNKNOWN: Self = Self::Unknown;
+
+    fn from_wire(value: &str) -> Self {
+        match value {
+            "default" => Self::Default,
+            "flex" => Self::Flex,
+            "priority" | "fast" => Self::Priority,
+            "ultrafast" => Self::Ultrafast,
+            _ => Self::Unknown,
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn openai_tiers_round_trip_and_fast_reads_as_priority() {
+        // Act + Assert
+        for tier in OpenAiServiceTier::KNOWN {
+            assert_eq!(OpenAiServiceTier::from_wire(tier.as_str()), tier);
+            assert_eq!(serde_json::to_value(tier).unwrap(), tier.as_str());
+        }
+        assert_eq!(
+            OpenAiServiceTier::from_wire("fast"),
+            OpenAiServiceTier::Priority
+        );
+        for other in ["scale", "auto", "batch", "Default", "unknown", ""] {
+            assert_eq!(
+                OpenAiServiceTier::from_wire(other),
+                OpenAiServiceTier::Unknown,
+                "{other}"
+            );
+        }
+    }
 
     #[test]
     fn every_known_value_round_trips_through_its_wire_name() {

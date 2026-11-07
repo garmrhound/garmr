@@ -21,7 +21,6 @@ use garmr::{
     logging::log_filter,
     metrics::{Metrics, MetricsSink},
     metrics_api::{MetricsState, build_metrics_app},
-    pricing::Catalog,
     provider::{ANTHROPIC, Providers},
     record::UsageSink,
     store::{self, Outage, PgBudgetGate, PgStore, PoolSettings, Refresher, ledger},
@@ -107,17 +106,21 @@ async fn run(config_path: &Path) -> anyhow::Result<()> {
     );
     log_providers(&providers);
 
-    let catalog = Arc::new(Catalog::built_in().context("the built-in price catalog is invalid")?);
-    tracing::info!(
-        provider = catalog.provider(),
-        catalog = catalog.version(),
-        "price catalog loaded"
+    // Every provider's base prices: built-in catalogs and configured rates.
+    let catalogs = providers.catalogs();
+    log_prices(&providers);
+    // Metrics and the admin catalog view still show Anthropic's catalog.
+    let catalog = Arc::clone(
+        providers
+            .anthropic()
+            .prices()
+            .context("the anthropic provider has no price catalog")?,
     );
 
     // Any failure here exits non-zero: never serve with an unknown key set.
     let store = open_store(&config.database).await?;
     let snapshot = store
-        .load_snapshot(&catalog)
+        .load_snapshot(&catalogs)
         .await
         .context("failed to load gateway keys and budgets from the database")?;
     let keys = snapshot.key_count();
@@ -129,7 +132,7 @@ async fn run(config_path: &Path) -> anyhow::Result<()> {
     let _refresher = Refresher::spawn(
         store.clone(),
         Arc::clone(&cache),
-        Arc::clone(&catalog),
+        catalogs,
         config.database.refresh_interval,
     );
     // The spend counters in memory, used to admit while Postgres is down.
@@ -245,6 +248,25 @@ fn log_providers(providers: &Providers) {
                 provider = provider.slug(),
                 "base_url uses plain http to a non-local host (allow_cleartext): prompts and any key are sent unencrypted"
             );
+        }
+    }
+}
+
+/// Logs each provider's prices: their version, or a warning when it has
+/// none (every request to it is refused).
+fn log_prices(providers: &Providers) {
+    for provider in providers.iter() {
+        match provider.prices() {
+            Some(prices) => tracing::info!(
+                provider = provider.slug(),
+                catalog = prices.version(),
+                "price catalog loaded"
+            ),
+            None => tracing::warn!(
+                provider = provider.slug(),
+                "provider has no prices (no catalog, models or default_model): its requests will \
+                 be refused"
+            ),
         }
     }
 }

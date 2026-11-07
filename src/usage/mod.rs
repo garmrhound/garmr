@@ -5,7 +5,7 @@
 mod dimension;
 
 pub(crate) use dimension::Dimension;
-pub use dimension::{InferenceGeo, ServiceTier, Speed};
+pub use dimension::{InferenceGeo, OpenAiServiceTier, ServiceTier, Speed};
 
 /// What one request used, whatever wire format reported it: the counts
 /// every provider has, plus what only its format reports ([`UsageDetail`]).
@@ -36,11 +36,31 @@ impl Usage {
         detail: UsageDetail::Anthropic(AnthropicUsage::ZERO),
     };
 
+    /// No usage at all, in OpenAI Chat's shape.
+    pub const OPENAI_ZERO: Self = Self {
+        input_tokens: 0,
+        output_tokens: 0,
+        cache_write_tokens: 0,
+        cache_read_tokens: 0,
+        detail: UsageDetail::OpenAi(OpenAiUsage::ZERO),
+    };
+
     /// The Anthropic detail, if Anthropic reported this usage.
     #[must_use]
     pub fn anthropic(&self) -> Option<&AnthropicUsage> {
         match &self.detail {
             UsageDetail::Anthropic(detail) => Some(detail),
+            UsageDetail::OpenAi(_) => None,
+        }
+    }
+
+    /// The OpenAI Chat detail, if an OpenAI-format provider reported this
+    /// usage.
+    #[must_use]
+    pub fn openai(&self) -> Option<&OpenAiUsage> {
+        match &self.detail {
+            UsageDetail::OpenAi(detail) => Some(detail),
+            UsageDetail::Anthropic(_) => None,
         }
     }
 
@@ -57,7 +77,9 @@ impl Usage {
     /// Cache writes split by duration, for pricing. For Anthropic, the total
     /// is the larger of `cache_write_tokens` and its breakdown; anything the
     /// breakdown doesn't explain (older API versions send none) is charged at
-    /// the dearer 1-hour rate.
+    /// the dearer 1-hour rate. OpenAI Chat writes have one duration and no
+    /// split: they are all in `five_minute`, the first (and only) bucket its
+    /// pricing reads.
     #[must_use]
     pub fn cache_writes(&self) -> CacheWrites {
         match &self.detail {
@@ -71,6 +93,10 @@ impl Usage {
                     one_hour: total - five_minute,
                 }
             }
+            UsageDetail::OpenAi(_) => CacheWrites {
+                five_minute: self.cache_write_tokens,
+                one_hour: 0,
+            },
         }
     }
 }
@@ -81,6 +107,8 @@ impl Usage {
 pub enum UsageDetail {
     /// Anthropic Messages.
     Anthropic(AnthropicUsage),
+    /// OpenAI Chat Completions, from OpenAI or a compatible server.
+    OpenAi(OpenAiUsage),
 }
 
 /// What Anthropic reports beyond the common counts: the cache-write split,
@@ -110,6 +138,33 @@ impl AnthropicUsage {
         service_tier: None,
         inference_geo: None,
         speed: None,
+    };
+}
+
+/// What OpenAI Chat reports beyond the common counts. The parser fills the
+/// common counts so that they never overlap: `input_tokens` is
+/// `prompt_tokens` less cached and written tokens, and `output_tokens` is
+/// `completion_tokens`, which already includes reasoning.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct OpenAiUsage {
+    /// `completion_tokens_details.reasoning_tokens`: already inside
+    /// `output_tokens`, kept for the record and never priced again.
+    pub reasoning_tokens: u64,
+    /// `prompt_tokens_details.audio_tokens`. Not zero means unpriced.
+    pub audio_input_tokens: u64,
+    /// `completion_tokens_details.audio_tokens`. Not zero means unpriced.
+    pub audio_output_tokens: u64,
+    /// The tier the response reports; `None` if it reports none.
+    pub service_tier: Option<OpenAiServiceTier>,
+}
+
+impl OpenAiUsage {
+    /// Nothing reported beyond the common counts.
+    pub const ZERO: Self = Self {
+        reasoning_tokens: 0,
+        audio_input_tokens: 0,
+        audio_output_tokens: 0,
+        service_tier: None,
     };
 }
 
@@ -258,5 +313,31 @@ mod tests {
         // Assert
         assert_eq!(zero.total_tokens(), 0);
         assert_eq!(zero.anthropic(), Some(&AnthropicUsage::ZERO));
+        assert_eq!(zero.openai(), None);
+    }
+
+    #[test]
+    fn openai_usage_counts_each_meter_once_and_writes_have_no_split() {
+        // Arrange: reasoning is inside output_tokens, not added to it.
+        let usage = Usage {
+            input_tokens: 1,
+            output_tokens: 20,
+            cache_write_tokens: 300,
+            cache_read_tokens: 4_000,
+            detail: UsageDetail::OpenAi(OpenAiUsage {
+                reasoning_tokens: 15,
+                ..OpenAiUsage::ZERO
+            }),
+        };
+
+        // Act
+        let writes = usage.cache_writes();
+
+        // Assert
+        assert_eq!(usage.total_tokens(), 4_321);
+        assert_eq!((writes.five_minute, writes.one_hour), (300, 0));
+        assert_eq!(usage.anthropic(), None);
+        assert_eq!(usage.openai().unwrap().reasoning_tokens, 15);
+        assert_eq!(Usage::OPENAI_ZERO.openai(), Some(&OpenAiUsage::ZERO));
     }
 }

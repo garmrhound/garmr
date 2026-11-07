@@ -1,7 +1,9 @@
 //! Prices requests from the catalog and the organisation's overrides
-//! (ADR 0001).
+//! (ADR 0001). Each format's usage is priced by its own catalog's rules:
+//! Anthropic's below, OpenAI Chat's (hosted and self-hosted) in
+//! `chat.rs`.
 //!
-//! Rules:
+//! Anthropic's rules:
 //! - Settlement prices the model Anthropic **reports**, never the requested
 //!   one. An unknown or `invalid` model is [`Unpriced`], never $0.
 //! - Tier, region and speed scale every token rate. An unreported tier is
@@ -25,6 +27,7 @@
 
 mod books;
 mod catalog;
+mod chat;
 mod cost;
 
 use std::sync::Arc;
@@ -32,9 +35,10 @@ use std::sync::Arc;
 use time::UtcDateTime;
 
 pub use books::{Catalogs, PriceBooks};
-pub use catalog::{Catalog, CatalogError, LongPrompt, ModelPrice, Rates};
+pub use catalog::{BUILT_IN_CATALOGS, Catalog, CatalogError, LongPrompt, ModelPrice, Rates};
+pub use chat::{ChatModel, ChatPrices, ChatRates, ChatTier, ConfiguredPrice, PriceSource};
 
-use catalog::{MAX_RATE, ONE_X_PPM};
+use catalog::{AnthropicPrices, CatalogPrices, MAX_RATE, ONE_X_PPM};
 use cost::{Tokens, ToolUses};
 
 use crate::{
@@ -132,8 +136,46 @@ pub enum Priced {
         amount: Micros,
         /// The override used, for the ledger; `None` for catalog prices.
         override_version: Option<i64>,
+        /// What the amount assumed, for the ledger.
+        notes: PriceNotes,
     },
     Unpriced(Unpriced),
+}
+
+/// What a priced amount rests on beyond the response, for the ledger.
+#[must_use]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct PriceNotes {
+    /// The response's tier was missing, unknown or not one the model is
+    /// priced in, so the model's dearest rates were used.
+    pub assumed_service_tier: bool,
+    /// The response named a model the book doesn't list, for a request
+    /// that named a listed one: priced at the dearer of the requested
+    /// model's rates and the provider's `default_model`.
+    pub assumed_model: bool,
+    /// The rates applied are $0 because configured (self-hosted) rates say
+    /// so: free by policy, not a price that came to nothing.
+    pub configured_free: bool,
+}
+
+impl PriceNotes {
+    /// Nothing assumed: the usual case.
+    pub const NONE: Self = Self {
+        assumed_service_tier: false,
+        assumed_model: false,
+        configured_free: false,
+    };
+
+    /// The ledger flags for these notes. `configured_free` is not a flag:
+    /// it goes in `usage_detail`.
+    pub fn flags(self) -> impl Iterator<Item = &'static str> {
+        [
+            (self.assumed_service_tier, "assumed_service_tier"),
+            (self.assumed_model, "assumed_model"),
+        ]
+        .into_iter()
+        .filter_map(|(set, flag)| set.then_some(flag))
+    }
 }
 
 impl Priced {
@@ -158,6 +200,8 @@ pub enum Unpriced {
     UnsupportedFeature,
     /// An unrecognised tier, region or speed.
     UnknownDimension,
+    /// Audio tokens, which no catalog prices yet.
+    AudioTokens,
     /// More prompt tokens than the model's context window.
     PromptBeyondContextWindow,
     /// The amount does not fit; only absurd counts get here.
@@ -172,6 +216,7 @@ impl Unpriced {
             Self::PriorityTier => "priority_tier",
             Self::UnsupportedFeature => "unsupported_feature",
             Self::UnknownDimension => "unknown_dimension",
+            Self::AudioTokens => "audio_tokens",
             Self::PromptBeyondContextWindow => "prompt_beyond_context_window",
             Self::Overflow => "overflow",
         }
@@ -203,8 +248,20 @@ pub struct PriceBook {
 }
 
 impl PriceBook {
+    /// `catalog` with one organisation's `overrides`. An OpenAI Chat book
+    /// takes only discounts: an override with rates is left out whole, its
+    /// discount included, because the rate columns are Anthropic-shaped.
+    /// The snapshot warns about each one once
+    /// ([`PriceBooks::ignored_rate_overrides`]).
     #[must_use]
     pub fn new(catalog: Arc<Catalog>, overrides: Vec<PriceOverride>) -> Self {
+        let overrides = match catalog.prices {
+            CatalogPrices::Anthropic(_) => overrides,
+            CatalogPrices::OpenAiChat(_) => overrides
+                .into_iter()
+                .filter(|candidate| candidate.rates.is_none())
+                .collect(),
+        };
         Self { catalog, overrides }
     }
 
@@ -219,28 +276,54 @@ impl PriceBook {
         &self.overrides
     }
 
-    /// The cost of a finished request, from what Anthropic reported.
+    /// The cost of a finished request, from what the provider reported,
+    /// when the requested model isn't known. A self-hosted response model
+    /// that its provider doesn't list is then [`Unpriced::UnknownModel`]:
+    /// see [`PriceBook::price_for`].
     pub fn price(&self, response_model: Option<&str>, usage: &Usage, at: UtcDateTime) -> Priced {
-        self.try_price(response_model, usage, at)
+        self.price_for(None, response_model, usage, at)
+    }
+
+    /// The cost of a finished request for `requested_model` (the client's
+    /// label), from what the provider reported. Only self-hosted prices
+    /// read `requested_model`: a response model they don't list never
+    /// falls to a cheaper `default_model` when the request named a listed
+    /// one.
+    pub fn price_for(
+        &self,
+        requested_model: Option<&str>,
+        response_model: Option<&str>,
+        usage: &Usage,
+        at: UtcDateTime,
+    ) -> Priced {
+        self.try_price(requested_model, response_model, usage, at)
             .unwrap_or_else(Priced::Unpriced)
     }
 
     /// Each wire format's usage is priced by its own rules.
     fn try_price(
         &self,
+        requested_model: Option<&str>,
         response_model: Option<&str>,
         usage: &Usage,
         at: UtcDateTime,
     ) -> Result<Priced, Unpriced> {
-        match &usage.detail {
-            UsageDetail::Anthropic(detail) => {
-                self.price_anthropic(response_model, usage, detail, at)
+        match (&usage.detail, &self.catalog.prices) {
+            (UsageDetail::Anthropic(detail), CatalogPrices::Anthropic(prices)) => {
+                self.price_anthropic(prices, response_model, usage, detail, at)
             }
+            (UsageDetail::OpenAi(detail), CatalogPrices::OpenAiChat(prices)) => {
+                self.price_chat(prices, requested_model, response_model, usage, detail, at)
+            }
+            // Another format's usage: this book can't name its model.
+            (UsageDetail::Anthropic(_), CatalogPrices::OpenAiChat(_))
+            | (UsageDetail::OpenAi(_), CatalogPrices::Anthropic(_)) => Err(Unpriced::UnknownModel),
         }
     }
 
     fn price_anthropic(
         &self,
+        prices: &AnthropicPrices,
         response_model: Option<&str>,
         usage: &Usage,
         detail: &AnthropicUsage,
@@ -253,7 +336,7 @@ impl PriceBook {
         if tokens.prompt() > model.context_window {
             return Err(Unpriced::PromptBeyondContextWindow);
         }
-        let multipliers = self.multipliers(model, detail)?;
+        let multipliers = multipliers(prices, model, detail)?;
         let chosen = self.override_for(&model.ids, at);
         let base = chosen
             .and_then(|chosen| chosen.rates)
@@ -262,60 +345,38 @@ impl PriceBook {
         let amount = cost::total(
             &tokens,
             &rates,
-            &self.server_tools(detail.web_search_requests, detail.web_fetch_requests),
+            &server_tools(
+                prices,
+                detail.web_search_requests,
+                detail.web_fetch_requests,
+            ),
             chosen.map_or(0, |chosen| chosen.discount_ppm),
         )
         .ok_or(Unpriced::Overflow)?;
         Ok(Priced::Cost {
             amount,
             override_version: chosen.map(|chosen| chosen.version),
+            notes: PriceNotes::NONE,
         })
-    }
-
-    /// Tier, region and speed multipliers for `model`, or why one can't be priced.
-    fn multipliers(
-        &self,
-        model: &ModelPrice,
-        detail: &AnthropicUsage,
-    ) -> Result<[i64; 3], Unpriced> {
-        let tier = match detail.service_tier {
-            None | Some(ServiceTier::Standard) => ONE_X_PPM,
-            Some(ServiceTier::Batch) => self.catalog.batch_multiplier_ppm,
-            Some(ServiceTier::Priority) => return Err(Unpriced::PriorityTier),
-            Some(ServiceTier::Unknown) => return Err(Unpriced::UnknownDimension),
-        };
-        let region = match detail.inference_geo {
-            None => model.us_multiplier_ppm.unwrap_or(ONE_X_PPM),
-            Some(InferenceGeo::Global) => ONE_X_PPM,
-            Some(InferenceGeo::Us) => model
-                .us_multiplier_ppm
-                .ok_or(Unpriced::UnsupportedFeature)?,
-            Some(InferenceGeo::Unknown) => return Err(Unpriced::UnknownDimension),
-        };
-        let speed = match detail.speed {
-            None => model.fast_multiplier_ppm.unwrap_or(ONE_X_PPM),
-            Some(Speed::Standard) => ONE_X_PPM,
-            Some(Speed::Fast) => model
-                .fast_multiplier_ppm
-                .ok_or(Unpriced::UnsupportedFeature)?,
-            Some(Speed::Unknown) => return Err(Unpriced::UnknownDimension),
-        };
-        Ok([tier, region, speed])
     }
 
     /// The override in force for a model with `ids`: a model-specific one
     /// over an organisation-wide one, then the latest, then the highest
     /// version.
     fn override_for(&self, ids: &[String], at: UtcDateTime) -> Option<&PriceOverride> {
+        self.override_matching(at, |model| ids.iter().any(|id| id == model))
+    }
+
+    /// As [`PriceBook::override_for`], for the models `covers` accepts.
+    fn override_matching(
+        &self,
+        at: UtcDateTime,
+        covers: impl Fn(&str) -> bool,
+    ) -> Option<&PriceOverride> {
         self.overrides
             .iter()
             .filter(|candidate| candidate.effective_from <= at)
-            .filter(|candidate| {
-                candidate
-                    .model
-                    .as_ref()
-                    .is_none_or(|model| ids.contains(model))
-            })
+            .filter(|candidate| candidate.model.as_deref().is_none_or(&covers))
             .max_by_key(|candidate| {
                 (
                     candidate.model.is_some(),
@@ -325,24 +386,35 @@ impl PriceBook {
             })
     }
 
-    fn server_tools(&self, web_searches: u64, web_fetches: u64) -> [ToolUses; 2] {
-        [
-            (web_searches, self.catalog.web_search_per_thousand),
-            (web_fetches, self.catalog.web_fetch_per_thousand),
-        ]
-    }
-
     /// The most `estimate` could cost on `requested_model` (the client's
     /// label), or on the dearest model in the catalog if it isn't listed.
     /// Every dimension is priced at its dearest: input at the highest
     /// input-side rate, the long-prompt rates near or past the threshold,
-    /// and the `us` and `fast` multipliers.
+    /// and the `us` and `fast` multipliers (Anthropic) or the dearest tier
+    /// (OpenAI Chat).
     ///
     /// # Errors
     ///
     /// [`Unpriced::Overflow`] if the amount doesn't fit.
     pub fn reservation(
         &self,
+        requested_model: Option<&str>,
+        estimate: &Estimate,
+        at: UtcDateTime,
+    ) -> Result<Micros, Unpriced> {
+        match &self.catalog.prices {
+            CatalogPrices::Anthropic(prices) => {
+                self.reservation_anthropic(prices, requested_model, estimate, at)
+            }
+            CatalogPrices::OpenAiChat(prices) => {
+                self.reservation_chat(prices, requested_model, estimate, at)
+            }
+        }
+    }
+
+    fn reservation_anthropic(
+        &self,
+        prices: &AnthropicPrices,
         requested_model: Option<&str>,
         estimate: &Estimate,
         at: UtcDateTime,
@@ -361,7 +433,7 @@ impl PriceBook {
                 (base, multipliers, chosen)
             }
             None => {
-                let (base, multipliers) = self.dearest();
+                let (base, multipliers) = dearest(prices);
                 (base, multipliers, None)
             }
         };
@@ -382,52 +454,27 @@ impl PriceBook {
         cost::total(
             &tokens,
             &rates,
-            &self.server_tools(estimate.web_searches, estimate.web_fetches),
+            &server_tools(prices, estimate.web_searches, estimate.web_fetches),
             chosen.map_or(0, |chosen| chosen.discount_ppm),
         )
         .ok_or(Unpriced::Overflow)
     }
 
-    /// The dearest rate of each kind and the largest `us` and `fast`
-    /// multipliers across every catalog entry, for a model it doesn't list.
-    fn dearest(&self) -> (Rates, [i64; 2]) {
-        let all_rates = self.catalog.models.iter().flat_map(|model| {
-            std::iter::once(model.rates).chain(model.long_prompt.map(|long| long.rates))
-        });
-        let rates = all_rates
-            .reduce(|a, b| Rates {
-                input: a.input.max(b.input),
-                output: a.output.max(b.output),
-                cache_write_5m: a.cache_write_5m.max(b.cache_write_5m),
-                cache_write_1h: a.cache_write_1h.max(b.cache_write_1h),
-                cache_read: a.cache_read.max(b.cache_read),
-            })
-            .unwrap_or(Rates {
-                // A validated catalog has models; this is never reached.
-                input: Micros::new(i64::MAX),
-                output: Micros::new(i64::MAX),
-                cache_write_5m: Micros::new(i64::MAX),
-                cache_write_1h: Micros::new(i64::MAX),
-                cache_read: Micros::new(i64::MAX),
-            });
-        let largest = |pick: fn(&ModelPrice) -> Option<i64>| {
-            self.catalog
-                .models
-                .iter()
-                .filter_map(pick)
-                .max()
-                .unwrap_or(ONE_X_PPM)
-        };
-        let multipliers = [
-            largest(|model| model.us_multiplier_ppm),
-            largest(|model| model.fast_multiplier_ppm),
-        ];
-        (rates, multipliers)
-    }
-
     /// The model's limits, or the largest in the catalog if it isn't listed.
     #[must_use]
     pub fn limits(&self, requested_model: Option<&str>, at: UtcDateTime) -> Limits {
+        match &self.catalog.prices {
+            CatalogPrices::Anthropic(prices) => self.limits_anthropic(prices, requested_model, at),
+            CatalogPrices::OpenAiChat(prices) => Self::limits_chat(prices, requested_model, at),
+        }
+    }
+
+    fn limits_anthropic(
+        &self,
+        prices: &AnthropicPrices,
+        requested_model: Option<&str>,
+        at: UtcDateTime,
+    ) -> Limits {
         let limits = |model: &ModelPrice| Limits {
             context_window: model.context_window,
             max_output: model.max_output,
@@ -435,7 +482,7 @@ impl PriceBook {
         if let Some(model) = requested_model.and_then(|id| self.catalog.model(id, at.date())) {
             return limits(model);
         }
-        self.catalog
+        prices
             .models
             .iter()
             .map(limits)
@@ -450,16 +497,94 @@ impl PriceBook {
     }
 }
 
+/// Tier, region and speed multipliers for `model`, or why one can't be priced.
+fn multipliers(
+    prices: &AnthropicPrices,
+    model: &ModelPrice,
+    detail: &AnthropicUsage,
+) -> Result<[i64; 3], Unpriced> {
+    let tier = match detail.service_tier {
+        None | Some(ServiceTier::Standard) => ONE_X_PPM,
+        Some(ServiceTier::Batch) => prices.batch_multiplier_ppm,
+        Some(ServiceTier::Priority) => return Err(Unpriced::PriorityTier),
+        Some(ServiceTier::Unknown) => return Err(Unpriced::UnknownDimension),
+    };
+    let region = match detail.inference_geo {
+        None => model.us_multiplier_ppm.unwrap_or(ONE_X_PPM),
+        Some(InferenceGeo::Global) => ONE_X_PPM,
+        Some(InferenceGeo::Us) => model
+            .us_multiplier_ppm
+            .ok_or(Unpriced::UnsupportedFeature)?,
+        Some(InferenceGeo::Unknown) => return Err(Unpriced::UnknownDimension),
+    };
+    let speed = match detail.speed {
+        None => model.fast_multiplier_ppm.unwrap_or(ONE_X_PPM),
+        Some(Speed::Standard) => ONE_X_PPM,
+        Some(Speed::Fast) => model
+            .fast_multiplier_ppm
+            .ok_or(Unpriced::UnsupportedFeature)?,
+        Some(Speed::Unknown) => return Err(Unpriced::UnknownDimension),
+    };
+    Ok([tier, region, speed])
+}
+
+fn server_tools(prices: &AnthropicPrices, web_searches: u64, web_fetches: u64) -> [ToolUses; 2] {
+    [
+        (web_searches, prices.web_search_per_thousand),
+        (web_fetches, prices.web_fetch_per_thousand),
+    ]
+}
+
+/// The dearest rate of each kind and the largest `us` and `fast`
+/// multipliers across every catalog entry, for a model it doesn't list.
+fn dearest(prices: &AnthropicPrices) -> (Rates, [i64; 2]) {
+    let all_rates = prices.models.iter().flat_map(|model| {
+        std::iter::once(model.rates).chain(model.long_prompt.map(|long| long.rates))
+    });
+    let rates = all_rates
+        .reduce(|a, b| Rates {
+            input: a.input.max(b.input),
+            output: a.output.max(b.output),
+            cache_write_5m: a.cache_write_5m.max(b.cache_write_5m),
+            cache_write_1h: a.cache_write_1h.max(b.cache_write_1h),
+            cache_read: a.cache_read.max(b.cache_read),
+        })
+        .unwrap_or(Rates {
+            // A validated catalog has models; this is never reached.
+            input: Micros::new(i64::MAX),
+            output: Micros::new(i64::MAX),
+            cache_write_5m: Micros::new(i64::MAX),
+            cache_write_1h: Micros::new(i64::MAX),
+            cache_read: Micros::new(i64::MAX),
+        });
+    let largest = |pick: fn(&ModelPrice) -> Option<i64>| {
+        prices
+            .models
+            .iter()
+            .filter_map(pick)
+            .max()
+            .unwrap_or(ONE_X_PPM)
+    };
+    let multipliers = [
+        largest(|model| model.us_multiplier_ppm),
+        largest(|model| model.fast_multiplier_ppm),
+    ];
+    (rates, multipliers)
+}
+
+/// Whether an estimate of `estimated_input` tokens is within
+/// [`LONG_PROMPT_MARGIN_PERCENT`] of a long-prompt threshold `above`, or
+/// past it.
+fn near_threshold(estimated_input: u64, above: u64) -> bool {
+    u128::from(estimated_input) * 100 >= u128::from(above) * u128::from(LONG_PROMPT_MARGIN_PERCENT)
+}
+
 /// The model's rates for a reservation: the long-prompt ones once the
 /// estimate is within [`LONG_PROMPT_MARGIN_PERCENT`] of the threshold.
 fn reservation_rates(model: &ModelPrice, estimated_input: u64) -> Rates {
-    let near = |long: &LongPrompt| {
-        u128::from(estimated_input) * 100
-            >= u128::from(long.above_tokens) * u128::from(LONG_PROMPT_MARGIN_PERCENT)
-    };
     model
         .long_prompt
-        .filter(near)
+        .filter(|long: &LongPrompt| near_threshold(estimated_input, long.above_tokens))
         .map_or(model.rates, |long| long.rates)
 }
 

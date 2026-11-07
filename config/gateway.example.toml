@@ -21,6 +21,12 @@ listen_addr = "127.0.0.1:8080"
 # replace [upstream] above, but not join it. Each model name belongs to one
 # provider. Requests to these providers aren't served yet: the
 # /v1/chat/completions route comes later in milestone 4.
+# OpenAI itself takes its models and prices from the built-in catalog:
+#   slug = "openai", format = "openai_chat",
+#   base_url = "https://api.openai.com/v1", api_key_env = "OPENAI_API_KEY",
+#   catalog = "openai" (and no models or default_model).
+# A self-hosted provider prices the models it lists, and default_model (if
+# set) every other model; a model it doesn't price is unknown.
 # [[providers]]
 # slug = "ollama"
 # format = "openai_chat"                    # or "anthropic_messages" (anthropic only)
@@ -28,6 +34,7 @@ listen_addr = "127.0.0.1:8080"
 # api_key_env = "OLLAMA_API_KEY"            # optional: sent as a Bearer token; *_FILE works too
 # quirks = ["ollama"]                       # send max_tokens; Ollama ignores max_completion_tokens
 # stream_usage = "inject"                   # default for openai_chat; "always_sent" if it reports unasked
+# default_model = { input_usd_per_mtok = "0", output_usd_per_mtok = "0", context_window = 8192, max_output_tokens = 2048 }
 # [providers.models."llama3.1:latest"]
 # input_usd_per_mtok = "0"                  # exact decimal strings; "0" means free by policy
 # output_usd_per_mtok = "0"

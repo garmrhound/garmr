@@ -11,8 +11,11 @@ use std::{
 
 use super::{Catalog, PriceBook, PriceOverride};
 
-/// The base catalog of every provider that has one, by provider slug (the
-/// catalog's own [`Catalog::provider`]). Only `anthropic` has one today.
+/// The base prices of every provider that has them, by provider slug (the
+/// catalog's own [`Catalog::provider`]): a built-in catalog (Anthropic's,
+/// or OpenAI's under the slug that uses it) or a self-hosted provider's
+/// configured rates. `main` builds them from the registry
+/// (`Providers::catalogs`).
 #[derive(Debug, Clone, Default)]
 pub struct Catalogs(BTreeMap<String, Arc<Catalog>>);
 
@@ -86,6 +89,29 @@ impl PriceBooks {
             let own = overrides.remove(catalog.provider()).unwrap_or_default();
             Arc::new(PriceBook::new(Arc::clone(catalog), own))
         }))
+    }
+
+    /// The (provider, version) of each override in `overrides` that an
+    /// OpenAI Chat book leaves out because it has rates. Its discount is
+    /// left out with it.
+    #[must_use]
+    pub fn ignored_rate_overrides(
+        catalogs: &Catalogs,
+        overrides: &HashMap<String, Vec<PriceOverride>>,
+    ) -> Vec<(String, i64)> {
+        overrides
+            .iter()
+            .filter(|(provider, _)| {
+                catalogs
+                    .get(provider)
+                    .is_some_and(|catalog| catalog.chat().is_some())
+            })
+            .flat_map(|(provider, list)| {
+                list.iter()
+                    .filter(|candidate| candidate.rates.is_some())
+                    .map(|candidate| (provider.clone(), candidate.version))
+            })
+            .collect()
     }
 
     /// `provider`'s book, or `None` if it has none (it can't be priced).
@@ -167,6 +193,44 @@ mod tests {
 
         // Assert
         assert!(books.get("anthropic").is_none());
+    }
+
+    #[test]
+    fn rate_overrides_on_an_openai_chat_book_are_reported_and_left_out() {
+        // Arrange
+        let openai = Arc::new(Catalog::built_in_named("openai").expect("catalog"));
+        let rates = crate::pricing::Rates {
+            input: crate::money::Micros::new(1),
+            output: crate::money::Micros::new(1),
+            cache_write_5m: crate::money::Micros::new(1),
+            cache_write_1h: crate::money::Micros::new(1),
+            cache_read: crate::money::Micros::new(1),
+        };
+        let with_rates = PriceOverride::new(
+            5,
+            None,
+            utc_datetime!(2026-01-01 0:00),
+            Some(rates),
+            100_000,
+        )
+        .expect("override");
+        let overrides = HashMap::from([
+            ("openai".to_owned(), vec![discount(4), with_rates.clone()]),
+            ("anthropic".to_owned(), vec![with_rates]),
+        ]);
+        let catalogs = Catalogs::new([anthropic(), openai]);
+
+        // Act
+        let ignored = PriceBooks::ignored_rate_overrides(&catalogs, &overrides);
+        let books = PriceBooks::build(&catalogs, overrides);
+
+        // Assert: Anthropic's rate override stays; OpenAI's goes, whole.
+        assert_eq!(ignored, [("openai".to_owned(), 5)]);
+        assert_eq!(
+            books.get("openai").expect("book").overrides(),
+            [discount(4)]
+        );
+        assert_eq!(books.get("anthropic").expect("book").overrides().len(), 1);
     }
 
     #[test]

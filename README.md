@@ -192,7 +192,8 @@ Records never contain prompts, responses or keys. Requests with a bad gateway ke
 - **The organisation's cap can refuse while the headers show money left.** Garmr never shows the org's budget to a developer, so a `403` naming the organisation can follow a response that showed dollars left. That is by design; see [connecting clients](docs/clients.md#seeing-what-is-left).
 - **Remaining-budget headers are estimates.** They are taken at admission, and under `strict` they already exclude the request's own hold, so they err low. Settlement corrects spend later, and a response is never updated after it starts.
 - **Strict reserves the most a request could cost.** Every request holds its full `max_tokens` (and the estimate of its input) until it settles, so near a cap a large request can be refused even when its real cost would fit. Loose never refuses for that, but can overshoot a cap by whatever is in flight when it runs out.
-- **Prices change only with releases.** The built-in catalog is updated by hand from Anthropic's pricing page; until the pricing API exists, a price change needs a new release or an org price override.
+- **Prices change only with releases.** The built-in catalogs (`catalog/anthropic.toml`, `catalog/openai.toml`) are updated by hand from each provider's pricing page; until the pricing API exists, a price change needs a new release or an org price override. Self-hosted providers take their rates from config.
+- **Overrides on OpenAI-format providers are discount-only.** The admin API still accepts an override with rates for them, but the gateway ignores the whole override, its discount included, and logs a warning once per org and override version. Use a discount-only override instead.
 
 ## API surface
 

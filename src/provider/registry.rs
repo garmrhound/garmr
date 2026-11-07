@@ -4,14 +4,24 @@
 //! or the defaults) and takes every Anthropic Messages request, whatever the
 //! model, as it always has: an unknown model follows `on_unknown_model`.
 //! OpenAI Chat requests route by exact model name to the one provider that
-//! lists it; there is no fallback.
+//! lists it, in its config or its catalog; there is no fallback.
+//!
+//! Each provider's prices are built here, once: a built-in catalog (under
+//! the provider's own slug), or its configured models and `default_model`.
+//! A provider with neither has no prices, so admission refuses it.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::{
+    collections::{BTreeMap, HashMap, HashSet},
+    sync::Arc,
+};
 
 use super::{
     ANTHROPIC, Quirks, Upstream, UpstreamInitError, WireFormat, upstream::is_cleartext_remote,
 };
-use crate::config::{ModelConfig, ProviderConfig, UpstreamConfig};
+use crate::{
+    config::{ModelConfig, ProviderConfig, UpstreamConfig},
+    pricing::{Catalog, CatalogError, Catalogs, ConfiguredPrice},
+};
 
 /// One provider: who it is, how it differs from its format, its models and
 /// how to reach it.
@@ -22,31 +32,50 @@ pub struct Provider {
     catalog: Option<String>,
     /// Models listed in the config, with their rates and limits.
     models: BTreeMap<String, ModelConfig>,
+    /// Its base prices: the catalog, or the configured rates.
+    prices: Option<Arc<Catalog>>,
     upstream: Upstream,
 }
 
 impl Provider {
     /// Anthropic at `upstream`. Its models and prices come from the built-in
     /// catalog. Only [`Providers`] builds providers, after its checks.
-    fn anthropic(upstream: Upstream) -> Self {
-        Self {
+    fn anthropic(upstream: Upstream) -> Result<Self, ProvidersError> {
+        let prices = Catalog::built_in().map_err(|source| ProvidersError::Prices {
+            slug: ANTHROPIC.to_owned(),
+            source,
+        })?;
+        Ok(Self {
             slug: ANTHROPIC.to_owned(),
             quirks: Quirks::none(upstream.format()),
             catalog: Some(ANTHROPIC.to_owned()),
             models: BTreeMap::new(),
+            prices: Some(Arc::new(prices)),
             upstream,
-        }
+        })
     }
 
     /// # Errors
-    /// As [`Upstream::new`].
-    fn new(config: &ProviderConfig) -> Result<Self, UpstreamInitError> {
+    /// As [`Upstream::new`], or its prices are invalid.
+    fn new(config: &ProviderConfig) -> Result<Self, ProvidersError> {
+        if !super::is_valid(&config.slug) {
+            return Err(ProvidersError::Invalid {
+                slug: config.slug.clone(),
+                problem: "the slug is not a valid provider name",
+            });
+        }
+        let upstream =
+            Upstream::new(&config.upstream).map_err(|source| ProvidersError::Upstream {
+                slug: config.slug.clone(),
+                source,
+            })?;
         Ok(Self {
             slug: config.slug.clone(),
             quirks: config.quirks,
             catalog: config.catalog.clone(),
             models: config.models.clone(),
-            upstream: Upstream::new(&config.upstream)?,
+            prices: prices_of(config, upstream.format())?.map(Arc::new),
+            upstream,
         })
     }
 
@@ -81,6 +110,18 @@ impl Provider {
         &self.upstream
     }
 
+    /// Its base prices, keyed by its slug; `None` if it has none.
+    #[must_use]
+    pub fn prices(&self) -> Option<&Arc<Catalog>> {
+        self.prices.as_ref()
+    }
+
+    /// Every model name that routes here: configured and catalog models.
+    fn model_names(&self) -> impl Iterator<Item = &str> {
+        let catalog = self.prices.iter().flat_map(|prices| prices.model_ids());
+        self.models.keys().map(String::as_str).chain(catalog)
+    }
+
     /// Whether requests, and any key, go unencrypted to another machine.
     #[must_use]
     pub fn is_cleartext_remote(&self) -> bool {
@@ -101,6 +142,54 @@ pub enum ProvidersError {
     /// The config refuses these first, with more detail.
     #[error("provider {slug}: {problem}")]
     Invalid { slug: String, problem: &'static str },
+    #[error("provider {slug}: its prices are invalid")]
+    Prices {
+        slug: String,
+        #[source]
+        source: CatalogError,
+    },
+}
+
+/// `config`'s base prices: its built-in catalog under its own slug, or its
+/// configured models and default, or none.
+fn prices_of(
+    config: &ProviderConfig,
+    format: WireFormat,
+) -> Result<Option<Catalog>, ProvidersError> {
+    let prices_error = |source| ProvidersError::Prices {
+        slug: config.slug.clone(),
+        source,
+    };
+    if let Some(name) = &config.catalog {
+        let catalog = Catalog::built_in_named(name).map_err(prices_error)?;
+        if catalog.format() != format {
+            return Err(ProvidersError::Invalid {
+                slug: config.slug.clone(),
+                problem: "its catalog is for another wire format",
+            });
+        }
+        return Ok(Some(catalog.for_provider(&config.slug)));
+    }
+    if config.models.is_empty() && config.default_model.is_none() {
+        return Ok(None);
+    }
+    let price = |model: &ModelConfig| ConfiguredPrice {
+        input: model.input_usd_per_mtok,
+        output: model.output_usd_per_mtok,
+        context_window: model.context_window,
+        max_output: model.max_output_tokens,
+    };
+    let models = config
+        .models
+        .iter()
+        .map(|(name, model)| (name.clone(), price(model)));
+    Catalog::configured(
+        &config.slug,
+        models,
+        config.default_model.as_ref().map(price),
+    )
+    .map(Some)
+    .map_err(prices_error)
 }
 
 /// Every provider the gateway can send to.
@@ -124,23 +213,23 @@ impl Providers {
         })
     }
 
+    /// Every provider's base prices, for the price books.
+    #[must_use]
+    pub fn catalogs(&self) -> Catalogs {
+        Catalogs::new(self.iter().filter_map(|provider| provider.prices.clone()))
+    }
+
     /// Anthropic at `anthropic`, plus `others`, each with its own client.
     ///
     /// # Errors
-    /// A provider's client can't be built, Anthropic's upstream isn't in
-    /// its format, or the others break a rule the config checks first: a
-    /// bad or repeated slug, a second Anthropic Messages provider, or an
-    /// OpenAI Chat model listed twice.
+    /// A provider's client or prices can't be built, Anthropic's upstream
+    /// isn't in its format, or the others break a rule the config checks
+    /// first: a bad or repeated slug, a second Anthropic Messages provider,
+    /// or an OpenAI Chat model (configured or in a catalog) listed twice.
     pub fn from_config(
         anthropic: &UpstreamConfig,
         others: &[ProviderConfig],
     ) -> Result<Self, ProvidersError> {
-        let built = |slug: &str, upstream: Result<Provider, UpstreamInitError>| {
-            upstream.map_err(|source| ProvidersError::Upstream {
-                slug: slug.to_owned(),
-                source,
-            })
-        };
         let upstream = Upstream::new(anthropic).map_err(|source| ProvidersError::Upstream {
             slug: ANTHROPIC.to_owned(),
             source,
@@ -148,7 +237,7 @@ impl Providers {
         let anthropic = anthropic_provider(upstream)?;
         let others = others
             .iter()
-            .map(|config| built(&config.slug, Provider::new(config)))
+            .map(Provider::new)
             .collect::<Result<Vec<_>, _>>()?;
         let openai_chat = openai_chat_routes(&others)?;
         Ok(Self {
@@ -193,7 +282,7 @@ impl Providers {
 /// `/v1/messages` would be sent to another format's endpoint.
 fn anthropic_provider(upstream: Upstream) -> Result<Provider, ProvidersError> {
     if upstream.format() == WireFormat::AnthropicMessages {
-        Ok(Provider::anthropic(upstream))
+        Provider::anthropic(upstream)
     } else {
         Err(ProvidersError::Invalid {
             slug: ANTHROPIC.to_owned(),
@@ -221,9 +310,12 @@ fn openai_chat_routes(others: &[Provider]) -> Result<HashMap<String, usize>, Pro
         if provider.format() != WireFormat::OpenAiChat {
             return Err(invalid(provider, "only anthropic uses anthropic_messages"));
         }
-        for model in provider.models.keys() {
-            if routes.insert(model.clone(), index).is_some() {
-                return Err(invalid(provider, "a model belongs to another provider"));
+        for model in provider.model_names() {
+            match routes.insert(model.to_owned(), index) {
+                Some(owner) if owner != index => {
+                    return Err(invalid(provider, "a model belongs to another provider"));
+                }
+                _ => {}
             }
         }
     }
@@ -334,6 +426,120 @@ mod tests {
             "http://127.0.0.1:11434/v1/chat/completions"
         );
         assert!(!ollama.is_cleartext_remote());
+    }
+
+    /// [`config`]'s Ollama, plus OpenAI on its catalog (as `openai-eu`) and
+    /// a vLLM with no prices.
+    fn with_openai() -> Config {
+        let source = "[server]\nlisten_addr = \"127.0.0.1:0\"\n\
+             [[providers]]\nslug = \"openai-eu\"\nformat = \"openai_chat\"\n\
+             base_url = \"https://eu.api.openai.com/v1\"\napi_key_env = \"OPENAI_API_KEY\"\n\
+             catalog = \"openai\"\n\
+             [[providers]]\nslug = \"vllm\"\nformat = \"openai_chat\"\n\
+             base_url = \"http://127.0.0.1:8000/v1\"\n";
+        let mut config = Config::parse(source, |name| match name {
+            ANTHROPIC_API_KEY_ENV => Some("sk-ant-test".to_string()),
+            DATABASE_URL_ENV => Some("postgres://unused/garmr".to_string()),
+            "OPENAI_API_KEY" => Some("sk-openai-test".to_string()),
+            _ => None,
+        })
+        .unwrap();
+        config.providers.extend(self::config().providers);
+        config
+    }
+
+    #[test]
+    fn catalog_models_route_to_the_provider_using_the_catalog() {
+        // Arrange
+        let config = with_openai();
+
+        // Act
+        let providers = Providers::from_config(&config.upstream, &config.providers).unwrap();
+
+        // Assert
+        for model in [
+            "gpt-6-astra",
+            "gpt-6-luna",
+            "gpt-6-sol",
+            "gpt-6.1-sol",
+            "gpt-6.1-terra",
+        ] {
+            assert_eq!(
+                slug(providers.route(WireFormat::OpenAiChat, model)),
+                Some("openai-eu"),
+                "{model}"
+            );
+        }
+        assert_eq!(
+            slug(providers.route(WireFormat::OpenAiChat, LLAMA)),
+            Some("ollama")
+        );
+        assert!(
+            providers
+                .route(WireFormat::OpenAiChat, "gpt-5.6-sol")
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn every_provider_with_prices_has_a_catalog_under_its_own_slug() {
+        // Arrange
+        let config = with_openai();
+        let providers = Providers::from_config(&config.upstream, &config.providers).unwrap();
+
+        // Act
+        let catalogs = providers.catalogs();
+
+        // Assert
+        let anthropic = catalogs.get(ANTHROPIC).unwrap();
+        let openai = catalogs.get("openai-eu").unwrap();
+        let ollama = catalogs.get("ollama").unwrap();
+        assert_eq!(anthropic.format(), WireFormat::AnthropicMessages);
+        assert_eq!(openai.provider(), "openai-eu");
+        assert_eq!(openai.version(), "2026-11-07");
+        assert_eq!(
+            ollama.chat().unwrap().source(),
+            crate::pricing::PriceSource::Configured
+        );
+        assert!(ollama.lists(LLAMA, time::macros::date!(2026 - 11 - 07)));
+        assert!(catalogs.get("vllm").is_none(), "no prices, no catalog");
+        assert!(providers.get("vllm").unwrap().prices().is_none());
+    }
+
+    #[test]
+    fn a_catalog_model_also_listed_by_another_provider_is_refused() {
+        // Arrange: the config would refuse this first.
+        let config = with_openai();
+        let openai = config.providers[0].clone();
+        let twice = vec![
+            openai.clone(),
+            ProviderConfig {
+                slug: "openai-us".to_owned(),
+                ..openai.clone()
+            },
+        ];
+        let wrong_format = vec![ProviderConfig {
+            catalog: Some(ANTHROPIC.to_owned()),
+            ..openai
+        }];
+
+        // Act
+        let twice = Providers::from_config(&config.upstream, &twice)
+            .err()
+            .unwrap();
+        let wrong_format = Providers::from_config(&config.upstream, &wrong_format)
+            .err()
+            .unwrap();
+
+        // Assert
+        assert_eq!(
+            twice.to_string(),
+            "provider openai-us: a model belongs to another provider"
+        );
+        assert_eq!(
+            wrong_format.to_string(),
+            "provider openai-eu: its catalog is for another wire format"
+        );
     }
 
     #[test]

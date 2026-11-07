@@ -92,7 +92,7 @@ pub fn cost(
         default_tool_uses,
     );
     let amount = prices.reservation(model, &estimate, at)?;
-    let model_listed = model.is_some_and(|id| prices.catalog().model(id, at.date()).is_some());
+    let model_listed = model.is_some_and(|id| prices.catalog().lists(id, at.date()));
     Ok(Costed {
         estimate,
         amount,
@@ -257,5 +257,24 @@ mod tests {
         assert_eq!(with.estimate.input_tokens, largest.context_window);
         assert_eq!(with.estimate.output_tokens, largest.max_output);
         assert!(with.amount >= without.amount);
+    }
+
+    #[test]
+    fn a_model_an_openai_catalog_lists_counts_as_listed() {
+        // Arrange
+        let prices = PriceBook::new(
+            Arc::new(Catalog::built_in_named("openai").expect("catalog")),
+            Vec::new(),
+        );
+        let at = utc_datetime!(2026-11-08 12:00);
+
+        // Act
+        let listed = cost(&prices, &facts_for(Some("gpt-6-luna"), 100), 300, at, 0).unwrap();
+        let unlisted = cost(&prices, &facts_for(Some("gpt-9"), 100), 300, at, 0).unwrap();
+
+        // Assert
+        assert!(listed.model_listed);
+        assert!(!unlisted.model_listed);
+        assert!(unlisted.amount >= listed.amount);
     }
 }
