@@ -222,6 +222,12 @@ fn validate_other(
              default_model",
         ));
     }
+    if catalog.is_some() && raw.quirks.contains(&FileQuirk::Ollama) {
+        return Err(invalid(
+            entry,
+            "the ollama quirk is for a provider priced in its config, not a catalog",
+        ));
+    }
     if let Some(name) = &raw.api_key_env {
         check_key_env(entry, name, None)?;
     }

@@ -10,6 +10,10 @@
 //! referred to by ID. Such input can't be sized from the body's bytes, so
 //! its estimate assumes the whole context window.
 //!
+//! A body with more than [`MAX_TOP_LEVEL_FIELDS`] top-level fields, or more
+//! than [`MAX_STREAM_OPTIONS_FIELDS`] in `stream_options`, is a 400: the
+//! body rewrite lists them, so the bound keeps its memory small.
+//!
 //! What Garmr can't price or bound yet is refused with a 400 naming the
 //! field: audio output (`audio`, or `modalities` with `audio`),
 //! `web_search_options` and `prediction`. `service_tier` passes through:
@@ -42,6 +46,13 @@ use crate::{
 
 /// The most choices one request may ask for (`n`), as OpenAI allows.
 pub const MAX_N: u64 = 128;
+/// The most top-level fields a body may have. Real requests have about 40;
+/// the bound keeps the body rewrite's per-field list small, whatever the
+/// body's size.
+pub const MAX_TOP_LEVEL_FIELDS: usize = 256;
+/// The most fields `stream_options` may have (OpenAI defines two), for the
+/// same reason: the rewrite lists them to set `include_usage`.
+pub const MAX_STREAM_OPTIONS_FIELDS: usize = 16;
 /// Tool types the *client* runs: their results come back in a later
 /// request's body, so they add no rounds. Chat Completions has no others.
 const CLIENT_TOOL_TYPES: [&str; 2] = ["function", "custom"];
@@ -105,6 +116,8 @@ pub enum StreamOptions {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ChatFactsError {
     NotJson,
+    /// More than [`MAX_TOP_LEVEL_FIELDS`].
+    TooManyFields,
     /// Garmr and the provider might read different copies of a repeated
     /// field.
     RepeatedField,
@@ -116,6 +129,8 @@ pub enum ChatFactsError {
     N,
     Stream,
     StreamOptions,
+    /// More than [`MAX_STREAM_OPTIONS_FIELDS`] in `stream_options`.
+    StreamOptionsTooManyFields,
     Tools,
     AudioOutput,
     Modalities,
@@ -128,12 +143,12 @@ impl ChatFactsError {
     #[must_use]
     pub fn param(self) -> Option<&'static str> {
         match self {
-            Self::NotJson | Self::RepeatedField | Self::OddCaseField => None,
+            Self::NotJson | Self::TooManyFields | Self::RepeatedField | Self::OddCaseField => None,
             Self::MaxCompletionTokens => Some("max_completion_tokens"),
             Self::MaxTokens => Some("max_tokens"),
             Self::N => Some("n"),
             Self::Stream => Some("stream"),
-            Self::StreamOptions => Some("stream_options"),
+            Self::StreamOptions | Self::StreamOptionsTooManyFields => Some("stream_options"),
             Self::Tools => Some("tools"),
             Self::AudioOutput => Some("audio"),
             Self::Modalities => Some("modalities"),
@@ -147,6 +162,7 @@ impl ChatFactsError {
     pub const fn message(self) -> &'static str {
         match self {
             Self::NotJson => "request body is not a JSON object",
+            Self::TooManyFields => "request body has too many top-level fields",
             Self::RepeatedField => "request body repeats a field",
             Self::OddCaseField => "request body spells a known field in another case",
             Self::MaxCompletionTokens => "max_completion_tokens must be a positive integer",
@@ -156,6 +172,7 @@ impl ChatFactsError {
             Self::StreamOptions => {
                 "stream_options must be an object whose include_usage is a boolean"
             }
+            Self::StreamOptionsTooManyFields => "stream_options has too many fields",
             Self::Tools => "tools must be an array of function or custom tools",
             Self::AudioOutput => "audio output is not supported by this gateway",
             Self::Modalities => {
@@ -257,8 +274,9 @@ impl ChatFacts {
     }
 
     /// The client's cap per choice, by the plan's precedence:
-    /// `max_completion_tokens`, else `max_tokens`. The body rewrite
-    /// (Task 6) will use it; the estimate uses [`Self::reserved_cap`].
+    /// `max_completion_tokens`, else `max_tokens`. Tests only: the
+    /// estimate and the Ollama rewrite both use [`Self::reserved_cap`], so
+    /// the cap sent is the one reserved.
     #[cfg(test)]
     pub(crate) fn output_cap(&self) -> Option<u64> {
         self.max_completion_tokens.or(self.max_tokens)
@@ -344,6 +362,8 @@ struct Top {
     external_input: bool,
     /// One bit per [`Field`].
     seen: u16,
+    /// Top-level fields so far, for [`MAX_TOP_LEVEL_FIELDS`].
+    fields: usize,
     /// The first problem found.
     refusal: Option<ChatFactsError>,
 }
@@ -456,6 +476,10 @@ impl<'de> Visitor<'de> for TopVisitor {
     fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Top, A::Error> {
         let mut top = Top::default();
         while let Some(Name(key)) = map.next_key()? {
+            top.fields += 1;
+            if top.fields > MAX_TOP_LEVEL_FIELDS {
+                top.refuse(ChatFactsError::TooManyFields);
+            }
             top.read(&key, &mut map)?;
         }
         Ok(top)
@@ -578,7 +602,12 @@ visited!(StreamOptionsValue, "stream options", {
         let mut include_usage = None;
         let mut seen = false;
         let mut refusal = None;
+        let mut fields = 0;
         while let Some(Name(key)) = map.next_key()? {
+            fields += 1;
+            if fields > MAX_STREAM_OPTIONS_FIELDS {
+                refusal.get_or_insert(ChatFactsError::StreamOptionsTooManyFields);
+            }
             if key != INCLUDE_USAGE_FIELD {
                 if is_lookalike(&key, INCLUDE_USAGE_FIELD) {
                     refusal.get_or_insert(ChatFactsError::OddCaseField);

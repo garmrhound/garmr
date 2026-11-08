@@ -32,7 +32,7 @@ listen_addr = "127.0.0.1:8080"
 # format = "openai_chat"                    # or "anthropic_messages" (anthropic only)
 # base_url = "http://127.0.0.1:11434/v1"    # plain http beyond loopback needs allow_cleartext = true
 # api_key_env = "OLLAMA_API_KEY"            # optional: sent as a Bearer token; *_FILE works too
-# quirks = ["ollama"]                       # send max_tokens; Ollama ignores max_completion_tokens
+# quirks = ["ollama"]                       # marks Ollama; every provider priced here gets max_tokens
 # stream_usage = "inject"                   # default for openai_chat; "always_sent" if it reports unasked
 # default_model = { input_usd_per_mtok = "0", output_usd_per_mtok = "0", context_window = 8192, max_output_tokens = 2048 }
 # [providers.models."llama3.1:latest"]

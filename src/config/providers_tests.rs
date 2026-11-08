@@ -932,6 +932,26 @@ fn a_provider_with_a_catalog_takes_no_models_or_default_model() {
 }
 
 #[test]
+fn the_ollama_quirk_is_refused_on_a_catalog_provider() {
+    // Arrange: a catalog provider's body is never capped by Garmr.
+    let source = config_toml(&provider(
+        "openai",
+        "https://api.openai.com/v1",
+        "api_key_env = \"OPENAI_API_KEY\"\ncatalog = \"openai\"\nquirks = [\"ollama\"]",
+    ));
+
+    // Act
+    let message = assert_invalid(&source);
+
+    // Assert
+    assert_eq!(
+        message,
+        "invalid config: providers[0] (openai): the ollama quirk is for a provider priced in \
+         its config, not a catalog"
+    );
+}
+
+#[test]
 fn a_default_model_prices_every_model_and_may_be_free() {
     // Arrange
     let source = config_toml(&provider(

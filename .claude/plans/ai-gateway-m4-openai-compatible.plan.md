@@ -3,7 +3,7 @@
 **Source PRD**: `.claude/prds/ai-gateway.prd.md`
 **Selected Milestone**: 4. Second provider: OpenAI-compatible upstreams
 **Complexity**: Large. This milestone introduces the provider layer, a second client endpoint, a second usage parser and a second price model, and touches the proxy, pricing, the snapshot, the ledger and metrics.
-**Status**: IN PROGRESS. Confirmed by the user, 2026-11-06. Tasks 1–5 done; see Progress.
+**Status**: IN PROGRESS. Confirmed by the user, 2026-11-06. Tasks 1–6 done; see Progress.
 
 ## Summary
 
@@ -91,7 +91,7 @@ max_output_tokens = 8192
 2. **Parse the facts.** Route the model to a provider; an unknown model gets 404.
 3. **Refuse what can't be priced or bounded yet**, with a 400 naming the field: `audio` output, `modalities` with audio, `web_search_options`, `prediction`. Image, file and audio input parts count as input from outside the body and reserve the whole context window, as Anthropic file inputs do.
 4. **Admit.** The same `BudgetGate` runs, with an estimate of input bytes ÷ 3 plus the cap × `n`, at the dearest rates.
-5. **Rewrite the body (`rewrite.rs`) on a copy.** Set `include_usage` on streams, and apply the Ollama cap. Nothing else changes. The client's `OpenAI-Organization` and `OpenAI-Project` headers are never forwarded.
+5. **Rewrite the body (`rewrite.rs`) on a copy.** Set `include_usage` on streams, and apply the output cap for every provider priced in its config (Task 6 review). Nothing else changes. The client's `OpenAI-Organization` and `OpenAI-Project` headers are never forwarded.
 6. **Send** with the provider's auth. Requests forward `content-type` and `accept`. Responses return `content-type`, `x-request-id`, `retry-after`, `x-should-retry` and `x-ratelimit-*`. An upstream 401 or 403 becomes 502.
 7. **Meter** the JSON or SSE response. Price by the model and tier in the response. Settle and record exactly once, as today. The budget headers apply.
 
@@ -184,6 +184,25 @@ max_output_tokens = 8192
   - `.gitignore` ignores `*.swp` (an editor's swap file sat untracked in `src/provider/anthropic/`).
   - Tests: 851 → see the validation in the report; a mutation check (no top-level lookalike check; an untyped part with other fields as text; no odd-case `type` in parts; ASCII-only lookalikes) failed tests each time.
 
+- **Task 6 done** (2026-11-08; the security review follows).
+  - **`src/provider/openai/rewrite.rs`** (tests in `rewrite_tests.rs`): `ChatRewrite::for_provider(&ChatFacts, &Provider) -> Result<ChatRewrite, RewriteError>`, `is_noop()`, `apply(self, &Bytes).await` (a blocking thread above 1 MiB) and `apply_now(self, &Bytes)`, each returning `Bytes`. `RewriteError::{UnknownMaximum, NotParsedBody, Internal}`, static text. `Provider::max_output(model)` (listed model, else `default_model`; the registry now keeps `default_model`). `INLINE_PARSE_MAX_BYTES` moved from `proxy` to `provider`, shared by both. No route calls it yet (Task 8).
+  - Tests: 33 (stream usage false→true, null, absent only when streamed, other keys kept in order, unstreamed untouched, `always_sent`; the Ollama cap from each cap, both (the larger), the model maximum, nulls, the clamp, equal to what the estimate held, `max_completion_tokens` removed; both at once; a table of varied bodies × quirks × stream for every other field, value bytes and key order; byte-for-byte messages; same-pointer `Bytes` on the fast path; a >1 MiB body; refused bodies; provider-sourced maximum against `PriceBook::limits`). A mutation check (`output_cap` for `reserved_cap`, no clamp, inject without `stream`, no re-checks, `include_usage` not set, `max_completion_tokens` kept, no unchanged-body path) failed tests each time.
+  - **Decisions:**
+    - **Key order without `preserve_order`.** serde_json's `raw_value` feature (no new crates) instead: the top level is deserialised into a `Vec` of (key, `&RawValue`) borrowed from the body, and only `stream_options` (a small sub-value) is read again. Values Garmr doesn't set are written back byte for byte (number spellings like `1E400` or `1.50`, escapes and inner whitespace too), repeats of unread fields are kept, and the 32 MiB `messages` never becomes a `Value` tree. `preserve_order` would have changed every `Value` map in the crate (and in dependencies, by feature unification), and would still re-format numbers and collapse repeats.
+    - **The cap sent is `reserved_cap()`** (the larger of the two client caps), not `output_cap()`'s precedence from decision 4, so Ollama can never generate more than the reservation held per choice. `output_cap` stays test-only.
+    - **Unknown maximum is an error, not impossible by construction**: `ChatRewrite::for_provider` returns `RewriteError::UnknownMaximum` for a config-priced provider when the model is neither listed nor covered by `default_model` (since the review fixes: any config-priced provider, and a catalog provider can no longer take the `ollama` quirk). The client cap alone is not used then, because it can't be clamped. Routing only reaches listed models today, so Task 8 maps it to a 500-class error.
+    - **The dependency on the facts** is by type (`ChatRewrite` has private fields and is built only from `&ChatFacts`) and re-checked at apply time for the fields it writes, so a drifted facts parser can't let an odd-case copy through.
+    - `stream_options: null` on a stream is replaced in place; a `max_tokens: null` is replaced in place; new fields are appended last. A client `stream_options` on an unstreamed request is left alone (the client's choice; Garmr adds nothing).
+    - A no-op rewrite skips parsing and the blocking thread; a rewrite that finds nothing to change (e.g. `max_tokens` already the value, no `max_completion_tokens`) returns the original `Bytes`.
+
+- **Task 6 review fixes** (Rust and security reviews: no CRITICAL or HIGH):
+  - **Memory amplification (security MEDIUM).** `ChatFacts::parse` refuses more than `MAX_TOP_LEVEL_FIELDS` (256) top-level fields (`ChatFactsError::TooManyFields`, "request body has too many top-level fields", no `param`) and more than `MAX_STREAM_OPTIONS_FIELDS` (16) in `stream_options` (`StreamOptionsTooManyFields`, `param` `stream_options`). A 32 MiB body of `"a":0,` keys would otherwise build ~550 MB of entry lists per rewrite. `rewrite.rs` documents that it relies on this bound. Tests at each limit and one over.
+  - **The cap for every config-priced provider (security MEDIUM).** The cap rewrite (`max_tokens` = `min(reserved_cap, max)`, else `max`; `max_completion_tokens` removed) now applies to every provider priced in its config (`Provider::is_config_priced`: no catalog), not only under the `ollama` quirk: a vLLM that doesn't enforce the configured maximum (and with no cap defaults to context − prompt) could otherwise generate more than was held. vLLM honours `max_tokens`. Catalog-priced (hosted) providers keep their caps untouched: they enforce their published limits. **The `ollama` quirk now adds nothing** beyond config pricing; it is kept as a marker (configs keep loading) and is refused alongside a `catalog`, where no cap would be written. Internally `ChatRewrite::new` takes `stream_usage` and a private `Limit::{Hosted, Configured(max)}`. Tests: a config-priced vLLM without the quirk gets the maximum and has caps clamped; a hosted provider's caps pass through (streamed: only `stream_options` added); the config refusal.
+  - **Ollama native fields, verified live (security LOW 3).** Ollama 0.40.15 (`llama3.1:latest`, 2026-11-08): `max_tokens: 3` held at 3 completion tokens (`finish_reason: length`) with `options: {"num_predict": 60}` or a top-level `"num_predict": 60` also sent. Native fields don't override the cap on the OpenAI endpoint, so they pass through.
+  - **Deep nesting (security LOW 5).** A 100,000-level value in a pass-through field survives a rewrite that changes both fields.
+  - **Doc wording (Rust LOW 1).** Top-level keys are decoded and re-escaped canonically; values are verbatim (module doc, `docs/usage-accounting.md`, and a test with `m\u006fdel`).
+  - **Rust LOW 2.** The unchanged-cap check compares `raw.get().parse::<u64>() == Ok(cap)`.
+
 ## Review follow-ups
 
 - **Deferred (Rust LOW 9):** `AppState::new` should take `Upstream` by value, not an `Arc` it unwraps with `unwrap_or_clone`. Do it the next time its test call sites change for another reason.
@@ -199,7 +218,10 @@ max_output_tokens = 8192
 - **For Task 9 (security LOW 3):** write `configured_free` to the ledger (`usage_detail`) before a `default_model` $0 ships to users, so a configured zero is distinguishable from a computed one.
 - **For Task 7 (parser contract, security note):** uncached input = `prompt_tokens` − `cached_tokens` − `cache_write_tokens`, saturating, never underflowing (a contradiction sets `usage_uncertain`); `service_tier` read from the response only, never the request; a reported `fast` read as `priority` (`OpenAiServiceTier::from_wire`).
 - **Done in Task 5:** a client-sent `service_tier` is passed through, not refused (see Task 5's decisions).
-- **For Task 6 (Task 5 review):** the rewrite must never leave an odd-case variant of a field it sets (`STREAM_OPTIONS`, `Include_Usage`, `MAX_TOKENS`) that a case-insensitive upstream could read over the injected one. Task 5's facts already refuse every such spelling with a 400 before admission, so the rewrite may rely on there being none; keep that dependency if either side changes.
+- **Done in Task 6 (Task 5 review):** the rewrite must never leave an odd-case variant of a field it sets (`STREAM_OPTIONS`, `Include_Usage`, `MAX_TOKENS`) that a case-insensitive upstream could read over the injected one. Task 5's facts already refuse every such spelling with a 400 before admission, so the rewrite may rely on there being none; keep that dependency if either side changes. Closed: `ChatRewrite` is only built from `ChatFacts`, and `apply_now` re-checks the fields it sets (repeat or `is_lookalike` spelling of `stream_options`, `include_usage`, `max_tokens`, `max_completion_tokens` → `RewriteError::NotParsedBody`), with a test that the facts refuse each spelling.
+- **For Task 8 (Task 6 review, security LOW 4):** the rewritten body changes length: the proxy must set `Content-Length` from the body it sends and never forward the client's.
+- **Later (Task 6 review, security LOW 3):** re-check that Ollama's native `num_predict` (top-level or in `options`) still doesn't override `max_tokens` on each Ollama upgrade, and confirm the same for any llama.cpp-style provider (`n_predict`) before enabling one.
+- **For Task 8 (Task 6):** call `ChatRewrite::for_provider(&facts, provider)` after admission and `apply(&body).await`; map `RewriteError::UnknownMaximum` (a routed Ollama model with no `max_output_tokens`: config gap) and `NotParsedBody`/`Internal` to a 500-class error that releases the hold, never to a 400 with body text.
 - **Known limit (Task 5 review, security LOW 4):** bytes ÷ 3 can under-count dense input (CJK, base64 inside text). Accepted for now: the clamp to the context window bounds it, and settlement charges the real usage (only strict mode's overshoot widens). Revisit with a per-script estimate if overshoot shows up.
 - **For Task 8 (Task 5):** route by `ChatFacts::model.exact` (never `label`), parse with `proxy::read_facts(&body, ChatFacts::parse)`, and render `ChatFactsError` with its `param()` in OpenAI's error shape.
 - **Later (Task 4):** the 10% regional-processing uplift isn't in the response; a per-provider multiplier for regional base URLs (Risks table).
@@ -267,7 +289,7 @@ Each task is test-first (RED, then GREEN) with Arrange-Act-Assert tests. 🔒 ma
 ### Task 6: The body rewrite 🔒
 - **Action**: `rewrite.rs` parses the body once (on a blocking thread when it's large, as `read_facts` does) and changes only:
   - `stream_options.include_usage = true` when `stream` is true and the provider's `stream_usage = "inject"`;
-  - for the `ollama` quirk, `max_tokens` = the client's cap, else the configured maximum, and `max_completion_tokens` removed.
+  - for the `ollama` quirk (since the Task 6 review: every provider priced in its config), `max_tokens` = the client's cap, else the configured maximum, and `max_completion_tokens` removed.
 
   Everything else is passed through as parsed. `stream_options` is never added to a non-streamed request (vLLM rejects that with 400).
 - **Validate**: property-style tests that every other field survives unchanged; `include_usage: false` from the client becomes `true`; a non-streamed request gets no `stream_options`; the Ollama cap is set and `max_completion_tokens` removed; the body size limit still applies first.

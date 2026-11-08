@@ -23,6 +23,10 @@ use crate::config::Secret;
 
 /// The provider Garmr has always served, at `[upstream]`.
 pub const ANTHROPIC: &str = "anthropic";
+/// Request bodies bigger than this are parsed (and rewritten) on a
+/// blocking thread, so a 32 MiB body doesn't stall other requests on the
+/// same worker.
+pub const INLINE_PARSE_MAX_BYTES: usize = 1024 * 1024;
 /// Longest provider slug (the `*_provider_format` CHECKs in `migrations/`).
 const MAX_LEN: usize = 32;
 
@@ -96,9 +100,12 @@ pub enum StreamUsage {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Quirks {
     pub stream_usage: StreamUsage,
-    /// Ollama ignores `max_completion_tokens` and generates without limit by
-    /// default: send `max_tokens` (the client's cap, else the model's
-    /// maximum) and drop `max_completion_tokens`.
+    /// An Ollama server (`quirks = ["ollama"]`). Ollama ignores
+    /// `max_completion_tokens` and generates without limit by default; the
+    /// cap rewrite every provider priced in its config gets
+    /// (`provider::openai::rewrite`) covers that, so the quirk adds nothing
+    /// more today. It is refused alongside a catalog, whose bodies are never
+    /// capped.
     pub ollama_max_tokens: bool,
 }
 

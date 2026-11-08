@@ -602,3 +602,52 @@ fn an_odd_case_spelling_in_a_message_counts_as_external_input() {
         assert!(ok(body).external_input(), "{body}");
     }
 }
+
+/// A body with `count` top-level fields (`"f0":0,…`).
+fn with_fields(count: usize) -> String {
+    let fields: Vec<String> = (0..count).map(|i| format!(r#""f{i}":0"#)).collect();
+    format!("{{{}}}", fields.join(","))
+}
+
+#[test]
+fn a_body_with_the_most_top_level_fields_allowed_is_read() {
+    // Act + Assert
+    assert!(parse(&with_fields(MAX_TOP_LEVEL_FIELDS)).is_ok());
+}
+
+#[test]
+fn a_body_with_one_top_level_field_too_many_is_refused() {
+    // Act
+    let result = parse(&with_fields(MAX_TOP_LEVEL_FIELDS + 1));
+
+    // Assert
+    assert_eq!(result, Err(ChatFactsError::TooManyFields));
+    assert_eq!(
+        ChatFactsError::TooManyFields.message(),
+        "request body has too many top-level fields"
+    );
+    assert_eq!(ChatFactsError::TooManyFields.param(), None);
+}
+
+#[test]
+fn stream_options_with_too_many_fields_are_refused() {
+    // Arrange
+    let at_limit = with_fields(MAX_STREAM_OPTIONS_FIELDS);
+    let over = with_fields(MAX_STREAM_OPTIONS_FIELDS + 1);
+
+    // Act
+    let accepted = parse(&format!(r#"{{"stream":true,"stream_options":{at_limit}}}"#));
+    let refused = parse(&format!(r#"{{"stream":true,"stream_options":{over}}}"#));
+
+    // Assert
+    assert!(accepted.is_ok());
+    assert_eq!(refused, Err(ChatFactsError::StreamOptionsTooManyFields));
+    assert_eq!(
+        ChatFactsError::StreamOptionsTooManyFields.message(),
+        "stream_options has too many fields"
+    );
+    assert_eq!(
+        ChatFactsError::StreamOptionsTooManyFields.param(),
+        Some("stream_options")
+    );
+}

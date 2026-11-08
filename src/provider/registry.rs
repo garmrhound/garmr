@@ -32,6 +32,8 @@ pub struct Provider {
     catalog: Option<String>,
     /// Models listed in the config, with their rates and limits.
     models: BTreeMap<String, ModelConfig>,
+    /// The rates and limits of every model `models` doesn't list.
+    default_model: Option<ModelConfig>,
     /// Its base prices: the catalog, or the configured rates.
     prices: Option<Arc<Catalog>>,
     upstream: Upstream,
@@ -50,6 +52,7 @@ impl Provider {
             quirks: Quirks::none(upstream.format()),
             catalog: Some(ANTHROPIC.to_owned()),
             models: BTreeMap::new(),
+            default_model: None,
             prices: Some(Arc::new(prices)),
             upstream,
         })
@@ -74,6 +77,7 @@ impl Provider {
             quirks: config.quirks,
             catalog: config.catalog.clone(),
             models: config.models.clone(),
+            default_model: config.default_model,
             prices: prices_of(config, upstream.format())?.map(Arc::new),
             upstream,
         })
@@ -103,6 +107,26 @@ impl Provider {
     #[must_use]
     pub fn model(&self, name: &str) -> Option<&ModelConfig> {
         self.models.get(name)
+    }
+
+    /// Whether its prices come from its config (`[providers.models]`,
+    /// `default_model`), not a built-in catalog: a self-hosted server,
+    /// whose output cap Garmr enforces by rewriting the body.
+    #[must_use]
+    pub fn is_config_priced(&self) -> bool {
+        self.catalog.is_none()
+    }
+
+    /// The configured maximum output of `model`: the listed model's
+    /// `max_output_tokens`, else `default_model`'s. `None` when neither
+    /// covers it (and always for a catalog provider such as `anthropic`).
+    /// The same limit the estimate clamps to for a configured model.
+    #[must_use]
+    pub fn max_output(&self, model: Option<&str>) -> Option<u64> {
+        model
+            .and_then(|name| self.models.get(name))
+            .or(self.default_model.as_ref())
+            .map(|model| model.max_output_tokens)
     }
 
     #[must_use]

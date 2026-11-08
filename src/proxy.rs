@@ -33,7 +33,7 @@ use crate::{
     metering::{Meter, MeteredBody},
     metrics::Metrics,
     provider::{
-        WireFormat,
+        INLINE_PARSE_MAX_BYTES, WireFormat,
         anthropic::headers::{
             ANTHROPIC_BETA, client_response_headers, upstream_request_headers, upstream_request_id,
         },
@@ -45,10 +45,6 @@ use crate::{
 /// Largest request body accepted. Matches the Messages API limit; images and
 /// PDFs make requests far bigger than axum's 2 MB default.
 pub const MAX_REQUEST_BODY_BYTES: usize = 32 * 1024 * 1024;
-
-/// Bodies bigger than this are parsed on a blocking thread, so a 32 MiB
-/// body doesn't stall other requests on the same worker.
-const INLINE_PARSE_MAX_BYTES: usize = 1024 * 1024;
 
 /// `POST /v1/messages`. Runs after [`crate::auth::require_identity`], so the
 /// identity and request ID are in the request extensions.
