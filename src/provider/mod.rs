@@ -8,9 +8,11 @@
 //! on each.
 
 pub mod anthropic;
+mod headers;
 mod json;
 pub mod openai;
 mod registry;
+mod sse;
 mod upstream;
 
 use serde::Deserialize;

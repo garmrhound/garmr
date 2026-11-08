@@ -154,6 +154,11 @@ pub struct OpenAiUsage {
     pub audio_input_tokens: u64,
     /// `completion_tokens_details.audio_tokens`. Not zero means unpriced.
     pub audio_output_tokens: u64,
+    /// How far `total_tokens` exceeded `prompt_tokens + completion_tokens`
+    /// (some servers report reasoning outside `completion_tokens`). Already
+    /// added to `output_tokens`, the safe side, and flagged uncertain; kept
+    /// here to record why the output is larger than reported.
+    pub unreported_output_tokens: u64,
     /// The tier the response reports; `None` if it reports none.
     pub service_tier: Option<OpenAiServiceTier>,
 }
@@ -164,6 +169,7 @@ impl OpenAiUsage {
         reasoning_tokens: 0,
         audio_input_tokens: 0,
         audio_output_tokens: 0,
+        unreported_output_tokens: 0,
         service_tier: None,
     };
 }

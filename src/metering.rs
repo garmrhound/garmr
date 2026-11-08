@@ -20,9 +20,10 @@ use crate::{
     provider::{
         WireFormat,
         anthropic::{self, SseUsageParser},
+        openai::{self, ChatSseParser},
     },
     record::{BodyEnd, BodyReport, UsageRecorder},
-    usage::StreamOutcome,
+    usage::{MessageSummary, StreamOutcome, StreamSummary, Usage},
 };
 
 /// Largest non-streaming response body kept for reading usage. Larger bodies
@@ -35,8 +36,14 @@ pub const MAX_METERED_JSON_BYTES: usize = 8 * 1024 * 1024;
 pub enum Meter {
     /// An Anthropic Messages stream.
     Sse(SseUsageParser),
-    /// An Anthropic Messages JSON body, kept whole to read at the end.
-    Json { body: Vec<u8>, overflowed: bool },
+    /// An OpenAI Chat Completions stream.
+    ChatSse(ChatSseParser),
+    /// A JSON body in `format`, kept whole to read at the end.
+    Json {
+        format: WireFormat,
+        body: Vec<u8>,
+        overflowed: bool,
+    },
     /// Nothing to read. `uncertain` when tokens may still have been used.
     Unmetered { uncertain: bool },
 }
@@ -53,28 +60,29 @@ impl Meter {
         if is_encoded(headers) {
             return Self::Unmetered { uncertain: true };
         }
-        match format {
-            WireFormat::AnthropicMessages => match media_type(headers).as_deref() {
-                Some("text/event-stream") => Self::Sse(SseUsageParser::new()),
-                Some("application/json") => Self::Json {
-                    body: Vec::new(),
-                    overflowed: false,
-                },
-                _ => Self::Unmetered { uncertain: true },
-            },
-            WireFormat::OpenAiChat => {
-                // No route sends to an OpenAI Chat provider yet (Task 8 adds
-                // its meter). Tokens may have been used, so never report 0.
-                tracing::error!("no usage meter for the OpenAI Chat format");
-                Self::Unmetered { uncertain: true }
+        match (format, media_type(headers).as_deref()) {
+            (WireFormat::AnthropicMessages, Some("text/event-stream")) => {
+                Self::Sse(SseUsageParser::new())
             }
+            (WireFormat::OpenAiChat, Some("text/event-stream")) => {
+                Self::ChatSse(ChatSseParser::new())
+            }
+            (_, Some("application/json")) => Self::Json {
+                format,
+                body: Vec::new(),
+                overflowed: false,
+            },
+            _ => Self::Unmetered { uncertain: true },
         }
     }
 
     fn observe(&mut self, chunk: &[u8]) {
         match self {
             Self::Sse(parser) => parser.feed(chunk),
-            Self::Json { body, overflowed } => {
+            Self::ChatSse(parser) => parser.feed(chunk),
+            Self::Json {
+                body, overflowed, ..
+            } => {
                 if *overflowed {
                     return;
                 }
@@ -96,20 +104,15 @@ impl Meter {
         } else {
             StreamOutcome::Truncated
         };
-        let (stream, usage, response_model, outcome, usage_uncertain) = match self {
-            Self::Sse(parser) => {
-                let summary = parser.finish();
-                (
-                    true,
-                    summary.usage,
-                    summary.response_model,
-                    summary.outcome,
-                    summary.usage_uncertain,
-                )
-            }
-            Self::Json { body, overflowed } => {
-                let summary =
-                    (!overflowed && body_complete).then(|| anthropic::message_summary(&body));
+        let (stream, usage, response_model, outcome, usage_uncertain): Report = match self {
+            Self::Sse(parser) => stream_report(parser.finish()),
+            Self::ChatSse(parser) => stream_report(parser.finish()),
+            Self::Json {
+                format,
+                body,
+                overflowed,
+            } => {
+                let summary = (!overflowed && body_complete).then(|| json_summary(format, &body));
                 let usage = summary.as_ref().and_then(|summary| summary.usage);
                 let uncertain = summary
                     .as_ref()
@@ -130,6 +133,26 @@ impl Meter {
             body_end,
             usage_uncertain,
         }
+    }
+}
+
+type Report = (bool, Option<Usage>, Option<String>, StreamOutcome, bool);
+
+fn stream_report(summary: StreamSummary) -> Report {
+    (
+        true,
+        summary.usage,
+        summary.response_model,
+        summary.outcome,
+        summary.usage_uncertain,
+    )
+}
+
+/// Reads a whole JSON body with its format's parser.
+fn json_summary(format: WireFormat, body: &[u8]) -> MessageSummary {
+    match format {
+        WireFormat::AnthropicMessages => anthropic::message_summary(body),
+        WireFormat::OpenAiChat => openai::chat_summary(body),
     }
 }
 
@@ -297,15 +320,117 @@ mod tests {
         assert!(matches!(meter, Meter::Unmetered { uncertain: true }));
     }
 
-    #[test]
-    fn openai_chat_responses_are_unmetered_and_uncertain_until_their_meter_exists() {
-        let meter = Meter::for_response(
+    fn openai_meter(content_type: &'static str) -> Meter {
+        Meter::for_response(
             WireFormat::OpenAiChat,
             StatusCode::OK,
-            &headers(&[(header::CONTENT_TYPE, "application/json")]),
-        );
+            &headers(&[(header::CONTENT_TYPE, content_type)]),
+        )
+    }
 
-        assert!(matches!(meter, Meter::Unmetered { uncertain: true }));
+    /// Meters `body` in `chunk_size` pieces and returns the one report.
+    async fn report_of(meter: Meter, body: &[u8], chunk_size: usize) -> crate::record::UsageRecord {
+        let sink = Arc::new(Recorder::default());
+        let chunks: Chunks = body
+            .chunks(chunk_size)
+            .map(|chunk| Ok(Bytes::copy_from_slice(chunk)))
+            .collect();
+        let metered = MeteredBody::new(
+            stream::iter(chunks),
+            meter,
+            StatusCode::OK,
+            recorder_into(&sink),
+        );
+        let _: Vec<_> = metered.collect().await;
+        let mut reports = sink.0.lock().unwrap();
+        assert_eq!(reports.len(), 1);
+        reports.remove(0)
+    }
+
+    #[test]
+    fn openai_chat_meters_are_chosen_from_content_type() {
+        assert!(matches!(
+            openai_meter("text/event-stream; charset=utf-8"),
+            Meter::ChatSse(_)
+        ));
+        assert!(matches!(
+            openai_meter("Application/JSON"),
+            Meter::Json {
+                format: WireFormat::OpenAiChat,
+                ..
+            }
+        ));
+        assert!(matches!(
+            openai_meter("text/plain"),
+            Meter::Unmetered { uncertain: true }
+        ));
+    }
+
+    #[tokio::test]
+    async fn openai_chat_json_is_metered_from_a_real_body() {
+        // Arrange: a live Ollama response, 12 prompt tokens (11 cached).
+        let body = include_bytes!("../tests/fixtures/ollama_chat_completion.json");
+
+        // Act
+        let report = report_of(openai_meter("application/json"), body, 7).await;
+
+        // Assert
+        let usage = report.usage.unwrap();
+        assert_eq!(
+            (
+                usage.input_tokens,
+                usage.cache_read_tokens,
+                usage.output_tokens
+            ),
+            (1, 11, 8)
+        );
+        assert!(usage.openai().is_some());
+        assert_eq!(report.response_model.as_deref(), Some("llama3.1:latest"));
+        assert!(!report.stream && !report.usage_uncertain);
+    }
+
+    #[tokio::test]
+    async fn openai_chat_sse_is_metered_from_a_real_stream() {
+        // Arrange: a live Ollama stream with its usage chunk.
+        let body = include_bytes!("../tests/fixtures/ollama_chat_stream_usage.sse");
+
+        // Act
+        let report = report_of(openai_meter("text/event-stream"), body, 13).await;
+
+        // Assert
+        let usage = report.usage.unwrap();
+        assert_eq!((usage.input_tokens, usage.output_tokens), (12, 8));
+        assert_eq!(report.outcome, Some(StreamOutcome::Completed));
+        assert!(report.stream && !report.usage_uncertain);
+    }
+
+    #[tokio::test]
+    async fn an_openai_chat_stream_without_usage_is_uncertain() {
+        // Arrange
+        let body = include_bytes!("../tests/fixtures/ollama_chat_stream_no_usage.sse");
+
+        // Act
+        let report = report_of(openai_meter("text/event-stream"), body, 64).await;
+
+        // Assert
+        assert_eq!(report.usage, None);
+        assert!(report.usage_uncertain);
+    }
+
+    #[tokio::test]
+    async fn an_oversized_openai_chat_json_body_is_uncertain() {
+        // Arrange: a valid body padded past the cap.
+        let mut body = vec![b' '; MAX_METERED_JSON_BYTES];
+        body.extend_from_slice(include_bytes!(
+            "../tests/fixtures/openai_chat_completion.json"
+        ));
+
+        // Act
+        let report = report_of(openai_meter("application/json"), &body, 1024 * 1024).await;
+
+        // Assert
+        assert_eq!(report.usage, None);
+        assert!(report.usage_uncertain);
     }
 
     #[tokio::test]

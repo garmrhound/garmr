@@ -1,11 +1,12 @@
-//! Pieces shared by the streaming request-body readers of each wire format
-//! ([`super::anthropic::facts`], [`super::openai::facts`]).
+//! Pieces shared by the JSON readers of each wire format: the streaming
+//! request-body readers ([`super::anthropic::facts`], [`super::openai::facts`])
+//! and the lenient response-usage readers.
 
 use std::{borrow::Cow, fmt};
 
 use serde::{
     Deserialize, Deserializer,
-    de::{self, Visitor},
+    de::{self, IgnoredAny, MapAccess, SeqAccess, Visitor},
 };
 
 /// A key, borrowed from the body unless it had escapes. Keys are compared
@@ -57,9 +58,142 @@ pub(crate) fn is_too_deep(error: &serde_json::Error) -> bool {
     error.to_string().starts_with("recursion limit exceeded")
 }
 
+/// A field value. `null` and absence are `None` around it (`Option<Scalar>`).
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) enum Scalar {
+    Number(serde_json::Number),
+    Text(String),
+    /// A boolean, object or array; its contents are skipped.
+    Other,
+}
+
+impl<'de> Deserialize<'de> for Scalar {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        deserializer.deserialize_any(ScalarVisitor)
+    }
+}
+
+struct ScalarVisitor;
+
+impl<'de> Visitor<'de> for ScalarVisitor {
+    type Value = Scalar;
+
+    fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("any JSON value")
+    }
+
+    fn visit_u64<E>(self, value: u64) -> Result<Scalar, E> {
+        Ok(Scalar::Number(value.into()))
+    }
+
+    fn visit_i64<E>(self, value: i64) -> Result<Scalar, E> {
+        Ok(Scalar::Number(value.into()))
+    }
+
+    fn visit_f64<E>(self, value: f64) -> Result<Scalar, E> {
+        Ok(serde_json::Number::from_f64(value).map_or(Scalar::Other, Scalar::Number))
+    }
+
+    fn visit_str<E>(self, value: &str) -> Result<Scalar, E> {
+        Ok(Scalar::Text(value.to_string()))
+    }
+
+    fn visit_string<E>(self, value: String) -> Result<Scalar, E> {
+        Ok(Scalar::Text(value))
+    }
+
+    fn visit_bool<E>(self, _: bool) -> Result<Scalar, E> {
+        Ok(Scalar::Other)
+    }
+
+    fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Scalar, A::Error> {
+        while seq.next_element::<IgnoredAny>()?.is_some() {}
+        Ok(Scalar::Other)
+    }
+
+    fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Scalar, A::Error> {
+        while map.next_entry::<IgnoredAny, IgnoredAny>()?.is_some() {}
+        Ok(Scalar::Other)
+    }
+}
+
+/// A count read leniently from a response: the count, and whether it was
+/// exact. A fraction is rounded up and inexact; `None` for anything that is
+/// not a finite, non-negative number. A float `u64` can't hold saturates to
+/// `u64::MAX` and is inexact.
+pub(crate) fn read_count(value: &Scalar) -> Option<(u64, bool)> {
+    let Scalar::Number(number) = value else {
+        return None;
+    };
+    if let Some(count) = number.as_u64() {
+        return Some((count, true));
+    }
+    /// 2^64: the first float `u64` can't hold.
+    const BEYOND_U64: f64 = 18_446_744_073_709_551_616.0;
+    let float = number.as_f64().filter(|f| f.is_finite() && *f >= 0.0)?;
+    // `as` saturates, so huge floats cannot wrap; a saturated one is inexact.
+    Some((
+        float.ceil() as u64,
+        float.fract() == 0.0 && float < BEYOND_U64,
+    ))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn scalar(json: &str) -> Option<Scalar> {
+        serde_json::from_str(json).unwrap()
+    }
+
+    #[test]
+    fn scalar_reads_numbers_and_text_and_skips_everything_else() {
+        // Arrange
+        let cases = [
+            ("null", None),
+            ("7", Some(Scalar::Number(7_u64.into()))),
+            ("-7", Some(Scalar::Number((-7_i64).into()))),
+            ("2.5", serde_json::Number::from_f64(2.5).map(Scalar::Number)),
+            (r#""fast""#, Some(Scalar::Text("fast".to_string()))),
+            (
+                r#""esc\"aped""#,
+                Some(Scalar::Text("esc\"aped".to_string())),
+            ),
+            ("true", Some(Scalar::Other)),
+            ("[1,[2],{\"a\":3}]", Some(Scalar::Other)),
+            ("{\"a\":{\"b\":[1]}}", Some(Scalar::Other)),
+        ];
+
+        for (json, expected) in cases {
+            // Act + Assert
+            assert_eq!(scalar(json), expected, "{json}");
+        }
+    }
+
+    #[test]
+    fn counts_are_read_leniently_and_fractions_rounded_up() {
+        // Arrange: (json, expected)
+        let cases = [
+            ("7", Some((7, true))),
+            ("5.0", Some((5, true))),
+            ("5.2", Some((6, false))),
+            ("1e30", Some((u64::MAX, false))),
+            ("18446744073709551615", Some((u64::MAX, true))),
+            ("18446744073709551616", Some((u64::MAX, false))),
+            ("-1", None),
+            ("-0.5", None),
+            (r#""7""#, None),
+            ("[7]", None),
+        ];
+
+        for (json, expected) in cases {
+            // Act
+            let read = scalar(json).as_ref().and_then(read_count);
+
+            // Assert
+            assert_eq!(read, expected, "{json}");
+        }
+    }
 
     #[test]
     fn the_depth_check_matches_serde_json_wording() {

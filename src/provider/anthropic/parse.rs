@@ -20,14 +20,11 @@
 use serde::Deserialize;
 
 use super::wire::{CacheCreationKeys, PairCounts, PairKeys, Scalar, ServerToolKeys};
+use crate::provider::json::read_count;
 use crate::{
     model_name,
     usage::{AnthropicUsage, Dimension, MessageSummary, Usage, UsageDetail},
 };
-
-/// Longest line or event kept in memory; longer ones are skipped and flagged.
-/// Usage events are a few hundred bytes, so this is generous.
-pub(super) const MAX_EVENT_BYTES: usize = 64 * 1024;
 
 /// Reads a Messages API response body.
 #[must_use]
@@ -126,19 +123,10 @@ impl Merger {
         let Some(value) = value else {
             return current;
         };
-        let Scalar::Number(number) = value else {
-            return self.flag(current);
-        };
-        if let Some(count) = number.as_u64() {
-            return current.max(count);
-        }
-        match number.as_f64().filter(|f| f.is_finite() && *f >= 0.0) {
-            Some(f) => {
-                if f.fract() != 0.0 {
-                    self.uncertain = true;
-                }
-                // `as` saturates, so huge floats cannot wrap.
-                current.max(f.ceil() as u64)
+        match read_count(value) {
+            Some((count, exact)) => {
+                self.uncertain |= !exact;
+                current.max(count)
             }
             None => self.flag(current),
         }
@@ -528,6 +516,19 @@ mod tests {
 
         // Assert
         assert_eq!(summary.usage.unwrap().input_tokens, 6);
+        assert!(summary.usage_uncertain);
+    }
+
+    #[test]
+    fn a_count_too_large_for_u64_saturates_and_is_flagged() {
+        // Arrange
+        let body = br#"{"model":"m","usage":{"input_tokens":1e30,"output_tokens":1}}"#;
+
+        // Act
+        let summary = message_summary(body);
+
+        // Assert
+        assert_eq!(summary.usage.unwrap().input_tokens, u64::MAX);
         assert!(summary.usage_uncertain);
     }
 

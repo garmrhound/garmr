@@ -3,14 +3,16 @@
 use serde::Deserialize;
 
 use super::{
-    parse::{MAX_EVENT_BYTES, Merger, RawUsage},
+    parse::{Merger, RawUsage},
     wire::Scalar,
 };
-use crate::usage::{StreamOutcome, StreamSummary, Usage};
+use crate::{
+    provider::sse::{Frame, SseFramer},
+    usage::{StreamOutcome, StreamSummary, Usage},
+};
 
-const UTF8_BOM: &[u8] = b"\xEF\xBB\xBF";
 /// Events whose payload can matter for usage or for the stream's outcome.
-const RELEVANT_EVENTS: [&[u8]; 4] = [
+const RELEVANT_EVENTS: &[&[u8]] = &[
     b"message_start",
     b"message_delta",
     b"message_stop",
@@ -44,21 +46,24 @@ struct StartMessage {
 
 /// Incremental parser for an Anthropic SSE stream: [`feed`](Self::feed) it
 /// every chunk, then call [`finish`](Self::finish) once.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct SseUsageParser {
-    /// Bytes of the current, unfinished line.
-    line: Vec<u8>,
-    /// The current line grew past [`MAX_EVENT_BYTES`]; drop it.
-    skipping_line: bool,
-    /// The previous chunk ended in `\r`; a leading `\n` belongs to it.
-    after_cr: bool,
-    seen_first_line: bool,
-    /// `data:` payload of the current event (multi-line data joined by `\n`).
-    data: Vec<u8>,
-    /// The current event is too large or broken; drop it.
-    skipping_event: bool,
-    /// The current event is named as irrelevant; drop it quietly.
-    ignoring_event: bool,
+    framer: SseFramer,
+    state: StreamState,
+}
+
+impl Default for SseUsageParser {
+    fn default() -> Self {
+        Self {
+            framer: SseFramer::new(Some(RELEVANT_EVENTS)),
+            state: StreamState::default(),
+        }
+    }
+}
+
+/// What the events of one stream have shown so far.
+#[derive(Debug, Default)]
+struct StreamState {
     usage: Option<Usage>,
     response_model: Option<String>,
     /// Merges usage across every event of this stream.
@@ -77,53 +82,35 @@ impl SseUsageParser {
 
     /// Feeds the next network chunk. Chunks may split lines anywhere.
     pub fn feed(&mut self, chunk: &[u8]) {
-        let mut rest = chunk;
-        if self.after_cr && !rest.is_empty() {
-            self.after_cr = false;
-            if rest[0] == b'\n' {
-                rest = &rest[1..];
-            }
-        }
-        while let Some(end) = rest.iter().position(|&b| b == b'\n' || b == b'\r') {
-            self.buffer_line_bytes(&rest[..end]);
-            self.finish_line();
-            let terminator_len = match (rest[end], rest.get(end + 1)) {
-                (b'\r', Some(b'\n')) => 2,
-                (b'\r', None) => {
-                    self.after_cr = true;
-                    1
-                }
-                _ => 1,
-            };
-            rest = &rest[end + terminator_len..];
-        }
-        self.buffer_line_bytes(rest);
+        let state = &mut self.state;
+        self.framer.feed(chunk, |frame| state.on_frame(frame));
     }
 
     /// Ends the stream and reports what it used. An unterminated last line
     /// or event is still counted, since upstream may close without a blank line.
     #[must_use]
     pub fn finish(mut self) -> StreamSummary {
-        if !self.line.is_empty() || self.skipping_line {
-            self.finish_line();
-        }
-        self.dispatch_event();
-        let outcome = if self.saw_error {
+        let state = &mut self.state;
+        self.framer.finish(|frame| state.on_frame(frame));
+        let state = self.state;
+        let outcome = if state.saw_error {
             StreamOutcome::Errored
-        } else if self.completed {
+        } else if state.completed {
             StreamOutcome::Completed
         } else {
             StreamOutcome::Truncated
         };
-        let usage_uncertain = self.uncertain || self.usage_is_incomplete(outcome);
+        let usage_uncertain = state.uncertain || state.usage_is_incomplete(outcome);
         StreamSummary {
-            usage: self.usage,
-            response_model: self.response_model,
+            usage: state.usage,
+            response_model: state.response_model,
             outcome,
             usage_uncertain,
         }
     }
+}
 
+impl StreamState {
     /// Usage that is present but incomplete (see [`Merger::finish`]), or a
     /// stream that claims to be complete without the final counts.
     /// A stream with no usage at all is only suspect if it completed:
@@ -140,82 +127,14 @@ impl SseUsageParser {
         }
     }
 
-    fn buffer_line_bytes(&mut self, bytes: &[u8]) {
-        if self.skipping_line {
-            return;
-        }
-        if self.line.len() + bytes.len() > MAX_EVENT_BYTES {
-            self.line.clear();
-            self.skipping_line = true;
-            return;
-        }
-        self.line.extend_from_slice(bytes);
-    }
-
-    fn finish_line(&mut self) {
-        if std::mem::take(&mut self.skipping_line) {
-            self.skip_event();
-            return;
-        }
-        // Take the buffer to read it while updating `self`, then hand it back
-        // so its capacity is reused for the next line.
-        let mut line = std::mem::take(&mut self.line);
-        self.process_line(&line);
-        line.clear();
-        self.line = line;
-    }
-
-    fn process_line(&mut self, line: &[u8]) {
-        let line = if std::mem::replace(&mut self.seen_first_line, true) {
-            line
-        } else {
-            line.strip_prefix(UTF8_BOM).unwrap_or(line)
-        };
-        if line.is_empty() {
-            self.dispatch_event();
-        } else if let Some(value) = line.strip_prefix(b"data:") {
-            self.append_data(strip_leading_space(value));
-        } else if let Some(name) = line.strip_prefix(b"event:")
-            && !RELEVANT_EVENTS.contains(&strip_leading_space(name))
-        {
-            self.ignoring_event = true;
-            self.data.clear();
-        }
-        // `id:`, `retry:` and comments are not needed.
-    }
-
-    fn append_data(&mut self, value: &[u8]) {
-        if self.skipping_event || self.ignoring_event {
-            return;
-        }
-        if self.data.len() + value.len() + 1 > MAX_EVENT_BYTES {
-            self.skip_event();
-            return;
-        }
-        if !self.data.is_empty() {
-            self.data.push(b'\n');
-        }
-        self.data.extend_from_slice(value);
-    }
-
-    fn skip_event(&mut self) {
-        self.data.clear();
-        self.skipping_event = true;
-        self.uncertain = true;
-    }
-
-    fn dispatch_event(&mut self) {
-        let skipped = std::mem::take(&mut self.skipping_event);
-        let ignored = std::mem::take(&mut self.ignoring_event);
-        if !skipped && !ignored && !self.data.is_empty() {
-            let data = std::mem::take(&mut self.data);
-            match serde_json::from_slice::<StreamEvent>(&data) {
+    fn on_frame(&mut self, frame: Frame<'_>) {
+        match frame {
+            Frame::Skipped => self.uncertain = true,
+            Frame::Data(data) => match serde_json::from_slice::<StreamEvent>(data) {
                 Ok(event) => self.apply(event),
                 Err(_) => self.uncertain = true,
-            }
-            self.data = data;
+            },
         }
-        self.data.clear();
     }
 
     fn apply(&mut self, event: StreamEvent) {
@@ -249,13 +168,10 @@ impl SseUsageParser {
     }
 }
 
-fn strip_leading_space(value: &[u8]) -> &[u8] {
-    value.strip_prefix(b" ").unwrap_or(value)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::provider::sse::MAX_EVENT_BYTES;
     use crate::usage::{AnthropicUsage, InferenceGeo, ServiceTier, Speed, UsageDetail};
 
     const COMPLETE: &str = include_str!("../../../tests/fixtures/stream_complete.sse");

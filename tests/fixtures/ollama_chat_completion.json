@@ -1,0 +1,1 @@
+{"id":"chatcmpl-448","object":"chat.completion","created":1794140136,"model":"llama3.1:latest","system_fingerprint":"fp_ollama","choices":[{"index":0,"message":{"role":"assistant","content":"Hi! How can I assist you today"},"finish_reason":"length"}],"usage":{"prompt_tokens":12,"prompt_tokens_details":{"cached_tokens":11},"completion_tokens":8,"total_tokens":20}}

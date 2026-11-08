@@ -5,6 +5,8 @@
 
 use axum::http::{HeaderMap, HeaderName, HeaderValue, header};
 
+use crate::provider::headers as shared;
+
 const UPSTREAM_REQUEST_ID: HeaderName = HeaderName::from_static("request-id");
 pub(crate) const ANTHROPIC_BETA: HeaderName = HeaderName::from_static("anthropic-beta");
 
@@ -29,28 +31,11 @@ const RETURNED_RESPONSE_HEADERS: [HeaderName; 5] = [
 ];
 const RATE_LIMIT_HEADER_PREFIX: &str = "anthropic-ratelimit-";
 
-/// Longest Anthropic `request-id` kept; theirs are about 30 characters.
-const MAX_UPSTREAM_REQUEST_ID_LEN: usize = 128;
-/// Kept in place of a malformed `request-id`.
-const INVALID_UPSTREAM_REQUEST_ID: &str = "invalid";
-
 /// Anthropic's `request-id` header, to store with the record. Upstream
 /// controls it, so anything but a short `[A-Za-z0-9_-]` value is replaced by
 /// `invalid` before it reaches logs or the ledger.
 pub(crate) fn upstream_request_id(headers: &HeaderMap) -> Option<String> {
-    let value = headers.get(UPSTREAM_REQUEST_ID)?;
-    let well_formed = value.to_str().ok().filter(|id| {
-        !id.is_empty()
-            && id.len() <= MAX_UPSTREAM_REQUEST_ID_LEN
-            && id
-                .bytes()
-                .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_' || byte == b'-')
-    });
-    Some(
-        well_formed
-            .unwrap_or(INVALID_UPSTREAM_REQUEST_ID)
-            .to_string(),
-    )
+    shared::upstream_request_id(headers, &UPSTREAM_REQUEST_ID)
 }
 
 /// The allowlisted client headers, plus the operator's key.
@@ -71,14 +56,11 @@ pub(crate) fn upstream_request_headers(
 }
 
 pub(crate) fn client_response_headers(upstream_headers: &HeaderMap) -> HeaderMap {
-    upstream_headers
-        .iter()
-        .filter(|(name, _)| {
-            RETURNED_RESPONSE_HEADERS.contains(name)
-                || name.as_str().starts_with(RATE_LIMIT_HEADER_PREFIX)
-        })
-        .map(|(name, value)| (name.clone(), value.clone()))
-        .collect()
+    shared::allowlisted(
+        upstream_headers,
+        &RETURNED_RESPONSE_HEADERS,
+        RATE_LIMIT_HEADER_PREFIX,
+    )
 }
 
 #[cfg(test)]

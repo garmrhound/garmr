@@ -3,7 +3,7 @@
 **Source PRD**: `.claude/prds/ai-gateway.prd.md`
 **Selected Milestone**: 4. Second provider: OpenAI-compatible upstreams
 **Complexity**: Large. This milestone introduces the provider layer, a second client endpoint, a second usage parser and a second price model, and touches the proxy, pricing, the snapshot, the ledger and metrics.
-**Status**: IN PROGRESS. Confirmed by the user, 2026-11-06. Tasks 1–6 done; see Progress.
+**Status**: IN PROGRESS. Confirmed by the user, 2026-11-06. Tasks 1–7 done; see Progress.
 
 ## Summary
 
@@ -203,20 +203,46 @@ max_output_tokens = 8192
   - **Doc wording (Rust LOW 1).** Top-level keys are decoded and re-escaped canonically; values are verbatim (module doc, `docs/usage-accounting.md`, and a test with `m\u006fdel`).
   - **Rust LOW 2.** The unchanged-cap check compares `raw.get().parse::<u64>() == Ok(cap)`.
 
+- **Task 7 done** (2026-11-08; the security review follows).
+  - **`src/provider/openai/usage.rs`**: `chat_summary(body) -> MessageSummary`, lean serde structs over `Scalar` (only `model`, `service_tier`, and `usage`'s totals plus `cached_tokens`, `cache_write_tokens`, both `audio_tokens` and `reasoning_tokens`; choices and everything else are skipped). `RawChatUsage::read`, `service_tier`, `response_model`, `with_tier` are shared with the stream parser.
+  - **`src/provider/openai/sse.rs`**: `ChatSseParser` (`feed`, `finish -> StreamSummary`), tests in `sse_tests.rs`.
+  - **`src/provider/openai/headers.rs`**: `upstream_request_id` (`x-request-id`), `client_response_headers` and `upstream_request_headers` (the request allowlist was trivial, so it is done: `content-type`, `accept`, plus the operator's key). Not yet called: Task 8 wires them.
+  - **Shared pieces, extracted from the Anthropic edge (no behaviour change; its tests pass unchanged):** `provider/sse.rs` (`SseFramer`, `Frame::{Data, Skipped}`, `MAX_EVENT_BYTES`, moved from `anthropic/parse.rs`), which `SseUsageParser` now uses with its relevant-event filter; `provider/headers.rs` (the request-ID rule and allowlist filter, used by both header modules); `Scalar` moved from `anthropic/wire.rs` to `provider/json.rs` (re-exported from `wire`), with `read_count`, the lenient count rule `Merger::count` now uses.
+  - **`metering`**: `Meter::ChatSse(ChatSseParser)` and `Meter::Json { format, .. }` (`json_summary` dispatches on the format). The placeholder `OpenAiChat` arm and its `tracing::error!` are gone (closes half of the Task 2 follow-up; the `proxy::messages` arm stays until Task 8).
+  - **Fixtures** (`tests/fixtures/`): `openai_chat_completion.json` and `openai_chat_stream.sse`, built from the Chat Completions reference fetched 2026-11-08 (the "Response example" values and the `chat.completion.chunk` example; the reference documents but doesn't print the final usage chunk, so it is the documented shape, `choices: []` plus `usage`, with the example's counts, and earlier chunks carry the documented `"usage": null`); `ollama_chat_completion.json`, `ollama_chat_stream_usage.sse`, `ollama_chat_stream_no_usage.sse`, captured live from Ollama 0.40.15 (`llama3.1:latest`) the same day. Ollama sends no `x-request-id` and puts a `timings` object beside `usage`.
+  - Tests: 16 JSON, 21 SSE (each fixture under every two-way split and byte by byte; CRLF and bare CR), 3 headers, 4 framer, 1 `read_count`, 5 metering (a real JSON body and stream metered, no usage, oversized, meter choice). Suite: 951 passed, 5 ignored (902 before). A mutation check (cached only out of input; no contradiction check; reasoning added to output; no lower-report flag; a truncated stream not uncertain; data after `[DONE]` read; a missing total not flagged; an error event ignored) failed tests each time.
+  - **Decisions:**
+    - **The response model is `model_name::exact_label`**, not `label`, as on the Anthropic path: a cut name could match a cheaper model. A missing or invalid model is uncertain; a model that changes between chunks becomes `invalid` and is flagged (rather than "the last non-null"), as the Anthropic parser does.
+    - **An unknown `service_tier` is not `usage_uncertain`**: the counts are sound, and pricing already charges the dearest reachable tier with `assumed_service_tier`. A tier that changes between chunks is `Unknown` and flagged (the report contradicts itself).
+    - **Contradictions keep the reported counts**: cached + written above `prompt_tokens` gives input 0 with the cached and written counts as reported (never trimmed to fit), flagged. A detail above its total (reasoning or audio above `completion_tokens`, audio above `prompt_tokens`) is flagged too.
+    - **Two usage reports**: each count takes the larger value (so "take the later" whenever it isn't lower), flagged if the later is lower in any count. Repeating usage that only grows (vLLM's continuous usage) is not flagged.
+    - **Every non-`Completed` stream is uncertain** (no `[DONE]`, an `error` event), as are `[DONE]` without usage, an oversized event and an event that isn't JSON. Before `[DONE]` only: anything after it, oversized or not, is ignored.
+    - **Other detail keys are ignored, not flagged** (unlike Anthropic's unknown billable keys): OpenAI's details (`text_tokens`, `image_tokens`, prediction tokens) are parts of the totals already counted. A repeated field Garmr reads, or a `usage`/details value of the wrong type, fails serde's parse of the body or chunk, which is uncertain.
+    - **`content-encoding` is in the response allowlist** (the plan's list omitted it): the body passes through undecoded, as for Anthropic, so dropping it would corrupt a compressed body; metering already treats an encoded body as uncertain.
+
+- **Task 7 review fixes** (Rust and security reviews: no CRITICAL or HIGH):
+  - **`total_tokens` (security MEDIUM).** Now read. Present and unequal to prompt + completion is `usage_uncertain`; a larger total is also metered as output (priced at the output rate) and recorded in the new `OpenAiUsage::unreported_output_tokens` (Task 9 writes it to `usage_detail`). JSON and the stream's usage chunk alike.
+  - **After `[DONE]` (security MEDIUM).** Frames are still parsed: a `usage` (merged by max), an error or an event that is oversized or not JSON is flagged; plain content stays ignored and unflagged. Decision: unreadable events after `[DONE]` are flagged too, since they could have carried usage.
+  - **Huge counts (security LOW 3).** `read_count` reports a float ≥ 2^64 (saturated to `u64::MAX`) as inexact, so both formats flag it; Anthropic's tests pass unchanged, and each format has a test.
+  - **Error-typed events (security LOW 4).** A chunk with top-level `"type": "error"` is an error, before (`Errored`) or after `[DONE]` (flagged).
+  - **Rate-limit headers (security LOW 5).** `openai::headers::client_response_headers` returns at most 16 `x-ratelimit-*` headers, each at most 256 bytes; the rest are dropped silently. Anthropic's are unchanged. Repeated header values all come back (tested).
+  - **CLAUDE.md (Rust LOW).** The `usage` row describes the OpenAI detail.
+
 ## Review follow-ups
 
 - **Deferred (Rust LOW 9):** `AppState::new` should take `Upstream` by value, not an `Arc` it unwraps with `unwrap_or_clone`. Do it the next time its test call sites change for another reason.
 - **Accepted (Rust LOW 6):** some `pub` items in `provider` (`Provider::quirks`, `catalog`, `model`, `Quirks`, `ModelConfig`) have no caller until Tasks 4–6.
 - **For Task 8:** `route()` must get the raw requested model name, never `model_name::label()`. `label()` cuts at 128 bytes, so a longer name could match a configured 128-byte name while the full name goes upstream. A name that isn't a valid label should get the 404.
-- **For Task 8:** `/v1/chat/completions` needs its own request-header allowlist; today's (`anthropic-version`, `anthropic-beta`) is Anthropic's.
-- **For Task 8 (security LOW, Task 2):** remove the placeholder `OpenAiChat` arms in `proxy::messages` and `Meter::for_response`. The meter arm logs `tracing::error!` on every response, so it would flood the logs once the route exists.
+- **For Task 8:** `/v1/chat/completions` needs its own request-header allowlist; today's (`anthropic-version`, `anthropic-beta`) is Anthropic's. Written in Task 7 (`provider::openai::headers`); the route must use it.
+- **For Task 8 (security LOW, Task 2):** remove the placeholder `OpenAiChat` arm in `proxy::messages`. The `Meter::for_response` arm is done in Task 7 (the real meter).
+- **For Task 8 (Task 7):** take the request ID with `provider::openai::headers::upstream_request_id` and filter with its `upstream_request_headers` and `client_response_headers`.
 - **For Task 8 (Task 3 reviews, LOW):** a request refused because its provider has no price book (`store/gate.rs` `plan`, `AllowAll`) logs a warning but isn't counted in `outage.refused` or the metrics. Add a refusal reason for it when a second provider is routed.
 - **Done in Task 4:** "one provider per model per format" covers catalog models; `main` builds `Catalogs` from the registry.
 - **For Task 8 (Task 4):** decide how a model no provider lists reaches a provider with `default_model` (today it routes nowhere), and keep "no fallback" true.
 - **For Task 9 (Task 4):** write `PriceNotes::configured_free` (and the reported tier) to `usage_detail`; give metrics and the admin catalog view every provider's catalog, not just Anthropic's.
 - **For Task 9 (Task 4 reviews):** refuse rate overrides for `openai_chat` providers in the admin API (it needs each provider's format); today the gateway ignores them, discount included, with a warning once per org and version.
 - **For Task 9 (security LOW 3):** write `configured_free` to the ledger (`usage_detail`) before a `default_model` $0 ships to users, so a configured zero is distinguishable from a computed one.
-- **For Task 7 (parser contract, security note):** uncached input = `prompt_tokens` − `cached_tokens` − `cache_write_tokens`, saturating, never underflowing (a contradiction sets `usage_uncertain`); `service_tier` read from the response only, never the request; a reported `fast` read as `priority` (`OpenAiServiceTier::from_wire`).
+- **Done in Task 7 (parser contract, security note):** uncached input = `prompt_tokens` − `cached_tokens` − `cache_write_tokens`, saturating, never underflowing (a contradiction sets `usage_uncertain`); `service_tier` read from the response only, never the request; a reported `fast` read as `priority` (`OpenAiServiceTier::from_wire`).
 - **Done in Task 5:** a client-sent `service_tier` is passed through, not refused (see Task 5's decisions).
 - **Done in Task 6 (Task 5 review):** the rewrite must never leave an odd-case variant of a field it sets (`STREAM_OPTIONS`, `Include_Usage`, `MAX_TOKENS`) that a case-insensitive upstream could read over the injected one. Task 5's facts already refuse every such spelling with a 400 before admission, so the rewrite may rely on there being none; keep that dependency if either side changes. Closed: `ChatRewrite` is only built from `ChatFacts`, and `apply_now` re-checks the fields it sets (repeat or `is_lookalike` spelling of `stream_options`, `include_usage`, `max_tokens`, `max_completion_tokens` → `RewriteError::NotParsedBody`), with a test that the facts refuse each spelling.
 - **For Task 8 (Task 6 review, security LOW 4):** the rewritten body changes length: the proxy must set `Content-Length` from the body it sends and never forward the client's.

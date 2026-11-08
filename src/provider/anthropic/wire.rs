@@ -9,64 +9,7 @@ use serde::{
     de::{IgnoredAny, MapAccess, SeqAccess, Visitor},
 };
 
-/// A field value. `null` and absence are `None` around it (`Option<Scalar>`).
-#[derive(Debug, Clone, PartialEq)]
-pub(super) enum Scalar {
-    Number(serde_json::Number),
-    Text(String),
-    /// A boolean, object or array; its contents are skipped.
-    Other,
-}
-
-impl<'de> Deserialize<'de> for Scalar {
-    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        deserializer.deserialize_any(ScalarVisitor)
-    }
-}
-
-struct ScalarVisitor;
-
-impl<'de> Visitor<'de> for ScalarVisitor {
-    type Value = Scalar;
-
-    fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str("any JSON value")
-    }
-
-    fn visit_u64<E>(self, value: u64) -> Result<Scalar, E> {
-        Ok(Scalar::Number(value.into()))
-    }
-
-    fn visit_i64<E>(self, value: i64) -> Result<Scalar, E> {
-        Ok(Scalar::Number(value.into()))
-    }
-
-    fn visit_f64<E>(self, value: f64) -> Result<Scalar, E> {
-        Ok(serde_json::Number::from_f64(value).map_or(Scalar::Other, Scalar::Number))
-    }
-
-    fn visit_str<E>(self, value: &str) -> Result<Scalar, E> {
-        Ok(Scalar::Text(value.to_string()))
-    }
-
-    fn visit_string<E>(self, value: String) -> Result<Scalar, E> {
-        Ok(Scalar::Text(value))
-    }
-
-    fn visit_bool<E>(self, _: bool) -> Result<Scalar, E> {
-        Ok(Scalar::Other)
-    }
-
-    fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Scalar, A::Error> {
-        while seq.next_element::<IgnoredAny>()?.is_some() {}
-        Ok(Scalar::Other)
-    }
-
-    fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Scalar, A::Error> {
-        while map.next_entry::<IgnoredAny, IgnoredAny>()?.is_some() {}
-        Ok(Scalar::Other)
-    }
-}
+pub(super) use crate::provider::json::Scalar;
 
 /// The two known count keys of a nested `usage` object.
 pub(super) trait PairKeys {
@@ -189,36 +132,8 @@ fn is_nonzero(value: Option<&Scalar>) -> bool {
 mod tests {
     use super::*;
 
-    fn scalar(json: &str) -> Option<Scalar> {
-        serde_json::from_str(json).unwrap()
-    }
-
     fn pair(json: &str) -> PairCounts<ServerToolKeys> {
         serde_json::from_str(json).unwrap()
-    }
-
-    #[test]
-    fn scalar_reads_numbers_and_text_and_skips_everything_else() {
-        // Arrange
-        let cases = [
-            ("null", None),
-            ("7", Some(Scalar::Number(7_u64.into()))),
-            ("-7", Some(Scalar::Number((-7_i64).into()))),
-            ("2.5", serde_json::Number::from_f64(2.5).map(Scalar::Number)),
-            (r#""fast""#, Some(Scalar::Text("fast".to_string()))),
-            (
-                r#""esc\"aped""#,
-                Some(Scalar::Text("esc\"aped".to_string())),
-            ),
-            ("true", Some(Scalar::Other)),
-            ("[1,[2],{\"a\":3}]", Some(Scalar::Other)),
-            ("{\"a\":{\"b\":[1]}}", Some(Scalar::Other)),
-        ];
-
-        for (json, expected) in cases {
-            // Act + Assert
-            assert_eq!(scalar(json), expected, "{json}");
-        }
     }
 
     #[test]

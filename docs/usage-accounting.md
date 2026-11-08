@@ -17,7 +17,7 @@ flowchart LR
 
 ## Choosing a meter
 
-The meter is chosen from **what Anthropic sent**, never from what the client asked for. A client therefore can't dodge metering with `"stream"`, `Accept` or `Accept-Encoding` tricks. Garmr never forwards `Accept-Encoding` and never asks for compression.
+The meter is chosen from the provider's wire format and **what upstream sent**, never from what the client asked for. A client therefore can't dodge metering with `"stream"`, `Accept` or `Accept-Encoding` tricks. Garmr never forwards `Accept-Encoding` and never asks for compression.
 
 ```mermaid
 flowchart TB
@@ -26,14 +26,14 @@ flowchart TB
     ok -- "yes" --> enc{"Content-Encoding<br/>other than identity?"}
     enc -- "yes" --> none1["Unmetered<br/>uncertain = true<br/>(compressed: can't read usage)"]
     enc -- "no" --> ct{"Content-Type<br/>(case-insensitive,<br/>parameters ignored)"}
-    ct -- "text/event-stream" --> sse["Sse<br/>incremental parser"]
-    ct -- "application/json" --> json["Json<br/>buffer up to 8 MiB,<br/>parse usage at end"]
+    ct -- "text/event-stream" --> sse["Sse (Anthropic) or ChatSse (OpenAI Chat)<br/>incremental parser"]
+    ct -- "application/json" --> json["Json, with its format<br/>buffer up to 8 MiB,<br/>parse usage at end"]
     ct -- "anything else / missing" --> none2["Unmetered<br/>uncertain = true"]
 ```
 
 ## The SSE parser
 
-`provider::anthropic::SseUsageParser` is fed raw network chunks, which may split a line or event anywhere. It keeps at most one line and one event in memory, each capped at 64 KiB.
+`provider::anthropic::SseUsageParser` is fed raw network chunks, which may split a line or event anywhere. The framing (`provider::sse::SseFramer`, shared with the OpenAI Chat parser) keeps at most one line and one event in memory, each capped at 64 KiB.
 
 ```mermaid
 flowchart TB
@@ -71,6 +71,21 @@ Counting rules:
 | `content_block_delta` ×N | 25 | 1 | 10 | skipped by name, never parsed |
 | `message_delta` usage `{output 15}` | 25 | **15** | 10 | max(1, 15): not 1 + 15 |
 | `message_stop` | 25 | 15 | 10 | outcome = `completed` |
+
+## The OpenAI Chat parsers
+
+`provider::openai::chat_summary` reads a JSON body (`chat.completion`) and `provider::openai::ChatSseParser` a stream (`chat.completion.chunk` events), on the same framing as the Anthropic parser. Both keep only `model`, `service_tier` and, from `usage`, the totals and the details pricing needs; the choices, Ollama's `timings` and every other key are skipped without being built.
+
+| Common count | From |
+|---|---|
+| input (uncached) | `prompt_tokens` − `cached_tokens` − `cache_write_tokens`, saturating |
+| cache read | `prompt_tokens_details.cached_tokens` |
+| cache write | `prompt_tokens_details.cache_write_tokens` |
+| output | `completion_tokens`, which already includes reasoning, plus any excess of `total_tokens` over prompt + completion |
+
+The detail (`UsageDetail::OpenAi`) holds `reasoning_tokens` (recorded, never added to the output again), the audio counts on each side (any non-zero one is `audio_tokens`, unpriced) and the `service_tier`. The tier comes from the response only, never the request: a reported `fast` reads as `priority`, and anything unrecognised is `unknown` (priced at the dearest reachable tier and flagged `assumed_service_tier` by pricing, not by the parser). Other detail keys (`text_tokens`, `image_tokens`, prediction tokens) break the totals down and are ignored. The response model is an exact label, as for Anthropic.
+
+In a stream, every chunk carries `"usage": null` except one final chunk (`choices: []`) before `data: [DONE]`, which Garmr forces with `stream_options.include_usage` (see [the rewrite](#the-openai-chat-body-rewrite)). The parser takes the last non-null top-level `usage` before `[DONE]`. After `[DONE]`, plain content is ignored, but a `usage` (merged by max), an error, or an event it can't read is flagged. If a stream reports usage twice, each count keeps the larger value, so counts never go down; a later report lower than an earlier one is flagged. `outcome` is `errored` if an `{"error": …}` event (or one typed `"error"`) arrived, `completed` if `[DONE]` did, and `truncated` otherwise. The request ID is the `x-request-id` header (`provider::openai::headers`), kept only if it is up to 128 characters of `[A-Za-z0-9_-]`.
 
 ## Exactly one record per request
 
@@ -148,6 +163,14 @@ The headers are computed from team and developer budgets only. The organisation'
 | Invalid count in a JSON body | the valid counts | **true** | something may be missing |
 | Usage missing a required count, the model, or the final `message_delta` | the counts seen | **true** | the price could be too low |
 | A pricing dimension or the response model contradicts an earlier event | counts, dimension `unknown` | **true** | the price is unclear |
+| OpenAI Chat: no `usage` in a 200 body, or a total missing | none, or the counts seen | **true** | never read as 0 |
+| OpenAI Chat: cached plus written above `prompt_tokens`, or a detail above its total | the reported counts, input 0 | **true** | the report contradicts itself; no count is trimmed |
+| OpenAI Chat stream: no `[DONE]`, `[DONE]` with no usage chunk, or an `error` event | partial or none | **true** | the usage chunk may never come |
+| OpenAI Chat stream: a later usage lower than an earlier one | the larger of each | **true** | counts never go down |
+| OpenAI Chat: `total_tokens` not equal to prompt + completion | counts; any excess added to output (`unreported_output_tokens`) | **true** | some servers report reasoning outside `completion_tokens` |
+| OpenAI Chat stream: usage, an error or an unreadable event after `[DONE]` | the larger of each | **true** | it should not be there |
+| A count too large for 64 bits (either format) | `u64::MAX` | **true** | saturated |
+| OpenAI Chat: an unknown `service_tier` | counts, tier `unknown` | false | the counts are sound; pricing charges the dearest reachable tier, flagged `assumed_service_tier` |
 
 Uncertain records are logged at `warn`. Settlement charges an uncertain, `truncated` or usage-less record the larger of the estimate and the known part (the table above), so Garmr fails closed, never open.
 
