@@ -10,10 +10,12 @@ mod counters;
 mod detail;
 mod gate;
 mod ledger;
+mod memory;
 mod outage;
 mod refresh;
 mod rules;
 mod snapshot;
+mod spend;
 mod writer;
 
 use std::{net::IpAddr, str::FromStr, time::Duration};
@@ -26,6 +28,7 @@ use sqlx::{
 
 pub use gate::PgBudgetGate;
 pub use ledger::{LedgerSink, ledger};
+pub use memory::{MemoryBudgetGate, MemorySink, memory_store};
 pub use outage::{Health, MIN_OUTAGE_BUFFER, Outage, OutageStats};
 pub use refresh::Refresher;
 pub use writer::LedgerWriter;

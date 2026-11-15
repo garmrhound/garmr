@@ -75,6 +75,18 @@ impl BudgetLimit {
             tokens,
         })
     }
+
+    /// The dollar limit, if any.
+    #[must_use]
+    pub fn limit_micros(self) -> Option<Micros> {
+        self.micros.map(Micros::new)
+    }
+
+    /// The token limit, if any.
+    #[must_use]
+    pub fn limit_tokens(self) -> Option<u64> {
+        self.tokens.and_then(|tokens| u64::try_from(tokens).ok())
+    }
 }
 
 /// Whom a budget applies to. The org is given separately.

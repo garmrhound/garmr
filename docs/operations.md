@@ -91,21 +91,51 @@ sequenceDiagram
         U-->>M: error → exit 1
     end
     M->>M: log each provider (slug and format, never its URL)<br/>warn if a base_url is plain http to a non-local host
-    M->>M: warn if DATABASE_URL lets TLS be skipped to a non-local host
-    M->>PG: connect (pool), migrate (unless migrate_on_start = false)
-    M->>PG: apply seed_file, if set and the database has no orgs
-    M->>PG: load the key snapshot
-    alt any database step fails
-        PG-->>M: error → log + exit 1 (never serve an unknown key set)
+    alt DATABASE_URL set (durable)
+        M->>M: refuse GARMR_SEED_FILE, GARMR_DEV_KEY and GARMR_DEV_DAILY_USD
+        M->>M: warn if DATABASE_URL lets TLS be skipped to a non-local host
+        M->>PG: connect (pool), migrate (unless migrate_on_start = false)
+        M->>PG: apply seed_file, if set and the database has no orgs
+        M->>PG: load the key snapshot
+        alt any database step fails
+            PG-->>M: error → log + exit 1 (never serve an unknown key set)
+        end
+        M->>M: warn if no usable keys
+        M->>M: spawn Refresher (LISTEN + timer)
+    else no DATABASE_URL (ephemeral)
+        M->>M: GARMR_SEED_FILE (needs GARMR_ALLOW_EPHEMERAL=1): the seed, in memory
+        M->>M: otherwise the dev key: GARMR_DEV_KEY, or a new one<br/>printed once to stderr (never to the log on stdout)
+        M->>M: warn "ephemeral mode"<br/>MemoryBudgetGate and MemorySink over counters in memory
     end
-    M->>M: warn if no usable keys
-    M->>M: spawn Refresher (LISTEN + timer)
     M->>N: bind listen_addr, [admin] listen_addr and [metrics] listen_addr if set<br/>(warn if the admin or metrics address isn't loopback)
     M->>M: info "admin API listening", "metrics listening", "gateway listening" with the key count
     M->>S: serve build_app(state), build_admin_app(admin state) and<br/>build_metrics_app(metrics state), with peer addresses
 ```
 
 Exit codes: `0` after a clean shutdown, `1` for startup or server errors, `64` for bad command-line usage.
+
+## Ephemeral mode
+
+Without `DATABASE_URL`, Garmr runs **ephemeral**: keys, budgets and spend live in memory and are lost on restart. One provider key is enough:
+
+```sh
+docker run -p 8080:8080 -e ANTHROPIC_API_KEY garmr
+```
+
+With no config file, ephemeral needs no opt-in. A config file without a database needs `GARMR_ALLOW_EPHEMERAL=1`, so a deployment that lost its URL never quietly starts in memory. `[database]` and `[admin]` are refused (the admin API writes to Postgres). `[metrics]` works.
+
+**The dev key.** Garmr serves one identity, `dev` (org, team, developer and key label), with a strict daily cap:
+
+| Variable | Default | |
+|---|---|---|
+| `GARMR_DEV_KEY` (or `GARMR_DEV_KEY_FILE`) | generated | Pins the key across restarts. It must be a key `garmr keygen` prints: `sk-garmr-` and 64 hex digits. |
+| `GARMR_DEV_DAILY_USD` | `5` | The daily cap, in dollars, exact to the micro-dollar (`12.50`, `0.000001`). `0` refuses everything. |
+
+Without `GARMR_DEV_KEY`, Garmr generates a key at startup and prints it **once, to stderr, as plain text**. It never goes to stdout, where the JSON log goes, and never into a log event: a log shipper that reads stdout never carries it. The log says where it went. Pin the key with `GARMR_DEV_KEY` when you restart often, or when stderr is collected too.
+
+**A seed in memory.** `GARMR_SEED_FILE` (with `GARMR_ALLOW_EPHEMERAL=1`) loads a [seed file](../config/seed.example.toml) into memory instead of the dev key: its orgs, keys, budgets, policies and price overrides, validated as for Postgres. Versions without `effective_from` start at startup. Nothing is audited. `GARMR_DEV_KEY` and `GARMR_DEV_DAILY_USD` are refused alongside it. In durable mode, all three variables are refused: there, the seed is `[database] seed_file`.
+
+**Admission** is Postgres's ([`store::check`](architecture.md)), only against counters in memory: strict holds each estimate and settlement moves the counters by `final − held`, exactly as the ledger writer does. `on_store_unavailable` never applies. Run one instance: two ephemeral instances each have their own counters, so each enforces the whole cap.
 
 ## Graceful shutdown
 

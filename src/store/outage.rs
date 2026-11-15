@@ -27,7 +27,7 @@
 //! each entry is logged for replay by hand.
 
 use std::{
-    collections::{HashMap, VecDeque},
+    collections::VecDeque,
     fmt::Display,
     sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError, atomic::AtomicUsize},
     time::{Duration, Instant},
@@ -43,6 +43,7 @@ use super::{
     check::{Charge, Check, Judged},
     counters::{CounterKey, Counters, Spent, SpentBy},
     ledger::Pending,
+    spend::SpendCounters,
 };
 use crate::{
     budget::{Admission, AdmitError, settle::DURING_OUTAGE_FLAG},
@@ -54,8 +55,6 @@ use crate::{
 
 /// The smallest buffer: one strict request's hold and settlement.
 pub const MIN_OUTAGE_BUFFER: usize = 2;
-/// How many counter changes between sweeps of past periods' counters.
-const PRUNE_EVERY: u32 = 4096;
 
 /// Whether Postgres is serving budget checks.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -140,60 +139,12 @@ struct Inner {
     full: bool,
     /// A busy error asked the writer to probe the store.
     suspected: bool,
-    mirror: Mirror,
+    mirror: SpendCounters,
 }
 
 impl Inner {
     fn used(&self) -> usize {
         self.buffer.len() + self.in_flight + self.promised
-    }
-}
-
-/// The in-memory spend counters.
-#[derive(Default)]
-struct Mirror {
-    spent: HashMap<CounterKey, Spent>,
-    changes: u32,
-}
-
-impl Mirror {
-    /// The nine counters' spend; a counter never seen has spent nothing.
-    fn spent(&self, counters: &Counters) -> SpentBy {
-        counters
-            .entries()
-            .iter()
-            .map(|&(subject, period, start)| {
-                let spent = self
-                    .spent
-                    .get(&(subject, period, start))
-                    .copied()
-                    .unwrap_or_default();
-                ((subject, period), spent)
-            })
-            .collect()
-    }
-
-    /// Moves all nine by `micros` and `tokens`, never below zero, as the
-    /// database does.
-    fn add(&mut self, counters: &Counters, micros: i64, tokens: i64) {
-        for key in counters.entries() {
-            let spent = self.spent.entry(*key).or_default();
-            *spent = Spent {
-                micros: spent.micros.saturating_add(micros).max(0),
-                tokens: spent.tokens.saturating_add(tokens).max(0),
-            };
-        }
-        self.changes += 1;
-        if self.changes >= PRUNE_EVERY {
-            self.prune(PeriodStarts::at(UtcDateTime::now()));
-        }
-    }
-
-    /// Forgets counters of periods that have ended; no request checks them.
-    fn prune(&mut self, current: PeriodStarts) {
-        self.spent
-            .retain(|&(_, period, start), _| start >= current.get(period));
-        self.changes = 0;
     }
 }
 
@@ -211,7 +162,7 @@ impl Outage {
                 promised: 0,
                 full: false,
                 suspected: false,
-                mirror: Mirror::default(),
+                mirror: SpendCounters::default(),
             }),
             wake: Notify::new(),
             capacity: capacity.max(MIN_OUTAGE_BUFFER),
@@ -342,7 +293,7 @@ impl Outage {
 
     /// Sets counters' spend outright (startup only).
     pub(super) fn seed(&self, spent: impl IntoIterator<Item = (CounterKey, Spent)>) {
-        self.lock().mirror.spent.extend(spent);
+        self.lock().mirror.extend(spent);
     }
 
     /// The in-memory spend of the nine counters.
@@ -977,25 +928,5 @@ mod tests {
             .collect();
         assert_eq!(amounts, [1, 2]);
         assert_eq!(outage.buffered(), 0);
-    }
-
-    #[test]
-    fn past_periods_are_swept_from_memory() {
-        // Arrange: spend on a day long gone.
-        let mut mirror = Mirror::default();
-        let old: Date = time::macros::date!(2026 - 01 - 01);
-        mirror.spent.insert(
-            (Uuid::from_u128(1), Period::Daily, old),
-            Spent {
-                micros: 5,
-                tokens: 0,
-            },
-        );
-
-        // Act
-        mirror.prune(PeriodStarts::at(AT));
-
-        // Assert
-        assert!(mirror.spent.is_empty());
     }
 }

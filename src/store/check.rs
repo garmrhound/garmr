@@ -1,6 +1,6 @@
 //! Whether a request fits its budgets, given what has been spent. One rule
 //! for both sources of spend: the locked counters in Postgres, and the
-//! in-memory copy used during an outage (`outage`).
+//! in-memory counters (`spend`), used during an outage and in ephemeral mode.
 
 use super::counters::{Counters, Spent, SpentBy, stored};
 use crate::{

@@ -149,69 +149,10 @@ impl PgBudgetGate {
         }
     }
 
-    /// Everything admission decides before it asks for the spend: the
-    /// limits and policies in force, the estimate, and what to hold.
+    /// Everything admission decides before it asks for the spend ([`plan`]).
     fn plan(&self, request: &AdmitRequest<'_>) -> Result<Planned, AdmitError> {
-        let identity = request.identity;
-        let at = request.started_at;
-        // Every live org has an entry, loaded with the keys; a key whose org
-        // is missing means the snapshot is inconsistent. Never admit blind.
-        let Some(rules) = self.cache.snapshot().rules(identity.org_id).cloned() else {
-            tracing::error!("the key's org is missing from the control snapshot");
-            self.outage.refused(Refusal::OrgMissing);
-            return Err(AdmitError::StoreUnavailable);
-        };
-        let team_policies = rules.policies(identity.team_id, at);
-        // No book means no price: refuse, never admit at $0. Counted in
-        // `admit`, as its own reason.
-        let Some(prices) = rules.prices.get(request.provider) else {
-            tracing::warn!(
-                provider = request.provider,
-                "no price book for the request's provider"
-            );
-            return Err(AdmitError::NoPriceBook);
-        };
-        let costed = request
-            .cost(prices, self.default_tool_uses)
-            .map_err(|unpriced| {
-                tracing::warn!(
-                    reason = unpriced.as_str(),
-                    "cannot price a request's estimate"
-                );
-                AdmitError::Unpriceable
-            })?;
-        if !costed.model_listed && team_policies.on_unknown_model == UnknownModel::Block {
-            return Err(AdmitError::ModelNotPriced);
-        }
-        let enforcement = team_policies.enforcement;
-        let charge = match enforcement {
-            Enforcement::Strict => Charge {
-                micros: costed.amount,
-                tokens: costed
-                    .estimate
-                    .input_tokens
-                    .saturating_add(costed.estimate.output_tokens),
-            },
-            Enforcement::Loose => Charge::NOTHING,
-        };
-        Ok(Planned {
-            check: check_for(&rules, identity, at),
-            admission: Admission {
-                enforcement,
-                started_at: at,
-                estimate: costed.estimate,
-                estimated_cost: costed.estimated_cost(),
-                held: charge.micros,
-                held_tokens: charge.tokens,
-                model_listed: costed.model_listed,
-                unpriced: costed.unpriced,
-                prices: Arc::clone(prices),
-                over_limit: false,
-                during_outage: false,
-                view: BudgetView::default(),
-            },
-            charge,
-            on_outage: team_policies.on_store_unavailable,
+        plan(&self.cache, self.default_tool_uses, request, |reason| {
+            self.outage.refused(reason);
         })
     }
 
@@ -413,10 +354,97 @@ impl PgBudgetGate {
     }
 }
 
+/// Everything admission decides before it asks for the spend: the limits
+/// and policies in force, the estimate, and what to hold. Shared by every
+/// gate that judges with [`Check`] (Postgres's and memory's), so they refuse
+/// the same requests the same way. `refused` counts an org missing from the
+/// snapshot; the other refusals are counted by the caller
+/// ([`refusal_reason`]).
+pub(super) fn plan(
+    cache: &ControlCache,
+    default_tool_uses: u64,
+    request: &AdmitRequest<'_>,
+    refused: impl Fn(Refusal),
+) -> Result<Planned, AdmitError> {
+    let identity = request.identity;
+    let at = request.started_at;
+    // Every live org has an entry, loaded with the keys; a key whose org
+    // is missing means the snapshot is inconsistent. Never admit blind.
+    let Some(rules) = cache.snapshot().rules(identity.org_id).cloned() else {
+        tracing::error!("the key's org is missing from the control snapshot");
+        refused(Refusal::OrgMissing);
+        return Err(AdmitError::StoreUnavailable);
+    };
+    let team_policies = rules.policies(identity.team_id, at);
+    // No book means no price: refuse, never admit at $0. Counted in
+    // `admit`, as its own reason.
+    let Some(prices) = rules.prices.get(request.provider) else {
+        tracing::warn!(
+            provider = request.provider,
+            "no price book for the request's provider"
+        );
+        return Err(AdmitError::NoPriceBook);
+    };
+    let costed = request
+        .cost(prices, default_tool_uses)
+        .map_err(|unpriced| {
+            tracing::warn!(
+                reason = unpriced.as_str(),
+                "cannot price a request's estimate"
+            );
+            AdmitError::Unpriceable
+        })?;
+    if !costed.model_listed && team_policies.on_unknown_model == UnknownModel::Block {
+        return Err(AdmitError::ModelNotPriced);
+    }
+    let enforcement = team_policies.enforcement;
+    let charge = match enforcement {
+        Enforcement::Strict => Charge {
+            micros: costed.amount,
+            tokens: costed
+                .estimate
+                .input_tokens
+                .saturating_add(costed.estimate.output_tokens),
+        },
+        Enforcement::Loose => Charge::NOTHING,
+    };
+    Ok(Planned {
+        check: check_for(&rules, identity, at),
+        admission: Admission {
+            enforcement,
+            started_at: at,
+            estimate: costed.estimate,
+            estimated_cost: costed.estimated_cost(),
+            held: charge.micros,
+            held_tokens: charge.tokens,
+            model_listed: costed.model_listed,
+            unpriced: costed.unpriced,
+            prices: Arc::clone(prices),
+            over_limit: false,
+            during_outage: false,
+            view: BudgetView::default(),
+        },
+        charge,
+        on_outage: team_policies.on_store_unavailable,
+    })
+}
+
+/// The metric reason for a refusal the gate decided itself; `None` for an
+/// unavailable store, which is counted where it happens, with its cause.
+pub(super) fn refusal_reason(error: AdmitError) -> Option<Refusal> {
+    match error {
+        AdmitError::Exhausted { .. } => Some(Refusal::Exhausted),
+        AdmitError::ModelNotPriced => Some(Refusal::ModelNotPriced),
+        AdmitError::NoPriceBook => Some(Refusal::NoPriceBook),
+        AdmitError::Unpriceable => Some(Refusal::Unpriceable),
+        AdmitError::StoreUnavailable => None,
+    }
+}
+
 /// What admission checks `identity` against at `at`: every limit in force,
 /// each with whether its policy is `alert`. The org cap follows the org's
 /// policies; team and developer budgets the team's (which only tighten).
-fn check_for(rules: &OrgRules, identity: &Identity, at: UtcDateTime) -> Check {
+pub(super) fn check_for(rules: &OrgRules, identity: &Identity, at: UtcDateTime) -> Check {
     let team_policies = rules.policies(identity.team_id, at);
     let org_policies = rules.org_policies(at);
     let alerts = |scope| {
@@ -445,12 +473,12 @@ fn read_failed(failure: Failure) -> AdmitError {
     }
 }
 
-/// What [`PgBudgetGate::plan`] decided.
-struct Planned {
-    check: Check,
-    admission: Admission,
-    charge: Charge,
-    on_outage: StoreUnavailable,
+/// What [`plan`] decided.
+pub(super) struct Planned {
+    pub(super) check: Check,
+    pub(super) admission: Admission,
+    pub(super) charge: Charge,
+    pub(super) on_outage: StoreUnavailable,
 }
 
 impl BudgetGate for PgBudgetGate {
@@ -470,11 +498,11 @@ impl BudgetGate for PgBudgetGate {
                 Ok(_) => slot.keep(),
                 // The store's own refusals are counted where they happen,
                 // with their reason.
-                Err(AdmitError::Exhausted { .. }) => self.outage.refused(Refusal::Exhausted),
-                Err(AdmitError::ModelNotPriced) => self.outage.refused(Refusal::ModelNotPriced),
-                Err(AdmitError::NoPriceBook) => self.outage.refused(Refusal::NoPriceBook),
-                Err(AdmitError::Unpriceable) => self.outage.refused(Refusal::Unpriceable),
-                Err(AdmitError::StoreUnavailable) => {}
+                Err(error) => {
+                    if let Some(reason) = refusal_reason(*error) {
+                        self.outage.refused(reason);
+                    }
+                }
             }
             decided
         })

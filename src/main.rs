@@ -15,17 +15,22 @@ use garmr::{
     config::{
         AdminConfig, CONFIG_PATH_ENV, Config, ConfigLocation, DATABASE_URL_ENV,
         DEFAULT_CONFIG_PATH, DEPRECATED_CONFIG_PATH_ENV, DatabaseConfig, MetricsConfig,
-        probe_default_file,
+        StoreConfig, probe_default_file,
     },
-    control::ControlCache,
+    control::{
+        ControlCache, ControlSnapshot,
+        dev::{self, DevKey, DevSettings, EphemeralSource, dev_snapshot},
+    },
     keygen::{GeneratedKey, keygen_output},
     logging::log_filter,
     metrics::{Metrics, MetricsSink, ModelLabels},
     metrics_api::{MetricsState, build_metrics_app},
+    pricing::Catalogs,
     provider::{ANTHROPIC, Providers},
     record::UsageSink,
-    store::{self, Outage, PgBudgetGate, PgStore, PoolSettings, Refresher, ledger},
+    store::{self, Outage, PgBudgetGate, PgStore, PoolSettings, Refresher, ledger, memory_store},
 };
+use time::UtcDateTime;
 use tokio::{net::TcpListener, sync::watch};
 use tracing_subscriber::{EnvFilter, fmt};
 
@@ -110,22 +115,28 @@ async fn run() -> anyhow::Result<()> {
              setting has its default"
         ),
     }
-    // Ephemeral mode (no database) is wired in milestone 4b Task 2.
-    let Some(database) = config.database() else {
-        anyhow::bail!(
-            "{DATABASE_URL_ENV} is not set: running without a database (ephemeral mode) is not \
-             available yet"
-        );
-    };
     let providers = Arc::new(
         Providers::from_config(config.upstream.as_ref(), &config.providers)
             .context("failed to set up the providers")?,
     );
     log_providers(&providers);
+    log_prices(&providers);
+    match &config.store {
+        StoreConfig::Durable(database) => run_durable(&config, database, providers).await,
+        StoreConfig::Ephemeral => run_ephemeral(&config, providers).await,
+    }
+}
 
+/// Durable mode: keys, budgets and spend in Postgres.
+async fn run_durable(
+    config: &Config,
+    database: &DatabaseConfig,
+    providers: Arc<Providers>,
+) -> anyhow::Result<()> {
+    dev::refuse_in_durable_mode(|name| std::env::var(name).ok())
+        .context("invalid configuration")?;
     // Every provider's base prices: built-in catalogs and configured rates.
     let catalogs = providers.catalogs();
-    log_prices(&providers);
 
     // Any failure here exits non-zero: never serve with an unknown key set.
     let store = open_store(database).await?;
@@ -184,26 +195,8 @@ async fn run() -> anyhow::Result<()> {
         database.settle_queue_entries,
         Arc::clone(&outage),
     );
-    let sink: Arc<dyn UsageSink> = Arc::new(sink);
-    let sink: Arc<dyn UsageSink> = match &metrics {
-        Some(metrics) => Arc::new(MetricsSink::new(
-            sink,
-            Arc::clone(metrics),
-            Arc::new(ModelLabels::from_providers(&providers)),
-        )),
-        None => sink,
-    };
-    let metrics_app = metrics
-        .as_ref()
-        .zip(config.metrics.as_ref())
-        .map(|(metrics, config)| {
-            build_metrics_app(MetricsState::new(
-                Arc::clone(metrics),
-                Some(Arc::clone(&outage)),
-                Arc::clone(&cache),
-                config.token.as_ref(),
-            ))
-        });
+    let sink = counted(Arc::new(sink), metrics.as_ref(), &providers);
+    let metrics_app = metrics_app(config, metrics.as_ref(), Some(&outage), &cache);
     let admin_app = config.admin.as_ref().map(|admin| {
         let state = AdminState::new(
             store.admin_pool(),
@@ -233,6 +226,132 @@ async fn run() -> anyhow::Result<()> {
     // they record from now on is refused and logged for replay.
     writer.finish(SETTLE_FLUSH_TIMEOUT).await;
     served
+}
+
+/// Ephemeral mode: keys, budgets and spend in memory, lost on restart.
+/// The dev identity, or a seed file loaded into memory.
+async fn run_ephemeral(config: &Config, providers: Arc<Providers>) -> anyhow::Result<()> {
+    let source = EphemeralSource::from_env(|name| std::env::var(name).ok())
+        .context("invalid ephemeral settings")?;
+    let catalogs = providers.catalogs();
+    let snapshot = match source {
+        EphemeralSource::Dev(settings) => dev_control(settings, &catalogs)?,
+        EphemeralSource::Seed(path) => seed_control(&path, &catalogs)?,
+    };
+    tracing::warn!(
+        "ephemeral mode: keys, budgets and spend are in memory and lost on restart; set \
+         {DATABASE_URL_ENV} to keep them in Postgres"
+    );
+    let keys = snapshot.key_count();
+    let cache = Arc::new(ControlCache::new(snapshot));
+    let metrics = config
+        .metrics
+        .as_ref()
+        .map(|metrics| Arc::new(Metrics::new(metrics.per_developer)));
+    let (budget, sink) = memory_store(Arc::clone(&cache), config.budget.default_server_tool_uses);
+    if let Some(metrics) = &metrics {
+        budget.attach_metrics(Arc::clone(metrics));
+        cache.attach_metrics(Arc::clone(metrics));
+    }
+
+    let listener = TcpListener::bind(config.listen_addr)
+        .await
+        .with_context(|| format!("failed to bind {}", config.listen_addr))?;
+    let metrics_bound = match &config.metrics {
+        Some(metrics) => Some(metrics_listener(metrics).await?),
+        None => None,
+    };
+    tracing::info!(addr = %config.listen_addr, keys, store = "ephemeral", "gateway listening");
+
+    let sink = counted(Arc::new(sink), metrics.as_ref(), &providers);
+    let metrics_app = metrics_app(config, metrics.as_ref(), None, &cache);
+    let state = AppState::from_providers(cache, providers, Arc::new(budget)).with_usage_sink(sink);
+    let state = match metrics {
+        Some(metrics) => state.with_metrics(metrics),
+        None => state,
+    };
+    serve_until_stopped(
+        listener,
+        build_app(state),
+        None,
+        metrics_bound.zip(metrics_app),
+    )
+    .await
+}
+
+/// The dev identity's snapshot. A generated key is shown once, on stderr:
+/// never in the JSON log on stdout, never in a tracing event.
+fn dev_control(settings: DevSettings, catalogs: &Catalogs) -> anyhow::Result<ControlSnapshot> {
+    let key = DevKey::resolve(settings.key).context("cannot read the system random source")?;
+    if let Some(notice) = key.notice(settings.daily_limit) {
+        std::io::stderr()
+            .lock()
+            .write_all(notice.as_bytes())
+            .context("cannot show the generated dev key on stderr: set GARMR_DEV_KEY instead")?;
+        tracing::info!(
+            daily_cap_usd = %settings.daily_limit,
+            "dev key generated and printed to stderr, outside this log; set GARMR_DEV_KEY to pin it"
+        );
+    } else {
+        tracing::info!(
+            daily_cap_usd = %settings.daily_limit,
+            "dev key read from GARMR_DEV_KEY"
+        );
+    }
+    Ok(dev_snapshot(key.sha256(), settings.daily_limit, catalogs))
+}
+
+/// A seed file loaded into memory (`GARMR_SEED_FILE`).
+fn seed_control(path: &Path, catalogs: &Catalogs) -> anyhow::Result<ControlSnapshot> {
+    let seed = Seed::load(path).context("failed to load the seed file")?;
+    let snapshot = seed
+        .snapshot(catalogs, UtcDateTime::now())
+        .context("failed to load the seed file into memory")?;
+    tracing::info!(
+        orgs = snapshot.org_count(),
+        keys = snapshot.key_count(),
+        "seed file loaded into memory"
+    );
+    if snapshot.key_count() == 0 {
+        tracing::warn!("the seed file has no keys: every request will be rejected");
+    }
+    Ok(snapshot)
+}
+
+/// `sink`, counted into `metrics` when the metrics listener is configured.
+fn counted(
+    sink: Arc<dyn UsageSink>,
+    metrics: Option<&Arc<Metrics>>,
+    providers: &Providers,
+) -> Arc<dyn UsageSink> {
+    match metrics {
+        Some(metrics) => Arc::new(MetricsSink::new(
+            sink,
+            Arc::clone(metrics),
+            Arc::new(ModelLabels::from_providers(providers)),
+        )),
+        None => sink,
+    }
+}
+
+/// The metrics listener's router, when `[metrics]` is set. `outage` is
+/// durable mode's (ephemeral mode has no store to lose).
+fn metrics_app(
+    config: &Config,
+    metrics: Option<&Arc<Metrics>>,
+    outage: Option<&Arc<Outage>>,
+    cache: &Arc<ControlCache>,
+) -> Option<axum::Router> {
+    metrics
+        .zip(config.metrics.as_ref())
+        .map(|(metrics, settings)| {
+            build_metrics_app(MetricsState::new(
+                Arc::clone(metrics),
+                outage.map(Arc::clone),
+                Arc::clone(cache),
+                settings.token.as_ref(),
+            ))
+        })
 }
 
 /// One line per provider (never its URL, which may hold credentials), and a
