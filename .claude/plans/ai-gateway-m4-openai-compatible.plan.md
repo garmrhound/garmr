@@ -347,6 +347,28 @@ Found for later tasks:
   - **Validation**: `cargo test` 1069 passed, 5 ignored (the example-config and OpenAPI route-table tests included); `RUSTDOCFLAGS="-D warnings" cargo doc --no-deps` clean; every relative link and anchor in the edited Markdown resolves.
   - **Not verified here**: the Mermaid diagrams don't render on this machine (no Mermaid CLI; a cached `mermaid` package needs a DOM to parse). They were checked by reading them against the code.
 
+### Live check against vLLM (2026-11-15)
+
+The user installed vLLM (`localhost:8000`). `scripts/live-openai-compatible.sh` gained `PROVIDER=ollama|vllm|all` (default `ollama`, unchanged), `VLLM_URL` (default `http://127.0.0.1:8000`), `VLLM_MODEL` (default the first id from `GET /v1/models`) and `VLLM_API_KEY` (only then `api_key_env = "VLLM_API_KEY"`, sent as a Bearer key, kept out of argv and checked absent from the log). The vLLM preflight reads `/version` and `/v1/models`; the config entry is slug `vllm`, `openai_chat`, `${VLLM_URL}/v1`, no `quirks`, `"0"` rates, `context_window` from `max_model_len`, `max_output_tokens = 200`, plus the same not-installed model. `all` runs vLLM, then Ollama (the OpenAI pass, if any, with Ollama only).
+
+**Probes without Garmr** (the caller's): `max_tokens` and `max_completion_tokens` both honoured; no usage in a stream without `stream_options`, a final `choices: []` usage chunk with it; a request that isn't streamed but carries `stream_options` is **400**; `n: 2` returns two choices with `completion_tokens` summed across them; `prompt_tokens_details` and `completion_tokens_details` are `null`; with no cap the 0.5B model stops by itself (60 tokens); an unknown model's 404 says "The model `…` does not exist. Valid aliases: <every served model>" (`NotFoundError`). `ignore_eos: true` with `max_tokens: 200` gives exactly 200, `length`.
+
+**Run** against vLLM 0.33.0 (Apple Silicon MLX backend, `vllm-metal`), `mlx-community/Qwen2.5-0.5B-Instruct-4bit`, `max_model_len` 32768, no `OPENAI_API_KEY`: PASS in 6 s (also with a dummy `VLLM_API_KEY`: PASS). Every check:
+
+- `max_completion_tokens: 5` stopped at 5 tokens (`finish_reason: length`), sent as `max_tokens`; budget and request ID headers present.
+- A stream sent with `include_usage: false` ended with the single usage chunk (`choices: []`) and `[DONE]`.
+- No cap: with `ignore_eos: true` (a vLLM sampling field Garmr passes through) the model can't stop early, and without a cap vLLM would generate up to its context. It stopped at exactly 200 tokens, `length`: the request arrived with `max_tokens = 200`. The upstream body isn't visible to the script; this is the exact proof instead.
+- vLLM only: `"stream": false` got 200 with usage, so the rewrite added no `stream_options`. `n: 2, max_tokens: 3` got 2 choices and 6 completion tokens, and the ledger row holds the response's `total_tokens`.
+- `GET /garmr/v1/budget` and admin spend both counted the five requests' 423 tokens at $0.
+- Five settle rows: `provider = vllm`, $0, `completed`, `configured_free`, tokens as reported. Garmr parsed the `null` details fields without complaint.
+- Metrics: `garmr_requests_total{model="mlx-community/Qwen2.5-0.5B-Instruct-4bit",provider="vllm",status="200",…} 5`, with no `model="other"`.
+- Refusals: too big for the budget 403 `insufficient_quota` with `x-should-retry: false`; an unknown and a Claude model 404 `model_not_found`; `MAX_TOKENS` 400 `param: max_tokens`; a bad key 401 `invalid_api_key`.
+- The configured model vLLM lacks: 404 `upstream_error` with Garmr's fixed body; none of "not found", `NotFoundError`, "does not exist", "Valid aliases" or the served model's id reached the client.
+- Revoked key 401 a second later; no key or token in the log; SIGTERM exit 0.
+- Ollama (`PROVIDER=ollama`, the default, Ollama 0.40.16): PASS, unchanged (273 tokens, three settle rows).
+
+**Found (not a Garmr bug):** in the first `all` run (Ollama first), vLLM answered the first request with 500 and exited: `RuntimeError: [METAL] Command buffer execution failed: Insufficient Memory (kIOGPUCommandBufferCallbackErrorOutOfMemory)`. Ollama kept `llama3.1:latest` in GPU memory for five minutes after its run (22 GB at a 131072 context). Garmr passed the 500 on as `upstream_error`, `server_error`, as designed. The script now runs vLLM first under `all`, and the vLLM preflight warns when Ollama holds a model (`ollama stop <model>`). Documented in `docs/operations.md`.
+
 ## Review follow-ups
 
 - **Deferred (Rust LOW 9):** `AppState::new` should take `Upstream` by value, not an `Arc` it unwraps with `unwrap_or_clone`. Do it the next time its test call sites change for another reason.
@@ -400,7 +422,7 @@ Found for later tasks:
 | `src/record.rs`, `src/store/ledger.rs`, `src/metrics/{registry,sink}.rs` | UPDATE | `provider` on records; `usage_detail`; a `provider` label |
 | `src/config.rs`, `src/config_tests.rs`, `src/main.rs` | UPDATE | `[[providers]]`; `[upstream]` alias |
 | `tests/openai_*.rs`, `tests/common/openai.rs` | CREATE | Fake OpenAI (JSON and scripted SSE), routing, budgets, errors |
-| `scripts/live-openai-compatible.sh` | CREATE | Manual live check: Ollama (local, free) and OpenAI (needs a key) |
+| `scripts/live-openai-compatible.sh` | CREATE | Manual live check: Ollama or vLLM (local, free) and OpenAI (needs a key) |
 | `docs/*`, `README.md`, `CLAUDE.md`, PRD | UPDATE | Providers, the new endpoint, quirks, pricing, gaps |
 
 ## Tasks
@@ -467,7 +489,7 @@ Each task is test-first (RED, then GREEN) with Arrange-Act-Assert tests. 🔒 ma
 
 ### Task 10: Live checks (manual)
 - **Action**: `scripts/live-openai-compatible.sh` runs the gateway with an Ollama provider pointed at the local Ollama. It checks a normal request, a stream, the budget headers, the ledger, the Ollama cap and a scrape, and is free. With `OPENAI_API_KEY` set, it repeats the run against OpenAI on a small model, at a cost of a few tokens.
-- **Validate**: the user runs it; results are recorded here, as the smoke test's were. vLLM can't run locally without a GPU, so it is covered by fake-server tests built from its source and docs, with a live check when an instance is available.
+- **Validate**: the user runs it; results are recorded here, as the smoke test's were. vLLM is covered by fake-server tests built from its source and docs, and **done** (2026-11-15): live against vLLM 0.33.0 with `PROVIDER=vllm` (see "Live check against vLLM").
 
 ### Task 11: Docs
 - **Action**:
@@ -493,7 +515,7 @@ cargo test
 cargo llvm-cov --ignore-filename-regex 'src/main\.rs' --fail-under-lines 80
 cargo deny check
 ANTHROPIC_API_KEY=... scripts/smoke-test.sh          # Anthropic unchanged
-scripts/live-openai-compatible.sh                    # local Ollama; add OPENAI_API_KEY=... for OpenAI
+scripts/live-openai-compatible.sh                    # local Ollama (PROVIDER=vllm or all for vLLM); add OPENAI_API_KEY=... for OpenAI
 ```
 
 ## Risks

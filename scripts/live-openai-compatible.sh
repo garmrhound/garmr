@@ -1,10 +1,14 @@
 #!/usr/bin/env bash
-# Manual live check of POST /v1/chat/completions against a local Ollama.
-# Free: Ollama's models are priced at $0 in the config this script writes.
-# Needs docker, cargo, curl, jq, openssl and Ollama with the model pulled.
+# Manual live check of POST /v1/chat/completions against a local Ollama or
+# vLLM (PROVIDER=ollama, the default, or vllm; all runs both in turn).
+# Free: the local models are priced at $0 in the config this script writes.
+# Needs docker, cargo, curl, jq, openssl and Ollama with the model pulled, or
+# a running vLLM.
 #
 #   scripts/live-openai-compatible.sh
 #   OLLAMA_MODEL=qwen3-coder:latest scripts/live-openai-compatible.sh
+#   PROVIDER=vllm scripts/live-openai-compatible.sh   # VLLM_URL, VLLM_MODEL, VLLM_API_KEY
+#   PROVIDER=all scripts/live-openai-compatible.sh    # Ollama, then vLLM
 #   OPENAI_API_KEY=sk-... scripts/live-openai-compatible.sh   # also OpenAI: a few tokens
 #   OPENAI_UNLISTED_MODEL=gpt-5.4-mini OPENAI_API_KEY=sk-... scripts/live-openai-compatible.sh
 #
@@ -19,16 +23,21 @@
 #   2. a stream sent with include_usage: false still ends with a usage chunk
 #      ("choices": []) and [DONE];
 #   3. with no cap, output stops at the configured max_output_tokens (200);
-#   4. GET /garmr/v1/budget and admin spend count the three requests' tokens
-#      at $0;
-#   5. the ledger has one settle per request: provider ollama, $0, completed,
-#      the response's total_tokens, usage_detail.configured_free;
-#   6. the metrics label the requests provider="ollama", model="<model>";
+#      on vLLM with ignore_eos: true, so the model can't stop early and
+#      exactly 200 tokens show the cap arrived as max_tokens (without it vLLM
+#      would generate up to its context window);
+#   vLLM only: 3a. "stream": false succeeds (vLLM answers 400 to a request
+#      that isn't streamed but carries stream_options, so none was added);
+#      3b. n: 2, max_tokens: 3 gives 2 choices, metered at total_tokens;
+#   4. GET /garmr/v1/budget and admin spend count the requests' tokens at $0;
+#   5. the ledger has one settle per request: provider ollama or vllm, $0,
+#      completed, the response's total_tokens, usage_detail.configured_free;
+#   6. the metrics label the requests provider="<slug>", model="<model>";
 #   7. refusals in OpenAI's shape: a request too big for the budget (403
 #      insufficient_quota), an unknown and a Claude model (404
 #      model_not_found), MAX_TOKENS (400, param max_tokens), a bad key (401);
-#   8. a configured model Ollama doesn't have: 404 upstream_error, with none
-#      of Ollama's own text;
+#   8. a configured model the server doesn't have: 404 upstream_error, with
+#      none of the server's own text (vLLM's lists the models it serves);
 # then, with OPENAI_API_KEY set only, one plain and one streamed request to
 # OpenAI (${OPENAI_MODEL:-gpt-6-luna}, the cheapest model in
 # catalog/openai.toml), checking they are metered and priced above $0; then
@@ -46,11 +55,25 @@ umask 077
 for tool in docker cargo curl jq openssl; do
   command -v "$tool" >/dev/null || { echo "FAIL: $tool is needed" >&2; exit 1; }
 done
-MODEL="${OLLAMA_MODEL:-llama3.1:latest}"
+PROVIDER="${PROVIDER:-ollama}"
+case "$PROVIDER" in
+  ollama | vllm) ;;
+  all)
+    # One run per provider, each with its own org and gateway. vLLM first:
+    # Ollama keeps a model in GPU memory for minutes after use, and on a Mac
+    # vLLM's Metal engine then dies of out-of-memory. The OpenAI pass, if
+    # any, runs once, with Ollama.
+    env -u OPENAI_API_KEY PROVIDER=vllm "$0"
+    echo
+    exec env PROVIDER=ollama "$0"
+    ;;
+  *) echo "FAIL: PROVIDER must be ollama, vllm or all" >&2; exit 1 ;;
+esac
 MISSING_MODEL="garmr-live-not-installed:latest"
 OPENAI_MODEL="${OPENAI_MODEL:-gpt-6-luna}"
 OPENAI_UNLISTED_MODEL="${OPENAI_UNLISTED_MODEL:-gpt-5.4-nano}"
 OLLAMA="${OLLAMA_URL:-http://127.0.0.1:11434}"
+VLLM="${VLLM_URL:-http://127.0.0.1:8000}"
 DATABASE_URL="${DATABASE_URL:-postgres://garmr:garmr-dev-only@127.0.0.1:5432/garmr}"
 GATEWAY_PORT=18080
 ADMIN_PORT=18081
@@ -58,18 +81,27 @@ METRICS_PORT=19464
 GATEWAY="http://127.0.0.1:$GATEWAY_PORT"
 ADMIN="http://127.0.0.1:$ADMIN_PORT/admin/v1"
 METRICS="http://127.0.0.1:$METRICS_PORT/metrics"
-# The configured maximum for $MODEL: an uncapped request stops here.
+# The configured maximum for the model: an uncapped request stops here.
 MAX_OUTPUT=200
 TOKEN_LIMIT=10000
 RUN="live-$(date +%s)"
 # Model names go into TOML and JSON as they are: allow the label characters only.
 MODEL_NAME_RE='^[A-Za-z0-9._:@/-]{1,128}$'
-[[ "$MODEL" =~ $MODEL_NAME_RE ]] || { echo "FAIL: OLLAMA_MODEL is not a plain model name" >&2; exit 1; }
 [[ "$OPENAI_MODEL" =~ $MODEL_NAME_RE ]] || { echo "FAIL: OPENAI_MODEL is not a plain model name" >&2; exit 1; }
 [[ "$OPENAI_UNLISTED_MODEL" =~ $MODEL_NAME_RE ]] \
   || { echo "FAIL: OPENAI_UNLISTED_MODEL is not a plain model name" >&2; exit 1; }
-[[ "$OLLAMA" =~ ^http://(127\.0\.0\.1|localhost):[0-9]+$ ]] \
-  || { echo "FAIL: OLLAMA_URL must be http://127.0.0.1:<port>" >&2; exit 1; }
+LOCAL_URL_RE='^http://(127\.0\.0\.1|localhost):[0-9]+$'
+if [[ "$PROVIDER" == ollama ]]; then
+  MODEL="${OLLAMA_MODEL:-llama3.1:latest}"
+  [[ "$MODEL" =~ $MODEL_NAME_RE ]] || { echo "FAIL: OLLAMA_MODEL is not a plain model name" >&2; exit 1; }
+  [[ "$OLLAMA" =~ $LOCAL_URL_RE ]] \
+    || { echo "FAIL: OLLAMA_URL must be http://127.0.0.1:<port>" >&2; exit 1; }
+else
+  # Known after the preflight: VLLM_MODEL, else the first model vLLM serves.
+  MODEL=""
+  [[ "$VLLM" =~ $LOCAL_URL_RE ]] \
+    || { echo "FAIL: VLLM_URL must be http://127.0.0.1:<port>" >&2; exit 1; }
+fi
 
 cd "$(dirname "$0")/.."
 work="$(mktemp -d)"
@@ -96,7 +128,7 @@ fail() {
 if [[ -n "${OPENAI_API_KEY:-}" ]]; then
   echo "== OPENAI_API_KEY is set: the OpenAI pass WILL run ($OPENAI_MODEL, a few tokens)"
 else
-  echo "== OPENAI_API_KEY is not set: Ollama only, no paid API is called"
+  echo "== OPENAI_API_KEY is not set: $PROVIDER only, no paid API is called"
 fi
 
 # Never send requests to some other process that owns the ports. curl exits
@@ -107,13 +139,47 @@ for port in "$GATEWAY_PORT" "$ADMIN_PORT" "$METRICS_PORT"; do
   [[ "$status" == 7 ]] || fail "something is already listening on port $port"
 done
 
-echo "== checking Ollama at $OLLAMA"
-version="$(curl -sf --noproxy '*' --max-time 5 "$OLLAMA/api/version" | jq -r .version)" \
-  || fail "Ollama does not answer at $OLLAMA (start it with \`ollama serve\`)"
-curl -sf --noproxy '*' --max-time 5 "$OLLAMA/api/tags" \
-  | jq -e --arg m "$MODEL" 'any(.models[]; .name == $m)' >/dev/null \
-  || fail "Ollama $version has no $MODEL (run \`ollama pull $MODEL\`)"
-echo "ok: Ollama $version has $MODEL"
+preflight_ollama() {
+  echo "== checking Ollama at $OLLAMA"
+  version="$(curl -sf --noproxy '*' --max-time 5 "$OLLAMA/api/version" | jq -r .version)" \
+    || fail "Ollama does not answer at $OLLAMA (start it with \`ollama serve\`)"
+  curl -sf --noproxy '*' --max-time 5 "$OLLAMA/api/tags" \
+    | jq -e --arg m "$MODEL" 'any(.models[]; .name == $m)' >/dev/null \
+    || fail "Ollama $version has no $MODEL (run \`ollama pull $MODEL\`)"
+  SLUG=ollama BASE="$OLLAMA" CONTEXT_WINDOW=131072 PROVIDER_LINES='quirks = ["ollama"]'
+  echo "ok: Ollama $version has $MODEL"
+}
+
+preflight_vllm() {
+  local models vllm_auth=()
+  echo "== checking vLLM at $VLLM"
+  PROVIDER_LINES=""
+  if [[ -n "${VLLM_API_KEY:-}" ]]; then
+    # Kept out of argv, as the other secrets.
+    printf 'authorization: Bearer %s\n' "$VLLM_API_KEY" >"$work/vllm-header"
+    vllm_auth=(-H @"$work/vllm-header")
+    PROVIDER_LINES='api_key_env = "VLLM_API_KEY"'
+  fi
+  version="$(curl -sf --noproxy '*' --max-time 5 ${vllm_auth[@]+"${vllm_auth[@]}"} "$VLLM/version" \
+    | jq -r .version)" || fail "vLLM does not answer at $VLLM/version"
+  models="$(curl -sf --noproxy '*' --max-time 5 ${vllm_auth[@]+"${vllm_auth[@]}"} "$VLLM/v1/models")" \
+    || fail "vLLM $version does not list its models (is VLLM_API_KEY right?)"
+  MODEL="${VLLM_MODEL:-$(jq -r '.data[0].id // empty' <<<"$models")}"
+  [[ "$MODEL" =~ $MODEL_NAME_RE ]] || fail "vLLM serves no model with a plain name (set VLLM_MODEL)"
+  CONTEXT_WINDOW="$(jq -r --arg m "$MODEL" '[.data[] | select(.id == $m) | .max_model_len] | first // empty' \
+    <<<"$models")"
+  [[ "$CONTEXT_WINDOW" =~ ^[0-9]+$ ]] || fail "vLLM $version does not serve $MODEL"
+  SLUG=vllm BASE="$VLLM"
+  echo "ok: vLLM $version serves $MODEL, max_model_len $CONTEXT_WINDOW"
+  # Sharing one GPU: a model Ollama still holds can starve vLLM.
+  resident="$(curl -sf --noproxy '*' --max-time 2 "$OLLAMA/api/ps" 2>/dev/null \
+    | jq -r '[.models[].name] | join(", ")' 2>/dev/null)" || resident=""
+  if [[ -n "$resident" ]]; then
+    echo "warning: Ollama holds $resident in memory; if vLLM fails with 500s, run \`ollama stop <model>\`"
+  fi
+}
+
+"preflight_$PROVIDER"
 
 echo "== starting Postgres and building the gateway"
 docker compose up -d --wait postgres >/dev/null 2>&1 || fail "docker compose up postgres failed"
@@ -137,18 +203,18 @@ listen_addr = "127.0.0.1:$METRICS_PORT"
 [database]
 
 [[providers]]
-slug = "ollama"
+slug = "$SLUG"
 format = "openai_chat"
-base_url = "$OLLAMA/v1"
-quirks = ["ollama"]
+base_url = "$BASE/v1"
+$PROVIDER_LINES
 
 [providers.models."$MODEL"]
 input_usd_per_mtok = "0"
 output_usd_per_mtok = "0"
-context_window = 131072
+context_window = $CONTEXT_WINDOW
 max_output_tokens = $MAX_OUTPUT
 
-# Listed here, but Ollama doesn't have it: its 404 must reach the client
+# Listed here, but the server doesn't have it: its 404 must reach the client
 # with Garmr's fixed body.
 [providers.models."$MISSING_MODEL"]
 input_usd_per_mtok = "0"
@@ -273,7 +339,8 @@ jq -e '.usage.completion_tokens == 5 and .choices[0].finish_reason == "length"' 
 [[ -n "$(header capped x-garmr-budget-remaining-tokens)" ]] || fail "no x-garmr-budget-remaining-tokens header"
 id_capped="$(header capped x-garmr-request-id)"
 [[ "$id_capped" =~ ^req_garmr_[0-9a-f]{32}$ ]] || fail "no x-garmr-request-id header"
-tokens_capped="$(jq .usage.total_tokens "$work/capped.body")"
+# Every request that reaches the server, as request ID:total_tokens.
+metered=("$id_capped:$(jq .usage.total_tokens "$work/capped.body")")
 echo "ok: 5 tokens, finish_reason length, $(header capped x-garmr-budget-remaining-tokens) tokens left"
 
 echo "== 2. a stream with include_usage: false"
@@ -287,19 +354,50 @@ grep '^data: ' "$work/stream.body" | sed 's/^data: //' | tr -d '\r' >"$work/stre
 sed '$d' "$work/stream.data" | jq -s -e '[.[] | select(.choices == [] and .usage != null)] | length == 1' \
   >/dev/null || fail "the stream has no single usage chunk with \"choices\": []"
 tokens_stream="$(sed '$d' "$work/stream.data" | jq -s '[.[] | select(.usage != null)][0].usage.total_tokens')"
+metered+=("$id_stream:$tokens_stream")
 echo "ok: usage chunk ($tokens_stream tokens) then [DONE], $(wc -l <"$work/stream.data" | tr -d ' ') data lines"
 
 echo "== 3. no cap: the configured maximum"
-request="{\"model\":\"$MODEL\",\"messages\":$(messages 'Write the numbers from 1 to 1000, separated by commas, and nothing else.')}"
+# vLLM: ignore_eos (a vLLM sampling field, passed through) stops the model
+# ending early, so only max_tokens stops it: exactly $MAX_OUTPUT tokens means
+# Garmr sent max_tokens = $MAX_OUTPUT. Ollama's models run on by themselves.
+no_eos=""
+[[ "$PROVIDER" == vllm ]] && no_eos='"ignore_eos":true,'
+request="{\"model\":\"$MODEL\",$no_eos\"messages\":$(messages 'Write the numbers from 1 to 1000, separated by commas, and nothing else.')}"
 code="$(chat uncapped "$request")"
 expect_status uncapped "$code" 200
 jq -e --argjson max "$MAX_OUTPUT" '.usage.completion_tokens == $max' "$work/uncapped.body" >/dev/null \
   || fail "uncapped request: $(jq -c .usage "$work/uncapped.body"), expected $MAX_OUTPUT completion tokens"
-id_uncapped="$(header uncapped x-garmr-request-id)"
-tokens_uncapped="$(jq .usage.total_tokens "$work/uncapped.body")"
-echo "ok: stopped at $MAX_OUTPUT completion tokens"
+if [[ "$PROVIDER" == vllm ]]; then
+  jq -e '.choices[0].finish_reason == "length"' "$work/uncapped.body" >/dev/null \
+    || fail "uncapped request: finish_reason $(jq -c .choices[0].finish_reason "$work/uncapped.body")"
+fi
+metered+=("$(header uncapped x-garmr-request-id):$(jq .usage.total_tokens "$work/uncapped.body")")
+echo "ok: stopped at $MAX_OUTPUT completion tokens${no_eos:+ (ignore_eos: the cap arrived as max_tokens = $MAX_OUTPUT)}"
 
-total=$((tokens_capped + tokens_stream + tokens_uncapped))
+if [[ "$PROVIDER" == vllm ]]; then
+  echo "== 3a. not streamed (vLLM refuses stream_options there)"
+  request="{\"model\":\"$MODEL\",\"stream\":false,\"max_tokens\":5,\"messages\":$(messages 'Say hi.')}"
+  code="$(chat unstreamed "$request")"
+  expect_status unstreamed "$code" 200
+  jq -e '.usage.total_tokens > 0 and .object == "chat.completion"' "$work/unstreamed.body" >/dev/null \
+    || fail "not streamed: $(head -c 400 "$work/unstreamed.body")"
+  metered+=("$(header unstreamed x-garmr-request-id):$(jq .usage.total_tokens "$work/unstreamed.body")")
+  echo "ok: 200, $(jq .usage.total_tokens "$work/unstreamed.body") tokens: no stream_options was added"
+
+  echo "== 3b. n: 2"
+  request="{\"model\":\"$MODEL\",\"n\":2,\"max_tokens\":3,\"messages\":$(messages 'Count from 1 to 50.')}"
+  code="$(chat two "$request")"
+  expect_status two "$code" 200
+  jq -e '(.choices | length) == 2 and .usage.completion_tokens <= 6' "$work/two.body" >/dev/null \
+    || fail "n: 2: $(jq -c '{choices: (.choices | length), usage}' "$work/two.body")"
+  metered+=("$(header two x-garmr-request-id):$(jq .usage.total_tokens "$work/two.body")")
+  echo "ok: 2 choices, $(jq .usage.completion_tokens "$work/two.body") completion tokens across them"
+fi
+
+total=0
+for pair in "${metered[@]}"; do total=$((total + ${pair#*:})); done
+count="${#metered[@]}"
 
 echo "== 4. my budget and admin spend"
 remaining() {
@@ -316,7 +414,7 @@ spend="$(admin GET "/orgs/$org/spend" | jq -c --arg m "$membership" \
    | .periods[] | select(.period == "daily")] | first | {spent_micros, spent_tokens}')"
 [[ "$spend" == "{\"spent_micros\":0,\"spent_tokens\":$total}" ]] \
   || fail "admin spend shows $spend, expected $total tokens at 0 micros"
-echo "ok: $total tokens spent at \$0, $left left"
+echo "ok: $total tokens spent at \$0 by $count requests, $left left"
 
 echo "== 5. ledger"
 psql_q() { docker compose exec -T postgres psql -U garmr -d garmr -qtAF '|' -c "$1"; }
@@ -327,23 +425,23 @@ settles() { # $1 = provider: the settle rows of this membership for it
           WHERE membership_id = '$membership' AND kind = 'settle' AND provider = '$1'
           ORDER BY request_id"
 }
-rows="$(settles ollama)"
-[[ "$(grep -c . <<<"$rows")" == 3 ]] || fail "expected 3 ollama settle rows, found: $rows"
-for pair in "$id_capped:$tokens_capped" "$id_stream:$tokens_stream" "$id_uncapped:$tokens_uncapped"; do
+rows="$(settles "$SLUG")"
+[[ "$(grep -c . <<<"$rows")" == "$count" ]] || fail "expected $count $SLUG settle rows, found: $rows"
+for pair in "${metered[@]}"; do
   grep -qx "${pair%%:*}|0|${pair#*:}|completed|true" <<<"$rows" \
     || fail "no settle row ${pair%%:*} with \$0, ${pair#*:} tokens, completed, configured_free: $rows"
 done
-echo "ok: 3 settle rows, provider ollama, \$0, completed, configured_free, tokens as reported"
+echo "ok: $count settle rows, provider $SLUG, \$0, completed, configured_free, tokens as reported"
 
 echo "== 6. metrics"
 scrape="$(curl -sS --noproxy '*' "$METRICS")"
 grep '^garmr_requests_total{' <<<"$scrape" \
-  | grep -F "model=\"$MODEL\",provider=\"ollama\",status=\"200\"" | grep -q ' 3$' \
-  || fail "no garmr_requests_total series for provider ollama, model $MODEL, counting 3"
-if grep '^garmr_requests_total{' <<<"$scrape" | grep -qF 'model="other",provider="ollama"'; then
-  fail "the metrics label an Ollama model \"other\""
+  | grep -F "model=\"$MODEL\",provider=\"$SLUG\",status=\"200\"" | grep -q " $count\$" \
+  || fail "no garmr_requests_total series for provider $SLUG, model $MODEL, counting $count"
+if grep '^garmr_requests_total{' <<<"$scrape" | grep -qF "model=\"other\",provider=\"$SLUG\""; then
+  fail "the metrics label a $SLUG model \"other\""
 fi
-echo "ok: garmr_requests_total{model=\"$MODEL\",provider=\"ollama\",status=\"200\",...} 3"
+echo "ok: garmr_requests_total{model=\"$MODEL\",provider=\"$SLUG\",status=\"200\",...} $count"
 
 echo "== 7. refusals"
 request="{\"model\":\"$MODEL\",\"n\":128,\"max_tokens\":$MAX_OUTPUT,\"messages\":$(messages hi)}"
@@ -375,15 +473,19 @@ jq -e '.error.code == "invalid_api_key"' "$work/bad-key.body" >/dev/null \
   || fail "bad key: $(cat "$work/bad-key.body")"
 echo "ok: bad key: 401 invalid_api_key"
 
-echo "== 8. a model Ollama doesn't have"
+echo "== 8. a model $PROVIDER doesn't have"
 request="{\"model\":\"$MISSING_MODEL\",\"messages\":$(messages hi)}"
 code="$(chat missing "$request")"
 expect_status missing "$code" 404
 jq -e '.error.type == "upstream_error"' "$work/missing.body" >/dev/null \
   || fail "missing model: $(cat "$work/missing.body")"
-if grep -qi 'not found' "$work/missing.body"; then
-  fail "Ollama's own error text reached the client: $(cat "$work/missing.body")"
-fi
+# Ollama says "not found"; vLLM says "does not exist. Valid aliases: <the
+# models it serves>". None of it may reach the client.
+for text in 'not found' 'NotFoundError' 'does not exist' 'Valid aliases' "$MODEL"; do
+  if grep -qiF -- "$text" "$work/missing.body"; then
+    fail "$PROVIDER's own error text reached the client: $(cat "$work/missing.body")"
+  fi
+done
 echo "ok: 404 upstream_error, Garmr's fixed body: $(jq -r .error.message "$work/missing.body")"
 
 if [[ -n "${OPENAI_API_KEY:-}" ]]; then
@@ -445,6 +547,7 @@ echo "== gateway log"
 # The secrets go to grep in a file, not its arguments (visible in `ps`).
 { jq -r .secret "$work/key.json"; cat "$work/admin-token"; echo; } >"$work/secrets"
 if [[ -n "${OPENAI_API_KEY:-}" ]]; then printf '%s\n' "$OPENAI_API_KEY" >>"$work/secrets"; fi
+if [[ -n "${VLLM_API_KEY:-}" ]]; then printf '%s\n' "$VLLM_API_KEY" >>"$work/secrets"; fi
 if grep -qF -f "$work/secrets" "$work/gateway.log"; then
   fail "a key or token appeared in the gateway log"
 fi
