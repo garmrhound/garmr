@@ -213,6 +213,8 @@ fn relabelled(value: Value, label: impl Fn(&str) -> Option<&'static str>) -> Val
 
 #[cfg(test)]
 mod tests {
+    use std::collections::BTreeSet;
+
     use serde_json::{Value, json};
     use time::macros::datetime;
     use uuid::Uuid;
@@ -660,5 +662,168 @@ mod tests {
         // Assert: the public names are not stored names, so nothing shifts.
         assert_eq!(once, again);
         assert_eq!(again.entity_kind, "member");
+    }
+
+    /// The keys `value` serialises with.
+    fn keys_of(value: &impl Serialize) -> BTreeSet<String> {
+        match json_of(value) {
+            Value::Object(fields) => fields.into_iter().map(|(key, _)| key).collect(),
+            other => panic!("not an object: {other}"),
+        }
+    }
+
+    /// What `view` lacks of `row`, and what it adds: the row's keys under
+    /// their public names (`renamed`: row key, view key), against the
+    /// view's keys but for those that exist only in the view (`view_only`).
+    fn parity_gaps(
+        row: &impl Serialize,
+        view: &impl Serialize,
+        renamed: &[(&str, &str)],
+        view_only: &[&str],
+    ) -> (BTreeSet<String>, BTreeSet<String>) {
+        let expected: BTreeSet<String> = keys_of(row)
+            .into_iter()
+            .map(|key| {
+                renamed
+                    .iter()
+                    .find(|(row_key, _)| *row_key == key)
+                    .map_or(key, |(_, view_key)| (*view_key).to_owned())
+            })
+            .collect();
+        let shown: BTreeSet<String> = keys_of(view)
+            .into_iter()
+            .filter(|key| !view_only.contains(&key.as_str()))
+            .collect();
+        (
+            expected.difference(&shown).cloned().collect(),
+            shown.difference(&expected).cloned().collect(),
+        )
+    }
+
+    fn assert_parity(
+        row: &impl Serialize,
+        view: &impl Serialize,
+        renamed: &[(&str, &str)],
+        view_only: &[&str],
+    ) {
+        let (missing, added) = parity_gaps(row, view, renamed, view_only);
+        assert!(
+            missing.is_empty() && added.is_empty(),
+            "the view lacks {missing:?} and adds {added:?}"
+        );
+    }
+
+    #[test]
+    fn a_membership_view_has_every_column_of_its_row() {
+        // Arrange: every optional column set, so none is missing from the
+        // row's keys for being empty.
+        let row = Membership {
+            removed_at: Some(datetime!(2026-11-17 08:30 UTC)),
+            ..membership()
+        };
+
+        // Act + Assert
+        assert_parity(
+            &row,
+            &MembershipView::from(row.clone()),
+            &[("developer_id", "member_id")],
+            &[],
+        );
+    }
+
+    #[test]
+    fn a_budget_view_has_every_column_of_its_row_and_the_dollar_twin() {
+        // Arrange
+        let row = Budget {
+            team_id: Some(id(5)),
+            limit_tokens: Some(1_000),
+            ..budget("developer")
+        };
+
+        // Act + Assert
+        assert_parity(&row, &BudgetView::from(row.clone()), &[], &["limit_usd"]);
+    }
+
+    #[test]
+    fn a_policy_view_has_every_column_of_its_row() {
+        // Arrange
+        let row = Policy {
+            team_id: Some(id(5)),
+            on_budget_exhausted: Some("block".to_owned()),
+            ..policy(Some("charge_reservation"))
+        };
+
+        // Act + Assert
+        assert_parity(
+            &row,
+            &PolicyView::from(row.clone()),
+            &[("on_unknown_model", "on_unpriced_model")],
+            &[],
+        );
+    }
+
+    #[derive(Serialize)]
+    struct ToyRow {
+        id: u8,
+        old_name: u8,
+        added_later: u8,
+    }
+
+    #[derive(Serialize)]
+    struct ToyView {
+        id: u8,
+        new_name: u8,
+        total_usd: u8,
+    }
+
+    #[test]
+    fn the_parity_check_reports_a_column_the_view_does_not_have() {
+        // Arrange
+        let row = ToyRow {
+            id: 1,
+            old_name: 2,
+            added_later: 3,
+        };
+        let view = ToyView {
+            id: 1,
+            new_name: 2,
+            total_usd: 4,
+        };
+
+        // Act
+        let (missing, added) =
+            parity_gaps(&row, &view, &[("old_name", "new_name")], &["total_usd"]);
+
+        // Assert: a column added to the row is reported until the view has it.
+        assert_eq!(missing, BTreeSet::from(["added_later".to_owned()]));
+        assert!(added.is_empty(), "{added:?}");
+    }
+
+    #[test]
+    fn the_parity_check_reports_a_renamed_key_nobody_mapped_and_a_stray_view_key() {
+        // Arrange
+        let row = ToyRow {
+            id: 1,
+            old_name: 2,
+            added_later: 3,
+        };
+        let view = ToyView {
+            id: 1,
+            new_name: 2,
+            total_usd: 4,
+        };
+
+        // Act: the rename and the view-only key are not declared.
+        let (missing, added) = parity_gaps(&row, &view, &[], &[]);
+
+        // Assert
+        assert_eq!(
+            missing,
+            BTreeSet::from(["added_later".to_owned(), "old_name".to_owned()])
+        );
+        assert_eq!(
+            added,
+            BTreeSet::from(["new_name".to_owned(), "total_usd".to_owned()])
+        );
     }
 }

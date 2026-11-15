@@ -7,7 +7,8 @@ use sqlx::PgPool;
 use uuid::Uuid;
 
 use super::{
-    V1, assert_deprecated, assert_not_deprecated, assert_same_answer, notices_for, watch_warnings,
+    DEPRECATED_SINCE, V1, assert_deprecated, assert_not_deprecated, assert_same_answer,
+    notices_for, successor, watch_warnings,
 };
 use crate::fixtures::{Reply, TOKEN, admin, call, request, send, tenant};
 
@@ -205,6 +206,67 @@ async fn an_old_path_says_it_is_deprecated_and_where_the_new_one_is(pool: PgPool
     .await;
     assert_eq!(taken.status, StatusCode::CONFLICT);
     assert_deprecated(&taken, &format!("{V1}/orgs/acme/members"), "409");
+}
+
+#[sqlx::test]
+async fn the_link_is_the_exact_successor_or_left_out_never_a_broken_one(pool: PgPool) {
+    // Arrange: names the client controls, as the HTTP stack passes them on.
+    let app = admin(&pool);
+    tenant(&app).await;
+    // (the name as sent, whether it is made of RFC 3986 path characters)
+    let names = [
+        ("alice", true),
+        // Percent-encoded: a CR LF, a slash and UTF-8 stay one encoded name.
+        ("a%0d%0ab", true),
+        ("a%2Fb", true),
+        ("%C3%A9", true),
+        // Bytes a URI path may not hold, which the stack lets through: UTF-8
+        // sent as it is, and a few ASCII ones.
+        ("é", false),
+        ("🙂", false),
+        ("a\"b", false),
+        ("a\\b", false),
+        ("a|b", false),
+        ("a[b]", false),
+        ("a^b", false),
+        ("a{b}", false),
+        ("a%zzb", false),
+        ("a%2", false),
+    ];
+    let change = json!({"display_name": "N"});
+
+    for (name, valid) in names {
+        // Act: the same request on the old route and on the new one.
+        let old = call(
+            &app,
+            "PATCH",
+            &format!("{V1}/developers/{name}"),
+            Some(change.clone()),
+        )
+        .await;
+        let new = call(
+            &app,
+            "PATCH",
+            &format!("{V1}/members/{name}"),
+            Some(change.clone()),
+        )
+        .await;
+
+        // Assert: the status and body are the handler's, the notice is
+        // there, and the link is exact or absent.
+        assert_same_answer(&old, &new, name);
+        assert_eq!(old.headers["deprecation"], DEPRECATED_SINCE, "{name}");
+        if valid {
+            assert_eq!(
+                old.headers["link"],
+                successor(&format!("{V1}/members/{name}")).as_str(),
+                "{name}"
+            );
+        } else {
+            assert!(old.headers.get("link").is_none(), "{name}: {old:?}");
+        }
+        assert_not_deprecated(&new, name);
+    }
 }
 
 #[sqlx::test]

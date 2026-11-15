@@ -199,16 +199,22 @@ pub async fn update_developer(
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct NewMembership {
-    member_id: Option<Uuid>,
-    developer_id: Option<Uuid>,
+    // `null` is written, as the old name's would be with an id: a present
+    // name counts as its spelling, so `Some(None)` and not `None`.
+    #[serde(default, deserialize_with = "nullable")]
+    member_id: Option<Option<Uuid>>,
+    #[serde(default, deserialize_with = "nullable")]
+    developer_id: Option<Option<Uuid>>,
 }
 
 impl NewMembership {
-    /// The member's id, noting in `spellings` which name carried it.
+    /// The member's id, noting in `spellings` which name carried it. A name
+    /// written as `null` is noted all the same, and names no member.
     fn member(self, spellings: &mut Spellings) -> Result<Uuid, ApiError> {
         spellings
             .pick(MEMBER_ID, self.member_id, self.developer_id)
             .map_err(deprecated::both_spellings)?
+            .flatten()
             .ok_or_else(|| ApiError::bad_request("member_id is required"))
     }
 }
@@ -221,8 +227,10 @@ pub async fn add_membership(
     Body(new): Body<NewMembership>,
 ) -> Result<Created<MembershipView>, ApiError> {
     let mut spellings = Spellings::default();
-    let member_id = new.member(&mut spellings)?;
+    let member_id = new.member(&mut spellings);
+    // Noticed whether or not it named a member.
     deprecated::finish(&id, spellings)?;
+    let member_id = member_id?;
     let mut conn = state.conn().await?;
     let team_id = lookup::team_id(&mut conn, &team).await?;
     let membership =
@@ -309,7 +317,12 @@ mod tests {
 
     #[test]
     fn neither_name_is_refused_as_a_missing_member() {
-        for json in ["{}", r#"{"member_id": null}"#, r#"{"developer_id": null}"#] {
+        for (json, notices) in [
+            ("{}", 0),
+            (r#"{"member_id": null}"#, 0),
+            // The old name is written, though it names no one: noticed.
+            (r#"{"developer_id": null}"#, 1),
+        ] {
             // Act
             let (member, spellings) = member_of(json);
 
@@ -320,6 +333,24 @@ mod tests {
                 format!("{error:?}").contains("member_id is required"),
                 "{json}"
             );
+            assert_eq!(spellings.finish().unwrap().len(), notices, "{json}");
+        }
+    }
+
+    #[test]
+    fn a_null_name_beside_the_other_spelling_is_still_both_spellings() {
+        for json in [
+            format!(r#"{{"member_id": "{ID}", "developer_id": null}}"#),
+            format!(r#"{{"member_id": null, "developer_id": "{ID}"}}"#),
+            r#"{"member_id": null, "developer_id": null}"#.to_owned(),
+        ] {
+            // Act
+            let (member, spellings) = member_of(&json);
+
+            // Assert
+            let error = member.unwrap_err();
+            assert_eq!(error.status(), StatusCode::BAD_REQUEST, "{json}");
+            assert!(format!("{error:?}").contains(MEMBER_ID.both), "{json}");
             assert!(spellings.finish().unwrap().is_empty(), "{json}");
         }
     }

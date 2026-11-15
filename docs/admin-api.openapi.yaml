@@ -706,7 +706,9 @@ components:
       description: |
         `<path>; rel="successor-version"`: the request's own path on the new
         route (its id or name kept, its query left out). Sent with
-        `Deprecation`.
+        `Deprecation`, unless the path holds a character RFC 3986 doesn't
+        allow in a path (a raw `"` or non-ASCII character, or a `%` without
+        two hex digits): then the link is left out.
       schema: { type: string, examples: ['</admin/v1/orgs/acme/members>; rel="successor-version"'] }
   responses:
     DeprecatedError:

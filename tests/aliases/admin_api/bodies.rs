@@ -115,11 +115,7 @@ async fn a_membership_body_naming_no_member_is_refused(pool: PgPool) {
     let tenant = tenant(&app).await;
     let path = format!("{V1}/teams/{}/memberships", tenant.team);
 
-    for body in [
-        json!({}),
-        json!({"member_id": null}),
-        json!({"developer_id": null}),
-    ] {
+    for body in [json!({}), json!({"member_id": null})] {
         // Act
         let reply = call(&app, "POST", &path, Some(body.clone())).await;
 
@@ -128,6 +124,56 @@ async fn a_membership_body_naming_no_member_is_refused(pool: PgPool) {
         assert_eq!(reply.kind(), "invalid_request");
         assert_eq!(reply.message(), "member_id is required", "{body}");
     }
+}
+
+#[sqlx::test]
+async fn a_null_old_membership_name_is_noticed_and_then_refused_as_missing(pool: PgPool) {
+    // Arrange
+    watch_warnings();
+    let app = admin(&pool);
+    let tenant = tenant(&app).await;
+    let path = format!("{V1}/teams/{}/memberships", tenant.team);
+
+    // Act: the old name is present, though it carries no member.
+    let reply = call(&app, "POST", &path, Some(json!({"developer_id": null}))).await;
+
+    // Assert: the same 400 as for a missing member, and the old name is
+    // noticed, as it is when it carries an id.
+    assert_eq!(reply.status, StatusCode::BAD_REQUEST, "{reply:?}");
+    assert_eq!(reply.message(), "member_id is required");
+    assert_eq!(noticed(&reply), ["developer_id"]);
+}
+
+#[sqlx::test]
+async fn an_old_membership_name_is_refused_beside_the_new_one_even_when_null(pool: PgPool) {
+    // Arrange
+    watch_warnings();
+    let app = admin(&pool);
+    let tenant = tenant(&app).await;
+    let bob = member(&app, "bob").await;
+    let path = format!("{V1}/teams/{}/memberships", tenant.team);
+
+    for body in [
+        json!({"member_id": bob, "developer_id": null}),
+        json!({"member_id": null, "developer_id": bob}),
+        json!({"member_id": null, "developer_id": null}),
+    ] {
+        // Act
+        let reply = call(&app, "POST", &path, Some(body.clone())).await;
+
+        // Assert: both spellings are written, whatever they carry.
+        assert_eq!(reply.status, StatusCode::BAD_REQUEST, "{body}: {reply:?}");
+        assert_eq!(reply.kind(), "invalid_request");
+        assert_eq!(
+            reply.message(),
+            "member_id and developer_id (deprecated) are both set: keep member_id",
+            "{body}"
+        );
+        assert_eq!(noticed(&reply), Vec::<String>::new(), "{body}");
+    }
+    // Only the tenant's own membership: none was added.
+    let memberships = call(&app, "GET", &path, None).await;
+    assert_eq!(memberships.body["data"].as_array().unwrap().len(), 1);
 }
 
 #[sqlx::test]
@@ -413,6 +459,74 @@ async fn a_policy_body_with_both_keys_is_refused_naming_both(pool: PgPool) {
         Vec::<String>::new(),
         "nothing was written"
     );
+}
+
+#[sqlx::test]
+async fn an_old_policy_key_is_refused_beside_the_new_one_even_when_null(pool: PgPool) {
+    // Arrange
+    watch_warnings();
+    let app = admin(&pool);
+    let tenant = tenant(&app).await;
+    let path = format!("{V1}/orgs/{}/policies", tenant.org);
+
+    for body in [
+        json!({"on_unpriced_model": "block", "on_unknown_model": null}),
+        json!({"on_unpriced_model": null, "on_unknown_model": "block"}),
+        json!({"on_unpriced_model": null, "on_unknown_model": null}),
+    ] {
+        // Act
+        let reply = call(&app, "POST", &path, Some(body.clone())).await;
+
+        // Assert: both keys are written, whatever they carry.
+        assert_eq!(reply.status, StatusCode::BAD_REQUEST, "{body}: {reply:?}");
+        assert_eq!(reply.kind(), "invalid_request");
+        assert_eq!(
+            reply.message(),
+            "on_unpriced_model and on_unknown_model (deprecated) are both used: keep \
+             on_unpriced_model",
+            "{body}"
+        );
+        assert_eq!(noticed(&reply), Vec::<String>::new(), "{body}");
+    }
+    assert_eq!(
+        stored(&pool, "SELECT on_unknown_model FROM policies").await,
+        Vec::<String>::new(),
+        "nothing was written"
+    );
+}
+
+#[sqlx::test]
+async fn a_null_old_policy_key_inherits_and_is_noticed(pool: PgPool) {
+    // Arrange
+    watch_warnings();
+    let app = admin(&pool);
+    let tenant = tenant(&app).await;
+    let path = format!("{V1}/orgs/{}/policies", tenant.org);
+
+    // Act
+    let old = call(
+        &app,
+        "POST",
+        &path,
+        Some(json!({"on_unknown_model": null, "enforcement": "loose"})),
+    )
+    .await;
+    let new = call(
+        &app,
+        "POST",
+        &path,
+        Some(json!({"on_unpriced_model": null, "enforcement": "loose"})),
+    )
+    .await;
+
+    // Assert: the setting is left to inherit either way; only the old key
+    // is noticed.
+    for reply in [&old, &new] {
+        assert_eq!(reply.status, StatusCode::CREATED, "{reply:?}");
+        assert!(reply.body["on_unpriced_model"].is_null(), "{reply:?}");
+    }
+    assert_eq!(noticed(&old), ["on_unknown_model"]);
+    assert_eq!(noticed(&new), Vec::<String>::new());
 }
 
 #[sqlx::test]

@@ -9,7 +9,7 @@ use uuid::Uuid;
 use super::{
     Actor, AdminState, change, deprecated,
     error::ApiError,
-    extract::{Body, Id, Listed, PageParams, Params},
+    extract::{Body, Id, Listed, PageParams, Params, nullable},
     money::PriceOverrideView,
     views::{BudgetView, PolicyView},
 };
@@ -169,8 +169,12 @@ pub struct NewPolicyBody {
     team_id: Option<Uuid>,
     on_store_unavailable: Option<StoreUnavailable>,
     on_budget_exhausted: Option<BudgetExhausted>,
-    on_unpriced_model: Option<UnpricedModelInput>,
-    on_unknown_model: Option<UnpricedModelInput>,
+    // `null` leaves the setting to inherit, but the key is still written: a
+    // present key counts as its spelling, so `Some(None)` and not `None`.
+    #[serde(default, deserialize_with = "nullable")]
+    on_unpriced_model: Option<Option<UnpricedModelInput>>,
+    #[serde(default, deserialize_with = "nullable")]
+    on_unknown_model: Option<Option<UnpricedModelInput>>,
     enforcement: Option<Enforcement>,
     #[serde(default, with = "time::serde::rfc3339::option")]
     effective_from: Option<OffsetDateTime>,
@@ -187,7 +191,7 @@ impl NewPolicyBody {
                 self.on_unknown_model,
             )
             .map_err(deprecated::both_spellings)?;
-        Ok(input.map(|input| input.resolve_noting(spellings)))
+        Ok(input.flatten().map(|input| input.resolve_noting(spellings)))
     }
 }
 
@@ -511,6 +515,48 @@ mod tests {
                 format!("{error:?}").contains(ON_UNPRICED_MODEL.both),
                 "{error:?}"
             );
+        }
+    }
+
+    #[test]
+    fn a_null_setting_inherits_but_its_key_still_counts_as_written() {
+        for (json, renames) in [
+            (r#"{"on_unpriced_model": null}"#, vec![]),
+            (r#"{"on_unknown_model": null}"#, vec![ON_UNPRICED_MODEL]),
+        ] {
+            // Act
+            let (read, spellings) = unpriced(json);
+
+            // Assert
+            assert_eq!(read.ok(), Some(None), "{json}");
+            let notices: Vec<_> = spellings
+                .finish()
+                .unwrap()
+                .iter()
+                .map(|notice| notice.rename())
+                .collect();
+            assert_eq!(notices, renames, "{json}");
+        }
+    }
+
+    #[test]
+    fn a_null_key_beside_the_other_spelling_is_still_both_spellings() {
+        for json in [
+            r#"{"on_unpriced_model": "block", "on_unknown_model": null}"#,
+            r#"{"on_unpriced_model": null, "on_unknown_model": "block"}"#,
+            r#"{"on_unpriced_model": null, "on_unknown_model": null}"#,
+        ] {
+            // Act
+            let (read, spellings) = unpriced(json);
+
+            // Assert
+            let error = read.unwrap_err();
+            assert_eq!(error.status(), StatusCode::BAD_REQUEST, "{json}");
+            assert!(
+                format!("{error:?}").contains(ON_UNPRICED_MODEL.both),
+                "{json}"
+            );
+            assert!(spellings.finish().unwrap().is_empty(), "{json}");
         }
     }
 

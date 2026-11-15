@@ -19,8 +19,15 @@ pub struct Rename {
     pub old: &'static str,
     pub new: &'static str,
     /// The refusal when a document uses both: static, names both, never a
-    /// value from the document.
+    /// value from the document. Every rename has one, but a rename that no
+    /// document can spell both ways never shows it; those say so
+    /// ([`UPSTREAM_TABLE`], [`ORG_MEMBERS_PATH`], [`MEMBER_PATH`]).
     pub both: &'static str,
+    /// For a name read from TOML (the config and the seed): the old
+    /// spelling bare, as serde prints it in an "expected …" list, which
+    /// [`DEPRECATED_SPELLINGS`] must hold. `None` for a name only the admin
+    /// API reads.
+    pub old_toml: Option<&'static str>,
 }
 
 /// `[metrics] per_developer`, in the config.
@@ -28,15 +35,19 @@ pub const PER_MEMBER: Rename = Rename {
     old: "[metrics] per_developer",
     new: "[metrics] per_member",
     both: "[metrics] sets both per_member and per_developer (deprecated): keep per_member",
+    old_toml: Some("per_developer"),
 };
 
 /// The `[upstream]` table, in the config. Both forms are refused where the
-/// providers are validated, with the entry named; this text is the fallback.
+/// providers are validated, with the entry named, so nothing records the new
+/// spelling of this rename and its `both` text is never shown: it is here
+/// because every rename has one.
 pub const UPSTREAM_TABLE: Rename = Rename {
     old: "[upstream]",
     new: "a [[providers]] entry with slug = \"anthropic\"",
     both: "the anthropic provider is set by both [upstream] (deprecated) and a [[providers]] \
            entry: keep the [[providers]] entry",
+    old_toml: Some("upstream"),
 };
 
 /// `[[developers]]`, in the seed file.
@@ -44,6 +55,7 @@ pub const MEMBERS_TABLE: Rename = Rename {
     old: "[[developers]]",
     new: "[[members]]",
     both: "the seed has both [[members]] and [[developers]] (deprecated): keep [[members]]",
+    old_toml: Some("developers"),
 };
 
 /// `developer = "…"` in a seed entry.
@@ -51,6 +63,7 @@ pub const MEMBER_KEY: Rename = Rename {
     old: "the seed key developer",
     new: "the seed key member",
     both: "the seed uses both member and developer (deprecated) as a key: keep member",
+    old_toml: Some("developer"),
 };
 
 /// `scope = "developer"`, in the seed file and the admin API.
@@ -58,6 +71,7 @@ pub const SCOPE_MEMBER: Rename = Rename {
     old: "scope = \"developer\"",
     new: "scope = \"member\"",
     both: "scope \"member\" and scope \"developer\" (deprecated) are both used: keep \"member\"",
+    old_toml: Some("developer"),
 };
 
 /// `scope = "team_default_developer"`, in the seed file and the admin API.
@@ -66,6 +80,7 @@ pub const SCOPE_TEAM_DEFAULT_MEMBER: Rename = Rename {
     new: "scope = \"team_default_member\"",
     both: "scope \"team_default_member\" and scope \"team_default_developer\" (deprecated) are \
            both used: keep \"team_default_member\"",
+    old_toml: Some("team_default_developer"),
 };
 
 /// `on_unknown_model`, the policy key, in the seed file and the admin API.
@@ -74,6 +89,7 @@ pub const ON_UNPRICED_MODEL: Rename = Rename {
     new: "on_unpriced_model",
     both: "on_unpriced_model and on_unknown_model (deprecated) are both used: keep \
            on_unpriced_model",
+    old_toml: Some("on_unknown_model"),
 };
 
 /// The policy value `charge_reservation`, in the seed file and the admin API.
@@ -81,6 +97,7 @@ pub const HOLD_ESTIMATE: Rename = Rename {
     old: "the value charge_reservation",
     new: "hold_estimate",
     both: "hold_estimate and charge_reservation (deprecated) are both used: keep hold_estimate",
+    old_toml: Some("charge_reservation"),
 };
 
 /// The admin API body field `developer_id`.
@@ -88,25 +105,33 @@ pub const MEMBER_ID: Rename = Rename {
     old: "developer_id",
     new: "member_id",
     both: "member_id and developer_id (deprecated) are both set: keep member_id",
+    old_toml: None,
 };
 
-/// The admin API path `/admin/v1/orgs/{id}/developers`.
+/// The admin API path `/admin/v1/orgs/{id}/developers`. A path is not a
+/// document: it is deprecated by being called (`Deprecation::from`), never
+/// picked or recorded in a [`Spellings`], so its `both` text is never shown;
+/// it is here because every rename has one.
 pub const ORG_MEMBERS_PATH: Rename = Rename {
     old: "/admin/v1/orgs/{id}/developers",
     new: "/admin/v1/orgs/{id}/members",
     both: "the path uses both members and developers (deprecated): keep members",
+    old_toml: None,
 };
 
-/// The admin API path `/admin/v1/developers/{id}`.
+/// The admin API path `/admin/v1/developers/{id}`. As [`ORG_MEMBERS_PATH`],
+/// its `both` text is never shown.
 pub const MEMBER_PATH: Rename = Rename {
     old: "/admin/v1/developers/{id}",
     new: "/admin/v1/members/{id}",
     both: "the path uses both members and developers (deprecated): keep members",
+    old_toml: None,
 };
 
 /// Every deprecated spelling a TOML field or variant list can offer, bare as
-/// serde prints it. `toml_error` filters them out of "expected …" tails, so
-/// an error never suggests an old name.
+/// serde prints it: the [`Rename::old_toml`] of each rename read from TOML
+/// (a test holds the two in step, both ways). `toml_error` filters them out
+/// of "expected …" tails, so an error never suggests an old name.
 pub const DEPRECATED_SPELLINGS: &[&str] = &[
     "per_developer",
     "upstream",
@@ -437,9 +462,33 @@ mod tests {
     fn every_deprecated_spelling_is_named_by_a_rename() {
         for spelling in DEPRECATED_SPELLINGS {
             assert!(
-                ALL.iter().any(|rename| rename.old.contains(spelling)),
+                ALL.iter().any(|rename| rename.old_toml == Some(*spelling)),
                 "{spelling}"
             );
         }
+    }
+
+    #[test]
+    fn every_rename_read_from_toml_has_its_old_name_among_the_deprecated_spellings() {
+        for rename in ALL {
+            let Some(name) = rename.old_toml else {
+                continue;
+            };
+            assert!(DEPRECATED_SPELLINGS.contains(&name), "{rename:?}");
+            // The bare name is part of the old spelling the notice shows.
+            assert!(rename.old.contains(name), "{rename:?}");
+        }
+    }
+
+    #[test]
+    fn only_the_names_the_admin_api_alone_reads_have_no_toml_name() {
+        // Act
+        let admin_only: Vec<_> = ALL
+            .iter()
+            .filter(|rename| rename.old_toml.is_none())
+            .collect();
+
+        // Assert: a new rename that is read from TOML must say so.
+        assert_eq!(admin_only, [&MEMBER_ID, &ORG_MEMBERS_PATH, &MEMBER_PATH]);
     }
 }

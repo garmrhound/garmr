@@ -5,9 +5,11 @@
 //! call that got past the login logs one warning that names no request value
 //! (the path's name or id, the query and the body never appear in it) and
 //! answers with the RFC 9745 `Deprecation` header and a `Link` to the
-//! successor version, on any status the handler returns. The login layer
-//! wraps the alias, so a call without a valid token is a plain 401 with
-//! none of this.
+//! successor version, on any status the handler returns. The link repeats the
+//! client's own path, so it is left out unless every byte of that path is an
+//! RFC 3986 path character. The login layer wraps the alias, so a call
+//! without a valid token is a plain 401 with no warning and neither header
+//! (the login's own rate-limited rejection line is unchanged).
 //!
 //! An old name in a request body is read by the handler that owns the body,
 //! through one [`Spellings`] per request; [`finish`] logs the same warning
@@ -115,10 +117,40 @@ fn successor_path(path: &str, rename: Rename) -> Option<String> {
     Some(swapped.join("/"))
 }
 
-/// `Link: <path>; rel="successor-version"`, or `None` if it isn't a valid
-/// header value (the response then goes without the link).
+/// `Link: <path>; rel="successor-version"`, or `None` if `path` isn't made
+/// of RFC 3986 path characters (the link would not name a path, and `path`
+/// is the client's own text) or isn't a valid header value. The response
+/// then goes without the link.
 fn successor_link(path: &str) -> Option<HeaderValue> {
+    if !is_rfc3986_path(path) {
+        return None;
+    }
     HeaderValue::from_str(&format!("<{path}>; rel=\"successor-version\"")).ok()
+}
+
+/// Whether every byte of `path` is an RFC 3986 path character: a `pchar`
+/// (unreserved, sub-delims, `:` or `@`) or the `/` separator, or a `%` that
+/// starts a percent-encoded octet (two hex digits). The request's path is
+/// as the client sent it, and the HTTP stack lets a few bytes through that a
+/// URI path may not hold (`"`, `\`, `|`, `%` alone).
+fn is_rfc3986_path(path: &str) -> bool {
+    const PATH_PUNCTUATION: &[u8] = b"-._~!$&'()*+,;=:@/";
+    let mut rest = path.as_bytes();
+    while let Some((&byte, tail)) = rest.split_first() {
+        rest = match (byte, tail) {
+            (b'%', [high, low, tail @ ..])
+                if high.is_ascii_hexdigit() && low.is_ascii_hexdigit() =>
+            {
+                tail
+            }
+            (b'%', _) => return false,
+            (byte, tail) if byte.is_ascii_alphanumeric() || PATH_PUNCTUATION.contains(&byte) => {
+                tail
+            }
+            _ => return false,
+        };
+    }
+    true
 }
 
 #[cfg(test)]
@@ -242,6 +274,93 @@ mod tests {
     fn a_link_that_is_not_a_header_value_is_left_out() {
         // Act + Assert
         assert_eq!(successor_link("/admin/v1/orgs/a\nb/members"), None);
+    }
+
+    /// Every ASCII character RFC 3986 allows in a path outside a
+    /// percent-encoded octet: `pchar` (unreserved, sub-delims, `:`, `@`) and
+    /// the `/` separator.
+    const PATH_CHARACTERS: &str =
+        "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-._~!$&'()*+,;=:@/";
+
+    #[test]
+    fn exactly_the_rfc_3986_path_characters_are_path_characters() {
+        for character in (0u8..=0x7f).map(char::from) {
+            // Act
+            let path = format!("/a{character}b");
+
+            // Assert: `%` alone starts an octet, so it needs its digits.
+            assert_eq!(
+                is_rfc3986_path(&path),
+                PATH_CHARACTERS.contains(character),
+                "{character:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_percent_encoded_octet_is_a_path_character_in_any_case() {
+        for path in [
+            "/a%0d%0ab",
+            "/a%0D%0Ab",
+            "/a%2Fb",
+            "/%C3%A9",
+            "/%00%ff%FF%aB",
+            "/a%25b",
+        ] {
+            // Act + Assert
+            assert!(is_rfc3986_path(path), "{path}");
+        }
+    }
+
+    #[test]
+    fn a_percent_sign_without_two_hex_digits_is_not_a_path_character() {
+        for path in ["/a%", "/a%2", "/a%zz", "/a%2g", "/a%g2", "/a%%20", "/a%2/b"] {
+            // Act + Assert
+            assert!(!is_rfc3986_path(path), "{path}");
+        }
+    }
+
+    #[test]
+    fn a_character_outside_ascii_is_not_a_path_character() {
+        for path in ["/é", "/a\u{7f}b", "/\u{1f600}", "/a\u{a0}b", "/a\u{0}b"] {
+            // Act + Assert
+            assert!(!is_rfc3986_path(path), "{path:?}");
+        }
+    }
+
+    #[test]
+    fn the_link_keeps_a_percent_encoded_name_as_sent() {
+        for name in ["a%0d%0ab", "a%2Fb", "%C3%A9"] {
+            // Act
+            let link = successor_link(&format!("/admin/v1/members/{name}"));
+
+            // Assert
+            assert_eq!(
+                link.unwrap(),
+                format!("</admin/v1/members/{name}>; rel=\"successor-version\"").as_str()
+            );
+        }
+    }
+
+    #[test]
+    fn a_link_is_left_out_for_a_path_that_is_not_a_uri_path() {
+        for path in [
+            "/admin/v1/members/a\"b",
+            "/admin/v1/members/a b",
+            "/admin/v1/members/a<b>",
+            "/admin/v1/members/a\\b",
+            "/admin/v1/members/a|b",
+            "/admin/v1/members/a[b]",
+            "/admin/v1/members/a{b}",
+            "/admin/v1/members/a^b",
+            "/admin/v1/members/a`b",
+            "/admin/v1/members/é",
+            "/admin/v1/members/a%zzb",
+            "/admin/v1/members/a%",
+        ] {
+            // Act + Assert
+            assert_eq!(successor_link(path), None, "{path}");
+        }
     }
 
     async fn ok() -> &'static str {

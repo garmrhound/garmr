@@ -297,7 +297,7 @@ impl Catalog {
     /// model, or (for self-hosted prices) has a default for every model.
     ///
     /// A `default_model` makes every name listed, so the org's
-    /// `on_unknown_model = "block"` never applies to such a provider: the
+    /// `on_unpriced_model = "block"` never applies to such a provider: the
     /// default prices whatever it is sent (and, on a forwarding provider,
     /// whatever is forwarded to it).
     #[must_use]

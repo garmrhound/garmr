@@ -26,10 +26,10 @@ Every renamed name that Garmr reads as input still works until **Garmr 1.0**, in
 ### How a notice reads
 
 - **Config and seed files.** One line per old name, each once however often the file uses it: `<old name> is deprecated: use <new name> (the old name is read until Garmr 1.0)`. `garmr serve` logs it as a warning when it loads the file (a seed file on every start, even when the database is already seeded and the seed is skipped), and `garmr check` prints it under its warnings. The log line has the old and the new spelling as the fields `deprecated` and `replacement`.
-- **Admin API.** Every call that uses an old name logs one warning with the same two fields and the call's `request_id`. It never holds a value from the request: not the path's name or id, not the query, not the body. A call that got no further than the login (a missing or wrong token, `401`) logs nothing.
+- **Admin API.** Every call that uses an old name logs one warning with the same two fields and the call's `request_id`. It never holds a value from the request: not the path's name or id, not the query, not the body. A call that got no further than the login (a missing or wrong token, `401`) logs no deprecation warning (the login's own rate-limited rejection line is unchanged).
 - **Admin API paths** also answer with two headers, on every status the handler returns (a `2xx` and a `4xx` alike), but never on the `401` from the login:
   - `Deprecation: @1794787200`, the day the aliases were introduced (2026-11-16) as an [RFC 9745](https://www.rfc-editor.org/rfc/rfc9745) date.
-  - `Link: </admin/v1/orgs/acme/members>; rel="successor-version"`, the request's own path on the new route.
+  - `Link: </admin/v1/orgs/acme/members>; rel="successor-version"`, the request's own path on the new route. It is sent only when every character of that path is one RFC 3986 allows in a path (a letter, a digit, ``-._~!$&'()*+,;=:@/`` or a `%` and two hex digits); a path with a raw `"`, `|`, `\` or a non-ASCII character, or a `%` that isn't followed by two hex digits, gets the `Deprecation` header and no `Link`.
 
   There is no `Sunset` header: Garmr 1.0 has no date. The canonical routes send neither header. The [OpenAPI spec](admin-api.openapi.yaml) marks the two old paths `deprecated`.
 - **Typos never suggest an old name.** A misspelt key in the config or the seed gets serde's "expected one of …" list without the deprecated spellings.
