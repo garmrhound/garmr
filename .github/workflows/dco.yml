@@ -35,4 +35,16 @@ jobs:
         env:
           BASE_SHA: ${{ github.event.pull_request.base.sha }}
           HEAD_SHA: ${{ github.event.pull_request.head.sha }}
-        run: scripts/check-dco.sh "$BASE_SHA" "$HEAD_SHA"
+        # Runs the base branch's copy of the check, so a pull request
+        # can't pass by changing the script. The head copy runs only on
+        # the pull request that adds it, when the base has none. The step
+        # above still tests the head copy.
+        run: |
+          check="$RUNNER_TEMP/check-dco.sh"
+          if git cat-file -e "$BASE_SHA:scripts/check-dco.sh" 2>/dev/null; then
+            git show "$BASE_SHA:scripts/check-dco.sh" > "$check"
+          else
+            echo "The base branch has no DCO check yet: running the pull request's copy."
+            cp scripts/check-dco.sh "$check"
+          fi
+          bash "$check" "$BASE_SHA" "$HEAD_SHA"
