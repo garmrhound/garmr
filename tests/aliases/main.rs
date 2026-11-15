@@ -5,16 +5,45 @@
 //! One module per surface. A deprecation notice names the old spelling on
 //! purpose, so the output scans skip it ([`is_deprecation_notice`]).
 
-use std::{collections::HashMap, path::PathBuf};
+use std::{collections::HashMap, path::PathBuf, sync::LazyLock};
 
 mod admin_api;
 mod config;
+mod gateway;
 mod seed;
+
+/// The gateway test helpers, shared with the other integration tests.
+#[path = "../common/mod.rs"]
+mod common;
 
 /// The admin API's test fixtures, shared with `tests/admin_api`.
 #[path = "../admin_api/fixtures.rs"]
 #[allow(dead_code)] // each user of the fixtures needs a different subset
 mod fixtures;
+
+/// Everything this test binary logs at INFO or above, as JSON lines. One
+/// subscriber for the whole process, because one per test would race with
+/// the others: tracing caches whether a callsite is enabled from whichever
+/// thread first reaches it, and a thread with no subscriber of its own
+/// caches "no". Each test reads the lines of its own requests, by request
+/// ID.
+static LOG: LazyLock<fixtures::Captured> = LazyLock::new(|| {
+    let captured = fixtures::Captured::default();
+    let subscriber = tracing_subscriber::fmt()
+        .json()
+        .with_max_level(tracing::Level::INFO)
+        .with_writer(captured.clone())
+        .finish();
+    tracing::subscriber::set_global_default(subscriber)
+        .expect("no other test in this binary sets a global subscriber");
+    captured
+});
+
+/// Starts keeping the log. A test calls it before the requests whose lines
+/// it reads.
+fn watch_log() {
+    LazyLock::force(&LOG);
+}
 
 /// Names renamed in the vocabulary freeze, as a scan for "output uses an old
 /// name" looks for them.

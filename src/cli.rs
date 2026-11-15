@@ -30,7 +30,7 @@ pub enum Command {
 }
 
 pub const USAGE: &str = "\
-garmr: lean LLM gateway with per-developer and per-team budgets
+garmr: lean LLM gateway with per-member and per-team budgets
 
 Usage:
   garmr, garmr serve         Run the gateway

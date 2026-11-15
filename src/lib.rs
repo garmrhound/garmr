@@ -1,4 +1,4 @@
-//! Garmr: a lean LLM gateway with per-developer and per-team budgets.
+//! Garmr: a lean LLM gateway with per-member and per-team budgets.
 
 #![forbid(unsafe_code)]
 

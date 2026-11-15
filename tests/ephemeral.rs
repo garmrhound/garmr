@@ -236,7 +236,7 @@ async fn the_daily_cap_refuses_before_any_provider_is_called() {
     assert_eq!(messages_status, StatusCode::FORBIDDEN, "{messages_body}");
     assert_eq!(
         messages_body["error"]["message"],
-        "daily budget exhausted for this developer"
+        "daily budget exhausted for this member"
     );
     assert_eq!(chat_status, StatusCode::FORBIDDEN, "{chat_body}");
     assert_eq!(

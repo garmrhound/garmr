@@ -54,7 +54,7 @@ fn app_with(gate: std::sync::Arc<dyn garmr::budget::BudgetGate>) -> Router {
 
 #[tokio::test]
 async fn the_caller_sees_what_is_left_of_their_budget_in_decimal_dollars() {
-    // Arrange: $3 of the developer's $1,000 daily budget spent.
+    // Arrange: $3 of the member's $1,000 daily budget spent.
     let gate = FakeGate::new(Enforcement::Strict, PLENTY);
     gate.set_spent(Micros::new(3_000_000));
 
@@ -66,7 +66,7 @@ async fn the_caller_sees_what_is_left_of_their_budget_in_decimal_dollars() {
     assert_eq!(
         body["budgets"],
         json!([{
-            "scope": "developer",
+            "scope": "member",
             "period": "daily",
             "limit_usd": "1000.00",
             "remaining_usd": "997.00",
@@ -76,7 +76,7 @@ async fn the_caller_sees_what_is_left_of_their_budget_in_decimal_dollars() {
     );
     assert_eq!(
         body["tightest"]["usd"],
-        json!({"scope": "developer", "period": "daily", "remaining_usd": "997.00"})
+        json!({"scope": "member", "period": "daily", "remaining_usd": "997.00"})
     );
     assert_eq!(body["tightest"]["tokens"], Value::Null);
     assert!(
@@ -86,7 +86,7 @@ async fn the_caller_sees_what_is_left_of_their_budget_in_decimal_dollars() {
 }
 
 #[tokio::test]
-async fn no_team_or_developer_budget_is_an_empty_list() {
+async fn no_team_or_member_budget_is_an_empty_list() {
     // Act
     let (status, _, body) = send(app_with(allow_all()), get(BUDGET, Some(ALICE_KEY))).await;
 

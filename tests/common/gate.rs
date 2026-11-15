@@ -34,7 +34,7 @@ pub fn allow_all() -> Arc<AllowAll> {
     Arc::new(AllowAll::new(prices(), DEFAULT_SERVER_TOOL_USES))
 }
 
-/// One daily developer budget, kept in memory.
+/// One daily member budget, kept in memory.
 pub struct FakeGate {
     enforcement: Enforcement,
     limit: Micros,

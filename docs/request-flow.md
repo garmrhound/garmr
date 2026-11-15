@@ -124,7 +124,7 @@ sequenceDiagram
         A-->>R: 401 authentication_error
     else header repeated, or two headers disagree
         A-->>R: 400 invalid_request_error
-    else KeyStore says unknown, revoked, expired,<br/>or its membership/team/developer/org is gone
+    else KeyStore says unknown, revoked, expired,<br/>or its membership/team/member/org is gone
         A-->>R: 401 authentication_error
     else KeyStore unavailable (not the ControlCache, which always answers)
         A-->>R: 503 api_error
@@ -159,7 +159,7 @@ sequenceDiagram
     else a budget refuses (strict: the estimate doesn't fit, loose: already used up)
         H->>Rec: fail(403, upstream none, uncertain = false)
         Rec->>S: record (no ticket, nothing held)
-        H-->>C: 403 permission_error, x-should-retry: false,<br/>x-garmr-budget-exhausted: developer/daily (not for the org)
+        H-->>C: 403 permission_error, x-should-retry: false,<br/>x-garmr-budget-exhausted: member/daily (not for the org)
     else model not priced and the policy is block
         H-->>C: 403 permission_error, x-should-retry: false, record without a ticket
     else the estimate's cost can't be computed
@@ -342,7 +342,7 @@ sequenceDiagram
     B->>Rec: finish_body(report): usage, the usage chunk passed through
 ```
 
-A model no provider lists is a 404 unless one provider sets `unlisted_models = "forward"`; then it goes there, and if nothing prices it, it is held on tokens only and settles at its real tokens and $0, flagged `unpriced`. The rules, and how they compose with `on_unknown_model`, are in [usage accounting](usage-accounting.md#forwarded-unlisted-models).
+A model no provider lists is a 404 unless one provider sets `unlisted_models = "forward"`; then it goes there, and if nothing prices it, it is held on tokens only and settles at its real tokens and $0, flagged `unpriced`. The rules, and how they compose with `on_unpriced_model`, are in [usage accounting](usage-accounting.md#forwarded-unlisted-models).
 
 ## Status codes at a glance
 
@@ -354,7 +354,7 @@ A model no provider lists is a 404 unless one provider sets `unlisted_models = "
 | Key store unavailable (none in use: the control cache always answers) | 503, `x-should-retry: true` | none | no |
 | Body over 32 MiB | 413 `request_too_large` | none | yes |
 | Body not one JSON object; `max_tokens` missing or not positive; a field repeated (top level or in a tool); a tool's `max_uses` over 1000; nesting past 128 levels | 400 `invalid_request_error` | none | yes, no ticket |
-| A budget refuses | 403 `permission_error`, naming the period and whose budget; `x-should-retry: false`; `x-garmr-budget-exhausted` for a team or developer budget, never the org's | none | yes, no ticket |
+| A budget refuses | 403 `permission_error`, naming the period and whose budget; `x-should-retry: false`; `x-garmr-budget-exhausted` for a team or member budget, never the org's | none | yes, no ticket |
 | Model not priced, policy block | 403 `permission_error`, `x-should-retry: false` | none | yes, no ticket |
 | Estimate can't be priced | 500 `api_error`, `x-should-retry: false` | none | yes, no ticket |
 | Budget store down, policy block | 503 `api_error`, `x-should-retry: true`, `retry-after: 1` | none | yes, no ticket |

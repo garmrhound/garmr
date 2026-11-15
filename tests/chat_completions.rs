@@ -228,14 +228,14 @@ async fn a_budget_refusal_is_a_403_in_openai_s_shape_and_is_not_retried() {
     assert_eq!(response.headers()["x-should-retry"], "false");
     assert_eq!(
         response.headers()["x-garmr-budget-exhausted"],
-        "developer/daily"
+        "member/daily"
     );
     let body: Value = serde_json::from_str(&text(response).await).unwrap();
     assert_eq!(body["error"]["type"], "insufficient_quota");
     assert_eq!(body["error"]["code"], "insufficient_quota");
     assert_eq!(
         body["error"]["message"],
-        "daily budget exhausted for this developer"
+        "daily budget exhausted for this member"
     );
     assert!(body["error"]["param"].is_null());
     assert!(body.get("type").is_none(), "not Anthropic's shape");

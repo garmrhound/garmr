@@ -150,7 +150,7 @@ macro_rules! log_usage_record {
             request_id = record.request_id.as_str(),
             org = record.identity.org.as_str(),
             team = record.identity.team.as_str(),
-            developer = record.identity.developer.as_str(),
+            member = record.identity.developer.as_str(),
             key_id = %record.identity.key_id,
             key_label = record.identity.key_label.as_str(),
             provider = record.provider.as_deref(),
@@ -671,7 +671,7 @@ mod tests {
             ("request_id", serde_json::json!("req_garmr_1")),
             ("org", serde_json::json!("acme")),
             ("team", serde_json::json!("payments")),
-            ("developer", serde_json::json!("alice")),
+            ("member", serde_json::json!("alice")),
             (
                 "key_id",
                 serde_json::json!("00000000-0000-0000-0000-0000000000a1"),
@@ -706,6 +706,7 @@ mod tests {
         ] {
             assert_eq!(fields[name], expected, "field {name}");
         }
+        assert!(fields.get("developer").is_none(), "renamed to member");
         for forbidden in ["sk-", "key_sha256", "messages", "content", "api_key"] {
             assert!(
                 !line.contains(forbidden),

@@ -1,5 +1,5 @@
 //! What Garmr counts as it runs: requests, spend and tokens by provider,
-//! team and model (and developer, if enabled), refusals by reason, failures, and two
+//! team and model (and member, if enabled), refusals by reason, failures, and two
 //! timings. Recording never blocks for long and never panics: counters are
 //! atomics, and the labelled maps take a short lock that recovers from
 //! poisoning.
@@ -71,18 +71,21 @@ impl Refusal {
         Self::NoPriceBook,
     ];
 
+    /// The `reason` label. A refusal a client is also told about is labelled
+    /// with its [`ReasonCode`](crate::error::ReasonCode) (a unit test pins
+    /// the four); the operator-only ones have no code and keep their names.
     fn as_str(self) -> &'static str {
         match self {
-            Self::Exhausted => "exhausted",
+            Self::Exhausted => "budget_exhausted",
             Self::ModelNotPriced => "model_not_priced",
-            Self::Unpriceable => "unpriceable",
+            Self::Unpriceable => "cost_not_estimable",
             Self::Backlog => "backlog",
             Self::OutageBlock => "outage_block",
             Self::BufferFull => "buffer_full",
             Self::StoreBusy => "store_busy",
             Self::StoreError => "store_error",
             Self::OrgMissing => "org_missing",
-            Self::NoPriceBook => "no_price_book",
+            Self::NoPriceBook => "provider_not_priced",
         }
     }
 
@@ -158,8 +161,8 @@ impl Event {
 }
 
 /// The labels of one request's series, already safe and bounded: the
-/// provider and model from [`super::ModelLabels`], the team and developer
-/// from the snapshot.
+/// provider and model from [`super::ModelLabels`], the team and member
+/// (`developer` here, the schema's name for it) from the snapshot.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Series<'a> {
     pub provider: &'a str,
@@ -168,7 +171,7 @@ pub struct Series<'a> {
     pub model: &'a str,
 }
 
-/// Requests by status, provider, team, model and (if enabled) developer.
+/// Requests by status, provider, team, model and (if enabled) member.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 struct RequestKey {
     /// The HTTP status as written, such as `200`.
@@ -176,7 +179,7 @@ struct RequestKey {
     spend: SpendKey,
 }
 
-/// Spend and tokens by provider, team, model and (if enabled) developer.
+/// Spend and tokens by provider, team, model and (if enabled) member.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 struct SpendKey {
     provider: String,
@@ -187,7 +190,7 @@ struct SpendKey {
 
 impl SpendKey {
     /// Every label set past the cap is counted here: team, model and
-    /// developer become `other`; the provider (one of a few configured
+    /// member become `other`; the provider (one of a few configured
     /// slugs) stays.
     fn overflow(&self) -> Self {
         Self {
@@ -206,7 +209,7 @@ impl SpendKey {
             ("team", self.team.as_str()),
         ];
         if let Some(developer) = &self.developer {
-            labels.push(("developer", developer));
+            labels.push(("member", developer));
         }
         labels
     }
@@ -236,7 +239,8 @@ impl std::fmt::Debug for Metrics {
 }
 
 impl Metrics {
-    /// `per_developer` adds a `developer` label to requests and spend.
+    /// `per_developer` (`[metrics] per_member` in the config) adds a
+    /// `member` label to requests and spend.
     #[must_use]
     pub fn new(per_developer: bool) -> Self {
         Self::bounded(per_developer, MAX_SERIES)
@@ -483,6 +487,7 @@ impl Histogram {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::error::ReasonCode;
 
     fn scrape(metrics: &Metrics) -> String {
         let mut out = Exposition::new();
@@ -541,7 +546,7 @@ mod tests {
         assert!(text.contains(
             "garmr_tokens_total{model=\"claude-sonnet-5-5\",provider=\"anthropic\",team=\"payments\"} 40\n"
         ));
-        assert!(!text.contains("developer"), "off by default");
+        assert!(!text.contains("member"), "off by default");
     }
 
     #[test]
@@ -579,7 +584,7 @@ mod tests {
     }
 
     #[test]
-    fn per_developer_labels_are_added_when_enabled() {
+    fn per_member_labels_are_added_when_enabled() {
         // Arrange
         let metrics = Metrics::new(true);
 
@@ -590,9 +595,11 @@ mod tests {
         );
 
         // Assert
-        assert!(scrape(&metrics).contains(
-            "garmr_requests_total{model=\"claude-sonnet-5-5\",provider=\"anthropic\",status=\"200\",team=\"payments\",developer=\"alice\"} 1\n"
-        ));
+        let text = scrape(&metrics);
+        assert!(text.contains(
+            "garmr_requests_total{model=\"claude-sonnet-5-5\",provider=\"anthropic\",status=\"200\",team=\"payments\",member=\"alice\"} 1\n"
+        ), "{text}");
+        assert!(!text.contains("developer"), "the label is member: {text}");
     }
 
     #[test]
@@ -623,7 +630,7 @@ mod tests {
     }
 
     #[test]
-    fn past_the_cap_developers_are_other_too() {
+    fn past_the_cap_members_are_other_too() {
         // Arrange
         let metrics = Metrics::bounded(true, 1);
 
@@ -633,7 +640,7 @@ mod tests {
 
         // Assert
         assert!(scrape(&metrics).contains(
-            "garmr_requests_total{model=\"other\",provider=\"anthropic\",status=\"200\",team=\"other\",developer=\"other\"} 1\n"
+            "garmr_requests_total{model=\"other\",provider=\"anthropic\",status=\"200\",team=\"other\",member=\"other\"} 1\n"
         ));
     }
 
@@ -661,6 +668,24 @@ mod tests {
                 text.contains(&format!("# TYPE {} counter", event.family().0)),
                 "{event:?}"
             );
+        }
+    }
+
+    #[test]
+    fn the_refusal_labels_a_client_also_sees_are_its_reason_codes() {
+        // Arrange: the four refusals that have a code of their own. The other
+        // six are operator-only (clients see `budget_unavailable` or
+        // `gateway_busy`) and keep their names.
+        let shared = [
+            (Refusal::Exhausted, ReasonCode::BudgetExhausted),
+            (Refusal::ModelNotPriced, ReasonCode::ModelNotPriced),
+            (Refusal::Unpriceable, ReasonCode::CostNotEstimable),
+            (Refusal::NoPriceBook, ReasonCode::ProviderNotPriced),
+        ];
+
+        // Act + Assert
+        for (refusal, code) in shared {
+            assert_eq!(refusal.as_str(), code.as_str(), "{refusal:?}");
         }
     }
 

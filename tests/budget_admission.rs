@@ -24,7 +24,7 @@ use wiremock::{Mock, MockServer, ResponseTemplate, matchers::method};
 /// $1,000: room for any single request.
 const PLENTY: Micros = Micros::new(1_000_000_000);
 const ONE_CENT: Micros = Micros::new(10_000);
-const EXHAUSTED: &str = "daily budget exhausted for this developer";
+const EXHAUSTED: &str = "daily budget exhausted for this member";
 
 fn request(body: &str) -> Request<Body> {
     Request::post("/v1/messages")

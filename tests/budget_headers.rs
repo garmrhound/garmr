@@ -82,7 +82,7 @@ fn budget_headers(headers: &HeaderMap) -> Vec<String> {
 
 #[tokio::test]
 async fn an_admitted_response_says_what_is_left_after_its_hold() {
-    // Arrange: the fake gate's one budget is the developer's daily one.
+    // Arrange: the fake gate's one budget is the member's daily one.
     let upstream = anthropic(json_reply()).await;
     let gate = FakeGate::new(Enforcement::Strict, PLENTY);
     let (app, sink) = gateway_with_gate(&upstream.uri(), gate.clone());
@@ -95,7 +95,7 @@ async fn an_admitted_response_says_what_is_left_after_its_hold() {
     let held = sink.reports()[0].admission.as_ref().expect("ticket").held;
     let left = PLENTY.checked_sub(held).expect("room");
     assert_eq!(headers[REMAINING_USD], left.to_string().as_str());
-    assert_eq!(headers[REMAINING_USD_FOR], "developer/daily");
+    assert_eq!(headers[REMAINING_USD_FOR], "member/daily");
     assert!(headers.get("x-garmr-budget-remaining-tokens").is_none());
     assert!(headers.get("x-garmr-budget-over-limit").is_none());
 }
@@ -116,11 +116,11 @@ async fn a_stream_carries_the_headers_with_its_first_bytes() {
 
     // Assert
     assert_eq!(response.status(), StatusCode::OK);
-    assert_eq!(response.headers()[REMAINING_USD_FOR], "developer/daily");
+    assert_eq!(response.headers()[REMAINING_USD_FOR], "member/daily");
 }
 
 #[tokio::test]
-async fn without_a_team_or_developer_budget_no_budget_header_is_sent() {
+async fn without_a_team_or_member_budget_no_budget_header_is_sent() {
     // Arrange
     let upstream = anthropic(json_reply()).await;
     let (app, _) = gateway_with_gate(&upstream.uri(), allow_all());
@@ -162,14 +162,14 @@ async fn an_admitted_request_that_upstream_rejects_still_carries_the_headers() {
 
     // Assert
     assert_eq!(status, StatusCode::BAD_GATEWAY);
-    assert_eq!(headers[REMAINING_USD_FOR], "developer/daily");
+    assert_eq!(headers[REMAINING_USD_FOR], "member/daily");
 }
 
 #[tokio::test]
-async fn a_refusal_names_the_exhausted_team_or_developer_budget() {
+async fn a_refusal_names_the_exhausted_team_or_member_budget() {
     for (scope, period, expected) in [
         (BudgetScope::Team, Period::Daily, "team/daily"),
-        (BudgetScope::Developer, Period::Monthly, "developer/monthly"),
+        (BudgetScope::Developer, Period::Monthly, "member/monthly"),
     ] {
         // Arrange
         let upstream = anthropic(json_reply()).await;

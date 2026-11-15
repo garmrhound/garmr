@@ -14,7 +14,7 @@ use crate::{
 
 /// Dollars left of the tightest budget, such as `41.25`.
 pub const REMAINING_USD: HeaderName = HeaderName::from_static("x-garmr-budget-remaining-usd");
-/// Whose budget that is: `developer/daily`, `team/monthly` and so on.
+/// Whose budget that is: `member/daily`, `team/monthly` and so on.
 pub const REMAINING_USD_FOR: HeaderName =
     HeaderName::from_static("x-garmr-budget-remaining-usd-for");
 /// Tokens left of the tightest token budget.
@@ -25,7 +25,7 @@ pub const REMAINING_TOKENS_FOR: HeaderName =
 /// `true` when an `alert` policy let the request past one of the caller's
 /// own or team budgets.
 pub const OVER_LIMIT: HeaderName = HeaderName::from_static("x-garmr-budget-over-limit");
-/// On a refusal: the team or developer budget that is used up.
+/// On a refusal: the team or member budget that is used up.
 pub const EXHAUSTED: HeaderName = HeaderName::from_static("x-garmr-budget-exhausted");
 
 /// What the request cost, in decimal dollars with six places: `0.004215`.
@@ -141,7 +141,7 @@ pub fn view_headers(view: &BudgetView) -> HeaderMap {
     headers
 }
 
-/// The headers for a refusal: which team or developer budget is used up.
+/// The headers for a refusal: which team or member budget is used up.
 /// Nothing for the org's cap or any other refusal.
 #[must_use]
 pub fn refusal_headers(error: &AdmitError) -> HeaderMap {
@@ -154,7 +154,7 @@ pub fn refusal_headers(error: &AdmitError) -> HeaderMap {
     headers
 }
 
-/// `developer/daily`, `team/weekly`, ...
+/// `member/daily`, `team/weekly`, ...
 fn label(scope: BudgetScope, period: Period) -> String {
     format!("{}/{}", scope.as_str(), period.as_str())
 }
@@ -213,7 +213,7 @@ mod tests {
 
         // Assert
         assert_eq!(headers[REMAINING_USD], "5.00");
-        assert_eq!(headers[REMAINING_USD_FOR], "developer/daily");
+        assert_eq!(headers[REMAINING_USD_FOR], "member/daily");
         assert_eq!(headers[REMAINING_TOKENS], "900");
         assert_eq!(headers[REMAINING_TOKENS_FOR], "team/monthly");
         assert!(headers.get(OVER_LIMIT).is_none());
@@ -327,7 +327,7 @@ mod tests {
     }
 
     #[test]
-    fn only_a_team_or_developer_refusal_names_its_budget() {
+    fn only_a_team_or_member_refusal_names_its_budget() {
         // Arrange
         let team = AdmitError::Exhausted {
             scope: BudgetScope::Team,

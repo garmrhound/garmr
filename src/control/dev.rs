@@ -234,7 +234,7 @@ impl std::fmt::Debug for DevKey {
     }
 }
 
-/// The dev identity: org, team and developer `dev`, key label `dev`.
+/// The dev identity: org, team and member `dev`, key label `dev`.
 #[must_use]
 pub fn dev_identity() -> Identity {
     Identity {

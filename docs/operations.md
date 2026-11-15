@@ -543,16 +543,18 @@ Refusal reasons, the `reason` label of `garmr_admission_refusals_total`:
 
 | Reason | Meaning |
 |---|---|
-| `exhausted` | A budget refused the request: any scope, the organisation's included. |
+| `budget_exhausted` | A budget refused the request: any scope, the organisation's included. |
 | `model_not_priced` | The model is not in the price catalog, and `on_unknown_model` is `block`; on `/v1/chat/completions`, a model forwarded by `unlisted_models = "forward"` that nothing prices. |
-| `unpriceable` | The request's cost can't be estimated (a 500). |
+| `cost_not_estimable` | The request's cost can't be estimated (a 500). |
 | `backlog` | Settlements are at the high-water mark. |
 | `outage_block` | The store is down and the outage policy is `block`. |
 | `buffer_full` | The store is down, the policy is `allow`, and the outage buffer is full. |
 | `store_busy` | The store is slow or out of connections (it may be down). |
 | `store_error` | The store answered with an error a retry won't fix: look for a bug. |
 | `org_missing` | The key's organisation is missing from the snapshot. |
-| `no_price_book` | The request's provider has no price book (a config or catalog gap): refused whatever `on_unknown_model` says, as `403` model not priced. |
+| `provider_not_priced` | The request's provider has no price book (a config or catalog gap): refused whatever `on_unknown_model` says, as `403` model not priced. |
+
+A refusal a client is also told about carries the same name as its reason code (`x-garmr-reason`, `error.garmr.reason`): `budget_exhausted`, `model_not_priced`, `cost_not_estimable` and `provider_not_priced`. The other six are the operator's alone. Before the vocabulary freeze (milestone 4b) the first, third and last were `exhausted`, `unpriceable` and `no_price_book`: a dashboard or alert that matches those needs the new names, and the old series go stale.
 
 Notes on the numbers:
 

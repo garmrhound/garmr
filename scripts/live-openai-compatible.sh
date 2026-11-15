@@ -29,7 +29,7 @@
 # (18080 gateway, 18081 admin, 19464 metrics) with a config written for this
 # run, a throwaway admin token and a dummy Anthropic key (never used). Then,
 # through the admin API, it creates an org (new each run), a team, a
-# developer, their membership, a key and a daily budget of $1.00 and 10,000
+# member, their membership, a key and a daily budget of $1.00 and 10,000
 # tokens, and checks:
 #   1. max_completion_tokens: 5 stops at 5 tokens (finish_reason length),
 #      with the budget and request ID headers;
@@ -425,13 +425,13 @@ echo "== setting up org $RUN through the admin API"
 request="{\"slug\":\"$RUN\",\"name\":\"Live\"}"
 org="$(uuid org "$(admin POST /orgs "$request" | jq -r .id)")"
 team="$(uuid team "$(admin POST "/orgs/$org/teams" '{"slug":"live","name":"Live"}' | jq -r .id)")"
-dev="$(uuid developer "$(admin POST "/orgs/$org/developers" '{"slug":"live","display_name":"Live"}' | jq -r .id)")"
-membership="$(uuid membership "$(admin POST "/teams/$team/memberships" "{\"developer_id\":\"$dev\"}" | jq -r .id)")"
+member="$(uuid member "$(admin POST "/orgs/$org/members" '{"slug":"live","display_name":"Live"}' | jq -r .id)")"
+membership="$(uuid membership "$(admin POST "/teams/$team/memberships" "{\"member_id\":\"$member\"}" | jq -r .id)")"
 admin POST "/memberships/$membership/keys" '{"label":"live-check"}' >"$work/key.json"
 key_id="$(uuid key "$(jq -r .key.id "$work/key.json")")"
 printf 'authorization: Bearer %s\n' "$(jq -r .secret "$work/key.json")" >"$work/key-header"
 admin POST "/orgs/$org/budgets" \
-  "{\"scope\":\"developer\",\"membership_id\":\"$membership\",\"period\":\"daily\",\"limit_usd\":\"1.00\",\"limit_tokens\":$TOKEN_LIMIT}" \
+  "{\"scope\":\"member\",\"membership_id\":\"$membership\",\"period\":\"daily\",\"limit_usd\":\"1.00\",\"limit_tokens\":$TOKEN_LIMIT}" \
   >/dev/null
 echo "ok: key $key_id, daily budget \$1.00 and $TOKEN_LIMIT tokens"
 
@@ -581,7 +581,7 @@ count="${#metered[@]}"
 echo "== 4. my budget and admin spend"
 remaining() {
   curl -sS --noproxy '*' "$GATEWAY/garmr/v1/budget" -H @"$work/key-header" \
-    | jq '[.budgets[] | select(.scope == "developer" and .period == "daily") | .remaining_tokens] | first'
+    | jq '[.budgets[] | select(.scope == "member" and .period == "daily") | .remaining_tokens] | first'
 }
 # Settlements are written just after each response.
 for _ in $(seq 50); do [[ "$(remaining)" == $((TOKEN_LIMIT - total)) ]] && break; sleep 0.1; done

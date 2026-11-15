@@ -11,14 +11,9 @@
 //! `paths`: the routes and their headers. `bodies`: the body names. `logs`:
 //! the notice each call logs. `names`: the names in every response.
 
-use std::sync::LazyLock;
-
 use serde_json::Value;
 
-use crate::{
-    fixtures::{Captured, Reply},
-    is_deprecation_notice,
-};
+use crate::{fixtures::Reply, is_deprecation_notice};
 
 mod bodies;
 mod logs;
@@ -61,33 +56,16 @@ fn assert_same_answer(old: &Reply, new: &Reply, what: &str) {
     assert_eq!(old.body, new.body, "{what}");
 }
 
-/// Every warning this test binary logs, as JSON lines. One subscriber for
-/// the whole process, because one per test would race with the others:
-/// tracing caches whether a callsite is enabled from whichever thread first
-/// reaches it, and a thread with no subscriber of its own caches "no". Each
-/// test reads the lines of its own requests, by request ID.
-static WARNINGS: LazyLock<Captured> = LazyLock::new(|| {
-    let captured = Captured::default();
-    let subscriber = tracing_subscriber::fmt()
-        .json()
-        .with_max_level(tracing::Level::WARN)
-        .with_writer(captured.clone())
-        .finish();
-    tracing::subscriber::set_global_default(subscriber)
-        .expect("no other test in this binary sets a global subscriber");
-    captured
-});
-
-/// Starts keeping warnings. A test calls it before the requests whose
-/// notices it reads.
+/// Starts keeping the log ([`crate::LOG`]). A test calls it before the
+/// requests whose notices it reads.
 fn watch_warnings() {
-    LazyLock::force(&WARNINGS);
+    crate::watch_log();
 }
 
 /// The deprecation notices logged while answering `reply`, as log entries.
 fn notices_for(reply: &Reply) -> Vec<Value> {
     let id = reply.headers[REQUEST_ID].to_str().expect("a request ID");
-    WARNINGS
+    crate::LOG
         .text()
         .lines()
         .filter(|line| is_deprecation_notice(line))
