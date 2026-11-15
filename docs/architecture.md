@@ -2,12 +2,12 @@
 
 ## System context
 
-Garmr sits between developers and Anthropic. Developers hold **gateway keys** (`sk-garmr-…`); only Garmr holds the operator's **Anthropic key**.
+Garmr sits between developers and their LLM providers: Anthropic, and OpenAI-compatible servers (OpenAI, vLLM, Ollama). Developers hold **gateway keys** (`sk-garmr-…`); only Garmr holds the operators' **provider keys**.
 
 ```mermaid
 flowchart LR
     subgraph Clients["Developers"]
-        SDK["Anthropic SDK / curl<br/>key: sk-garmr-…"]
+        SDK["Anthropic or OpenAI SDK / curl<br/>key: sk-garmr-…"]
     end
 
     TLS["TLS-terminating proxy<br/>or load balancer"]
@@ -19,6 +19,7 @@ flowchart LR
     end
 
     Anthropic["Anthropic API<br/>api.anthropic.com"]
+    Providers["OpenAI-compatible providers<br/>OpenAI (hosted), vLLM, Ollama<br/>(openai_chat, [[providers]])"]
     PG[("Postgres<br/>keys, org/team/developer,<br/>audit log")]
     Prom["Prometheus<br/>(scrapes /metrics)"]
 
@@ -33,6 +34,7 @@ flowchart LR
     SDK -- "HTTPS<br/>x-api-key or Bearer" --> TLS
     TLS -- "HTTP" --> GW
     GW -- "HTTPS + operator key<br/>allowlisted headers only" --> Anthropic
+    GW -- "HTTPS (HTTP only to loopback or<br/>allow_cleartext) + that provider's key" --> Providers
     GW <-- "key snapshot at startup,<br/>reload on NOTIFY + timer" --> PG
     Config -.->|"read at startup"| GW
     Seed -.->|"applied while no orgs"| GW
@@ -47,9 +49,11 @@ What crosses each boundary:
 
 | Boundary | Allowed through |
 |---|---|
-| Client → Garmr | Any request. Only `POST /v1/messages` and `GET /garmr/v1/budget` with a valid gateway key are served; the budget endpoint shows only the caller's own and team budgets. |
+| Client → Garmr | Only `POST /v1/messages`, `POST /v1/chat/completions` and `GET /garmr/v1/budget` with a valid gateway key are served; the budget endpoint shows only the caller's own and team budgets. |
 | Garmr → Anthropic | The body unchanged. Headers from an allowlist only: `content-type`, `accept`, `anthropic-version`, `anthropic-beta`. Plus `x-api-key` set to the operator key. Redirects are never followed. |
+| Garmr → an OpenAI-compatible provider | The body unchanged, except two fields Garmr sets: `stream_options.include_usage` on streams, and, for a self-hosted provider, `max_tokens` (`max_completion_tokens` removed). Headers from an allowlist (`content-type`, `accept`), plus `Authorization: Bearer` with that provider's key, if it has one. The client's `OpenAI-Organization` and `OpenAI-Project` headers are never forwarded. Redirects are never followed. |
 | Anthropic → client | Status and body unchanged, except that 401, 403 and 3xx become 502. Headers from an allowlist only: `content-type`, `content-encoding`, `retry-after`, `request-id`, `x-should-retry`, `anthropic-ratelimit-*`. Garmr then adds its own `x-garmr-budget-*` headers, which upstream can't set and which never describe the org's budget. Garmr's own errors add `x-should-retry` and `retry-after` where they apply. |
+| Provider → client (`/v1/chat/completions`) | As above, with OpenAI's allowlist (`content-type`, `content-encoding`, `retry-after`, `x-request-id`, `x-should-retry`, up to 16 `x-ratelimit-*`). A hosted provider's error body passes through; a self-hosted one's is replaced by a static body and only its status, `retry-after`, `x-ratelimit-*` and `x-request-id` come back. Errors are in OpenAI's shape. |
 | Prometheus → metrics listener | `GET /metrics` only, on its own port (`[metrics] listen_addr`). Optional bearer token (`GARMR_METRICS_TOKEN`). Counters and gauges from memory; never Postgres. Team and model labels only, developer only if enabled. |
 | Operator → admin API | Only on the admin listener, only with the admin token or an active admin key (looked up by SHA-256 in Postgres on each request). JSON bodies up to 64 KiB, unknown fields refused. Responses never include a key hash; a new key's secret only in its create response. |
 | Garmr ↔ Postgres | Reads the key snapshot (hashes, ids, slugs) and listens on `garmr_control`. Applies migrations and the seed file at startup. Never touched by a request: authentication reads memory only. |
@@ -99,7 +103,7 @@ flowchart TB
     mybudget --> budget & identity & error
     metricsapi --> metrics & store & control
     metering --> record & usage & anthropic & openai
-    anthropic --> usage & error
+    anthropic --> usage & provider
     openai --> usage & error & provider
     error -.->|OpenAI body| openai
     metrics --> record & budget & pricing
@@ -109,7 +113,7 @@ flowchart TB
     budget --> pricing & identity & error & anthropic & openai
 ```
 
-Accounting modules depend in one direction: `usage ← pricing ← budget ← record ← metering ← proxy` (`record` uses only the `Admission` type from `budget`). `usage` holds the provider-neutral results (`Usage`, `MessageSummary`, `StreamSummary`, `StreamOutcome`) and the pricing dimensions. Each wire format's parsing sits at its provider's edge: Anthropic's is `provider::anthropic`, which imports only `usage`, `model_name` and `error`, and is used by `budget` (the request's facts), `metering` (the usage parsers) and `proxy` (the header rules). It is pure parsing, with no I/O, so it is tested on byte fixtures alone. `proxy` and `metering` reach it through a `match` on the provider's `WireFormat`.
+Accounting modules depend in one direction: `usage ← pricing ← budget ← record ← metering ← proxy` (`record` uses only the `Admission` type from `budget`). `usage` holds the provider-neutral results (`Usage`, `MessageSummary`, `StreamSummary`, `StreamOutcome`) and the pricing dimensions. Each wire format's parsing sits at its provider's edge: Anthropic's is `provider::anthropic`, which imports `usage`, `model_name` and the shared `provider` helpers (`sse`, `json`, `headers`), and is used by `budget` (the request's facts), `metering` (the usage parsers) and `proxy` (the header rules). The OpenAI Chat edge, `provider::openai`, is used the same way. It is pure parsing, with no I/O, so it is tested on byte fixtures alone. `proxy` and `metering` reach it through a `match` on the provider's `WireFormat`.
 
 The dotted edges are the deliberate cycles. `error` renders OpenAI's body through `provider::openai::error`, which reads `GatewayError`. `lib.rs` defines `AppState` and builds the router from `auth` and `proxy`, while those two modules take `AppState` as their axum state. `config` validates `[[providers]]` with `provider`'s enums (`WireFormat`, `StreamUsage`, `Quirks`, `UpstreamAuth`) and its cleartext rule, while the registry is built from `config`'s validated `UpstreamConfig` and `ProviderConfig`. Cycles between modules inside one crate are normal in Rust. `keygen`'s tests also use `auth` and the seed parser, and `main` also uses `admin::seed` and `admin_api` (the admin listener's router, over `admin`, `control` and `pricing`); those edges, and the `admin`, `admin_api`, `money`, `period` and `policy` modules, are not shown.
 
@@ -201,16 +205,21 @@ classDiagram
         -Provider anthropic
         -Vec~Provider~ others
         -HashMap openai_chat of index
-        +from_config(upstream, providers) Result of Providers
+        -Option forward of index
+        +from_config(anthropic, others) Result of Providers
         +anthropic() Provider
         +get(slug) Option of Provider
         +route(format, model) Option of Provider
+        +route_chat(model) Option of Routed
     }
     class Provider {
         -String slug
         -Quirks quirks
         -Option~String~ catalog
         -BTreeMap models of ModelConfig
+        -Option~ModelConfig~ default_model
+        -Option~Arc~Catalog~~ prices
+        -UnlistedModels unlisted_models
         -Upstream upstream
     }
     class KeyStore {
@@ -238,7 +247,7 @@ classDiagram
         -WireFormat format
         -Client client
         -Url endpoint
-        -Option~HeaderValue~ auth_header
+        -Option~AuthHeader~ auth
     }
     class Identity {
         +Uuid key_id, membership_id

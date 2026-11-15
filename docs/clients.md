@@ -1,6 +1,6 @@
 # Connecting clients
 
-Anything that speaks Anthropic's Messages API can use Garmr by changing two settings: the base URL (Garmr's) and the key (a Garmr key, `sk-garmr-…`, from the [admin API](admin-api.md#give-a-developer-a-key)). Garmr accepts the key as `x-api-key` or `Authorization: Bearer`, and sends your real Anthropic key upstream itself.
+Anything that speaks Anthropic's Messages API, or OpenAI's Chat Completions API, can use Garmr by changing two settings: the base URL (Garmr's) and the key (a Garmr key, `sk-garmr-…`, from the [admin API](admin-api.md#give-a-developer-a-key)). Garmr accepts the key as `x-api-key` or `Authorization: Bearer`, and sends each provider's own key upstream itself. Anthropic clients use `/v1/messages`; OpenAI SDK clients use [`/v1/chat/completions`](#openai-sdk-clients).
 
 Two kinds of client call Garmr, and they need different things:
 
@@ -84,7 +84,7 @@ client = anthropic.Anthropic(
 )
 ```
 
-The TypeScript, Java, Go and other SDKs take the same two settings (`baseURL`/`base_url` and the API key, or the `ANTHROPIC_BASE_URL` and `ANTHROPIC_API_KEY` environment variables). Garmr's errors use Anthropic's error shape, so SDKs handle them as usual:
+The TypeScript, Java, Go and other SDKs take the same two settings (`baseURL`/`base_url` and the API key, or the `ANTHROPIC_BASE_URL` and `ANTHROPIC_API_KEY` environment variables). On `/v1/messages`, Garmr's errors use Anthropic's error shape, so SDKs handle them as usual (for `/v1/chat/completions`, see [OpenAI SDK clients](#openai-sdk-clients)):
 
 - **403 `permission_error`**: a budget is used up (the message names it), or the model has no price under `on_unknown_model = block`. Sent with `x-should-retry: false`, so SDKs don't retry it.
 - **500 `api_error`** ("the request's cost cannot be estimated"): the estimate can't be priced. The same request would fail the same way, so `x-should-retry: false`.
@@ -93,9 +93,66 @@ The TypeScript, Java, Go and other SDKs take the same two settings (`baseURL`/`b
 
 Anthropic's SDKs read `x-should-retry` before the status code. Other errors (502, 504 and the rest) carry neither header, so the client's own defaults apply.
 
+## OpenAI SDK clients
+
+Point `base_url` at Garmr's `/v1` and use a gateway key. The model name picks the provider: it must be a model a `[[providers]]` entry of format `openai_chat` lists, or a dated snapshot of one of the OpenAI catalog's models (`gpt-6-luna-2026-11-01`). An unlisted model is a `404`, unless one provider forwards unlisted models ([operations](operations.md#models-no-provider-lists)). The model name is also the upstream's model name, so a self-hosted server needs its own name here.
+
+```python
+from openai import OpenAI
+
+client = OpenAI(
+    base_url="https://garmr.internal.example/v1",
+    api_key="sk-garmr-…",  # the gateway key, not an OpenAI key
+)
+reply = client.chat.completions.create(
+    model="gpt-6-luna",
+    messages=[{"role": "user", "content": "Hello"}],
+    max_completion_tokens=256,
+)
+```
+
+```sh
+curl https://garmr.internal.example/v1/chat/completions \
+  -H "Authorization: Bearer sk-garmr-…" \
+  -H "content-type: application/json" \
+  -d '{"model": "gpt-6-luna", "max_completion_tokens": 256,
+       "messages": [{"role": "user", "content": "Hello"}]}'
+```
+
+**Streaming.** Garmr sets `stream_options.include_usage` on every streamed request, even when the client sent `false`, so the stream always ends with one more chunk before `[DONE]`: `"choices": []` and the `usage` object. The SDKs handle it, but code that reads `choices[0]` from every chunk must skip the empty one:
+
+```python
+stream = client.chat.completions.create(
+    model="gpt-6-luna",
+    messages=[{"role": "user", "content": "Hello"}],
+    stream=True,
+)
+for chunk in stream:
+    if not chunk.choices:  # the final usage chunk
+        continue
+    print(chunk.choices[0].delta.content or "", end="")
+```
+
+A stream that ends without that chunk is charged its estimate, and its record is marked uncertain. Garmr doesn't change anything else in the body except `max_tokens`, which it sends for self-hosted providers in place of `max_completion_tokens` (see the [README](../README.md#api-surface)).
+
+**Errors.** Errors on this route use OpenAI's shape, `{"error": {"message", "type", "param", "code"}}`, whatever the status:
+
+| Situation | Status | `type` / `code` | Notes |
+|---|---|---|---|
+| Missing, unknown or revoked key | 401 | `invalid_request_error` / `invalid_api_key` | |
+| Model no provider lists (or a Claude model) | 404 | `invalid_request_error` / `model_not_found` | `param`: `model` |
+| Field Garmr can't price or bound (`audio`, `web_search_options`, `prediction`, `n` out of range, a repeated or odd-case field) | 400 | `invalid_request_error` | `param` names the field |
+| Budget used up | 403 | `insufficient_quota` / `insufficient_quota` | `x-should-retry: false` |
+| Model Garmr can't price, under `on_unknown_model = block` | 403 | `invalid_request_error` / `model_not_priced` | `param`: `model`; `x-should-retry: false` |
+| Body over 32 MiB | 413 | `invalid_request_error` / `request_too_large` | |
+| Budget store or large-body slots busy | 503 | `server_error` | `x-should-retry: true`, `retry-after: 1` |
+| Provider unreachable, timed out, or its key rejected (401/403) | 502 or 504 | `server_error` | the provider's key is never named |
+| Hosted provider's own error (OpenAI) | as sent | as sent | passed through |
+| Self-hosted provider's error (vLLM, Ollama) | as sent | `upstream_error` / `rate_limit_exceeded`, `client_error` or `server_error` | the provider's text is never shown |
+
 ## Seeing what is left
 
-Every admitted response carries the tightest of your own and your team's budgets, in dollars and in tokens:
+Every admitted response, on either route, carries the tightest of your own and your team's budgets, in dollars and in tokens:
 
 | Header | Example | Meaning |
 |---|---|---|
@@ -149,7 +206,8 @@ An agent on a managed platform that calls Claude through the Anthropic SDK works
 
 ## What doesn't work yet
 
-- **OpenAI-format clients** (Chat Completions): milestone 5.
+- **Translation between the two formats** (milestone 5). An OpenAI-format client can't reach a Claude model on `/v1/chat/completions` (`404`), and an Anthropic-format client can't reach an OpenAI-compatible provider: `/v1/messages` always goes to Anthropic.
+- **Providers beyond the launch set** (OpenAI, vLLM, Ollama). DeepSeek is next; the rest follow one at a time ([operations](operations.md#providers)).
 - **Tools that send requests from their vendor's cloud**, not from the developer's machine: they can't reach a Garmr on a private network.
-- **Claude through Vertex AI or Bedrock** (milestones 8 and 9), and other providers, including OpenAI-compatible upstreams (milestone 4).
-- **Endpoints other than `POST /v1/messages`** and `GET /garmr/v1/budget`: token counting, the model list, Message Batches and Files get `404`.
+- **Claude through Vertex AI or Bedrock** (milestones 8 and 9).
+- **Endpoints other than `POST /v1/messages`, `POST /v1/chat/completions` and `GET /garmr/v1/budget`**: token counting, the model list, the Responses API, embeddings, Message Batches and Files get `404`.

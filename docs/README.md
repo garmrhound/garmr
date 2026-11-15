@@ -1,6 +1,6 @@
 # Garmr internals
 
-Diagrams and guides for how Garmr works, drawn from the code as of milestone 3 (developer visibility). They are [Mermaid](https://mermaid.js.org/): GitHub renders them in place, and so do VS Code (with a Mermaid extension) and most Markdown viewers.
+Diagrams and guides for how Garmr works, drawn from the code as of milestone 4 (OpenAI-compatible providers). They are [Mermaid](https://mermaid.js.org/): GitHub renders them in place, and so do VS Code (with a Mermaid extension) and most Markdown viewers.
 
 | Document | What it explains |
 |---|---|

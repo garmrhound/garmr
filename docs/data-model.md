@@ -145,7 +145,7 @@ sequenceDiagram
     end
 ```
 
-Both inserts are idempotent: `(request_id, kind)` is the primary key, so a replayed reserve or settle is ignored and its counter change skipped. Spend counts against the periods the request **started** in. The settle steps arrive in Task 10; until then a strict hold stays at the estimate, and loose admissions count nothing.
+Both inserts are idempotent: `(request_id, kind)` is the primary key, so a replayed reserve or settle is ignored and its counter change skipped. Spend counts against the periods the request **started** in. A strict hold stays at its estimate until settlement, when the difference is applied; a loose request's reserve is 0, and its settle adds the real amount.
 
 ## Rules the database enforces
 

@@ -169,7 +169,7 @@ flowchart LR
         G1["garmr container<br/>0.0.0.0:8080, uid 65532<br/>(recommended: read-only root fs)"]
     end
 
-    Secrets[("Secret store<br/>ANTHROPIC_API_KEY, DATABASE_URL")]
+    Secrets[("Secret store<br/>ANTHROPIC_API_KEY, each provider's key, DATABASE_URL")]
     CfgFile[("gateway.toml + seed file<br/>mounted read-only")]
     PG[("Postgres 15+<br/>TLS if not local")]
     LogSys[("Log collector<br/>JSON lines from stdout")]
@@ -192,6 +192,124 @@ Points to know:
 - **Postgres outages:** a running gateway keeps accepting the keys it last loaded and logs a warning with the snapshot's age on every failed reload. The age is also `garmr_snapshot_age_seconds` on the metrics listener. Budgets follow each org's `on_store_unavailable` policy (see [budget store outages](#budget-store-outages)). It can't start without the database.
 - **Behind a load balancer, the logged peer IP is the balancer's.** `X-Forwarded-For` is deliberately ignored.
 - Garmr has **no rate limiting yet**, and a key passed in the environment is visible through `docker inspect`. The README's "Not there yet" list covers both.
+
+## Providers
+
+Anthropic is always a provider: it comes from `[upstream]`, or from an `[[providers]]` entry with `slug = "anthropic"`, which may replace `[upstream]` but not join it. Every other provider is an `[[providers]]` entry with `format = "openai_chat"`. Its models are served on `POST /v1/chat/completions`, routed by exact model name. Startup logs each provider's slug and format, never its URL.
+
+### Fields
+
+| Field | Default | Meaning |
+|---|---|---|
+| `slug` | required | Lowercase letter first, then lowercase letters, digits, `_` or `-`; 32 characters at most. Unique. `other` and `none` are reserved (they are metric labels). |
+| `format` | required | `openai_chat`, or `anthropic_messages` for the `anthropic` entry only. |
+| `base_url` | required | Including the version path (`…/v1`). Requests go to `{base_url}/chat/completions`. No user name, password, query or fragment. |
+| `api_key_env` | none | The variable holding this provider's key. Sent as `Authorization: Bearer`. Omit it for a server with no auth. See [keys](#provider-keys). |
+| `catalog` | none | `"openai"`: the built-in prices in `catalog/openai.toml`. A provider with a catalog takes no `models` or `default_model`. |
+| `quirks` | `[]` | `["ollama"]`. See [quirks](#quirks). |
+| `stream_usage` | `inject` | `inject` sets `stream_options.include_usage` on streamed requests. `always_sent` for a server that reports usage unasked. Refused on `anthropic`. |
+| `connect_timeout_secs` | `10` | As `[upstream]`: above 0, and not above the read timeout. |
+| `read_timeout_secs` | `600` | The longest silence allowed, not a total limit. |
+| `allow_cleartext` | `false` | Allows `http://` to a host that isn't loopback. See [cleartext](#cleartext). |
+| `models."<name>"` | none | A self-hosted model, priced and limited in config. Its name must be an exact model name (1 to 128 characters of `A-Z a-z 0-9 . _ : @ / -`). |
+| `default_model` | none | Rates and limits for every model of this provider that isn't in `models`. |
+| `unlisted_models` | `"refuse"` | `"forward"` sends models no provider lists here. At most one provider may. Never `anthropic`. See [models no provider lists](#models-no-provider-lists). |
+
+A model's fields are `input_usd_per_mtok` and `output_usd_per_mtok` (decimal strings, dollars per million tokens, `"0"` allowed, at most 1000), and `context_window` and `max_output_tokens` (above 0, with the output limit within the window).
+
+### Examples
+
+OpenAI, hosted. Prices come from the built-in catalog:
+
+```toml
+[[providers]]
+slug = "openai"
+format = "openai_chat"
+base_url = "https://api.openai.com/v1"
+api_key_env = "OPENAI_API_KEY"
+catalog = "openai"
+```
+
+Ollama, local. Free by policy, so its rates are `"0"`:
+
+```toml
+[[providers]]
+slug = "ollama"
+format = "openai_chat"
+base_url = "http://127.0.0.1:11434/v1"
+quirks = ["ollama"]
+
+[providers.models."llama3.1:latest"]
+input_usd_per_mtok = "0"
+output_usd_per_mtok = "0"
+context_window = 131072
+max_output_tokens = 8192
+```
+
+vLLM, on a private network. Rates are yours to set (`"0"` if the hardware is yours). `default_model` prices any other model the server is asked for:
+
+```toml
+[[providers]]
+slug = "vllm"
+format = "openai_chat"
+base_url = "http://10.0.0.5:8000/v1"
+allow_cleartext = true                       # private network only; see cleartext
+# api_key_env = "VLLM_API_KEY"               # only if vLLM runs with --api-key
+
+[providers.models."meta-llama/Llama-3.1-8B-Instruct"]
+input_usd_per_mtok = "0"                     # your own rates, or "0" for free
+output_usd_per_mtok = "0"
+context_window = 131072
+max_output_tokens = 8192
+```
+
+### Quirks
+
+- **`ollama`** marks an Ollama server. Ollama ignores `max_completion_tokens` and generates without limit unless told otherwise, so Garmr sends `max_tokens` for every provider priced in its config, Ollama or not (the cap is the client's, or the model's maximum, and never above what was reserved). Today the quirk adds nothing beyond that. It is kept so existing configs still load, and it is refused with a `catalog`, where no cap is rewritten. Any other quirk name is a config error.
+- A **hosted** provider (one with a `catalog`) enforces its own published limits, so Garmr leaves its caps alone.
+
+### Provider keys
+
+- `api_key_env` names the variable. Its value comes from the environment, or from the file that `<NAME>_FILE` names (trimmed, 64 KiB at most). It is read as a secret: never logged, and redacted in `Debug`.
+- The name must look like a variable (`A-Z`, `0-9` and `_`, up to 128 characters). It may not end in `_FILE` (Garmr reads `<NAME>_FILE` itself), start with `GARMR_`, or be `DATABASE_URL`, `GARMR_ADMIN_TOKEN`, `GARMR_METRICS_TOKEN` or `ANTHROPIC_API_KEY` (the last is the `anthropic` provider's own).
+- No two providers may read the same variable. A key belongs to one provider.
+- A key is sent only to its provider's `base_url`. Garmr's client never follows redirects and ignores proxy variables.
+- Pass the variable to the container like the others: `-e OPENAI_API_KEY`, or mount a file and set `OPENAI_API_KEY_FILE`. Compose and the README's `docker run` show the pattern.
+- No `api_key_env` means no auth header: Ollama, and a vLLM started without `--api-key`.
+
+### Cleartext
+
+`http://` to a host other than loopback (`127.0.0.1`, `::1`, `localhost`) is refused, because prompts and any key would cross the network in clear text. `allow_cleartext = true` allows it, for a private network you control. Otherwise put TLS in front of the server. The `anthropic` provider keeps `[upstream]`'s old behaviour: a startup warning, not a refusal.
+
+### Self-hosted pricing
+
+- Rates come from config. An explicit `"0"` is free by policy: the request still counts against token budgets, and its ledger row carries `configured_free` in `usage_detail`, so a configured zero is never mistaken for a computed one.
+- A model the provider doesn't list is unknown. If the provider has a `default_model`, that prices it instead; if not, the org's `on_unknown_model` applies, as for any model Garmr can't price.
+- A `default_model` never under-charges a listed model. If a request names a listed model but the response names an unlisted one, the response is priced at the dearer of the two (flagged `assumed_model`).
+- Overrides on a self-hosted provider are discounts only. The admin API refuses rates there. See [usage accounting](usage-accounting.md#openai-chat-pricing).
+
+### Models no provider lists
+
+By default an unlisted model is a `404` and is never sent. One `openai_chat` provider can take them instead, with `unlisted_models = "forward"`. The org's `on_unknown_model = "block"` still refuses a forwarded model nothing prices. The rules, the budget caveat and how to find these rows are in the section below and in [usage accounting](usage-accounting.md#forwarded-unlisted-models).
+
+### Upstream error bodies
+
+What a client sees when a provider answers with an error (any status other than 2xx, and not 401, 403 or 3xx, which become `502` for every provider so clients don't blame their own key):
+
+| Provider | Status | Body | Headers |
+|---|---|---|---|
+| Hosted (`catalog`, e.g. OpenAI) | kept | the provider's body, unchanged | the allowlisted headers |
+| Self-hosted (`models` or `default_model`, e.g. vLLM, Ollama) | kept | static: `type` `upstream_error`, `code` `rate_limit_exceeded` (429), `client_error` (other 4xx) or `server_error`, message "the upstream provider returned an error" | `retry-after`, `x-ratelimit-*`, `x-request-id` only |
+
+The self-hosted body is dropped unread, because a server's error text can name internal hosts or paths. Garmr logs the status and provider at `warn`, never the body. Accounting is the same either way: an error answer counts nothing (`upstream_error`).
+
+### Metrics labels
+
+The request, spend and token metrics carry `provider` (the slug that served the request, or `none` for a request no provider served). The model label is the exact name for a model that provider lists, else `other`. Series identity changed in milestone 4: every such series now has `provider`, Anthropic's included (`provider="anthropic"`), so counters restart under the new label set at the upgrade. Dashboards and alerts that match the exact old label set need `provider` added, or `sum without (provider)`, for example `sum without (provider) (rate(garmr_requests_total[5m]))`. Queries that already aggregate by `team` or `model` keep working. The unpriced counter is `garmr_unpriced_requests_total{provider}`. See [metrics](#metrics).
+
+### Live check
+
+`scripts/live-openai-compatible.sh` runs the gateway with a local Ollama (needs `ollama pull llama3.1:latest`, or `OLLAMA_MODEL`) and checks, against a new org, budget and key, the capped and streamed requests, the cap, the budget endpoint, the ledger, the metric labels, the refusals in OpenAI's shape and that an Ollama error never reaches the client. Without `OPENAI_API_KEY` it calls no paid API. With it, it adds one plain and one streamed request to OpenAI (`OPENAI_MODEL`, default `gpt-6-luna`), and one forwarded request to `OPENAI_UNLISTED_MODEL` (default `gpt-5.4-nano`), costing a few tokens. The latest recorded run, against Ollama 0.40.16, passed; the OpenAI pass has not been run against OpenAI yet. There is no live check for vLLM: it runs only against fake servers in the test suite until an instance is available.
 
 ## Models no provider lists
 

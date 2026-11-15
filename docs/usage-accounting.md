@@ -6,9 +6,9 @@ Budgets are charged from usage records, so the pieces that produce them are buil
 
 ```mermaid
 flowchart LR
-    AN["Anthropic response<br/>bytes"] --> MB["MeteredBody<br/>(wraps the body)"]
+    UP["Provider response<br/>bytes (Anthropic or OpenAI Chat)"] --> MB["MeteredBody<br/>(wraps the body)"]
     MB -- "same bytes,<br/>unbuffered" --> Client["Client"]
-    MB -- "copy of each chunk" --> Meter["Meter<br/>Sse / Json / Unmetered"]
+    MB -- "copy of each chunk" --> Meter["Meter<br/>Sse / ChatSse / Json / Unmetered"]
     Meter -- "at end or drop" --> BR["BodyReport<br/>usage, outcome, body_end,<br/>uncertain"]
     BR --> Rec["UsageRecorder<br/>+ identity, model, request ID,<br/>statuses, latency"]
     Rec --> UR["UsageRecord"]
@@ -129,7 +129,7 @@ Admission keeps room in the queue for every request it lets in (`store::backlog`
 | The provider answered with an error status | 0, flagged `upstream_error` (Anthropic's docs don't say whether these are billed; reconciliation in milestone 6 will check) |
 | 2xx, complete, usage certain, model and every price dimension known | the priced actual, flagged `exceeded_estimate` if above the estimate, `assumed_service_tier` if an OpenAI tier was missing or unknown, and `assumed_model` if a self-hosted response model wasn't listed (see [OpenAI Chat pricing](#openai-chat-pricing)) |
 | Anything else: cut short, errored mid-stream, client gone, usage missing or uncertain, unpriceable | the larger of the estimate and the priced known part, flagged with the reasons and `counted_estimate` |
-| A forwarded model nothing prices (an unpriced ticket; see [forwarded unlisted models](#forwarded-unlisted-models)) | complete and certain: the real tokens at $0, `completed`, flagged `unpriced`; otherwise the larger of the estimated and known tokens at $0, flagged `unpriced` and `counted_estimate`. If the response names a model the book prices, it is priced as usual |
+| A forwarded model nothing prices | See [forwarded unlisted models](#forwarded-unlisted-models): the one flagged $0 settlement. |
 
 A replayed settlement changes nothing (the ledger's key), spend counts against the periods the request started in, and the price is as of its start.
 

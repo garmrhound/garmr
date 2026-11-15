@@ -2,9 +2,9 @@
 
 A lean LLM gateway, written in Rust, that enforces **dollar and token budgets per developer and per team**.
 
-Garmr sits between your developers and Anthropic. Each developer gets their own gateway key. Garmr checks the key, forwards the request with your real Anthropic key, streams the response back untouched, and writes one usage record per request saying who spent what.
+Garmr sits between your developers and their LLM providers: Anthropic, and OpenAI-compatible servers such as OpenAI, vLLM and Ollama. Each developer gets their own gateway key. Garmr checks the key, forwards the request with the provider's own key, streams the response back untouched, and writes one usage record per request saying who spent what.
 
-> **Status: milestones 2a, 2b and 3 complete (budgets, admin keys, developer visibility).** Garmr authenticates, proxies and meters `POST /v1/messages`, streaming included. Keys, orgs, teams, developers, budgets and policies live in Postgres, and a revoked key normally stops working within a second (at most `refresh_interval_secs`, 30 s by default, while Postgres is reachable). Requests are checked against budgets before they are sent, strictly or loosely per org (a team can only tighten its org's settings), and each response's real cost is counted against them afterwards.
+> **Status: milestones 2a, 2b and 3 complete (budgets, admin keys, developer visibility); milestone 4 (OpenAI-compatible providers) is nearly done.** Garmr authenticates, proxies and meters `POST /v1/messages` (Anthropic) and `POST /v1/chat/completions` (OpenAI Chat: OpenAI, vLLM and Ollama), streaming included. Keys, orgs, teams, developers, budgets and policies live in Postgres, and a revoked key normally stops working within a second (at most `refresh_interval_secs`, 30 s by default, while Postgres is reachable). Requests are checked against budgets before they are sent, strictly or loosely per org (a team can only tighten its org's settings), and each response's real cost is counted against them afterwards.
 
 ## Quick start with Docker Compose
 
@@ -74,7 +74,7 @@ client = anthropic.Anthropic(
 )
 ```
 
-OpenAI SDK clients point `base_url` at Garmr's `/v1` and use the same gateway key; the model name picks the provider (an `openai_chat` entry under `[[providers]]`):
+OpenAI SDK clients point `base_url` at Garmr's `/v1` and use the same gateway key. The model name picks the provider, an `openai_chat` entry under `[[providers]]` (see [providers](docs/operations.md#providers)):
 
 ```python
 from openai import OpenAI
@@ -107,7 +107,7 @@ docker run --rm -p 127.0.0.1:8080:8080 --stop-timeout 10 \
   garmr
 ```
 
-Inside the container, `127.0.0.1` is the container itself: point `DATABASE_URL` at a host the container can reach (with Docker Desktop and the compose Postgres, `host.docker.internal`). Don't publish Postgres beyond loopback, and use `sslmode=verify-full` for a remote one. A seed file needs its own read-only mount, at the path `seed_file` names.
+A provider's key is passed the same way as `ANTHROPIC_API_KEY` (`-e OPENAI_API_KEY`, or a mounted file and `OPENAI_API_KEY_FILE`). Inside the container, `127.0.0.1` is the container itself: point `DATABASE_URL` at a host the container can reach (with Docker Desktop and the compose Postgres, `host.docker.internal`). Don't publish Postgres beyond loopback, and use `sslmode=verify-full` for a remote one. A seed file needs its own read-only mount, at the path `seed_file` names.
 
 The hardening flags are optional, but Garmr runs fine with all of them. It only reads its config, talks to Postgres and Anthropic, and listens on an unprivileged port.
 
@@ -139,8 +139,10 @@ Settings come from a TOML file. Its path is `GATEWAY_CONFIG`, defaulting to `con
 | `metrics.listen_addr` | `127.0.0.1:9464` | Prometheus metrics: `GET /metrics` only, from memory. The listener is off unless the file has a `[metrics]` section. It may not share a port with the gateway or the admin API; anything but loopback logs a warning. See [metrics](docs/operations.md#metrics). |
 | `metrics.per_developer` | `false` | Adds a `developer` label to the request and spend metrics: one series per developer. |
 
-The request, spend and token metrics carry a `provider` label (since milestone 4), Anthropic's series included (`provider="anthropic"`). That changes their series identity: a dashboard or alert that matches on the exact label set needs the new label, or `sum without (provider)`. See [metrics](docs/operations.md#metrics).
+| `[[providers]]` | none | Other providers (OpenAI, vLLM, Ollama and others): slug, base URL, key variable, models and prices, and whether unlisted models are forwarded to one. See [providers](docs/operations.md#providers). |
 | `database.seed_file` | none | A seed file ([`config/seed.example.toml`](config/seed.example.toml)) applied at startup while the database has no orgs: orgs, teams, developers, memberships, keys (by hash), budgets, policies and price overrides. Checked in full before anything is written, then applied in one transaction. |
+
+The request, spend and token metrics carry a `provider` label (since milestone 4), Anthropic's series included (`provider="anthropic"`). That changes their series identity: a dashboard or alert that matches on the exact label set needs the new label, or `sum without (provider)`. See [metrics](docs/operations.md#metrics).
 
 Gateway keys are no longer listed in this file. A config that still has a `[[keys]]` table is refused, with a message saying to move the entries to the seed file.
 
@@ -151,6 +153,7 @@ Gateway keys are no longer listed in this file. A config that still has a `[[key
 | `GARMR_ADMIN_TOKEN` | Required when `[admin]` is set. The admin API's bearer token, at least 32 bytes (`openssl rand -hex 32`). Never logged. |
 | `GARMR_METRICS_TOKEN` | Optional, when `[metrics]` is set. A bearer token for `GET /metrics`, at least 32 bytes. Without it, scrapes need no token: Garmr then refuses a listener beyond loopback unless `[metrics] allow_unauthenticated = true` says it is on a private network. Never logged. |
 | `ANTHROPIC_API_KEY_FILE`, `DATABASE_URL_FILE`, `GARMR_ADMIN_TOKEN_FILE`, `GARMR_METRICS_TOKEN_FILE` | Instead of the variable itself, the path of a file holding the value (trailing newline ignored). Setting both forms is an error. |
+| A provider's `api_key_env`, such as `OPENAI_API_KEY` | Optional. Only for a `[[providers]]` entry that names it: that provider's key, read like the others (or from its `_FILE` form). Never shared between providers. See [provider keys](docs/operations.md#provider-keys). |
 | `GATEWAY_CONFIG` | Path to the config file. |
 | `RUST_LOG` | Log filter (default `info`). Usage records are always logged, whatever this says. |
 
@@ -165,18 +168,19 @@ Each authenticated request produces exactly one JSON log line with target `usage
 | `request_id` | The same value as the `x-garmr-request-id` response header. |
 | `org`, `team`, `developer`, `key_id`, `key_label` | Who made the request: the slugs of the key's org, team and developer, and the key's id (a UUID) and label. |
 | `model` | The model named in the request: cut to 128 characters, and replaced by `invalid` if it contains anything but model-name characters. The client supplies it, so treat it as a label. |
-| `status`, `upstream_status` | What the client got, and what Anthropic returned (these differ when, for example, Anthropic rejects your key). |
+| `provider` | The slug of the provider that served the request. Empty if no provider was routed. |
+| `status`, `upstream_status` | What the client got, and what the provider returned (these differ when, for example, the provider rejects Garmr's key). |
 | `stream` | Whether the response was streamed (SSE). |
-| `response_model` | The model Anthropic says it used, cleaned the same way as `model`. This is the model that will be priced. |
-| `input_tokens`, `output_tokens`, `cache_creation_input_tokens`, `cache_read_input_tokens` | Tokens as reported by Anthropic. |
+| `response_model` | The model the provider says it used, cleaned the same way as `model`. This is the model that will be priced. |
+| `input_tokens`, `output_tokens`, `cache_creation_input_tokens`, `cache_read_input_tokens` | Tokens as reported by the provider. For an OpenAI-format provider these are uncached input, output, cache writes and cache reads. |
 | `cache_creation_5m_input_tokens`, `cache_creation_1h_input_tokens` | How the cache writes split between the 5-minute and 1-hour cache. |
 | `web_search_requests`, `web_fetch_requests` | Server-side web searches and fetches, which are billed per use. |
-| `service_tier`, `inference_geo`, `speed` | Settings that change the price: `standard` / `priority` / `batch`, `global` / `us`, `standard` / `fast`. Any other value, or one that contradicts an earlier one in the same stream, is logged as `unknown` (never the raw text) and makes the record uncertain. |
+| `service_tier`, `inference_geo`, `speed` | Anthropic's settings that change the price: `standard` / `priority` / `batch`, `global` / `us`, `standard` / `fast`. Any other value, or one that contradicts an earlier one in the same stream, is logged as `unknown` (never the raw text) and makes the record uncertain. An OpenAI-format provider's tier is in the ledger's `usage_detail`, not here. |
 | `usage_known` | Whether Anthropic reported usage at all. |
 | `usage_uncertain` | The counts or price may be too low: a client disconnected, a connection dropped after sending, a response was unreadable, or it lacked a required count or model. These records are logged at `warn`. |
 | `outcome`, `body_end` | How the response ended: `completed` / `errored` / `truncated`, and `complete` / `upstream_failed` / `client_gone`. |
 | `latency_ms` | Time from the start of the request until the record was written. |
-| `upstream_request_id` | Anthropic's `request-id` for the request, to quote to Anthropic support. `invalid` if the header was malformed; empty if Anthropic never answered. |
+| `upstream_request_id` | The provider's request ID for the request (`request-id` from Anthropic, `x-request-id` from an OpenAI-format provider), to quote to its support. `invalid` if the header was malformed; empty if the provider never answered. |
 | `enforcement`, `estimated_cost_micros`, `held_micros` | How the request was admitted against budgets: `strict` or `loose`, its estimated cost and what was held for it, in millionths of a dollar. Empty for a request that was refused or never admitted. A strict request holds its estimate; a loose one holds nothing. |
 
 Records never contain prompts, responses or keys. Requests with a bad gateway key get no usage record. Instead, Garmr logs a `warn` line with the caller's IP, at most one per second.
@@ -186,10 +190,10 @@ Records never contain prompts, responses or keys. Requests with a bad gateway ke
 - **Keys are generated, never chosen by hand.** `garmr keygen` uses 256 bits from the operating system's secure random generator. Garmr stores only a plain SHA-256 of each key, which is safe *because* the keys are high-entropy. A short hand-made key would be easy to brute-force from its hash, so they are not supported. The `sk-garmr-` prefix lets secret scanners (GitHub, gitleaks) spot leaked keys.
 - **Config and seed files hold no usable secret.** Only key hashes go in a seed file; Postgres stores only hashes too. The Anthropic key and the database URL come only from the environment, or from files it names.
 - **Authentication never waits for the database.** Each gateway keeps every usable key in memory and reloads on a change notice, on reconnect and every 30 seconds. While Postgres is down, keys it last loaded keep working, and nothing else does.
-- **Garmr speaks plain HTTP.** Keep `listen_addr` on loopback, or put a TLS-terminating proxy or load balancer in front of it. Otherwise gateway keys cross the network in clear text. Upstream traffic to Anthropic uses TLS, and Garmr warns at startup if `base_url` is plain `http` to a non-local host.
+- **Garmr speaks plain HTTP.** Keep `listen_addr` on loopback, or put a TLS-terminating proxy or load balancer in front of it. Otherwise gateway keys cross the network in clear text. Upstream traffic uses TLS when a provider's `base_url` is `https`. A `[[providers]]` entry refuses plain `http` to a non-local host unless it sets `allow_cleartext = true`, and `[upstream]` gets a startup warning.
 - **Behind a load balancer**, the IP logged for rejected keys is the balancer's. Garmr deliberately ignores `X-Forwarded-For`, because any client can forge it.
-- **Your Anthropic key goes only to `upstream.base_url`, never to clients**, so point `base_url` only at a host you trust. Upstream request headers are built from an allowlist, so the gateway key, cookies and proxy headers are dropped. Redirects are never followed. Environment proxy variables are ignored. If Anthropic rejects your key (`401`/`403`), callers see `502`, so they don't blame their own key.
-- **Limits:** request bodies up to 32 MB (the Messages API limit). A body over the limit gets an Anthropic-style `413 request_too_large`. A body that isn't one JSON object, lacks a positive `max_tokens`, repeats a field (Garmr and Anthropic might read different copies), or gives a tool `max_uses` over 1000 gets `400` without reaching Anthropic.
+- **Each provider's key goes only to its own `base_url`, never to clients**, so point a `base_url` only at a host you trust. Upstream request headers are built from an allowlist, so the gateway key, cookies and proxy headers are dropped. Redirects are never followed. Environment proxy variables are ignored. If a provider rejects its key (`401`/`403`), callers see `502`, so they don't blame their own key.
+- **Limits:** request bodies up to 32 MB (the Messages API limit). A body over the limit gets an Anthropic-style `413 request_too_large`. `/v1/chat/completions` has the same limit and answers in OpenAI's shape; a body with a field Garmr can't price or bound (such as `audio` or `web_search_options`) gets a `400` naming the field. A body that isn't one JSON object, lacks a positive `max_tokens`, repeats a field (Garmr and Anthropic might read different copies), or gives a tool `max_uses` over 1000 gets `400` without reaching Anthropic.
 
 ### Not there yet (know these before deploying)
 
@@ -211,20 +215,51 @@ Records never contain prompts, responses or keys. Requests with a bad gateway ke
 - **Strict reserves the most a request could cost.** Every request holds its full `max_tokens` (and the estimate of its input) until it settles, so near a cap a large request can be refused even when its real cost would fit. Loose never refuses for that, but can overshoot a cap by whatever is in flight when it runs out.
 - **Prices change only with releases.** The built-in catalogs (`catalog/anthropic.toml`, `catalog/openai.toml`) are updated by hand from each provider's pricing page; until the pricing API exists, a price change needs a new release or an org price override. Self-hosted providers take their rates from config.
 - **Large bodies are parsed a few at a time.** Bodies over 1 MiB are parsed (and rewritten) on blocking threads, at most 8 at once per gateway across both routes; a request that waits more than a second for its turn gets a retryable `503` (`x-should-retry: true`, `retry-after: 1`).
-- **Forwarded unpriced models don't count against dollar budgets until milestone 13: a dollar-only budget doesn't cap them at all.** Give such teams a token budget. With `unlisted_models = "forward"` on a provider, a model no provider lists is sent to it; if nothing prices it (and the org's `on_unknown_model` isn't `block`), it is held against token budgets only and settles at its real tokens and $0, flagged `unpriced`. Back-pricing those entries once the model has a price is milestone 13. The default, `refuse`, sends only listed models. See [usage accounting](docs/usage-accounting.md#forwarded-unlisted-models).
-- **Overrides on OpenAI-format providers are discount-only.** The admin API refuses an override with rates for an `openai_chat` provider (`422 rates_not_supported`), and one for a provider the gateway isn't configured with prices for (`422 unknown_provider`). A seed file isn't checked against the config: if it (or an older gateway) wrote a rate override for such a provider, the gateway ignores the whole override, its discount included, and logs a warning once per org and override version.
+- **Forwarded unlisted models don't count against dollar budgets, and no dollar cap applies to them, until milestone 13.** With `unlisted_models = "forward"` on a provider, a model no provider lists is sent to it. If nothing prices it (and the org's `on_unknown_model` isn't `block`), it is held against token budgets only and settles at its real tokens and $0, flagged `unpriced`. Give such teams a token budget. Back-pricing is milestone 13, and refusing these requests from dollar-only budgets is considered for it too. See [models no provider lists](docs/operations.md#models-no-provider-lists) and [usage accounting](docs/usage-accounting.md#forwarded-unlisted-models).
+- **Rate overrides on OpenAI-format providers aren't supported; only discounts apply.** The admin API refuses an override with rates for an `openai_chat` provider (`422 rates_not_supported`), and one for a provider the gateway isn't configured with prices for (`422 unknown_provider`). The seed file, and the admin service beneath the API, still accept a rate override for such a provider. The gateway then ignores the whole override, discount included, and logs a warning once per org and override version. Rate overrides for these providers come later.
+- **Translation is milestone 5.** `/v1/chat/completions` reaches only OpenAI-compatible providers. An OpenAI-format client can't reach a Claude model there (`404`), and an Anthropic-format client can't reach OpenAI, vLLM or Ollama.
+- **Only the launch set is supported.** OpenAI, vLLM and Ollama. DeepSeek is next; Groq, Fireworks, Mistral, xAI, Together and Azure follow one at a time, each with its quirks and a live check. vLLM has no live check yet: it is tested against fake servers only. Gemini waits for Vertex AI (milestone 8).
+- **OpenAI pricing leaves some things out.** Batch, 12-hour cache writes (Responses API only), the 10% uplift for regional processing (a response doesn't report it) and models the catalog doesn't list (refused, or forwarded as above) are not priced. A `scale` or other unknown service tier is priced at the dearest tier Chat Completions can reach, and flagged. Audio input or output, `web_search_options` and `prediction` are refused with a `400`. The Responses API isn't served. See [OpenAI Chat pricing](docs/usage-accounting.md#openai-chat-pricing).
+- **The estimate is bytes ÷ 3.** Dense input (CJK text, base64 inside text) can have more tokens than that. The estimate is clamped to the model's context window, and settlement charges the real usage, so only strict mode's overshoot can widen. Revisit with a per-script estimate if overshoot shows up.
+- **Ollama's cap relies on its OpenAI endpoint.** Garmr caps output with `max_tokens`, which Ollama honours there, and its native fields (`num_predict`) don't override it. Re-check that on each Ollama upgrade.
 
 ## API surface
 
 | Route | Auth | Notes |
 |---|---|---|
 | `POST /v1/messages` | gateway key | Anthropic Messages API, streaming and non-streaming. Always the `anthropic` provider. |
-| `POST /v1/chat/completions` | gateway key | OpenAI Chat Completions, streaming and non-streaming, passed through to the `openai_chat` provider that lists the requested model (exact name). A model no provider lists, a Claude model included, is `404 model_not_found` (translation is milestone 5), unless one provider sets `unlisted_models = "forward"`: then it goes there (see "Not there yet"). A dated snapshot of a catalog model (`gpt-6-astra-2026-11-01`) routes and is priced as that model. Garmr changes only two fields: `stream_options.include_usage` is forced on for streams, and a self-hosted (config-priced) provider gets `max_tokens` capped at what was reserved, with `max_completion_tokens` removed. Errors, authentication's included, are in OpenAI's shape. A provider's own error answer is passed through from a hosted (catalog-priced) provider such as OpenAI; from a self-hosted (config-priced) one such as vLLM or Ollama, only its status, `retry-after`, `x-ratelimit-*` and `x-request-id` come back, with a static `upstream_error` body, since its text may name internal hosts. |
+| `POST /v1/chat/completions` | gateway key | OpenAI Chat Completions, streaming and non-streaming, passed through to the `openai_chat` provider that lists the requested model (exact name). A model no provider lists, a Claude model included, is `404 model_not_found` (translation is milestone 5), unless one provider sets `unlisted_models = "forward"`: then it goes there (see "Not there yet"). A dated snapshot of a catalog model (`gpt-6-astra-2026-11-01`) routes and is priced as that model. Garmr changes two things in the body: `stream_options.include_usage` is forced on for streams, and a self-hosted (config-priced) provider gets `max_tokens` capped at what was reserved, in place of `max_completion_tokens`. Errors, authentication's included, are in OpenAI's shape. A provider's own error answer is passed through from a hosted (catalog-priced) provider such as OpenAI; from a self-hosted (config-priced) one such as vLLM or Ollama, only its status, `retry-after`, `x-ratelimit-*` and `x-request-id` come back, with a static `upstream_error` body, since its text may name internal hosts. |
 | `GET /garmr/v1/budget` | gateway key | The caller's own and team budgets: what is left, in dollars and tokens, and the tightest of each. Never the org's. Bounded to a quarter of the database pool (four at most) per gateway. See [connecting clients](docs/clients.md#seeing-what-is-left). |
 | `GET /healthz` | none | Returns `ok`. |
 | anything else | none | `404 not_found_error` (Anthropic's shape). Logged as "no such route" with the method and path (never the query; a segment that looks like a key, or is over 32 bytes, is `<redacted>`), at most one line a second, so you can see what clients ask for. |
 | `GET /metrics` | none, or `GARMR_METRICS_TOKEN` | Only on the metrics listener (`[metrics] listen_addr`, default `127.0.0.1:9464`, off unless configured). Prometheus text format, from memory, so it works while Postgres is down. See [metrics](docs/operations.md#metrics). |
 | `/admin/v1/…` | admin token or admin key | Only on the admin listener (`[admin] listen_addr`). Orgs, teams, developers, memberships, keys, admin keys, budgets, policies and price overrides; current spend, the price catalog and the audit log. Described in [`docs/admin-api.openapi.yaml`](docs/admin-api.openapi.yaml); see [operations](docs/operations.md#admin-api). |
+
+Admin API routes (`/admin/v1`, on the admin listener only; each needs the bootstrap token or an admin key, see [admin API](docs/admin-api.md)):
+
+| Method | Path |
+|---|---|
+| `GET`, `POST` | `/orgs` |
+| `PATCH` | `/orgs/{id}` |
+| `GET`, `POST` | `/orgs/{id}/teams` |
+| `PATCH` | `/teams/{id}` |
+| `GET`, `POST` | `/orgs/{id}/developers` |
+| `PATCH` | `/developers/{id}` |
+| `GET`, `POST` | `/teams/{id}/memberships` |
+| `DELETE` | `/memberships/{id}` |
+| `GET`, `POST` | `/memberships/{id}/keys` |
+| `PATCH` | `/keys/{id}` |
+| `POST` | `/keys/{id}/revoke` |
+| `GET`, `POST` | `/orgs/{id}/budgets` |
+| `POST` | `/orgs/{id}/budgets/disable` |
+| `GET`, `POST` | `/orgs/{id}/policies` |
+| `GET` | `/orgs/{id}/policy`, `/teams/{id}/policy` |
+| `GET`, `POST` | `/orgs/{id}/price-overrides` |
+| `GET` | `/orgs/{id}/spend` |
+| `GET` | `/catalog` (`?provider=<slug>` for another provider's prices) |
+| `GET` | `/audit` |
+| `GET`, `POST` | `/admin-keys` |
+| `POST` | `/admin-keys/{id}/revoke` |
 
 Errors use Anthropic's error shape (`{"type":"error","error":{"type":…,"message":…}}`), so SDKs handle them as usual; on `/v1/chat/completions` they use OpenAI's (`{"error":{"message","type","param","code"}}`: `invalid_api_key` for a bad key, `model_not_found`, a 400 naming its `param`, and `insufficient_quota` with status 403 for a budget refusal). Every response carries `x-garmr-request-id`, and the provider's own request ID header (`request-id`, or OpenAI's `x-request-id`) is passed through. An admitted response also carries `x-garmr-budget-remaining-usd` and related headers for the caller's tightest own or team budget. A budget refusal sends `x-should-retry: false`; a briefly unavailable store sends `x-should-retry: true` with `retry-after: 1`.
 
@@ -260,7 +295,7 @@ scripts/live-openai-compatible.sh
 OPENAI_API_KEY=sk-... scripts/live-openai-compatible.sh   # also OpenAI, on gpt-6-luna: a few tokens
 ```
 
-It starts the compose Postgres and runs the gateway itself on ports 18080, 18081 and 19464, with an Ollama provider at $0 and a throwaway admin token. Through the admin API it sets up a new org and a key with a daily budget of $1.00 and 10,000 tokens, then checks a capped request, a stream that asked for no usage, the configured output maximum, the budget endpoint and admin spend, the ledger rows, the metrics labels, the refusals in OpenAI's error shape, and that an Ollama error body never reaches the client. Without `OPENAI_API_KEY` it calls no paid API.
+It starts the compose Postgres and runs the gateway itself on ports 18080, 18081 and 19464, with an Ollama provider at $0 and a throwaway admin token. Through the admin API it sets up a new org and a key with a daily budget of $1.00 and 10,000 tokens, then checks a capped request, a stream that asked for no usage, the configured output maximum, the budget endpoint and admin spend, the ledger rows, the metrics labels, the refusals in OpenAI's error shape, and that an Ollama error body never reaches the client. Without `OPENAI_API_KEY` it calls no paid API. With it, the script also sends a plain and a streamed request to OpenAI, then restarts the gateway with `unlisted_models = "forward"` and sends one forwarded request. See [the live check](docs/operations.md#live-check).
 
 ## Roadmap
 
@@ -269,8 +304,8 @@ Re-prioritised 2026-11-06 around any provider behind one budget model; the full 
 1. Anthropic passthrough with usage records *(done)*
 2. Dollar and token budgets per developer and team *(done: 2a budgets, 2b admin service keys)*
 3. Developer visibility: remaining budget in headers and an endpoint, metrics *(done)*
-4. A second provider: OpenAI-compatible upstreams (OpenAI, vLLM, Ollama and others)
-5. An OpenAI-compatible endpoint for clients
+4. A second provider: OpenAI-compatible upstreams (OpenAI, vLLM and Ollama; nearly done, DeepSeek and the rest follow)
+5. Cross-format translation: OpenAI clients to Anthropic models, and Anthropic clients to OpenAI-compatible providers
 6. Reconciliation against each provider's own usage and cost reports
 7. Rate limits per key
 8. Google Vertex AI
@@ -278,6 +313,7 @@ Re-prioritised 2026-11-06 around any provider behind one budget model; the full 
 10. Routing, fallback and a cheaper-model action
 11. Separate gateway and admin deployables, and several instances sharing state
 12. A web UI for the admin API
+13. Back-pricing forwarded usage recorded at $0 (`unpriced`) once its model has a price
 
 Parked: SSO and roles for admins, an admin CLI, an MCP server.
 

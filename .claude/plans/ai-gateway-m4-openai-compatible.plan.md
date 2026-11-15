@@ -3,7 +3,7 @@
 **Source PRD**: `.claude/prds/ai-gateway.prd.md`
 **Selected Milestone**: 4. Second provider: OpenAI-compatible upstreams
 **Complexity**: Large. This milestone introduces the provider layer, a second client endpoint, a second usage parser and a second price model, and touches the proxy, pricing, the snapshot, the ledger and metrics.
-**Status**: IN PROGRESS. Confirmed by the user, 2026-11-06. Tasks 1–10 and 8b done (Task 8b's reviews follow); see Progress.
+**Status**: IN PROGRESS. Confirmed by the user, 2026-11-06. Tasks 1–11 and 8b done (Task 8b's reviews follow); Task 12 (review and checkpoint) is next. See Progress.
 
 ## Summary
 
@@ -275,7 +275,7 @@ The gateway ran locally against Ollama 0.40.15 (`llama3.1:latest`, $0 in config,
 
 Found for later tasks:
 - **Done in Task 9:** the metrics label Ollama models `model="other"`, because the model labels come only from the Anthropic catalog.
-- (Task 11) `config/gateway.example.toml` still says requests to these providers "aren't served yet".
+- (Task 11) `config/gateway.example.toml` still says requests to these providers "aren't served yet". **Done in Task 11:** the wording had already changed (it says OpenAI Chat providers serve `/v1/chat/completions`); checked, no change needed.
 - (Minor, existing wording) A request too big for what is left is refused with "daily budget exhausted", even when the budget isn't used up.
 
 - **Task 9 done** (2026-11-15; the reviews follow).
@@ -333,6 +333,19 @@ Found for later tasks:
   - **No `exceeded_estimate` on an unpriced ticket (Rust LOW 1).** A $0 estimate makes it noise; no extra flag was needed (the requested and response model columns show the alias).
   - **README (Rust LOW 3).** "Not there yet" now says a dollar-only budget doesn't cap forwarded models until milestone 13.
   - **Validation**: fmt, clippy (`-D warnings`), `cargo doc` (`-D warnings`) and `cargo deny` clean; 1069 passed, 5 ignored; line coverage 96.91%; the live script without `OPENAI_API_KEY`: PASS in 19 s.
+
+- **Task 11 done** (2026-11-15; docs only, no `.rs` files changed).
+  - **`docs/operations.md`**: a new "Providers" section before "Models no provider lists": every field, OpenAI, Ollama and vLLM examples, quirks, provider keys, cleartext, self-hosted pricing, the upstream error-body rule, the metrics labels and the dashboard change, and the live check. The forwarding section stays the one full rule set; the README and usage accounting link to it.
+  - **`docs/clients.md`**: "OpenAI SDK clients" (base URL with `/v1`, Python and curl, a streaming note on the empty-`choices` usage chunk, and a per-route error table). The Anthropic error bullets say they apply to `/v1/messages`. "What doesn't work yet" rewritten.
+  - **`docs/usage-accounting.md`**: the pipeline diagram names both formats' meters. The settlement row for a forwarded model links to its section instead of restating it.
+  - **`docs/architecture.md`**: system context shows the providers; the boundary table covers both routes and each provider's key; class diagram fields match `provider/` (`Upstream.auth`, `Provider`'s default model, prices and unlisted policy, `Providers.forward`); the `anthropic` module's edges.
+  - **`docs/request-flow.md`** (the Anthropic participant names section 8's provider), **`docs/data-model.md`** (a stale "settle steps arrive in Task 10" sentence), **`docs/README.md`** (milestone 4).
+  - **`README.md`**: status line; OpenAI setup points to the provider guide; the config table gets `[[providers]]` and the metrics paragraph moves out of the middle of the table; the env table gets provider keys; the usage record gets `provider` and provider-neutral wording (OpenAI's tier is in the ledger); security notes say each provider's key and cleartext rule; the API surface chat row is corrected and all 31 admin routes are listed (checked against `admin_api::table`); "Not there yet" drops the done or inaccurate bullets and adds translation, the launch set, the OpenAI pricing gaps, the bytes ÷ 3 limit and the Ollama cap; the roadmap has 4 nearly done, 5 as translation and 13 as back-pricing; the live-script paragraph covers the OpenAI and forwarded passes.
+  - **`config/gateway.example.toml`**: OpenAI and vLLM examples beside Ollama, as field lists after a blank line. They are not a second `# [[providers]]` block: `tests/example_config.rs` uncomments every `# ` line after that exact line, so a second block would be parsed into the same run and fail its one-provider assertion. Its test passes.
+  - **`CLAUDE.md`**: `lib` and `main` rows added (they were missing); the accounting sentence (`provider::anthropic` imports `usage`, `model_name` and the shared helpers; `provider` sits outside the chain); the provider-neutral bullet (two wire formats, the trait question closed); `cost.rs` and `chat_view.rs` in the pricing row; the `error` row.
+  - **PRD**: milestone 4's row (outcome text matches what shipped; still `in-progress` until Task 12), and the footer status.
+  - **Validation**: `cargo test` 1069 passed, 5 ignored (the example-config and OpenAPI route-table tests included); `RUSTDOCFLAGS="-D warnings" cargo doc --no-deps` clean; every relative link and anchor in the edited Markdown resolves.
+  - **Not verified here**: the Mermaid diagrams don't render on this machine (no Mermaid CLI; a cached `mermaid` package needs a DOM to parse). They were checked by reading them against the code.
 
 ## Review follow-ups
 
