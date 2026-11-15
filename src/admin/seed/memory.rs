@@ -156,7 +156,7 @@ impl Seed {
         Ok(ControlSnapshot::new(keys).with_rules(rules))
     }
 
-    /// A fresh id for every org, team, developer and membership.
+    /// A fresh id for every org, team, member and membership.
     fn ids(&self) -> Result<Ids, SeedError> {
         let mut ids = Ids::default();
         for org in &self.orgs {
@@ -180,7 +180,7 @@ impl Seed {
                 .developers
                 .get(&(membership.org.clone(), membership.developer.clone()))
                 .copied()
-                .ok_or_else(|| invalid(entry, "the developer is not in the seed"))?;
+                .ok_or_else(|| invalid(entry, "the member is not in the seed"))?;
             let key = (
                 membership.org.clone(),
                 membership.team.clone(),

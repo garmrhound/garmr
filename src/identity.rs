@@ -1,4 +1,4 @@
-//! Who is calling: maps a presented gateway key to a developer's membership
+//! Who is calling: maps a presented gateway key to a member's membership
 //! of a team in an org.
 
 use std::sync::Arc;
@@ -20,13 +20,15 @@ pub struct Identity {
     pub key_id: Uuid,
     /// The key's label within its membership, such as `laptop`.
     pub key_label: String,
-    /// The developer's membership of the team. A developer in two teams has
+    /// The member's membership of the team. A member in two teams has
     /// two memberships, each with its own keys and budget.
     pub membership_id: Uuid,
     pub org_id: Uuid,
     pub org: String,
     pub team_id: Uuid,
     pub team: String,
+    /// The member's id and slug. The fields keep the schema's name for
+    /// members, `developers`.
     pub developer_id: Uuid,
     pub developer: String,
 }

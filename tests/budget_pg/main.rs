@@ -749,7 +749,7 @@ async fn a_provider_without_a_price_book_is_refused_and_holds_nothing(pool: PgPo
     assert_eq!(spent_today(&pool, &who).await, None);
     let text = render(&metrics, &Gauges::default());
     assert!(
-        text.contains("garmr_admission_refusals_total{reason=\"no_price_book\"} 1\n"),
+        text.contains("garmr_admission_refusals_total{reason=\"provider_not_priced\"} 1\n"),
         "{text}"
     );
     assert!(
@@ -1341,7 +1341,7 @@ async fn refusals_are_counted_by_reason(pool: PgPool) {
         "{text}"
     );
     assert!(
-        text.contains("garmr_admission_refusals_total{reason=\"exhausted\"} 1\n"),
+        text.contains("garmr_admission_refusals_total{reason=\"budget_exhausted\"} 1\n"),
         "{text}"
     );
     assert!(

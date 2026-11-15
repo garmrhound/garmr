@@ -165,13 +165,15 @@ fn database_settings_out_of_range_are_rejected() {
 fn keys_in_the_config_file_get_a_pointer_to_the_seed_file() {
     let source = config_toml(
         "[[keys]]\nid = \"alice-laptop\"\nkey_sha256 = \"00\"\n\
-         developer = \"alice\"\nteam = \"payments\"\norg = \"acme\"\n",
+         member = \"alice\"\nteam = \"payments\"\norg = \"acme\"\n",
     );
 
     let message = assert_invalid(&source);
 
     assert!(message.contains("seed_file"), "{message}");
     assert!(message.contains("config/seed.example.toml"), "{message}");
+    assert!(message.contains("org, team and member"), "{message}");
+    assert!(!message.contains("developer"), "{message}");
 }
 
 #[test]
@@ -517,7 +519,7 @@ fn metrics_are_off_without_a_metrics_section() {
 }
 
 #[test]
-fn an_empty_metrics_section_listens_on_loopback_with_no_token_or_developer_labels() {
+fn an_empty_metrics_section_listens_on_loopback_with_no_token_or_member_labels() {
     // Act
     let config = Config::parse(&config_toml("[metrics]\n"), env_with_secrets).unwrap();
 
@@ -526,25 +528,81 @@ fn an_empty_metrics_section_listens_on_loopback_with_no_token_or_developer_label
     assert_eq!(metrics.listen_addr, "127.0.0.1:9464".parse().unwrap());
     assert!(!metrics.per_developer);
     assert!(metrics.token.is_none());
+    assert!(config.deprecations.is_empty());
 }
 
 #[test]
-fn the_metrics_token_and_developer_labels_are_read_when_set() {
+fn the_metrics_token_and_member_labels_are_read_when_set() {
     // Arrange
     let token = "m".repeat(MIN_METRICS_TOKEN_BYTES);
     let env = |name: &str| match name {
         METRICS_TOKEN_ENV => Some(token.clone()),
         other => env_with_secrets(other),
     };
-    let source = config_toml("[metrics]\nlisten_addr = \"127.0.0.1:9100\"\nper_developer = true\n");
+    let source = config_toml("[metrics]\nlisten_addr = \"127.0.0.1:9100\"\nper_member = true\n");
 
     // Act
-    let metrics = Config::parse(&source, env).unwrap().metrics.unwrap();
+    let config = Config::parse(&source, env).unwrap();
 
     // Assert
+    let metrics = config.metrics.unwrap();
     assert_eq!(metrics.listen_addr, "127.0.0.1:9100".parse().unwrap());
     assert!(metrics.per_developer);
     assert_eq!(metrics.token.unwrap().expose(), token);
+    assert!(config.deprecations.is_empty());
+}
+
+#[test]
+fn per_developer_still_works_with_one_deprecation_notice() {
+    for (setting, expected) in [("true", true), ("false", false)] {
+        // Arrange
+        let source = config_toml(&format!("[metrics]\nper_developer = {setting}\n"));
+
+        // Act
+        let config = Config::parse(&source, env_with_secrets).unwrap();
+
+        // Assert
+        assert_eq!(config.metrics.unwrap().per_developer, expected);
+        let [notice] = config.deprecations.as_slice() else {
+            panic!("{:?}", config.deprecations);
+        };
+        assert_eq!(notice.rename(), crate::alias::PER_MEMBER);
+    }
+}
+
+#[test]
+fn per_member_and_per_developer_together_are_refused_naming_both() {
+    // Arrange
+    let source = config_toml("[metrics]\nper_member = true\nper_developer = false\n");
+
+    // Act
+    let message = assert_invalid(&source);
+
+    // Assert
+    assert_eq!(
+        message,
+        "invalid config: [metrics] sets both per_member and per_developer (deprecated): keep \
+         per_member"
+    );
+    assert!(!message.contains("duplicate"), "{message}");
+}
+
+#[test]
+fn a_misspelt_metrics_key_is_listed_without_the_deprecated_one() {
+    // Arrange
+    let source = config_toml("[metrics]\nper_memberr = true\n");
+
+    // Act
+    let error = Config::parse(&source, env_with_secrets).unwrap_err();
+
+    // Assert
+    let ConfigError::Parse { message, .. } = error else {
+        panic!("{error:?}");
+    };
+    assert_eq!(
+        message,
+        "unknown field …, expected one of `listen_addr`, `per_member`, `allow_unauthenticated`"
+    );
 }
 
 #[test]

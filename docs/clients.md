@@ -1,13 +1,13 @@
 # Connecting clients
 
-Anything that speaks Anthropic's Messages API, or OpenAI's Chat Completions API, can use Garmr by changing two settings: the base URL (Garmr's) and the key (a Garmr key, `sk-garmr-…`, from the [admin API](admin-api.md#give-a-developer-a-key)). Garmr accepts the key as `x-api-key` or `Authorization: Bearer`, and sends each provider's own key upstream itself. Anthropic clients use `/v1/messages`; OpenAI SDK clients use [`/v1/chat/completions`](#openai-sdk-clients).
+Anything that speaks Anthropic's Messages API, or OpenAI's Chat Completions API, can use Garmr by changing two settings: the base URL (Garmr's) and the key (a Garmr key, `sk-garmr-…`, from the [admin API](admin-api.md#give-a-member-a-key)). Garmr accepts the key as `x-api-key` or `Authorization: Bearer`, and sends each provider's own key upstream itself. Anthropic clients use `/v1/messages`; OpenAI SDK clients use [`/v1/chat/completions`](#openai-sdk-clients).
 
 Two kinds of client call Garmr, and they need different things:
 
 | | Developer tools | Agents |
 |---|---|---|
 | Examples | Claude Code, IDE assistants that speak Anthropic's API | Agents on a managed platform or your own framework, using an Anthropic SDK |
-| Who holds the key | A person: one key per developer per team | A workload: register each agent as its own developer, with its own key and budget |
+| Who holds the key | A person: one key per member per team | A workload: register each agent as its own member, with its own key and budget |
 | Traffic | Bursty, large contexts, heavy prompt caching | Sustained and parallel, long tool loops |
 | A refused request | A person reads the message | The task stops; nobody is watching |
 | The main risk | Developers going around Garmr | A runaway loop (no rate limiting yet: the budget is the brake) |
@@ -49,7 +49,7 @@ Budgets only count what goes through Garmr. A developer can go around it by sign
 ```
 
 - `allowedProviders: ["customEndpoint"]` (Claude Code 2.1.285 or later) refuses sessions pointed anywhere but the pinned `ANTHROPIC_BASE_URL`: not Anthropic directly, not Bedrock, not a developer's own proxy.
-- The key is per developer, so it can't sit in managed settings: the helper reads each developer's own key (here a script around the keychain lookup above). Issue keys through the admin API and hand each over through a secret channel.
+- The key is per person, so it can't sit in managed settings: the helper reads each developer's own key (here a script around the keychain lookup above). Issue keys through the admin API and hand each over through a secret channel.
 - Don't also set `forceLoginMethod` or `forceLoginOrgUUID`: with either in managed settings, Claude Code refuses gateway credentials at startup.
 - Managed settings are a client-side control: someone with admin rights on their own machine can change them. The enforcement that holds is on the network: hold your Anthropic API keys only in Garmr, and block egress to `api.anthropic.com` (and to the cloud model endpoints you don't use) from developer machines. Claude Code's WebFetch safety check calls Anthropic directly; `skipWebFetchPreflight: true` turns it off. `CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1` stops telemetry, error reports and auto-updates (plan another way to update).
 
@@ -86,7 +86,7 @@ client = anthropic.Anthropic(
 
 The TypeScript, Java, Go and other SDKs take the same two settings (`baseURL`/`base_url` and the API key, or the `ANTHROPIC_BASE_URL` and `ANTHROPIC_API_KEY` environment variables). On `/v1/messages`, Garmr's errors use Anthropic's error shape, so SDKs handle them as usual (for `/v1/chat/completions`, see [OpenAI SDK clients](#openai-sdk-clients)):
 
-- **403 `permission_error`**: a budget is used up (the message names it), or the model has no price under `on_unknown_model = block`. Sent with `x-should-retry: false`, so SDKs don't retry it.
+- **403 `permission_error`**: a budget is used up (the message names it), or the model has no price under `on_unpriced_model = block`. Sent with `x-should-retry: false`, so SDKs don't retry it.
 - **500 `api_error`** ("the request's cost cannot be estimated"): the estimate can't be priced. The same request would fail the same way, so `x-should-retry: false`.
 - **503 `api_error`**: Garmr is busy or Postgres is unreachable. Sent with `x-should-retry: true` and `retry-after: 1`.
 - **401 `authentication_error`**: the key is unknown, revoked or expired.
@@ -143,7 +143,7 @@ A stream that ends without that chunk is charged its estimate, and its record is
 | Model no provider lists (or a Claude model) | 404 | `invalid_request_error` / `model_not_found` | `param`: `model` |
 | Field Garmr can't price or bound (`audio`, `web_search_options`, `prediction`, `n` out of range, a repeated or odd-case field) | 400 | `invalid_request_error` | `param` names the field |
 | Budget used up | 403 | `insufficient_quota` / `insufficient_quota` | `x-should-retry: false` |
-| Model Garmr can't price, under `on_unknown_model = block` | 403 | `invalid_request_error` / `model_not_priced` | `param`: `model`; `x-should-retry: false` |
+| Model Garmr can't price, under `on_unpriced_model = block` | 403 | `invalid_request_error` / `model_not_priced` | `param`: `model`; `x-should-retry: false` |
 | Body over 32 MiB | 413 | `invalid_request_error` / `request_too_large` | |
 | Budget store or large-body slots busy | 503 | `server_error` | `x-should-retry: true`, `retry-after: 1` |
 | Provider unreachable, timed out, or its key rejected (401/403) | 502 or 504 | `server_error` | the provider's key is never named |
@@ -160,6 +160,8 @@ A stream that ends without that chunk is charged its estimate, and its record is
 Release dates are unknown, so `created` is `0` and `created_at` is `1970-01-01T00:00:00Z`. Only listed names appear. A provider with `unlisted_models = "forward"` shows only its listed models, though it also accepts any other valid name. Dated snapshots (`<model>-YYYY-MM-DD`) and Ollama spellings also route but are not listed. Everything comes in one page: `limit`, `after_id` and `before_id` are ignored, and `GET /v1/models/{id}` is not served (`404`).
 
 The list comes from configuration alone: no provider is called, nothing is recorded or held, and no base URL or key appears.
+
+A model name today is exactly a name a provider lists. Model aliases, which let an operator name a model once however many providers serve it, come in milestone 8 (see the [glossary](glossary.md)).
 
 ## Reason codes
 
@@ -209,7 +211,7 @@ Every admitted response, on either route, carries the tightest of your own and y
 | Header | Example | Meaning |
 |---|---|---|
 | `x-garmr-budget-remaining-usd` | `41.25` | Dollars left. Decimal, with at least two places, and exact to a millionth (`41.250001`). |
-| `x-garmr-budget-remaining-usd-for` | `developer/daily` | Whose budget that is (`developer` or `team`) and its period. |
+| `x-garmr-budget-remaining-usd-for` | `member/daily` | Whose budget that is (`member` or `team`) and its period. |
 | `x-garmr-budget-remaining-tokens` | `1200000` | Tokens left of the tightest token budget. |
 | `x-garmr-budget-remaining-tokens-for` | `team/weekly` | Whose token budget that is, and its period. |
 | `x-garmr-budget-over-limit` | `true` | An `alert` policy let this request past one of your own or your team's budgets. |
@@ -218,7 +220,7 @@ A measure that no budget limits has no header. The headers are on streamed respo
 
 They are estimates made at admission. Under `strict` the request's own hold is already taken off, so the figure errs low. Settlement corrects the spend afterwards, and a response only shows the figure as it stood when the request was admitted.
 
-A budget refusal (403) carries only `x-garmr-budget-exhausted: team/daily` (or `developer/…`), naming the team or developer budget that is used up. It carries nothing for the organisation's budget, and no remaining amounts.
+A budget refusal (403) carries only `x-garmr-budget-exhausted: team/daily` (or `member/…`), naming the team or member budget that is used up. It carries nothing for the organisation's budget, and no remaining amounts.
 
 **A gateway in ephemeral mode** (no database: a local trial) adds `x-garmr-store: ephemeral` to every response, errors and 404s included. Its spend lives in memory and is lost on restart, so the figures above start again from the full budget. A durable gateway sends no such header.
 
@@ -250,13 +252,13 @@ curl -s http://127.0.0.1:8080/garmr/v1/budget -H "x-api-key: sk-garmr-…"
 {
   "as_of": "2026-11-06T10:00:00Z",
   "budgets": [
-    { "scope": "developer", "period": "daily", "limit_usd": "5.00",
+    { "scope": "member", "period": "daily", "limit_usd": "5.00",
       "remaining_usd": "4.10", "limit_tokens": null, "remaining_tokens": null },
     { "scope": "team", "period": "monthly", "limit_usd": "1000.00",
       "remaining_usd": "412.75", "limit_tokens": null, "remaining_tokens": null }
   ],
   "tightest": {
-    "usd": { "scope": "developer", "period": "daily", "remaining_usd": "4.10" },
+    "usd": { "scope": "member", "period": "daily", "remaining_usd": "4.10" },
     "tokens": null
   }
 }
@@ -266,7 +268,7 @@ curl -s http://127.0.0.1:8080/garmr/v1/budget -H "x-api-key: sk-garmr-…"
 
 ## Agents
 
-- **One identity per agent.** Register each agent as a developer in the team that owns it, with its own key and budget (`scope = developer`), so its spend is counted and capped on its own. A daily cap is the brake on a runaway loop.
+- **One identity per agent.** Register each agent as a member in the team that owns it, with its own key and budget (`scope = member`), so its spend is counted and capped on its own. A daily cap is the brake on a runaway loop.
 - **Decide what a spent budget does.** Under `on_budget_exhausted = block` the agent's next request gets a 403 and its task stops partway. `alert` lets it finish and flags the overrun (`x-garmr-budget-over-limit: true`). Handle 403 in the agent as final; don't retry it. An agent can read `x-garmr-budget-remaining-usd` on each response to stop before the cap, `x-garmr-cost-usd` for what each request cost (see [what a request cost](#what-a-request-cost)), or call `GET /garmr/v1/budget`.
 - **Keep the key in a secret manager** and inject it at run time; never bake it into an image or a prompt.
 - **Reach Garmr privately, behind TLS.** Garmr speaks plain HTTP; put a TLS-terminating proxy in front and keep both on a private network the agent runtime can reach.

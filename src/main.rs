@@ -10,6 +10,7 @@ use garmr::{
     AppState,
     admin::seed::{Seed, SeedOutcome},
     admin_api::{AdminState, build_admin_app},
+    alias::warn_deprecated,
     banner::{Banner, KeySource},
     build_app,
     cli::{self, Command, USAGE, parse_args},
@@ -115,6 +116,7 @@ async fn run() -> anyhow::Result<()> {
         );
     }
     let config = Config::load(location.file.as_deref()).context("failed to load configuration")?;
+    warn_deprecated(&config.deprecations);
     match &location.file {
         Some(file) => tracing::info!(file = %file.display(), "config file loaded"),
         None => tracing::info!(
@@ -471,6 +473,7 @@ fn dev_control(
 /// A seed file loaded into memory (`GARMR_SEED_FILE`).
 fn seed_control(path: &Path, catalogs: &Catalogs) -> anyhow::Result<(ControlSnapshot, KeySource)> {
     let seed = Seed::load(path).context("failed to load the seed file")?;
+    warn_deprecated(seed.deprecations());
     let snapshot = seed
         .snapshot(catalogs, UtcDateTime::now())
         .context("failed to load the seed file into memory")?;
@@ -536,8 +539,8 @@ fn log_providers(providers: &Providers) {
         );
     } else if providers.anthropic().is_none() {
         tracing::warn!(
-            "no anthropic provider is configured (no ANTHROPIC_API_KEY or [upstream]): \
-             POST /v1/messages will be refused (404)"
+            "no anthropic provider is configured (no ANTHROPIC_API_KEY or `anthropic` \
+             [[providers]] entry): POST /v1/messages will be refused (404)"
         );
     }
     if let Some(forward) = providers.forward() {
@@ -730,7 +733,10 @@ async fn open_store(database: &DatabaseConfig) -> anyhow::Result<PgStore> {
 }
 
 async fn apply_seed(store: &PgStore, path: &Path) -> anyhow::Result<()> {
+    // Every start loads and checks the file, so every start warns, even when
+    // the seed is then skipped.
     let seed = Seed::load(path).context("failed to load the seed file")?;
+    warn_deprecated(seed.deprecations());
     match seed
         .apply(store.pool())
         .await
@@ -739,7 +745,7 @@ async fn apply_seed(store: &PgStore, path: &Path) -> anyhow::Result<()> {
         SeedOutcome::Applied(summary) => tracing::info!(
             orgs = summary.orgs,
             teams = summary.teams,
-            developers = summary.developers,
+            members = summary.developers,
             memberships = summary.memberships,
             keys = summary.keys,
             budgets = summary.budgets,

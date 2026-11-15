@@ -1,8 +1,9 @@
 //! [`Providers`]: every configured provider, found by slug or by model.
 //!
-//! Anthropic, when configured (from `[upstream]`, its `[[providers]]` entry
-//! or just its key), takes every Anthropic Messages request, whatever the
-//! model, as it always has: an unknown model follows `on_unknown_model`.
+//! Anthropic, when configured (from its `[[providers]]` entry, the deprecated
+//! `[upstream]` or just its key), takes every Anthropic Messages request,
+//! whatever the model, as it always has: an unpriced model follows
+//! `on_unpriced_model`.
 //! Without it, no Anthropic Messages request routes.
 //! OpenAI Chat requests route by exact model name to the one provider that
 //! lists it, in its config or its catalog; under the `ollama` quirk, also by

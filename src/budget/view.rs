@@ -4,15 +4,15 @@
 //! request's own hold (strict), the endpoint holds nothing.
 //!
 //! **Never the org's.** The org cap still applies to every request, but
-//! its limit and spend are never shown to developers, not even as which
-//! budget is tightest. A developer may therefore see money left and still
+//! its limit and spend are never shown to members, not even as which
+//! budget is tightest. A member may therefore see money left and still
 //! be refused by the org cap; the refusal names the organization.
 
 use crate::{money::Micros, period::Period};
 
 use super::BudgetScope;
 
-/// One of the caller's budgets (team or developer, never org): its limits,
+/// One of the caller's budgets (team or member, never org): its limits,
 /// and what is left of each after the request's hold.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Remaining {
@@ -34,7 +34,7 @@ pub struct Tightest<T> {
 }
 
 /// The caller's own and team budgets, in rule order (team before
-/// developer, then daily, weekly, monthly). Empty when none applies.
+/// member, then daily, weekly, monthly). Empty when none applies.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct BudgetView {
     pub budgets: Vec<Remaining>,

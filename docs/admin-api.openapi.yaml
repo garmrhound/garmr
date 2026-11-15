@@ -3,7 +3,7 @@ info:
   title: Garmr admin API
   version: 1.0.0
   description: |
-    Manage Garmr's control plane: orgs, teams, developers, memberships,
+    Manage Garmr's control plane: orgs, teams, members, memberships,
     gateway keys, budgets, policies and price overrides, plus read-only
     views of spend, prices and the audit log.
 
@@ -22,7 +22,7 @@ info:
       as integer micro-dollars (`*_micros`) and, beside each, as a decimal
       dollar string (`*_usd`) equal to the micros ÷ 10⁶ exactly. Times are
       RFC 3339.
-    - A path parameter is an id or a name: an org, team or developer slug,
+    - A path parameter is an id or a name: an org, team or member slug,
       a key's label, an admin key's name (a membership is its id only). A
       hyphenated UUID is always an id. A name nothing has is 404; one that
       more than one row shares (a team slug in two orgs, a key label in two
@@ -32,6 +32,20 @@ info:
       new limit never resets it.
     - Lists return `{"data": [...], "next_after": <cursor or null>}`; pass
       `next_after` back as `after` for the next page.
+    - A person or an agent that spends through a key is a *member*. The
+      names Garmr used before 1.0 are still read until Garmr 1.0, and are
+      marked `deprecated` here: the paths `/admin/v1/orgs/{id}/developers`
+      and `/admin/v1/developers/{id}` (every response from them carries a
+      `Deprecation` header and a `Link` to the new path), the body field
+      `developer_id`, the budget scopes `developer` and
+      `team_default_developer`, and the policy key `on_unknown_model` with
+      its value `charge_reservation`. Each call that uses one is logged as a
+      warning; a body that spells one name both ways is refused (400).
+      Responses and the audit log use the new names only (the audit log
+      shows rows written earlier in them too). The names of schema
+      constraints in 409 and 422 messages (`developers_slug_unique`,
+      `memberships_developer_fk`, …) are the schema's own and keep their
+      words. See `docs/deprecations.md`.
 servers:
   - url: http://127.0.0.1:8081
 security:
@@ -134,56 +148,121 @@ paths:
             application/json:
               schema: { $ref: '#/components/schemas/Team' }
         default: { $ref: '#/components/responses/Error' }
-  /admin/v1/orgs/{id}/developers:
+  /admin/v1/orgs/{id}/members:
     get:
-      operationId: listDevelopers
-      summary: List an org's developers
+      operationId: listMembers
+      summary: List an org's members
       parameters:
         - $ref: '#/components/parameters/Org'
         - $ref: '#/components/parameters/AfterId'
         - $ref: '#/components/parameters/Limit'
       responses:
         '200':
-          description: One page of developers
+          description: One page of members
           content:
             application/json:
-              schema: { $ref: '#/components/schemas/DeveloperList' }
+              schema: { $ref: '#/components/schemas/MemberList' }
         default: { $ref: '#/components/responses/Error' }
     post:
-      operationId: createDeveloper
-      summary: Create a developer in an active org
+      operationId: createMember
+      summary: Create a member in an active org
       parameters:
         - $ref: '#/components/parameters/Org'
       requestBody:
         required: true
         content:
           application/json:
-            schema: { $ref: '#/components/schemas/NewDeveloper' }
+            schema: { $ref: '#/components/schemas/NewMember' }
       responses:
         '201':
-          description: The new developer
+          description: The new member
           content:
             application/json:
-              schema: { $ref: '#/components/schemas/Developer' }
+              schema: { $ref: '#/components/schemas/Member' }
         default: { $ref: '#/components/responses/Error' }
-  /admin/v1/developers/{id}:
-    patch:
-      operationId: updateDeveloper
-      summary: Change, archive or restore a developer
+  /admin/v1/orgs/{id}/developers:
+    get:
+      operationId: listDevelopersDeprecated
+      deprecated: true
+      summary: List an org's members (deprecated path)
+      description: Alias of `GET /admin/v1/orgs/{id}/members` (`listMembers`), read until Garmr 1.0. The same request and response; each call is logged as a warning.
       parameters:
-        - $ref: '#/components/parameters/Developer'
+        - $ref: '#/components/parameters/Org'
+        - $ref: '#/components/parameters/AfterId'
+        - $ref: '#/components/parameters/Limit'
+      responses:
+        '200':
+          description: One page of members
+          headers:
+            Deprecation: { $ref: '#/components/headers/Deprecation' }
+            Link: { $ref: '#/components/headers/Link' }
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/MemberList' }
+        default: { $ref: '#/components/responses/DeprecatedError' }
+    post:
+      operationId: createDeveloperDeprecated
+      deprecated: true
+      summary: Create a member in an active org (deprecated path)
+      description: Alias of `POST /admin/v1/orgs/{id}/members` (`createMember`), read until Garmr 1.0. The same request and response; each call is logged as a warning.
+      parameters:
+        - $ref: '#/components/parameters/Org'
       requestBody:
         required: true
         content:
           application/json:
-            schema: { $ref: '#/components/schemas/DeveloperChange' }
+            schema: { $ref: '#/components/schemas/NewMember' }
       responses:
-        '200':
-          description: The developer after the change
+        '201':
+          description: The new member
+          headers:
+            Deprecation: { $ref: '#/components/headers/Deprecation' }
+            Link: { $ref: '#/components/headers/Link' }
           content:
             application/json:
-              schema: { $ref: '#/components/schemas/Developer' }
+              schema: { $ref: '#/components/schemas/Member' }
+        default: { $ref: '#/components/responses/DeprecatedError' }
+  /admin/v1/members/{id}:
+    patch:
+      operationId: updateMember
+      summary: Change, archive or restore a member
+      parameters:
+        - $ref: '#/components/parameters/Member'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/MemberChange' }
+      responses:
+        '200':
+          description: The member after the change
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Member' }
         default: { $ref: '#/components/responses/Error' }
+  /admin/v1/developers/{id}:
+    patch:
+      operationId: updateDeveloperDeprecated
+      deprecated: true
+      summary: Change, archive or restore a member (deprecated path)
+      description: Alias of `PATCH /admin/v1/members/{id}` (`updateMember`), read until Garmr 1.0. The same request and response; each call is logged as a warning.
+      parameters:
+        - $ref: '#/components/parameters/Member'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/MemberChange' }
+      responses:
+        '200':
+          description: The member after the change
+          headers:
+            Deprecation: { $ref: '#/components/headers/Deprecation' }
+            Link: { $ref: '#/components/headers/Link' }
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Member' }
+        default: { $ref: '#/components/responses/DeprecatedError' }
   /admin/v1/teams/{id}/memberships:
     get:
       operationId: listMemberships
@@ -201,8 +280,8 @@ paths:
         default: { $ref: '#/components/responses/Error' }
     post:
       operationId: addMembership
-      summary: Add a developer to a team
-      description: Re-adding a removed developer restores the same membership (and its spend), not its keys.
+      summary: Add a member to a team
+      description: Re-adding a removed member restores the same membership (and its spend), not its keys.
       parameters:
         - $ref: '#/components/parameters/Team'
       requestBody:
@@ -580,11 +659,11 @@ components:
       required: true
       description: The team's id, or its slug (409 `ambiguous` if teams in several orgs share it).
       schema: { type: string }
-    Developer:
+    Member:
       name: id
       in: path
       required: true
-      description: The developer's id, or its slug (409 `ambiguous` if developers in several orgs share it).
+      description: The member's id, or its slug (409 `ambiguous` if members in several orgs share it).
       schema: { type: string }
     Membership:
       name: id
@@ -614,7 +693,35 @@ components:
       in: query
       description: Page size.
       schema: { type: integer, minimum: 1, maximum: 500, default: 100 }
+  headers:
+    Deprecation:
+      description: |
+        RFC 9745: when the path was deprecated, as a Date (`@1794787200` is
+        2026-11-16T00:00:00Z, the day the old paths became aliases). Sent on
+        every response from a deprecated path that passed the login, of any
+        status; never on a 401, and never on the new paths. There is no
+        `Sunset` header: the alias is read until Garmr 1.0, which has no date.
+      schema: { type: string, examples: ['@1794787200'] }
+    Link:
+      description: |
+        `<path>; rel="successor-version"`: the request's own path on the new
+        route (its id or name kept, its query left out). Sent with
+        `Deprecation`, unless the path holds a character RFC 3986 doesn't
+        allow in a path (a raw `"` or non-ASCII character, or a `%` without
+        two hex digits): then the link is left out.
+      schema: { type: string, examples: ['</admin/v1/orgs/acme/members>; rel="successor-version"'] }
   responses:
+    DeprecatedError:
+      description: |
+        The same error as `Error`, with the `Deprecation` and `Link` headers
+        of the deprecated path that was called (not for a 401, which comes
+        before the path is served).
+      headers:
+        Deprecation: { $ref: '#/components/headers/Deprecation' }
+        Link: { $ref: '#/components/headers/Link' }
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/Error' }
     Error:
       description: |
         An error. `type` is stable:
@@ -704,7 +811,7 @@ components:
         name: { type: string }
         created_at: { $ref: '#/components/schemas/Timestamp' }
         archived_at: { $ref: '#/components/schemas/NullableTimestamp' }
-    NewDeveloper:
+    NewMember:
       type: object
       additionalProperties: false
       required: [slug, display_name]
@@ -712,7 +819,7 @@ components:
         slug: { $ref: '#/components/schemas/Slug' }
         display_name: { type: string }
         email: { type: [string, 'null'] }
-    DeveloperChange:
+    MemberChange:
       type: object
       additionalProperties: false
       description: At least one field. `email` null clears it; `archived` false restores.
@@ -720,8 +827,9 @@ components:
         display_name: { type: string }
         email: { type: [string, 'null'] }
         archived: { type: boolean }
-    Developer:
+    Member:
       type: object
+      description: A person or an agent that spends through a key.
       required: [id, org_id, slug, display_name, email, created_at, archived_at]
       properties:
         id: { type: string, format: uuid }
@@ -734,17 +842,29 @@ components:
     NewMembership:
       type: object
       additionalProperties: false
-      required: [developer_id]
+      description: |
+        The member to add, as `member_id`. `developer_id` is its deprecated
+        spelling, read until Garmr 1.0 (each call that uses it is logged as a
+        warning); a body with both is refused (400).
       properties:
-        developer_id: { type: string, format: uuid }
+        member_id: { type: string, format: uuid }
+        developer_id:
+          type: string
+          format: uuid
+          deprecated: true
+          description: Deprecated spelling of `member_id`.
+      oneOf:
+        - required: [member_id]
+        - required: [developer_id]
     Membership:
       type: object
-      required: [id, org_id, team_id, developer_id, created_at, removed_at]
+      description: A member's place in one team; keys and member budgets attach to it.
+      required: [id, org_id, team_id, member_id, created_at, removed_at]
       properties:
         id: { type: string, format: uuid }
         org_id: { type: string, format: uuid }
         team_id: { type: string, format: uuid }
-        developer_id: { type: string, format: uuid }
+        member_id: { type: string, format: uuid }
         created_at: { $ref: '#/components/schemas/Timestamp' }
         removed_at: { $ref: '#/components/schemas/NullableTimestamp' }
     NewKey:
@@ -813,21 +933,28 @@ components:
         secret:
           type: string
           description: The new admin key, shown this once.
+    BudgetScopeInput:
+      type: string
+      enum: [org, team, team_default_member, member, team_default_developer, developer]
+      description: |
+        What a request may write for a scope: a `BudgetScope`, or one of the
+        two deprecated spellings, `team_default_developer` (for
+        `team_default_member`) and `developer` (for `member`), read until
+        Garmr 1.0 and logged as a warning each time.
     BudgetScope:
       type: string
-      enum: [org, team, team_default_developer, developer]
+      enum: [org, team, team_default_member, member]
       description: |
         `org` takes no ids; `team` (the team's total) and
-        `team_default_developer` (each developer in the team without a
-        budget of their own) take `team_id`; `developer` takes
-        `membership_id`.
+        `team_default_member` (each member in the team without a budget of
+        their own) take `team_id`; `member` takes `membership_id`.
     NewBudget:
       type: object
       additionalProperties: false
       required: [scope, period]
       description: Needs `limit_usd`, `limit_tokens` or both. Zero blocks all spending.
       properties:
-        scope: { $ref: '#/components/schemas/BudgetScope' }
+        scope: { $ref: '#/components/schemas/BudgetScopeInput' }
         team_id: { type: string, format: uuid }
         membership_id: { type: string, format: uuid }
         period: { $ref: '#/components/schemas/Period' }
@@ -839,7 +966,7 @@ components:
       additionalProperties: false
       required: [scope, period]
       properties:
-        scope: { $ref: '#/components/schemas/BudgetScope' }
+        scope: { $ref: '#/components/schemas/BudgetScopeInput' }
         team_id: { type: string, format: uuid }
         membership_id: { type: string, format: uuid }
         period: { $ref: '#/components/schemas/Period' }
@@ -864,7 +991,16 @@ components:
         created_by: { type: string }
     StoreUnavailable: { type: string, enum: [allow, block] }
     BudgetExhausted: { type: string, enum: [block, alert] }
-    UnknownModel: { type: string, enum: [charge_reservation, block] }
+    UnpricedModelInput:
+      type: string
+      enum: [hold_estimate, block, charge_reservation]
+      description: |
+        What a request may write for a model the gateway cannot price:
+        `hold_estimate` (hold the estimate at the catalog's dearest rates
+        and settle at the real cost) or `block` (refuse with 403), or the
+        deprecated `charge_reservation` for `hold_estimate`, read until
+        Garmr 1.0 and logged as a warning.
+    UnpricedModel: { type: string, enum: [hold_estimate, block] }
     Enforcement: { type: string, enum: [strict, loose] }
     NewPolicy:
       type: object
@@ -876,12 +1012,18 @@ components:
           description: Omit for the org's own policy.
         on_store_unavailable: { $ref: '#/components/schemas/StoreUnavailable' }
         on_budget_exhausted: { $ref: '#/components/schemas/BudgetExhausted' }
-        on_unknown_model: { $ref: '#/components/schemas/UnknownModel' }
+        on_unpriced_model: { $ref: '#/components/schemas/UnpricedModelInput' }
+        on_unknown_model:
+          $ref: '#/components/schemas/UnpricedModelInput'
+          deprecated: true
+          description: Deprecated spelling of `on_unpriced_model`; a body with both is refused (400).
         enforcement: { $ref: '#/components/schemas/Enforcement' }
         effective_from: { $ref: '#/components/schemas/Timestamp' }
+      not:
+        required: [on_unpriced_model, on_unknown_model]
     Policy:
       type: object
-      required: [id, org_id, team_id, on_store_unavailable, on_budget_exhausted, on_unknown_model,
+      required: [id, org_id, team_id, on_store_unavailable, on_budget_exhausted, on_unpriced_model,
                  enforcement, effective_from, created_at, created_by]
       description: A stored version; null settings inherit.
       properties:
@@ -890,18 +1032,18 @@ components:
         team_id: { type: [string, 'null'], format: uuid }
         on_store_unavailable: { type: [string, 'null'], enum: [allow, block, null] }
         on_budget_exhausted: { type: [string, 'null'], enum: [block, alert, null] }
-        on_unknown_model: { type: [string, 'null'], enum: [charge_reservation, block, null] }
+        on_unpriced_model: { type: [string, 'null'], enum: [hold_estimate, block, null] }
         enforcement: { type: [string, 'null'], enum: [strict, loose, null] }
         effective_from: { $ref: '#/components/schemas/Timestamp' }
         created_at: { $ref: '#/components/schemas/Timestamp' }
         created_by: { type: string }
     PoliciesInEffect:
       type: object
-      required: [on_store_unavailable, on_budget_exhausted, on_unknown_model, enforcement]
+      required: [on_store_unavailable, on_budget_exhausted, on_unpriced_model, enforcement]
       properties:
         on_store_unavailable: { $ref: '#/components/schemas/StoreUnavailable' }
         on_budget_exhausted: { $ref: '#/components/schemas/BudgetExhausted' }
-        on_unknown_model: { $ref: '#/components/schemas/UnknownModel' }
+        on_unpriced_model: { $ref: '#/components/schemas/UnpricedModel' }
         enforcement: { $ref: '#/components/schemas/Enforcement' }
     Rates:
       type: object
@@ -1107,12 +1249,19 @@ components:
     AuditEntry:
       type: object
       required: [id, at, actor, action, entity_kind, entity_id, before, after, request_id]
+      description: |
+        Rows are stored once and shown in the current names whatever their
+        age: a member's `entity_kind` is `member` and its actions are
+        `member.create` and `member.update`, and the before and after
+        documents name `member_id`, `on_unpriced_model` (with
+        `hold_estimate`) and a budget's `scope` (`member`,
+        `team_default_member`).
       properties:
         id: { type: integer, format: int64 }
         at: { $ref: '#/components/schemas/Timestamp' }
         actor: { type: string }
         action: { type: string, examples: [key.revoke] }
-        entity_kind: { type: string }
+        entity_kind: { type: string, examples: [member] }
         entity_id: { type: string, format: uuid }
         before: { type: [object, 'null'] }
         after: { type: [object, 'null'] }
@@ -1130,11 +1279,11 @@ components:
       properties:
         data: { type: array, items: { $ref: '#/components/schemas/Team' } }
         next_after: { $ref: '#/components/schemas/UuidCursor' }
-    DeveloperList:
+    MemberList:
       type: object
       required: [data, next_after]
       properties:
-        data: { type: array, items: { $ref: '#/components/schemas/Developer' } }
+        data: { type: array, items: { $ref: '#/components/schemas/Member' } }
         next_after: { $ref: '#/components/schemas/UuidCursor' }
     MembershipList:
       type: object

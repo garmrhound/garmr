@@ -385,6 +385,112 @@ fn a_seed_file_in_memory_is_validated_and_counted() {
     assert!(report.keys.contains("1 orgs"), "{}", report.keys);
 }
 
+/// A seed file that spells a member and a policy with the old names.
+const OLD_NAMES_SEED: &str = "[[orgs]]\nslug = \"acme\"\nname = \"Acme\"\n\
+     [[teams]]\norg = \"acme\"\nslug = \"payments\"\nname = \"Payments\"\n\
+     [[developers]]\norg = \"acme\"\nslug = \"alice\"\ndisplay_name = \"Alice\"\n\
+     [[memberships]]\norg = \"acme\"\nteam = \"payments\"\nmember = \"alice\"\n\
+     [[policies]]\norg = \"acme\"\non_unknown_model = \"charge_reservation\"\n";
+
+fn deprecation_warnings(report: &CheckReport) -> Vec<&str> {
+    report
+        .warnings
+        .iter()
+        .map(String::as_str)
+        .filter(|warning| warning.contains("is deprecated"))
+        .collect()
+}
+
+#[test]
+fn a_seed_file_in_memory_lists_its_notices_under_warnings() {
+    // Arrange
+    let seed_path = file(OLD_NAMES_SEED);
+    let seed_var = seed_path.to_str().unwrap();
+
+    // Act
+    let report = check(
+        None,
+        env(&[("GARMR_SEED_FILE", seed_var), (ALLOW_EPHEMERAL_ENV, "1")]),
+        no_default_file,
+    )
+    .unwrap();
+
+    // Assert
+    assert_eq!(
+        deprecation_warnings(&report),
+        [
+            "[[developers]] is deprecated: use [[members]] (the old name is read until Garmr 1.0)",
+            "on_unknown_model is deprecated: use on_unpriced_model (the old name is read until \
+             Garmr 1.0)",
+            "the value charge_reservation is deprecated: use hold_estimate (the old name is read \
+             until Garmr 1.0)",
+        ]
+    );
+}
+
+#[test]
+fn a_durable_seed_file_lists_its_notices_under_warnings() {
+    // Arrange
+    let seed_path = file(OLD_NAMES_SEED);
+    let config = file(&format!(
+        "{TWO_PROVIDERS}\n[database]\nseed_file = {:?}\n",
+        seed_path.to_str().unwrap()
+    ));
+
+    // Act
+    let report = check(Some(&config), env(&secrets()), no_default_file).unwrap();
+
+    // Assert
+    assert!(report.store.starts_with("durable"), "{}", report.store);
+    assert_eq!(
+        deprecation_warnings(&report).len(),
+        3,
+        "{:?}",
+        report.warnings
+    );
+}
+
+#[test]
+fn config_notices_come_before_seed_notices() {
+    // Arrange
+    let seed_path = file(OLD_NAMES_SEED);
+    let config = file(&format!(
+        "{TWO_PROVIDERS}\n[metrics]\nper_developer = true\n\n[database]\nseed_file = {:?}\n",
+        seed_path.to_str().unwrap()
+    ));
+
+    // Act
+    let report = check(Some(&config), env(&secrets()), no_default_file).unwrap();
+
+    // Assert
+    let notices = deprecation_warnings(&report);
+    assert_eq!(notices.len(), 4, "{notices:?}");
+    assert!(
+        notices[0].starts_with("[metrics] per_developer"),
+        "{notices:?}"
+    );
+    assert!(notices[1].starts_with("[[developers]]"), "{notices:?}");
+}
+
+#[test]
+fn a_seed_file_with_current_names_gives_no_notice() {
+    // Arrange
+    let seed = std::fs::read_to_string("config/seed.example.toml").unwrap();
+    let seed_path = file(&seed);
+    let seed_var = seed_path.to_str().unwrap();
+
+    // Act
+    let report = check(
+        None,
+        env(&[("GARMR_SEED_FILE", seed_var), (ALLOW_EPHEMERAL_ENV, "1")]),
+        no_default_file,
+    )
+    .unwrap();
+
+    // Assert
+    assert_eq!(deprecation_warnings(&report), Vec::<&str>::new());
+}
+
 #[test]
 fn a_broken_seed_file_is_an_error() {
     // Arrange
@@ -426,4 +532,67 @@ fn without_a_flag_the_file_comes_from_the_environment_and_the_old_name_warns() {
         "{:?}",
         report.warnings
     );
+}
+
+#[test]
+fn each_deprecated_config_name_is_listed_once_under_warnings() {
+    // Arrange: both old names the config still reads.
+    let path = file("[upstream]\n\n[metrics]\nper_developer = true\n");
+
+    // Act
+    let report = check(Some(&path), env(&secrets()), no_default_file).unwrap();
+
+    // Assert
+    let notices: Vec<_> = report
+        .warnings
+        .iter()
+        .filter(|warning| warning.contains("is deprecated"))
+        .collect();
+    assert_eq!(
+        notices,
+        [
+            "[upstream] is deprecated: use a [[providers]] entry with slug = \"anthropic\" (the \
+             old name is read until Garmr 1.0)",
+            "[metrics] per_developer is deprecated: use [metrics] per_member (the old name is \
+             read until Garmr 1.0)",
+        ]
+    );
+    let text = report.to_string();
+    assert!(text.contains("\nwarnings\n"), "{text}");
+    assert!(text.contains("  - [upstream] is deprecated"), "{text}");
+}
+
+#[test]
+fn a_config_with_only_current_names_prints_no_notice_and_no_old_name() {
+    // Arrange
+    let path = file(&format!("{TWO_PROVIDERS}\n[metrics]\nper_member = true\n"));
+
+    // Act
+    let report = check(Some(&path), env(&secrets()), no_default_file).unwrap();
+
+    // Assert
+    let text = report.to_string();
+    assert!(report.warnings.is_empty(), "{:?}", report.warnings);
+    for old in ["developer", "upstream", "deprecated", "on_unknown_model"] {
+        assert!(!text.contains(old), "{old}: {text}");
+    }
+}
+
+#[test]
+fn the_key_alone_and_an_anthropic_entry_warn_of_nothing_deprecated() {
+    // Arrange
+    let entry = file(TWO_PROVIDERS);
+
+    // Act
+    let entry = check(Some(&entry), env(&secrets()), no_default_file).unwrap();
+    let key_alone = check(None, env(&secrets()), no_default_file).unwrap();
+
+    // Assert
+    for report in [entry, key_alone] {
+        assert!(
+            report.warnings.iter().all(|w| !w.contains("deprecated")),
+            "{:?}",
+            report.warnings
+        );
+    }
 }

@@ -187,7 +187,7 @@ async fn an_unlisted_model_is_a_404_when_no_provider_forwards() {
 
 #[tokio::test]
 async fn a_blocked_unpriced_model_is_a_403_model_not_priced_never_sent() {
-    // Arrange: the org's `on_unknown_model = "block"`, as the gate says.
+    // Arrange: the org's `on_unpriced_model = "block"`, as the gate says.
     let openai = untouched().await;
     let providers = forwarding(&openai.uri());
     let (app, sink) = app(

@@ -6,6 +6,17 @@ use garmr::{
 };
 
 const EXAMPLE: &str = "config/gateway.example.toml";
+/// The config `docker compose up` mounts.
+const COMPOSE: &str = "config/gateway.compose.toml";
+/// Names renamed in the vocabulary freeze: a shipped config must not use any.
+const RENAMED_NAMES: [&str; 6] = [
+    "per_developer",
+    "on_unknown_model",
+    "charge_reservation",
+    "team_default_developer",
+    "[upstream]",
+    "developer",
+];
 /// First line of the commented-out `[[providers]]` example.
 const PROVIDERS_EXAMPLE: &str = "# [[providers]]";
 
@@ -51,6 +62,32 @@ fn example_config_parses() {
 }
 
 #[test]
+fn example_config_configures_anthropic_without_a_deprecation_notice() {
+    // Arrange
+    let source = std::fs::read_to_string(EXAMPLE).unwrap();
+
+    // Act
+    let config = Config::parse(&source, env).unwrap();
+
+    // Assert: the live `anthropic` entry lands in `upstream`, not `providers`.
+    assert!(config.upstream.is_some());
+    assert!(config.deprecations.is_empty(), "{:?}", config.deprecations);
+}
+
+#[test]
+fn the_shipped_configs_use_no_renamed_name() {
+    for path in [EXAMPLE, COMPOSE] {
+        // Arrange
+        let source = std::fs::read_to_string(path).unwrap();
+
+        // Assert
+        for name in RENAMED_NAMES {
+            assert!(!source.contains(name), "{path} uses {name}");
+        }
+    }
+}
+
+#[test]
 fn the_example_providers_entry_parses_once_uncommented() {
     // Arrange
     let source = std::fs::read_to_string(EXAMPLE).unwrap();
@@ -64,6 +101,7 @@ fn the_example_providers_entry_parses_once_uncommented() {
     let config = Config::parse(&uncommented, env).unwrap();
 
     // Assert
+    assert!(config.deprecations.is_empty(), "{:?}", config.deprecations);
     let [ollama] = config.providers.as_slice() else {
         panic!("{:?}", config.providers);
     };

@@ -95,7 +95,7 @@ fn the_anthropic_entry_takes_no_unlisted_models_setting() {
         assert_eq!(
             message,
             "invalid config: providers[0] (anthropic): unlisted_models is for openai_chat \
-             providers; an unknown Claude model follows the org's on_unknown_model"
+             providers; an unpriced Claude model follows the org's on_unpriced_model"
         );
     }
 }

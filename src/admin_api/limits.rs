@@ -7,21 +7,23 @@ use time::OffsetDateTime;
 use uuid::Uuid;
 
 use super::{
-    Actor, AdminState, change,
+    Actor, AdminState, change, deprecated,
     error::ApiError,
-    extract::{Body, Id, Listed, PageParams, Params},
-    money::{BudgetView, PriceOverrideView},
+    extract::{Body, Id, Listed, PageParams, Params, nullable},
+    money::PriceOverrideView,
+    views::{BudgetView, PolicyView},
 };
 use crate::{
     admin::{
-        self, BudgetLimit, BudgetTarget, LimitError, NewBudget, NewPolicy, NewPriceOverride,
-        Policy,
+        self, BudgetLimit, BudgetTarget, LimitError, NewBudget, NewPolicy, NewPriceOverride, Scope,
+        ScopeInput,
         lookup::{self, EntityRef},
         queries,
     },
+    alias::{ON_UNPRICED_MODEL, Spellings},
     money::Micros,
     period::Period,
-    policy::{BudgetExhausted, Enforcement, StoreUnavailable, UnknownModel},
+    policy::{BudgetExhausted, Enforcement, StoreUnavailable, UnknownModel, UnpricedModelInput},
     pricing::Rates,
     provider::{self, WireFormat},
     request_id::RequestId,
@@ -29,17 +31,8 @@ use crate::{
 
 type Created<T> = (StatusCode, Json<T>);
 
-#[derive(Deserialize, Clone, Copy)]
-#[serde(rename_all = "snake_case")]
-pub enum Scope {
-    Org,
-    Team,
-    TeamDefaultDeveloper,
-    Developer,
-}
-
 /// Whom a budget applies to: `org` takes no id, `team` and
-/// `team_default_developer` a `team_id`, `developer` a `membership_id`.
+/// `team_default_member` a `team_id`, `member` a `membership_id`.
 /// (Written out in each body: serde can't deny unknown fields through
 /// `flatten`.)
 fn target(
@@ -50,21 +43,30 @@ fn target(
     match (scope, team_id, membership_id) {
         (Scope::Org, None, None) => Ok(BudgetTarget::Org),
         (Scope::Team, Some(team), None) => Ok(BudgetTarget::Team(team)),
-        (Scope::TeamDefaultDeveloper, Some(team), None) => {
+        (Scope::TeamDefaultMember, Some(team), None) => {
             Ok(BudgetTarget::TeamDefaultDeveloper(team))
         }
-        (Scope::Developer, None, Some(membership)) => Ok(BudgetTarget::Developer(membership)),
+        (Scope::Member, None, Some(membership)) => Ok(BudgetTarget::Developer(membership)),
         _ => Err(ApiError::bad_request(
-            "scope org takes no ids; team and team_default_developer take team_id; \
-                 developer takes membership_id",
+            "scope org takes no ids; team and team_default_member take team_id; \
+                 member takes membership_id",
         )),
     }
+}
+
+/// The scope a budget body names, its deprecated spellings (`developer`,
+/// `team_default_developer`) read as the new ones and logged.
+fn scope_of(input: ScopeInput, id: &RequestId) -> Result<Scope, ApiError> {
+    let mut spellings = Spellings::default();
+    let scope = input.resolve_noting(&mut spellings);
+    deprecated::finish(id, spellings)?;
+    Ok(scope)
 }
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct NewBudgetBody {
-    scope: Scope,
+    scope: ScopeInput,
     team_id: Option<Uuid>,
     membership_id: Option<Uuid>,
     period: Period,
@@ -82,6 +84,7 @@ pub async fn create_budget(
     Id(org): Id<EntityRef>,
     Body(new): Body<NewBudgetBody>,
 ) -> Result<Created<BudgetView>, ApiError> {
+    let scope = scope_of(new.scope, &id)?;
     let micros = new
         .limit_usd
         .as_deref()
@@ -93,7 +96,7 @@ pub async fn create_budget(
         LimitError::Dollars => ApiError::bad_field("limit_usd", &error),
         LimitError::Tokens => ApiError::bad_field("limit_tokens", &error),
     })?;
-    let target = target(new.scope, new.team_id, new.membership_id)?;
+    let target = target(scope, new.team_id, new.membership_id)?;
     let mut conn = state.conn().await?;
     let new = NewBudget {
         org_id: lookup::org_id(&mut conn, &org).await?,
@@ -109,7 +112,7 @@ pub async fn create_budget(
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct DisableBudgetBody {
-    scope: Scope,
+    scope: ScopeInput,
     team_id: Option<Uuid>,
     membership_id: Option<Uuid>,
     period: Period,
@@ -125,7 +128,8 @@ pub async fn disable_budget(
     Id(org): Id<EntityRef>,
     Body(body): Body<DisableBudgetBody>,
 ) -> Result<Created<BudgetView>, ApiError> {
-    let target = target(body.scope, body.team_id, body.membership_id)?;
+    let scope = scope_of(body.scope, &id)?;
+    let target = target(scope, body.team_id, body.membership_id)?;
     let mut conn = state.conn().await?;
     let org_id = lookup::org_id(&mut conn, &org).await?;
     let budget = admin::disable_budget(
@@ -155,16 +159,40 @@ pub async fn list_budgets(
 
 /// A policy version for the org, or for one team (`team_id`). A setting
 /// left out inherits: from the org for a team, else the default.
+///
+/// The unpriced-model setting is `on_unpriced_model`; `on_unknown_model` is
+/// its deprecated spelling, and `charge_reservation` the deprecated value of
+/// `hold_estimate`, both read until Garmr 1.0.
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct NewPolicyBody {
     team_id: Option<Uuid>,
     on_store_unavailable: Option<StoreUnavailable>,
     on_budget_exhausted: Option<BudgetExhausted>,
-    on_unknown_model: Option<UnknownModel>,
+    // `null` leaves the setting to inherit, but the key is still written: a
+    // present key counts as its spelling, so `Some(None)` and not `None`.
+    #[serde(default, deserialize_with = "nullable")]
+    on_unpriced_model: Option<Option<UnpricedModelInput>>,
+    #[serde(default, deserialize_with = "nullable")]
+    on_unknown_model: Option<Option<UnpricedModelInput>>,
     enforcement: Option<Enforcement>,
     #[serde(default, with = "time::serde::rfc3339::option")]
     effective_from: Option<OffsetDateTime>,
+}
+
+impl NewPolicyBody {
+    /// The unpriced-model setting, from whichever key and value spellings
+    /// the body used (noted in `spellings`).
+    fn unpriced_model(&self, spellings: &mut Spellings) -> Result<Option<UnknownModel>, ApiError> {
+        let input = spellings
+            .pick(
+                ON_UNPRICED_MODEL,
+                self.on_unpriced_model,
+                self.on_unknown_model,
+            )
+            .map_err(deprecated::both_spellings)?;
+        Ok(input.flatten().map(|input| input.resolve_noting(spellings)))
+    }
 }
 
 pub async fn set_policy(
@@ -173,31 +201,35 @@ pub async fn set_policy(
     Extension(actor): Extension<Actor>,
     Id(org): Id<EntityRef>,
     Body(new): Body<NewPolicyBody>,
-) -> Result<Created<Policy>, ApiError> {
+) -> Result<Created<PolicyView>, ApiError> {
+    let mut spellings = Spellings::default();
+    let on_unknown_model = new.unpriced_model(&mut spellings)?;
+    deprecated::finish(&id, spellings)?;
     let mut conn = state.conn().await?;
     let new = NewPolicy {
         org_id: lookup::org_id(&mut conn, &org).await?,
         team_id: new.team_id,
         on_store_unavailable: new.on_store_unavailable,
         on_budget_exhausted: new.on_budget_exhausted,
-        on_unknown_model: new.on_unknown_model,
+        on_unknown_model,
         enforcement: new.enforcement,
         effective_from: new.effective_from,
     };
     let policy = admin::set_policy(&mut conn, &change(&actor, &id), new).await?;
-    Ok((StatusCode::CREATED, Json(policy)))
+    Ok((StatusCode::CREATED, Json(policy.into())))
 }
 
 pub async fn list_policies(
     State(state): State<AdminState>,
     Id(org): Id<EntityRef>,
     Params(params): Params<PageParams<Uuid>>,
-) -> Result<Json<Listed<Policy, Uuid>>, ApiError> {
+) -> Result<Json<Listed<PolicyView, Uuid>>, ApiError> {
     let page = params.page()?;
     let mut conn = state.conn().await?;
     let org_id = lookup::org_id(&mut conn, &org).await?;
     let policies = queries::list_policies(&mut conn, org_id, page).await?;
-    Ok(Json(Listed::new(policies, page, |policy| policy.id)))
+    let policies = policies.into_iter().map(PolicyView::from).collect();
+    Ok(Json(Listed::new(policies, page, PolicyView::id)))
 }
 
 /// Dollars per million tokens, as decimal strings such as `"4.00"`.
@@ -307,4 +339,236 @@ pub async fn list_price_overrides(
     let versions = queries::list_price_overrides(&mut conn, org_id, page).await?;
     let versions = versions.into_iter().map(PriceOverrideView::from).collect();
     Ok(Json(Listed::new(versions, page, PriceOverrideView::id)))
+}
+
+#[cfg(test)]
+mod tests {
+    use axum::http::StatusCode;
+
+    use super::*;
+    use crate::alias::HOLD_ESTIMATE;
+
+    fn ids() -> (Uuid, Uuid) {
+        (Uuid::new_v4(), Uuid::new_v4())
+    }
+
+    #[test]
+    fn each_scope_takes_the_ids_it_names() {
+        // Arrange
+        let (team, membership) = ids();
+
+        // Act + Assert
+        assert!(matches!(
+            target(Scope::Org, None, None),
+            Ok(BudgetTarget::Org)
+        ));
+        assert!(matches!(
+            target(Scope::Team, Some(team), None),
+            Ok(BudgetTarget::Team(id)) if id == team
+        ));
+        assert!(matches!(
+            target(Scope::TeamDefaultMember, Some(team), None),
+            Ok(BudgetTarget::TeamDefaultDeveloper(id)) if id == team
+        ));
+        assert!(matches!(
+            target(Scope::Member, None, Some(membership)),
+            Ok(BudgetTarget::Developer(id)) if id == membership
+        ));
+    }
+
+    #[test]
+    fn a_scope_aimed_at_the_wrong_ids_is_a_400() {
+        // Arrange
+        let (team, membership) = ids();
+
+        for (scope, team_id, membership_id) in [
+            (Scope::Org, Some(team), None),
+            (Scope::Org, None, Some(membership)),
+            (Scope::Team, None, None),
+            (Scope::Team, None, Some(membership)),
+            (Scope::TeamDefaultMember, None, None),
+            (Scope::TeamDefaultMember, Some(team), Some(membership)),
+            (Scope::Member, None, None),
+            (Scope::Member, Some(team), None),
+        ] {
+            // Act
+            let error = target(scope, team_id, membership_id).unwrap_err();
+
+            // Assert
+            assert_eq!(error.status(), StatusCode::BAD_REQUEST, "{scope:?}");
+        }
+    }
+
+    #[test]
+    fn a_budget_body_reads_every_scope_spelling() {
+        for (written, scope) in [
+            ("org", Scope::Org),
+            ("team", Scope::Team),
+            ("team_default_member", Scope::TeamDefaultMember),
+            ("member", Scope::Member),
+            ("team_default_developer", Scope::TeamDefaultMember),
+            ("developer", Scope::Member),
+        ] {
+            // Arrange
+            let body: DisableBudgetBody =
+                serde_json::from_str(&format!(r#"{{"scope": "{written}", "period": "daily"}}"#))
+                    .expect("a budget body");
+
+            // Act
+            let read = scope_of(body.scope, &RequestId::generate());
+
+            // Assert
+            assert_eq!(read.ok(), Some(scope), "{written}");
+        }
+    }
+
+    #[test]
+    fn a_budget_body_refuses_a_scope_it_does_not_know() {
+        // Act
+        let parsed = serde_json::from_str::<NewBudgetBody>(
+            r#"{"scope": "everyone", "period": "daily", "limit_tokens": 1}"#,
+        );
+
+        // Assert
+        assert!(parsed.is_err());
+    }
+
+    fn policy(json: &str) -> NewPolicyBody {
+        serde_json::from_str(json).expect("a policy body")
+    }
+
+    fn unpriced(json: &str) -> (Result<Option<UnknownModel>, ApiError>, Spellings) {
+        let mut spellings = Spellings::default();
+        let setting = policy(json).unpriced_model(&mut spellings);
+        (setting, spellings)
+    }
+
+    #[test]
+    fn the_new_key_and_value_set_the_policy_without_a_notice() {
+        for (json, setting) in [
+            (
+                r#"{"on_unpriced_model": "hold_estimate"}"#,
+                UnknownModel::ChargeReservation,
+            ),
+            (r#"{"on_unpriced_model": "block"}"#, UnknownModel::Block),
+        ] {
+            // Act
+            let (read, spellings) = unpriced(json);
+
+            // Assert
+            assert_eq!(read.ok(), Some(Some(setting)), "{json}");
+            assert!(spellings.finish().unwrap().is_empty(), "{json}");
+        }
+    }
+
+    #[test]
+    fn a_policy_body_without_the_setting_leaves_it_to_inherit() {
+        // Act
+        let (read, spellings) = unpriced(r#"{"enforcement": "loose"}"#);
+
+        // Assert
+        assert_eq!(read.ok(), Some(None));
+        assert!(spellings.finish().unwrap().is_empty());
+    }
+
+    #[test]
+    fn the_old_key_and_the_old_value_each_give_their_own_notice() {
+        for (json, renames) in [
+            (r#"{"on_unknown_model": "block"}"#, vec![ON_UNPRICED_MODEL]),
+            (
+                r#"{"on_unpriced_model": "charge_reservation"}"#,
+                vec![HOLD_ESTIMATE],
+            ),
+            (
+                r#"{"on_unknown_model": "charge_reservation"}"#,
+                vec![ON_UNPRICED_MODEL, HOLD_ESTIMATE],
+            ),
+        ] {
+            // Act
+            let (read, spellings) = unpriced(json);
+
+            // Assert
+            assert!(matches!(read, Ok(Some(_))), "{json}");
+            let notices: Vec<_> = spellings
+                .finish()
+                .unwrap()
+                .iter()
+                .map(|notice| notice.rename())
+                .collect();
+            assert_eq!(notices, renames, "{json}");
+        }
+    }
+
+    #[test]
+    fn both_keys_are_refused_even_with_the_same_value() {
+        for json in [
+            r#"{"on_unpriced_model": "block", "on_unknown_model": "block"}"#,
+            r#"{"on_unpriced_model": "hold_estimate", "on_unknown_model": "charge_reservation"}"#,
+        ] {
+            // Act
+            let (read, _) = unpriced(json);
+
+            // Assert
+            let error = read.unwrap_err();
+            assert_eq!(error.status(), StatusCode::BAD_REQUEST, "{json}");
+            assert!(
+                format!("{error:?}").contains(ON_UNPRICED_MODEL.both),
+                "{error:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_null_setting_inherits_but_its_key_still_counts_as_written() {
+        for (json, renames) in [
+            (r#"{"on_unpriced_model": null}"#, vec![]),
+            (r#"{"on_unknown_model": null}"#, vec![ON_UNPRICED_MODEL]),
+        ] {
+            // Act
+            let (read, spellings) = unpriced(json);
+
+            // Assert
+            assert_eq!(read.ok(), Some(None), "{json}");
+            let notices: Vec<_> = spellings
+                .finish()
+                .unwrap()
+                .iter()
+                .map(|notice| notice.rename())
+                .collect();
+            assert_eq!(notices, renames, "{json}");
+        }
+    }
+
+    #[test]
+    fn a_null_key_beside_the_other_spelling_is_still_both_spellings() {
+        for json in [
+            r#"{"on_unpriced_model": "block", "on_unknown_model": null}"#,
+            r#"{"on_unpriced_model": null, "on_unknown_model": "block"}"#,
+            r#"{"on_unpriced_model": null, "on_unknown_model": null}"#,
+        ] {
+            // Act
+            let (read, spellings) = unpriced(json);
+
+            // Assert
+            let error = read.unwrap_err();
+            assert_eq!(error.status(), StatusCode::BAD_REQUEST, "{json}");
+            assert!(
+                format!("{error:?}").contains(ON_UNPRICED_MODEL.both),
+                "{json}"
+            );
+            assert!(spellings.finish().unwrap().is_empty(), "{json}");
+        }
+    }
+
+    #[test]
+    fn a_policy_body_refuses_a_value_it_does_not_know() {
+        for key in ["on_unpriced_model", "on_unknown_model"] {
+            // Act
+            let parsed =
+                serde_json::from_str::<NewPolicyBody>(&format!(r#"{{"{key}": "charge"}}"#));
+
+            // Assert
+            assert!(parsed.is_err(), "{key}");
+        }
+    }
 }

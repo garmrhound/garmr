@@ -68,7 +68,7 @@ impl AdmitRequest<'_> {
     /// prices it ([`estimate::Costed::estimated_cost`]), which releases the
     /// dollar hold. Only a hosted (catalog-priced) book gets here: a
     /// config-priced forwarder has a `default_model`, which prices every
-    /// name. The org's `on_unknown_model = "block"` still refuses it, as
+    /// name. The org's `on_unpriced_model = "block"` still refuses it, as
     /// `!model_listed`. Any other unlisted model (an unknown Claude model,
     /// or a listed one not yet in force) is reserved the same way and
     /// counts its reservation when its usage is unknown.
@@ -238,7 +238,8 @@ impl Eq for Admission {}
 pub enum BudgetScope {
     Org,
     Team,
-    /// The developer's own budget in the team, or the team's default one.
+    /// The member's own budget in the team, or the team's default one.
+    /// Shown to callers as `member`; the variant keeps the schema's name.
     Developer,
 }
 
@@ -249,7 +250,7 @@ impl BudgetScope {
         match self {
             Self::Org => "org",
             Self::Team => "team",
-            Self::Developer => "developer",
+            Self::Developer => "member",
         }
     }
 }
@@ -317,13 +318,13 @@ pub fn exhausted_message(scope: BudgetScope, period: Period) -> &'static str {
     match (period, scope) {
         (Period::Daily, BudgetScope::Org) => "daily budget exhausted for this organization",
         (Period::Daily, BudgetScope::Team) => "daily budget exhausted for this team",
-        (Period::Daily, BudgetScope::Developer) => "daily budget exhausted for this developer",
+        (Period::Daily, BudgetScope::Developer) => "daily budget exhausted for this member",
         (Period::Weekly, BudgetScope::Org) => "weekly budget exhausted for this organization",
         (Period::Weekly, BudgetScope::Team) => "weekly budget exhausted for this team",
-        (Period::Weekly, BudgetScope::Developer) => "weekly budget exhausted for this developer",
+        (Period::Weekly, BudgetScope::Developer) => "weekly budget exhausted for this member",
         (Period::Monthly, BudgetScope::Org) => "monthly budget exhausted for this organization",
         (Period::Monthly, BudgetScope::Team) => "monthly budget exhausted for this team",
-        (Period::Monthly, BudgetScope::Developer) => "monthly budget exhausted for this developer",
+        (Period::Monthly, BudgetScope::Developer) => "monthly budget exhausted for this member",
     }
 }
 
@@ -495,7 +496,7 @@ mod tests {
             (
                 BudgetScope::Developer,
                 Period::Monthly,
-                "monthly budget exhausted for this developer",
+                "monthly budget exhausted for this member",
             ),
         ];
 

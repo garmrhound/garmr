@@ -163,7 +163,7 @@ org = "bench"
 slug = "load"
 name = "Load"
 
-[[developers]]
+[[members]]
 org = "bench"
 slug = "runner"
 display_name = "Runner"
@@ -171,17 +171,17 @@ display_name = "Runner"
 [[memberships]]
 org = "bench"
 team = "load"
-developer = "runner"
+member = "runner"
 
 [[keys]]
 org = "bench"
 team = "load"
-developer = "runner"
+member = "runner"
 label = "bench"
 key_sha256 = "$(cat "$work/key.sha256")"
 
 # Generous limits: the run must never be refused, but every budget level
-# (org, team, developer) is checked and counted, as in production.
+# (org, team, member) is checked and counted, as in production.
 [[budgets]]
 org = "bench"
 scope = "org"
@@ -197,9 +197,9 @@ limit_usd = "100000.00"
 
 [[budgets]]
 org = "bench"
-scope = "developer"
+scope = "member"
 team = "load"
-developer = "runner"
+member = "runner"
 period = "daily"
 limit_usd = "100000.00"
 

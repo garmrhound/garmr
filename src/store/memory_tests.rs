@@ -330,7 +330,7 @@ async fn refusals_are_counted_with_their_reason() {
     let text = crate::metrics::render(&metrics, &crate::metrics::Gauges::default());
     assert!(
         text.lines()
-            .any(|line| line.contains("reason=\"exhausted\"") && line.ends_with(" 1")),
+            .any(|line| line.contains("reason=\"budget_exhausted\"") && line.ends_with(" 1")),
         "{text}"
     );
 }

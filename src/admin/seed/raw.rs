@@ -3,9 +3,14 @@
 use serde::Deserialize;
 
 use crate::{
+    admin::ScopeInput,
     period::Period,
-    policy::{BudgetExhausted, Enforcement, StoreUnavailable, UnknownModel},
+    policy::{BudgetExhausted, Enforcement, StoreUnavailable, UnpricedModelInput},
 };
+
+// Every renamed name is declared twice, the new spelling and the old one, and
+// resolved in `validate` (see `crate::alias`). Both are `Option`s, so which
+// spelling a document used is known even when its table or value is empty.
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -14,8 +19,9 @@ pub(super) struct RawSeed {
     pub(super) orgs: Vec<RawOrg>,
     #[serde(default)]
     pub(super) teams: Vec<RawTeam>,
-    #[serde(default)]
-    pub(super) developers: Vec<RawDeveloper>,
+    pub(super) members: Option<Vec<RawDeveloper>>,
+    /// Deprecated spelling of `members`.
+    pub(super) developers: Option<Vec<RawDeveloper>>,
     #[serde(default)]
     pub(super) memberships: Vec<RawMembership>,
     #[serde(default)]
@@ -57,7 +63,9 @@ pub(super) struct RawDeveloper {
 pub(super) struct RawMembership {
     pub(super) org: String,
     pub(super) team: String,
-    pub(super) developer: String,
+    pub(super) member: Option<String>,
+    /// Deprecated spelling of `member`.
+    pub(super) developer: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -65,37 +73,21 @@ pub(super) struct RawMembership {
 pub(super) struct RawKey {
     pub(super) org: String,
     pub(super) team: String,
-    pub(super) developer: String,
+    pub(super) member: Option<String>,
+    /// Deprecated spelling of `member`.
+    pub(super) developer: Option<String>,
     pub(super) label: String,
     pub(super) key_sha256: String,
-}
-
-#[derive(Deserialize, Clone, Copy, PartialEq, Eq)]
-#[serde(rename_all = "snake_case")]
-pub(super) enum Scope {
-    Org,
-    Team,
-    TeamDefaultDeveloper,
-    Developer,
-}
-
-impl Scope {
-    pub(super) fn as_str(self) -> &'static str {
-        match self {
-            Self::Org => "org",
-            Self::Team => "team",
-            Self::TeamDefaultDeveloper => "team_default_developer",
-            Self::Developer => "developer",
-        }
-    }
 }
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct RawBudget {
     pub(super) org: String,
-    pub(super) scope: Scope,
+    pub(super) scope: ScopeInput,
     pub(super) team: Option<String>,
+    pub(super) member: Option<String>,
+    /// Deprecated spelling of `member`.
     pub(super) developer: Option<String>,
     pub(super) period: Period,
     pub(super) limit_usd: Option<String>,
@@ -110,7 +102,9 @@ pub(super) struct RawPolicy {
     pub(super) team: Option<String>,
     pub(super) on_store_unavailable: Option<StoreUnavailable>,
     pub(super) on_budget_exhausted: Option<BudgetExhausted>,
-    pub(super) on_unknown_model: Option<UnknownModel>,
+    pub(super) on_unpriced_model: Option<UnpricedModelInput>,
+    /// Deprecated spelling of `on_unpriced_model`.
+    pub(super) on_unknown_model: Option<UnpricedModelInput>,
     pub(super) enforcement: Option<Enforcement>,
     pub(super) effective_from: Option<toml::value::Datetime>,
 }

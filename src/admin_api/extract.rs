@@ -1,8 +1,11 @@
 //! Extractors whose failures are [`ApiError`]s with fixed messages, and the
 //! list paging shared by every list route.
 
-use axum::extract::{FromRequest, FromRequestParts};
-use serde::{Deserialize, Deserializer, Serialize};
+use axum::{
+    extract::{FromRequest, FromRequestParts, Path},
+    http::request::Parts,
+};
+use serde::{Deserialize, Deserializer, Serialize, de::DeserializeOwned};
 
 use super::error::ApiError;
 use crate::admin::queries::Page;
@@ -12,10 +15,28 @@ use crate::admin::queries::Page;
 #[from_request(via(axum::Json), rejection(ApiError))]
 pub struct Body<T>(pub T);
 
-/// A path parameter, such as an id.
-#[derive(FromRequestParts)]
-#[from_request(via(axum::extract::Path), rejection(ApiError))]
+/// The path parameter named `id`, such as an org's id or slug. Read by name:
+/// in single-port mode the router is mounted under `/admin/{*rest}`, so a
+/// request carries that capture beside its own, and a bare `Path<T>` would
+/// find two parameters and refuse every route that takes an id.
 pub struct Id<T>(pub T);
+
+impl<S, T> FromRequestParts<S> for Id<T>
+where
+    S: Send + Sync,
+    T: DeserializeOwned + Send,
+{
+    type Rejection = ApiError;
+
+    async fn from_request_parts(parts: &mut Parts, state: &S) -> Result<Self, ApiError> {
+        #[derive(Deserialize)]
+        struct Named<T> {
+            id: T,
+        }
+        let Path(Named { id }) = Path::<Named<T>>::from_request_parts(parts, state).await?;
+        Ok(Self(id))
+    }
+}
 
 /// Query parameters.
 #[derive(FromRequestParts)]

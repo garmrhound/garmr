@@ -1,7 +1,7 @@
 //! Model providers: who serves a request and prices it.
 //!
-//! Providers are configuration (`[[providers]]`, with `[upstream]` as the
-//! `anthropic` provider): a slug, a wire format, an upstream and quirks.
+//! Providers are configuration (`[[providers]]`, the deprecated `[upstream]`
+//! being the `anthropic` one): a slug, a wire format, an upstream and quirks.
 //! Wire formats are a closed enum, not a trait: each format's edge is code,
 //! each provider is data. Prices, price overrides and spend are keyed by
 //! provider and model, because the same model has different IDs and prices
@@ -23,7 +23,8 @@ pub use upstream::{Upstream, UpstreamInitError, is_cleartext_remote};
 
 use crate::{config::Secret, model_name::NameMatch};
 
-/// The provider Garmr has always served, at `[upstream]`.
+/// The provider Garmr has always served: an `anthropic` `[[providers]]` entry
+/// (the deprecated `[upstream]` sets it too).
 pub const ANTHROPIC: &str = "anthropic";
 /// Request bodies bigger than this are parsed (and rewritten) on a
 /// blocking thread, so a 32 MiB body doesn't stall other requests on the
@@ -135,7 +136,7 @@ impl Quirks {
 
 /// What an OpenAI Chat provider does with a model no provider lists
 /// (`unlisted_models`). The operator's switch; an org's
-/// `on_unknown_model = "block"` still refuses what Garmr can't price
+/// `on_unpriced_model = "block"` still refuses what Garmr can't price
 /// (`budget::AdmitRequest::cost`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize)]
 #[serde(rename_all = "snake_case")]

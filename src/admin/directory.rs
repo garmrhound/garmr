@@ -27,7 +27,7 @@ impl NameUpdate {
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NewDeveloper {
     pub slug: String,
     pub display_name: String,

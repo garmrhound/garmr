@@ -24,7 +24,7 @@ use crate::{
     metrics::{Event, Metrics},
 };
 
-/// One usable key: active, and its membership, team, developer and org all
+/// One usable key: active, and its membership, team, member and org all
 /// live when the snapshot was loaded.
 #[derive(Debug, Clone)]
 pub struct KeyRecord {

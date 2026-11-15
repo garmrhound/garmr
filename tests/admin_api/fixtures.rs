@@ -2,7 +2,7 @@
 
 use std::{
     future::Future,
-    sync::Arc,
+    sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
 
@@ -22,6 +22,7 @@ use http_body_util::BodyExt;
 use serde_json::{Value, json};
 use sqlx::PgPool;
 use tower::ServiceExt;
+use tracing_subscriber::fmt::MakeWriter;
 
 /// The admin token the test app accepts.
 pub const TOKEN: &str = "test-admin-token-0123456789abcdef-0123";
@@ -183,8 +184,8 @@ pub struct Tenant {
     pub membership: String,
 }
 
-/// An org with one team, one developer and their membership, made through
-/// the API.
+/// An org with one team, one member and their membership, made through the
+/// API.
 pub async fn tenant(app: &Router) -> Tenant {
     let created = |reply: Reply| {
         assert_eq!(reply.status, StatusCode::CREATED, "{reply:?}");
@@ -208,11 +209,11 @@ pub async fn tenant(app: &Router) -> Tenant {
         )
         .await,
     );
-    let developer = created(
+    let member = created(
         call(
             app,
             "POST",
-            &format!("/admin/v1/orgs/{org}/developers"),
+            &format!("/admin/v1/orgs/{org}/members"),
             Some(json!({"slug": "alice", "display_name": "Alice"})),
         )
         .await,
@@ -222,7 +223,7 @@ pub async fn tenant(app: &Router) -> Tenant {
             app,
             "POST",
             &format!("/admin/v1/teams/{team}/memberships"),
-            Some(json!({"developer_id": developer})),
+            Some(json!({"member_id": member})),
         )
         .await,
     );
@@ -230,5 +231,35 @@ pub async fn tenant(app: &Router) -> Tenant {
         org,
         team,
         membership,
+    }
+}
+
+/// What a `tracing` subscriber wrote, for tests that read the log.
+#[derive(Clone, Default)]
+pub struct Captured(Arc<Mutex<Vec<u8>>>);
+
+impl Captured {
+    /// Everything written so far.
+    pub fn text(&self) -> String {
+        String::from_utf8(self.0.lock().unwrap().clone()).unwrap()
+    }
+}
+
+impl std::io::Write for Captured {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        self.0.lock().unwrap().extend_from_slice(bytes);
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+impl<'a> MakeWriter<'a> for Captured {
+    type Writer = Self;
+
+    fn make_writer(&'a self) -> Self::Writer {
+        self.clone()
     }
 }

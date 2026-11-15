@@ -3,7 +3,7 @@
 **Source PRD**: `.claude/prds/ai-gateway.prd.md`
 **Selected Milestone**: 4b. First run and developer experience
 **Complexity**: Large. Postgres becomes optional, which touches config, startup and every store-backed trait. A new CLI surface and two new response surfaces (`/v1/models`, the cost header). The user-facing vocabulary is renamed with aliases, and the release and community engineering starts from nothing (there is no `.github/` yet).
-**Status**: IN PROGRESS. Confirmed by the user on 2026-11-15, with Decision 8 as recommended. Task 1, Wave 1 and Wave 2 step 1 (Tasks 3, 4, 5, 7 and 10) done (see Progress); next: Task 9 alone (renames with aliases, including ADR 0006's reserved names), then the remaining 4b tasks.
+**Status**: IN PROGRESS. Confirmed by the user on 2026-11-15, with Decision 8 as recommended. Task 1, Wave 1, Wave 2 step 1 (Tasks 3, 4, 5, 7 and 10) and Task 9 (renames with aliases, the vocabulary freeze) done (see Progress; Task 9 is on `m4b/task-9`, not yet merged into `main`); next: the remaining 4b tasks (the CHANGELOG, the README rewrite, `scripts/first-run.sh`, the ephemeral bench, the rest of 19, then 20 and 21).
 
 ## Summary
 
@@ -591,6 +591,36 @@ Five branches built in parallel worktrees: Tasks 3, 4, 5, 7 and 10. Task 9 (the 
 - **Found in the full run:** a TempFile label race between `config/providers_tests` and `config/mode_tests` (both used `openai-key` in one process, so one could delete the other's file); fixed in `44e1dae`. It was the "flaky" `a_providers_key_can_come_from_the_file_its_variable_names` Task 7 saw.
 - **After the merge:** full `cargo test` 1368 passed, 0 failed; `cargo llvm-cov` 96.82% of lines (regions 95.29%, functions 96.65%); `cargo deny` ok; all 28 diagrams render.
 
+### Task 9 (2026-11-16): done on `m4b/task-9` (`31a3593`, `937c03d`, `6cb367e`, `ea8277e`, `724f1c7`, `96c27b7`, then the review-fix commit)
+The user accepted all nine decisions on 2026-11-16 ("accept all nine"). Built in four stages, each left fmt, clippy and its tests green, then a review pass.
+- **Decisions as accepted:**
+  1. "Both forms in one document" is refused per rename, across the whole document (config, seed, one admin request body); different renames are independent, so a half-migrated file loads.
+  2. The audit log keeps schema vocabulary in storage; `GET /admin/v1/audit` translates on read (`views::public_audit_entry`).
+  3. Constraint names in admin 409/422 text stay (`developers_slug_unique`, `developers_email_format`, `developers_org_fk`, `memberships_developer_fk`); `docs/deprecations.md` lists them as the one known exception.
+  4. `team_default_member` (alias `team_default_developer`); `membership`, `membership_id`, `[[memberships]]` and `/memberships/{id}` stay; the PRD glossary now defines member and membership.
+  5. Deprecated spellings are filtered out of TOML "expected one of ..." tails in `toml_error::redact`.
+  6. "Developer" is renamed where it names Garmr's entity; it stays where it means people.
+  7. ADR 0006's four names are in `docs/glossary.md`, each marked reserved, not configurable before milestone 8. ADR 0006 is not edited.
+  8. The metrics refusal reasons clients also see take their reason codes' names (`exhausted` to `budget_exhausted`, `unpriceable` to `cost_not_estimable`, `no_price_book` to `provider_not_priced`), pinned to `ReasonCode::as_str` by a unit test; the six operator-only reasons keep theirs.
+  9. Admin alias routes answer with `Deprecation: @1794787200` (RFC 9745) and a `Link` to the successor path, on any status the handler returns, never on the token layer's 401 and never on canonical routes. No `Sunset` (1.0 has no date).
+- **Built:**
+  - Stage 1a: `src/alias.rs` (`Rename`, one constant per renamed name, `DEPRECATED_SPELLINGS`, `Deprecation`, `Spellings`), the config's `[metrics] per_member` and the `[upstream]` deprecation (`Config::deprecations`), `UnpricedModelInput` and `admin::scope`.
+  - Stage 1b: the seed's `[[members]]`, `member`, the scopes and the policy names, each with its alias and one notice per load; `Seed::deprecations()`; `garmr check` lists the notices under warnings.
+  - Stage 2: `/orgs/{id}/members` and `/members/{id}` with the old paths as alias routes (`admin_api/deprecated.rs`); response views (`admin_api/views.rs`); request-body aliases through one `Spellings` per request; OpenAPI and `docs/admin-api.md`.
+  - Stage 3: `member` in the budget header values, `/garmr/v1/budget`, error text, the usage log field and the metrics label; help text, crate docs and the three scripts.
+  - Stage 4: `docs/deprecations.md`, `docs/glossary.md`, the doc edits and CLAUDE.md, and `tests/vocabulary.rs`, which fails the README, every `docs/*.md` page and the shipped configs on an old spelling.
+- **Found on the way:** in single-port mode the admin router sits under the mount's `/admin/{*rest}` route, so a request carried that capture beside its own `{id}` and the bare `Path` extractor failed every admin route that takes an id with a 500 (`Id` now reads the parameter named `id`; regression test in `tests/single_port.rs`).
+- **Validation:** `tests/aliases/` (config, seed, admin API, gateway: each old name alone, each pair refused, one notice per load or call, output scans that skip only deprecation notices, the real binary's start-up log, `garmr help`), `tests/vocabulary.rs`, unit tests for `alias`, `toml_error`, `policy`, `scope`, `views` and `deprecated`. After the review fixes: full `cargo test` 1580 passed, 0 failed, 5 ignored (36 binaries); fmt and clippy clean; `git diff main -- migrations tests/schema` is empty.
+- **Review (rust, security and completeness reviewers, each finding checked by a skeptic):** no CRITICAL or HIGH finding survived (the one HIGH, the missing `garmr help` and start-up warning tests, was downgraded to LOW). The fix pass added the missing tests for `garmr help` and the start-up "no anthropic provider" warning (checked red by reverting each string), moved `warn_deprecated` into `alias.rs` (`src/main.rs` 803 to 792 lines) and split `cli::check::store_and_keys` into `durable_store` and `ephemeral_store` behind a `StoreSummary`.
+- **LOW review findings, fixed after the review (`fix: address Task 9 low review findings`):**
+  1. An old admin body key sent as JSON `null` (`developer_id`, `on_unknown_model`) counts as written: with the new key it is the both-spellings 400, alone it is noticed and then handled as a missing value (`NewMembership`, `NewPolicyBody`; no other body reads an old key, the budget scope is a value).
+  2. The alias `Link` header is sent only when every byte of the request's path is an RFC 3986 path character (`deprecated::is_rfc3986_path`); otherwise the response keeps `Deprecation` and goes without `Link` (a raw `"`, `\`, `|`, non-ASCII or a bad `%` reached the header before).
+  3. `docs/deprecations.md` (and the `deprecated.rs` module doc, CLAUDE.md) no longer say an unauthenticated alias call "logs nothing": it logs no deprecation warning, and the login's own rate-limited rejection line is unchanged. The Task 9 entry above never made the claim.
+  4. Comments that still presented `on_unknown_model` (and `[upstream]`) as the setting now say `on_unpriced_model` (and the deprecated `[upstream]`).
+  5. Parity tests for `MembershipView`, `BudgetView` and `PolicyView` (a column added to a row can't go missing from the API).
+  6. `alias::Rename` gained `old_toml`, so a test checks `DEPRECATED_SPELLINGS` against the renames both ways; the unreachable `both` texts (`UPSTREAM_TABLE`, the two paths) say why they exist.
+- **Not run by the stage agents:** `scripts/smoke-test.sh` and `PROVIDER=vertex scripts/live-openai-compatible.sh`. The orchestrator runs them after the review fixes (they call real provider APIs; the scripts were only `bash -n` checked).
+
 ## Review follow-ups
 
 - **The Dockerfile's `# syntax=docker/dockerfile:1` frontend is unpinned.** Consider pinning it by digest (Task 20).
@@ -605,7 +635,7 @@ Five branches built in parallel worktrees: Tasks 3, 4, 5, 7 and 10. Task 9 (the 
 - **Task 3 (LOW): flaky binary startups.** `Gateway::ready`'s 20 s wait in `tests/ephemeral.rs` (and the same wait in `tests/single_port.rs`) timed out under load or on a freshly linked binary, then passed on rerun. Raise the wait if CI hits it.
 - **Task 3: `garmr help`** (`src/cli.rs`) doesn't mention `/readyz` or the banner.
 - **Task 4: single-port admin-key lookups before any rate limit** (deferred MEDIUM, `src/admin_api/auth.rs`). An admin-key-shaped token costs one indexed lookup on the admin pool; a flood can fill the 8 admin request slots (503 busy) but not the gateway's connections. A per-client limit or pre-database cache waits for milestone 5b; until then block `/admin/` at the proxy when the gateway is internet-facing (documented, and warned at startup).
-- **Task 4: `src/config.rs`** is further over the 800-line soft ceiling (982 lines). Split it (Task 19 or 20).
+- **Task 4: `src/config.rs`** is further over the 800-line soft ceiling (982 lines; 1018 after Task 9). Split it (Task 19 or 20): `FileMetrics` and `validate_metrics` into `config/metrics.rs` (a child module reaches the parent's private `served_at`, `overlaps` and secret helpers), and `Config::parse_from` (57 lines on `main`, 75 now) into the store, listener and budget steps.
 - **Task 5: images report `commit unknown`.** `.dockerignore` keeps `.git` out of the build context; pass `GARMR_GIT_COMMIT` (`--build-arg`, `${GITHUB_SHA}`) in the Dockerfile's builder stage and `release.yml` (Task 14). `build.rs` already reads and checks it.
 - **Task 5: `init` writes `garmr.toml`, `serve` reads `config/gateway.toml`.** Users need `GARMR_CONFIG=garmr.toml`, as `init`'s next steps say. Decide in Task 16 (the quickstart) whether `ConfigLocation` should also find `./garmr.toml`.
 - **Task 5: `check`'s warnings restate `main.rs`'s `log_providers` and `log_prices`.** Move them into one shared function now that Tasks 3 and 4 are merged. No unit test covers `check`'s "default_model cheaper than a listed model" warning (it reuses `Provider::default_undercuts_listed`, which is tested).
@@ -621,3 +651,8 @@ Five branches built in parallel worktrees: Tasks 3, 4, 5, 7 and 10. Task 9 (the 
 - **Task 10 (LOW): the not-a-UUID rule is the service's, not the schema's** (`src/admin/keys.rs`, `admin_keys.rs`). Rows written earlier or by hand can be UUID-shaped and are then reachable by id only. Optionally an append-only migration with a named CHECK and a schema test.
 - **Task 10 (LOW): `org_policy` by name needs Postgres** (`src/admin_api/reads.rs`); by id it doesn't. A name resolving to an archived org gets its 404 only from `rules()`. Note both in the handler and `docs/admin-api.md`.
 - **Task 10 (LOW): unindexed name lookups.** Teams, developers and keys have no index on the slug or label alone (theirs lead with `org_id` or `membership_id`), so name lookups scan. Fine at admin volumes.
+- **Task 9 (deferred MEDIUM): `src/config.rs` and `Config::parse_from`** grew past the ceiling and past 50 lines (see the Task 4 item above, which now names the split). Not done in the review-fix pass: it moves private items across modules in the file with the most tests, and the file stays over 800 lines either way until the real split.
+- **Task 9 (LOW): the notice's log fields are written twice.** `alias::warn_deprecated` (config and seed, at load) and `admin_api::deprecated::log_names` (per call, with the request ID) both log `deprecated` and `replacement`. A third caller should share one function.
+- **Task 9: the CHANGELOG (Task 12) must list the renames,** the metrics changes (the `developer` label is now `member`; three refusal reasons renamed; old series go stale, so dashboards and alerts must change) and the usage log field. `docs/deprecations.md` is the source.
+- **Task 9: at Garmr 1.0, remove the aliases.** `docs/deprecations.md` is the list, and `tests/vocabulary.rs` checks it against `alias::DEPRECATED_SPELLINGS` and `admin_api::deprecated_routes()`, so removing one without the other fails the test.
+- **Task 9 (LOW): the four constraint names** (`developers_slug_unique` and the others) still appear in admin 409/422 text (Decision 3). Map them to public names if a second name for each rule becomes worth it.

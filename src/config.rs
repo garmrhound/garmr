@@ -14,6 +14,7 @@ use url::Url;
 
 pub use self::providers::{ModelConfig, ProviderConfig};
 use crate::{
+    alias::{Deprecation, PER_MEMBER, Rename, Spellings, UPSTREAM_TABLE},
     provider::{UpstreamAuth, WireFormat},
     toml_error::RedactedParseError,
 };
@@ -97,7 +98,7 @@ const DEFAULT_REFRESH_INTERVAL_SECS: u64 = 30;
 
 const KEYS_MOVED: &str = "[[keys]] is no longer read from the gateway config: keys live in \
      the database. Move each entry to the seed file ([database] seed_file; see \
-     config/seed.example.toml), giving it a label and naming its org, team and developer";
+     config/seed.example.toml), giving it a label and naming its org, team and member";
 
 const EXTENSIONS_PLANNED: &str = "[[extensions]] is not read yet: extensions are planned for \
      milestone 5 (the draft config shape is in docs/adr/0005-extensions-config.md). Remove the \
@@ -158,9 +159,9 @@ impl fmt::Debug for Secret {
 #[derive(Debug, Clone)]
 pub struct Config {
     pub listen_addr: SocketAddr,
-    /// The `anthropic` provider: `[upstream]`, its `[[providers]]` entry, or
-    /// the defaults when only `ANTHROPIC_API_KEY` is set; `None` without
-    /// any of them.
+    /// The `anthropic` provider: its `[[providers]]` entry, `[upstream]`
+    /// (deprecated), or the defaults when only `ANTHROPIC_API_KEY` is set;
+    /// `None` without any of them.
     pub upstream: Option<UpstreamConfig>,
     /// Every other `[[providers]]` entry, in file order.
     pub providers: Vec<ProviderConfig>,
@@ -174,6 +175,9 @@ pub struct Config {
     /// gateway's listener (their `listen_addr` is then the gateway's), each
     /// behind its own token. Off by default.
     pub single_port: bool,
+    /// Old names the file used, each once, in first-use order: the caller
+    /// shows them (`Config` itself logs nothing). See [`crate::alias`].
+    pub deprecations: Vec<Deprecation>,
 }
 
 /// Where keys, budgets and spend live, chosen by whether `DATABASE_URL` is
@@ -285,8 +289,9 @@ pub struct MetricsConfig {
     /// Where it is served: its own address, or the gateway's in single-port
     /// mode.
     pub listen_addr: SocketAddr,
-    /// Adds a `developer` label to requests and spend: one series per
-    /// developer, so off by default.
+    /// Adds a `member` label to requests and spend: one series per member,
+    /// so off by default. (`[metrics] per_member`, or its old spelling
+    /// `per_developer`; the field keeps the old name.)
     pub per_developer: bool,
     /// Required as a bearer token when set.
     pub token: Option<Secret>,
@@ -375,8 +380,9 @@ pub struct DatabaseConfig {
 #[serde(deny_unknown_fields)]
 struct FileConfig {
     server: Option<FileServer>,
-    /// Kept apart from the defaults, so a `[[providers]]` entry for
-    /// `anthropic` can be refused when it is also set.
+    /// Deprecated: the `anthropic` provider's old table. Kept apart from the
+    /// defaults, so a `[[providers]]` entry for `anthropic` can be refused
+    /// when it is also set, and so the notice can tell it was written.
     upstream: Option<FileUpstream>,
     #[serde(default)]
     providers: Vec<providers::FileProvider>,
@@ -419,6 +425,8 @@ struct FileAdmin {
 #[serde(deny_unknown_fields)]
 struct FileMetrics {
     listen_addr: Option<SocketAddr>,
+    per_member: Option<bool>,
+    /// Deprecated spelling of `per_member`.
     per_developer: Option<bool>,
     allow_unauthenticated: Option<bool>,
 }
@@ -487,6 +495,12 @@ impl Config {
         if file.extensions.is_some() {
             return Err(ConfigError::Invalid(EXTENSIONS_PLANNED.to_string()));
         }
+        let mut spellings = Spellings::default();
+        // Only the table: `ANTHROPIC_API_KEY` alone and an `anthropic`
+        // `[[providers]]` entry are the current way, and never warn.
+        if file.upstream.is_some() {
+            spellings.saw(UPSTREAM_TABLE, true);
+        }
         let (upstream, providers) = providers::validate(file.upstream, file.providers, &env)?;
         let single_port = file
             .server
@@ -507,28 +521,46 @@ impl Config {
         let admin_addr = admin.as_ref().map(|admin| admin.listen_addr);
         let metrics = file
             .metrics
-            .map(|metrics| validate_metrics(metrics, listen_addr, admin_addr, single_port, &env))
+            .map(|metrics| {
+                validate_metrics(
+                    metrics,
+                    listen_addr,
+                    admin_addr,
+                    single_port,
+                    &mut spellings,
+                    &env,
+                )
+            })
             .transpose()?;
+        let budget = BudgetConfig {
+            default_server_tool_uses: in_range(
+                "budget.default_server_tool_uses",
+                file.budget
+                    .default_server_tool_uses
+                    .unwrap_or(crate::budget::DEFAULT_SERVER_TOOL_USES),
+                SERVER_TOOL_USES,
+            )?,
+        };
+        let deprecations = spellings.finish().map_err(refuse_both)?;
 
         Ok(Self {
             listen_addr,
             upstream,
             providers,
             store,
-            budget: BudgetConfig {
-                default_server_tool_uses: in_range(
-                    "budget.default_server_tool_uses",
-                    file.budget
-                        .default_server_tool_uses
-                        .unwrap_or(crate::budget::DEFAULT_SERVER_TOOL_USES),
-                    SERVER_TOOL_USES,
-                )?,
-            },
+            budget,
             admin,
             metrics,
             single_port,
+            deprecations,
         })
     }
+}
+
+/// The refusal for a document that spells one name both ways: the rename's
+/// own static text, never a value from the file.
+fn refuse_both(rename: Rename) -> ConfigError {
+    ConfigError::Invalid(rename.both.to_owned())
 }
 
 /// The OpenAI provider zero-config adds when its key (or the key's file)
@@ -690,6 +722,7 @@ fn validate_metrics(
     gateway: SocketAddr,
     admin: Option<SocketAddr>,
     single_port: bool,
+    spellings: &mut Spellings,
     env: &impl Fn(&str) -> Option<String>,
 ) -> Result<MetricsConfig, ConfigError> {
     let listen_addr = served_at(
@@ -731,7 +764,10 @@ fn validate_metrics(
     }
     Ok(MetricsConfig {
         listen_addr,
-        per_developer: raw.per_developer.unwrap_or(false),
+        per_developer: spellings
+            .pick(PER_MEMBER, raw.per_member, raw.per_developer)
+            .map_err(refuse_both)?
+            .unwrap_or(false),
         token,
     })
 }

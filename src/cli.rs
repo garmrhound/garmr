@@ -30,7 +30,7 @@ pub enum Command {
 }
 
 pub const USAGE: &str = "\
-garmr: lean LLM gateway with per-developer and per-team budgets
+garmr: lean LLM gateway with per-member and per-team budgets
 
 Usage:
   garmr, garmr serve         Run the gateway
@@ -239,6 +239,12 @@ mod tests {
         ] {
             assert!(USAGE.contains(word), "usage should mention {word}");
         }
+    }
+
+    #[test]
+    fn usage_says_member_budgets_not_developer_budgets() {
+        assert!(USAGE.contains("per-member and per-team budgets"), "{USAGE}");
+        assert!(!USAGE.contains("developer"), "{USAGE}");
     }
 
     #[test]

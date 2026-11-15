@@ -309,6 +309,61 @@ async fn an_unknown_admin_path_is_the_admin_api_s_own_404(pool: PgPool) {
     assert_eq!(body["error"]["type"], "not_found", "{body}");
 }
 
+/// An admin call with the bootstrap token and a JSON body (if any).
+async fn admin_call(
+    app: &Router,
+    method: &str,
+    path: &str,
+    body: Option<Value>,
+) -> (StatusCode, Value) {
+    let builder = Request::builder()
+        .method(method)
+        .uri(path)
+        .header(AUTHORIZATION, format!("Bearer {ADMIN_TOKEN}"))
+        .header("content-type", "application/json");
+    let body = body.map_or_else(Body::empty, |body| Body::from(body.to_string()));
+    send(app, builder.body(body).expect("request")).await
+}
+
+#[sqlx::test]
+async fn admin_routes_with_a_path_parameter_work_on_the_gateway_s_port(pool: PgPool) {
+    // Arrange: the admin router sits under the mount's `/admin/{*rest}`
+    // route, so a request carries that capture beside its own `{id}`.
+    let app = mounted(Some(&pool));
+    let (created, org) = admin_call(
+        &app,
+        "POST",
+        "/admin/v1/orgs",
+        Some(json!({"slug": "acme", "name": "Acme"})),
+    )
+    .await;
+    assert_eq!(created, StatusCode::CREATED, "{org}");
+    let id = org["id"].as_str().expect("org id");
+
+    for name in ["acme", id] {
+        // Act: a read and a change, by name and by id.
+        let (listed, teams) =
+            admin_call(&app, "GET", &format!("/admin/v1/orgs/{name}/teams"), None).await;
+        let (renamed, org) = admin_call(
+            &app,
+            "PATCH",
+            &format!("/admin/v1/orgs/{name}"),
+            Some(json!({"name": format!("Acme via {name}")})),
+        )
+        .await;
+
+        // Assert
+        assert_eq!(listed, StatusCode::OK, "{name}: {teams}");
+        assert_eq!(teams["data"], json!([]));
+        assert_eq!(renamed, StatusCode::OK, "{name}: {org}");
+        assert_eq!(org["id"], id);
+    }
+    // A path that isn't an id where one is required is still the client's error.
+    let (status, body) =
+        admin_call(&app, "GET", "/admin/v1/memberships/not-a-uuid/keys", None).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+}
+
 #[tokio::test]
 async fn off_by_default_the_gateway_serves_no_admin_or_metrics_paths() {
     // Arrange: the gateway router alone, as `main` serves it by default.

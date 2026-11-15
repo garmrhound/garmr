@@ -8,11 +8,12 @@ use super::{
     SeedError,
     raw::{
         RawBudget, RawDeveloper, RawKey, RawMembership, RawOrg, RawPolicy, RawPriceOverride,
-        RawRates, RawSeed, RawTeam, Scope,
+        RawRates, RawSeed, RawTeam,
     },
 };
 use crate::{
-    admin::{BudgetLimit, LimitError, NewDeveloper},
+    admin::{BudgetLimit, LimitError, NewDeveloper, Scope},
+    alias::{Deprecation, MEMBER_KEY, MEMBERS_TABLE, ON_UNPRICED_MODEL, Spellings},
     money::Micros,
     period::Period,
     policy::{BudgetExhausted, Enforcement, StoreUnavailable, UnknownModel},
@@ -20,6 +21,11 @@ use crate::{
 };
 
 const SHA256_HEX_LEN: usize = 64;
+/// What a membership or key says when it names no member.
+const NEEDS_A_MEMBER: &str = "needs a member";
+
+/// The entry a refusal about the whole file is reported against.
+const WHOLE_SEED: &str = "seed";
 
 /// A seed whose references and values have all been checked.
 #[derive(Debug)]
@@ -32,16 +38,17 @@ pub struct Seed {
     pub(super) budgets: Vec<BudgetEntry>,
     pub(super) policies: Vec<PolicyEntry>,
     pub(super) price_overrides: Vec<OverrideEntry>,
+    deprecations: Vec<Deprecation>,
 }
 
-#[derive(Debug)]
+#[derive(Debug, PartialEq, Eq)]
 pub(super) struct OrgEntry {
     pub(super) entry: String,
     pub(super) slug: String,
     pub(super) name: String,
 }
 
-#[derive(Debug)]
+#[derive(Debug, PartialEq, Eq)]
 pub(super) struct TeamEntry {
     pub(super) entry: String,
     pub(super) org: String,
@@ -49,14 +56,14 @@ pub(super) struct TeamEntry {
     pub(super) name: String,
 }
 
-#[derive(Debug)]
+#[derive(Debug, PartialEq, Eq)]
 pub(super) struct DeveloperEntry {
     pub(super) entry: String,
     pub(super) org: String,
     pub(super) developer: NewDeveloper,
 }
 
-#[derive(Debug)]
+#[derive(Debug, PartialEq, Eq)]
 pub(super) struct MembershipEntry {
     pub(super) entry: String,
     pub(super) org: String,
@@ -65,6 +72,7 @@ pub(super) struct MembershipEntry {
 }
 
 /// No `Debug` derive: holds a key hash.
+#[derive(PartialEq, Eq)]
 pub(super) struct KeyEntry {
     pub(super) entry: String,
     pub(super) org: String,
@@ -82,7 +90,7 @@ impl std::fmt::Debug for KeyEntry {
     }
 }
 
-#[derive(Debug)]
+#[derive(Debug, PartialEq, Eq)]
 pub(super) enum TargetRef {
     Org,
     Team(String),
@@ -90,7 +98,7 @@ pub(super) enum TargetRef {
     Developer { team: String, developer: String },
 }
 
-#[derive(Debug)]
+#[derive(Debug, PartialEq, Eq)]
 pub(super) struct BudgetEntry {
     pub(super) entry: String,
     pub(super) org: String,
@@ -100,7 +108,7 @@ pub(super) struct BudgetEntry {
     pub(super) effective_from: Option<OffsetDateTime>,
 }
 
-#[derive(Debug)]
+#[derive(Debug, PartialEq, Eq)]
 pub(super) struct PolicyEntry {
     pub(super) entry: String,
     pub(super) org: String,
@@ -112,7 +120,7 @@ pub(super) struct PolicyEntry {
     pub(super) effective_from: Option<OffsetDateTime>,
 }
 
-#[derive(Debug)]
+#[derive(Debug, PartialEq, Eq)]
 pub(super) struct OverrideEntry {
     pub(super) entry: String,
     pub(super) org: String,
@@ -197,7 +205,7 @@ impl Known {
         } else {
             Err(invalid(
                 entry,
-                format!("developer \"{developer}\" is not in org \"{org}\""),
+                format!("member \"{developer}\" is not in org \"{org}\""),
             ))
         }
     }
@@ -209,7 +217,7 @@ impl Known {
         } else {
             Err(invalid(
                 entry,
-                format!("developer \"{dev}\" has no membership in team \"{team}\""),
+                format!("member \"{dev}\" has no membership in team \"{team}\""),
             ))
         }
     }
@@ -228,45 +236,42 @@ impl Seed {
         Self::parse(&source)
     }
 
-    /// Parses seed text and checks every reference and value.
+    /// Parses seed text and checks every reference and value. A renamed name
+    /// written the old way is read (see [`Seed::deprecations`]).
     ///
     /// # Errors
     /// Malformed TOML or an unknown field ([`SeedError::Parse`]), or an entry
-    /// that refers to something not in the seed or holds a bad value
-    /// ([`SeedError::Invalid`], naming the entry).
+    /// that refers to something not in the seed, holds a bad value, or spells
+    /// a renamed name both ways ([`SeedError::Invalid`], naming the entry, or
+    /// `seed` when the two spellings are in different entries).
     pub fn parse(source: &str) -> Result<Self, SeedError> {
         let raw: RawSeed =
             toml::from_str(source).map_err(|error| SeedError::parse(source, &error))?;
+        let mut spellings = Spellings::default();
         let mut known = Known::default();
         let orgs = validate_orgs(&mut known, raw.orgs)?;
         let teams = validate_teams(&mut known, raw.teams)?;
-        let developers = validate_developers(&mut known, raw.developers)?;
-        let memberships = validate_memberships(&mut known, raw.memberships)?;
+        let members = spellings
+            .pick(MEMBERS_TABLE, raw.members, raw.developers)
+            .map_err(|rename| invalid(WHOLE_SEED, rename.both))?;
+        let developers = validate_developers(&mut known, members.unwrap_or_default())?;
+        let memberships = validate_memberships(&mut known, &mut spellings, raw.memberships)?;
         let mut hashes = HashSet::new();
-        let keys = raw
-            .keys
-            .into_iter()
-            .enumerate()
-            .map(|(index, key)| validate_key(&known, &mut hashes, index, key))
-            .collect::<Result<_, _>>()?;
-        let budgets = raw
-            .budgets
-            .into_iter()
-            .enumerate()
-            .map(|(index, budget)| validate_budget(&known, index, budget))
-            .collect::<Result<_, _>>()?;
-        let policies = raw
-            .policies
-            .into_iter()
-            .enumerate()
-            .map(|(index, policy)| validate_policy(&known, index, policy))
-            .collect::<Result<_, _>>()?;
-        let price_overrides = raw
-            .price_overrides
-            .into_iter()
-            .enumerate()
-            .map(|(index, entry)| validate_override(&known, index, entry))
-            .collect::<Result<_, _>>()?;
+        let keys = each(raw.keys, |index, key| {
+            validate_key(&known, &mut hashes, &mut spellings, index, key)
+        })?;
+        let budgets = each(raw.budgets, |index, budget| {
+            validate_budget(&known, &mut spellings, index, budget)
+        })?;
+        let policies = each(raw.policies, |index, policy| {
+            validate_policy(&known, &mut spellings, index, policy)
+        })?;
+        let price_overrides = each(raw.price_overrides, |index, entry| {
+            validate_override(&known, index, entry)
+        })?;
+        let deprecations = spellings
+            .finish()
+            .map_err(|rename| invalid(WHOLE_SEED, rename.both))?;
         Ok(Self {
             orgs,
             teams,
@@ -276,8 +281,29 @@ impl Seed {
             budgets,
             policies,
             price_overrides,
+            deprecations,
         })
     }
+
+    /// The old spellings the file used, one notice for each renamed name in
+    /// the order it first appeared. Parsing logs nothing: the caller shows
+    /// them.
+    #[must_use]
+    pub fn deprecations(&self) -> &[Deprecation] {
+        &self.deprecations
+    }
+}
+
+/// `check` applied to every entry, with its index in the file.
+fn each<R, T>(
+    entries: Vec<R>,
+    mut check: impl FnMut(usize, R) -> Result<T, SeedError>,
+) -> Result<Vec<T>, SeedError> {
+    entries
+        .into_iter()
+        .enumerate()
+        .map(|(index, entry)| check(index, entry))
+        .collect()
 }
 
 /// Fails if `inserted` is false: the entry repeats an earlier one.
@@ -326,12 +352,12 @@ fn validate_developers(
 ) -> Result<Vec<DeveloperEntry>, SeedError> {
     let mut entries = Vec::new();
     for (index, developer) in developers.into_iter().enumerate() {
-        let entry = format!("developers[{index}] ({}/{})", developer.org, developer.slug);
+        let entry = format!("members[{index}] ({}/{})", developer.org, developer.slug);
         known.org(&entry, &developer.org)?;
         let fresh = known
             .developers
             .insert((developer.org.clone(), developer.slug.clone()));
-        unique(fresh, &entry, "the developer")?;
+        unique(fresh, &entry, "the member")?;
         entries.push(DeveloperEntry {
             entry,
             org: developer.org,
@@ -345,8 +371,22 @@ fn validate_developers(
     Ok(entries)
 }
 
+/// A member's slot in an entry label: the slug, or `?` when the entry names
+/// none (or names it twice).
+fn shown_member(member: Option<&str>) -> &str {
+    member.unwrap_or("?")
+}
+
+fn membership_label(index: usize, org: &str, team: &str, member: Option<&str>) -> String {
+    format!(
+        "memberships[{index}] ({org}/{team}/{})",
+        shown_member(member)
+    )
+}
+
 fn validate_memberships(
     known: &mut Known,
+    spellings: &mut Spellings,
     memberships: Vec<RawMembership>,
 ) -> Result<Vec<MembershipEntry>, SeedError> {
     let mut entries = Vec::new();
@@ -354,9 +394,16 @@ fn validate_memberships(
         let RawMembership {
             org,
             team,
+            member,
             developer,
         } = membership;
-        let entry = format!("memberships[{index}] ({org}/{team}/{developer})");
+        let member = spellings
+            .pick(MEMBER_KEY, member, developer)
+            .map_err(|rename| invalid(&membership_label(index, &org, &team, None), rename.both))?;
+        let entry = membership_label(index, &org, &team, member.as_deref());
+        let Some(developer) = member else {
+            return Err(invalid(&entry, NEEDS_A_MEMBER));
+        };
         known.org(&entry, &org)?;
         known.team(&entry, &org, &team)?;
         known.developer(&entry, &org, &developer)?;
@@ -374,19 +421,38 @@ fn validate_memberships(
     Ok(entries)
 }
 
+fn key_label(index: usize, org: &str, team: &str, member: Option<&str>, label: &str) -> String {
+    format!(
+        "keys[{index}] ({org}/{team}/{} {label})",
+        shown_member(member)
+    )
+}
+
 pub(super) fn validate_key(
     known: &Known,
     hashes: &mut HashSet<[u8; 32]>,
+    spellings: &mut Spellings,
     index: usize,
     key: RawKey,
 ) -> Result<KeyEntry, SeedError> {
-    let entry = format!(
-        "keys[{index}] ({}/{}/{} {})",
-        key.org, key.team, key.developer, key.label
-    );
-    known.org(&entry, &key.org)?;
-    known.membership(&entry, &key.org, &key.team, &key.developer)?;
-    let sha256 = parse_sha256(&key.key_sha256)
+    let RawKey {
+        org,
+        team,
+        member,
+        developer,
+        label,
+        key_sha256,
+    } = key;
+    let member = spellings
+        .pick(MEMBER_KEY, member, developer)
+        .map_err(|rename| invalid(&key_label(index, &org, &team, None, &label), rename.both))?;
+    let entry = key_label(index, &org, &team, member.as_deref(), &label);
+    let Some(developer) = member else {
+        return Err(invalid(&entry, NEEDS_A_MEMBER));
+    };
+    known.org(&entry, &org)?;
+    known.membership(&entry, &org, &team, &developer)?;
+    let sha256 = parse_sha256(&key_sha256)
         .ok_or_else(|| invalid(&entry, "key_sha256 must be 64 hex characters"))?;
     if sha256 == [0; 32] {
         return Err(invalid(
@@ -397,10 +463,10 @@ pub(super) fn validate_key(
     unique(hashes.insert(sha256), &entry, "the key_sha256")?;
     Ok(KeyEntry {
         entry,
-        org: key.org,
-        team: key.team,
-        developer: key.developer,
-        label: key.label,
+        org,
+        team,
+        developer,
+        label,
         sha256,
     })
 }
@@ -413,8 +479,61 @@ pub(super) fn parse_sha256(hex_text: &str) -> Option<[u8; 32]> {
     bytes.try_into().ok()
 }
 
+fn budget_label(
+    index: usize,
+    org: &str,
+    team: Option<&str>,
+    member: Option<&str>,
+    scope: Scope,
+    period: Period,
+) -> String {
+    let target = [Some(org), team, member]
+        .into_iter()
+        .flatten()
+        .collect::<Vec<_>>()
+        .join("/");
+    format!(
+        "budgets[{index}] ({target} {} {})",
+        scope.label(),
+        period.as_str()
+    )
+}
+
+/// What a budget of `scope` applies to, checked against the seed.
+fn budget_target(
+    known: &Known,
+    entry: &str,
+    org: &str,
+    scope: Scope,
+    team: Option<String>,
+    member: Option<String>,
+) -> Result<TargetRef, SeedError> {
+    match (scope, team, member) {
+        (Scope::Org, None, None) => Ok(TargetRef::Org),
+        (Scope::Org, _, _) => Err(invalid(entry, "an org budget takes no team or member")),
+        (Scope::Team | Scope::TeamDefaultMember, Some(team), None) => {
+            known.team(entry, org, &team)?;
+            Ok(if scope == Scope::Team {
+                TargetRef::Team(team)
+            } else {
+                TargetRef::TeamDefaultDeveloper(team)
+            })
+        }
+        (Scope::Team | Scope::TeamDefaultMember, _, _) => Err(invalid(
+            entry,
+            format!("a {} budget needs a team and no member", scope.label()),
+        )),
+        (Scope::Member, Some(team), Some(developer)) => {
+            known.membership(entry, org, &team, &developer)?;
+            Ok(TargetRef::Developer { team, developer })
+        }
+        (Scope::Member, _, _) => Err(invalid(entry, "a member budget needs a team and a member")),
+    }
+}
+
 pub(super) fn validate_budget(
     known: &Known,
+    spellings: &mut Spellings,
     index: usize,
     budget: RawBudget,
 ) -> Result<BudgetEntry, SeedError> {
@@ -422,53 +541,30 @@ pub(super) fn validate_budget(
         org,
         scope,
         team,
+        member,
         developer,
         period,
         limit_usd,
         limit_tokens,
         effective_from,
     } = budget;
-    let target_label = [Some(org.as_str()), team.as_deref(), developer.as_deref()]
-        .into_iter()
-        .flatten()
-        .collect::<Vec<_>>()
-        .join("/");
-    let entry = format!(
-        "budgets[{index}] ({target_label} {} {})",
-        scope.as_str(),
-        period.as_str()
+    let scope = scope.resolve_noting(spellings);
+    let member = spellings
+        .pick(MEMBER_KEY, member, developer)
+        .map_err(|rename| {
+            let entry = budget_label(index, &org, team.as_deref(), Some("?"), scope, period);
+            invalid(&entry, rename.both)
+        })?;
+    let entry = budget_label(
+        index,
+        &org,
+        team.as_deref(),
+        member.as_deref(),
+        scope,
+        period,
     );
     known.org(&entry, &org)?;
-    let target = match (scope, team, developer) {
-        (Scope::Org, None, None) => TargetRef::Org,
-        (Scope::Org, _, _) => {
-            return Err(invalid(&entry, "an org budget takes no team or developer"));
-        }
-        (Scope::Team | Scope::TeamDefaultDeveloper, Some(team), None) => {
-            known.team(&entry, &org, &team)?;
-            if scope == Scope::Team {
-                TargetRef::Team(team)
-            } else {
-                TargetRef::TeamDefaultDeveloper(team)
-            }
-        }
-        (Scope::Team | Scope::TeamDefaultDeveloper, _, _) => {
-            return Err(invalid(
-                &entry,
-                format!("a {} budget needs a team and no developer", scope.as_str()),
-            ));
-        }
-        (Scope::Developer, Some(team), Some(developer)) => {
-            known.membership(&entry, &org, &team, &developer)?;
-            TargetRef::Developer { team, developer }
-        }
-        (Scope::Developer, _, _) => {
-            return Err(invalid(
-                &entry,
-                "a developer budget needs a team and a developer",
-            ));
-        }
-    };
+    let target = budget_target(known, &entry, &org, scope, team, member)?;
     let micros = limit_usd
         .as_deref()
         .map(Micros::parse_usd)
@@ -490,8 +586,26 @@ pub(super) fn validate_budget(
     })
 }
 
+/// The unpriced-model policy a seed names, noting which spellings of the
+/// key and the value were used.
+fn unpriced_policy(
+    spellings: &mut Spellings,
+    entry: &str,
+    policy: &RawPolicy,
+) -> Result<Option<UnknownModel>, SeedError> {
+    let input = spellings
+        .pick(
+            ON_UNPRICED_MODEL,
+            policy.on_unpriced_model,
+            policy.on_unknown_model,
+        )
+        .map_err(|rename| invalid(entry, rename.both))?;
+    Ok(input.map(|input| input.resolve_noting(spellings)))
+}
+
 pub(super) fn validate_policy(
     known: &Known,
+    spellings: &mut Spellings,
     index: usize,
     policy: RawPolicy,
 ) -> Result<PolicyEntry, SeedError> {
@@ -503,6 +617,7 @@ pub(super) fn validate_policy(
     if let Some(team) = &policy.team {
         known.team(&entry, &policy.org, team)?;
     }
+    let on_unknown_model = unpriced_policy(spellings, &entry, &policy)?;
     Ok(PolicyEntry {
         effective_from: policy
             .effective_from
@@ -513,7 +628,7 @@ pub(super) fn validate_policy(
         team: policy.team,
         on_store_unavailable: policy.on_store_unavailable,
         on_budget_exhausted: policy.on_budget_exhausted,
-        on_unknown_model: policy.on_unknown_model,
+        on_unknown_model,
         enforcement: policy.enforcement,
     })
 }

@@ -11,26 +11,29 @@ listen_addr = "127.0.0.1:8080"
 # token; [admin] and [metrics] may then not set listen_addr.
 # single_port = false
 
-[upstream]
-# All optional; these are the defaults.
-# base_url = "https://api.anthropic.com"
+# Anthropic: its models and prices come from the built-in catalog, and
+# POST /v1/messages always goes here. Needs ANTHROPIC_API_KEY.
+[[providers]]
+slug = "anthropic"
+format = "anthropic_messages"
+base_url = "https://api.anthropic.com"
+api_key_env = "ANTHROPIC_API_KEY"
+catalog = "anthropic"
 # Timeouts must be above 0, and connect must not exceed read.
 # connect_timeout_secs = 10
 # Longest silence allowed from Anthropic (not a total limit: streams that
 # keep sending may run as long as they need).
 # read_timeout_secs = 600
 
-# Other providers, besides Anthropic (whose models and prices come from the
-# built-in catalog). A [[providers]] entry with slug = "anthropic" may
-# replace [upstream] above, but not join it. Each model name belongs to one
+# Other providers, besides Anthropic. Each model name belongs to one
 # provider. OpenAI Chat providers serve POST /v1/chat/completions, routed by
 # the exact model name.
 # A self-hosted provider prices the models it lists, and default_model (if
-# set) every other model; a model it doesn't price is unknown.
+# set) every other model; a model it doesn't price is unpriced.
 # A model no provider lists is a 404 (unlisted_models = "refuse", the
 # default). At most one openai_chat provider may set unlisted_models =
 # "forward" to take them instead (never the anthropic entry). The org's
-# on_unknown_model = "block" still refuses a forwarded model nothing
+# on_unpriced_model = "block" still refuses a forwarded model nothing
 # prices; otherwise it is held at the catalog's dearest rates (so budgets
 # gate it) but recorded at $0, flagged unpriced, until back-priced
 # (milestone 16). A self-hosted
@@ -65,7 +68,7 @@ listen_addr = "127.0.0.1:8080"
 # provider priced in its config. Add api_key_env only if vLLM runs with
 # --api-key. See docs/operations.md#providers for every field.
 
-# The admin API (docs/admin-api.openapi.yaml): orgs, teams, developers,
+# The admin API (docs/admin-api.openapi.yaml): orgs, teams, members,
 # keys, budgets, policies and price overrides, plus spend and the audit log.
 # Off unless this section is present. Its own port, never the gateway's.
 # Every request needs `Authorization: Bearer <GARMR_ADMIN_TOKEN>`: at least
@@ -81,9 +84,9 @@ listen_addr = "127.0.0.1:8080"
 # token, or Garmr refuses to start unless allow_unauthenticated = true. Plain HTTP: keep it on a private network (Garmr warns otherwise).
 # [metrics]
 # listen_addr = "127.0.0.1:9464"
-# Adds a developer label to requests and spend: one series per developer, so
+# Adds a member label to requests and spend: one series per member, so
 # off by default.
-# per_developer = false
+# per_member = false
 
 [budget]
 # Web searches or fetches assumed when estimating a request whose tool sets

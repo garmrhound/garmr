@@ -18,7 +18,7 @@
 #
 # Builds the image and starts the compose gateway afresh, with a throwaway
 # admin token made for this run. Then, through the admin API, it creates an
-# org (new each run), a team, a developer, their membership, a key and a $1
+# org (new each run), a team, a member, their membership, a key and a $1
 # daily budget; sends a normal and a streaming request; checks the ledger
 # has a reserve and a settle for each and the spend endpoint counts them;
 # checks a bad key gets 401 and a revoked key stops working within a second;
@@ -180,8 +180,8 @@ echo "== setting up org $RUN through the admin API"
 request="{\"slug\":\"$RUN\",\"name\":\"Smoke\"}"
 org="$(uuid org "$(admin POST /orgs "$request" | jq -r .id)")"
 team="$(uuid team "$(admin POST "/orgs/$org/teams" '{"slug":"smoke","name":"Smoke"}' | jq -r .id)")"
-dev="$(uuid developer "$(admin POST "/orgs/$org/developers" '{"slug":"smoke","display_name":"Smoke"}' | jq -r .id)")"
-membership="$(uuid membership "$(admin POST "/teams/$team/memberships" "{\"developer_id\":\"$dev\"}" | jq -r .id)")"
+member="$(uuid member "$(admin POST "/orgs/$org/members" '{"slug":"smoke","display_name":"Smoke"}' | jq -r .id)")"
+membership="$(uuid membership "$(admin POST "/teams/$team/memberships" "{\"member_id\":\"$member\"}" | jq -r .id)")"
 admin POST "/memberships/$membership/keys" '{"label":"smoke-test"}' >"$work/key.json"
 key_id="$(uuid key "$(jq -r .key.id "$work/key.json")")"
 # Each route's own header: OpenAI clients send a Bearer token.
@@ -191,7 +191,7 @@ else
   printf 'authorization: Bearer %s\n' "$(jq -r .secret "$work/key.json")" >"$work/key-header"
 fi
 admin POST "/orgs/$org/budgets" \
-  "{\"scope\":\"developer\",\"membership_id\":\"$membership\",\"period\":\"daily\",\"limit_usd\":\"1.00\"}" \
+  "{\"scope\":\"member\",\"membership_id\":\"$membership\",\"period\":\"daily\",\"limit_usd\":\"1.00\"}" \
   >/dev/null
 echo "ok: key $key_id, \$1.00 daily budget"
 
@@ -232,7 +232,7 @@ fi
 
 echo "== remaining-budget headers"
 for kind in false true; do
-  grep -qi '^x-garmr-budget-remaining-usd-for: developer/daily' "$work/headers-$kind" \
+  grep -qi '^x-garmr-budget-remaining-usd-for: member/daily' "$work/headers-$kind" \
     || fail "no remaining-budget header on the stream=$kind response"
 done
 echo "ok: $(grep -i '^x-garmr-budget-remaining-usd:' "$work/headers-false" | tr -d '\r')"
@@ -249,12 +249,12 @@ for _ in $(seq 50); do [[ "$(ledger)" == "reserve=2 settle=2 " ]] && break; slee
 spent="$(admin GET "/orgs/$org/spend" | jq --arg m "$membership" \
   '[.data[] | select(.subject_kind == "membership" and .subject_id == $m)
    | .periods[] | select(.period == "daily") | .spent_micros] | first')"
-[[ "$spent" =~ ^[0-9]+$ && "$spent" -gt 0 ]] || fail "spend endpoint shows $spent for the developer today"
+[[ "$spent" =~ ^[0-9]+$ && "$spent" -gt 0 ]] || fail "spend endpoint shows $spent for the member today"
 echo "ok: reserve and settle for both; spent today: $spent micro-USD"
 
 echo "== my budget"
 mine="$(curl -sS --noproxy '*' "$GATEWAY/garmr/v1/budget" -H @"$work/key-header")"
-[[ "$(jq -r '.tightest.usd.scope + "/" + .tightest.usd.period' <<<"$mine")" == developer/daily ]] \
+[[ "$(jq -r '.tightest.usd.scope + "/" + .tightest.usd.period' <<<"$mine")" == member/daily ]] \
   || fail "the budget endpoint answered: $mine"
 left="$(jq -r .tightest.usd.remaining_usd <<<"$mine")"
 jq -e '.tightest.usd.remaining_usd | tonumber < 1' <<<"$mine" >/dev/null \

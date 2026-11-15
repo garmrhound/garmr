@@ -17,7 +17,7 @@ org = "acme"
 slug = "payments"
 name = "Payments"
 
-[[developers]]
+[[members]]
 org = "acme"
 slug = "alice"
 display_name = "Alice"
@@ -25,20 +25,20 @@ display_name = "Alice"
 [[memberships]]
 org = "acme"
 team = "payments"
-developer = "alice"
+member = "alice"
 
 [[keys]]
 org = "acme"
 team = "payments"
-developer = "alice"
+member = "alice"
 label = "laptop"
 key_sha256 = "aa00000000000000000000000000000000000000000000000000000000000000"
 
 [[budgets]]
 org = "acme"
-scope = "developer"
+scope = "member"
 team = "payments"
-developer = "alice"
+member = "alice"
 period = "daily"
 limit_usd = "12.50"
 effective_from = 2026-11-01T00:00:00Z
@@ -172,16 +172,16 @@ fn a_seed_with_a_broken_reference_names_the_entry() {
         ),
         (
             "[[orgs]]\nslug = \"acme\"\nname = \"Acme\"\n\
-             [[memberships]]\norg = \"acme\"\nteam = \"payments\"\ndeveloper = \"alice\"\n",
+             [[memberships]]\norg = \"acme\"\nteam = \"payments\"\nmember = \"alice\"\n",
             "memberships[0] (acme/payments/alice): team \"payments\" is not in org \"acme\"",
         ),
         (
             &format!(
-                "{}\n[[keys]]\norg = \"acme\"\nteam = \"payments\"\ndeveloper = \"bob\"\nlabel = \"x\"\nkey_sha256 = \"{}\"\n",
+                "{}\n[[keys]]\norg = \"acme\"\nteam = \"payments\"\nmember = \"bob\"\nlabel = \"x\"\nkey_sha256 = \"{}\"\n",
                 MINIMAL,
                 "bb".repeat(32)
             ),
-            "keys[1] (acme/payments/bob x): developer \"bob\" has no membership in team \"payments\"",
+            "keys[1] (acme/payments/bob x): member \"bob\" has no membership in team \"payments\"",
         ),
     ];
 
@@ -215,11 +215,11 @@ fn a_seed_with_a_malformed_value_names_the_entry_and_never_echoes_a_hash() {
         ),
         (
             budget("limit_usd = \"1\"\nteam = \"payments\"\n"),
-            "budgets[0] (acme/payments org monthly): an org budget takes no team or developer",
+            "budgets[0] (acme/payments org monthly): an org budget takes no team or member",
         ),
         (
             format!(
-                "{MINIMAL}\n[[keys]]\norg = \"acme\"\nteam = \"payments\"\ndeveloper = \"alice\"\nlabel = \"ci\"\nkey_sha256 = \"{bad_hash}\"\n"
+                "{MINIMAL}\n[[keys]]\norg = \"acme\"\nteam = \"payments\"\nmember = \"alice\"\nlabel = \"ci\"\nkey_sha256 = \"{bad_hash}\"\n"
             ),
             "keys[1] (acme/payments/alice ci): key_sha256 must be 64 hex characters",
         ),
