@@ -9,3 +9,4 @@ Each record explains one decision: the context, what was decided, the consequenc
 | [0003](0003-control-plane-admin-api.md) | Organisations, keys and budgets are managed through an admin API backed by Postgres | Accepted |
 | [0004](0004-failure-and-exhaustion-policy.md) | What happens on an outage and on an exhausted budget are separate, selectable policies | Accepted |
 | [0005](0005-extensions-config.md) | Operators add their own code as `[[extensions]]` entries, each granted explicit capabilities | Proposed (draft, milestone 5) |
+| [0006](0006-one-model-many-providers.md) | One model from several providers is named once, and clients reach a provider only through aliases the operator declares | Proposed (milestone 8) |

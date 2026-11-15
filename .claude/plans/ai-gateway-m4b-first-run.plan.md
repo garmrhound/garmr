@@ -235,6 +235,7 @@ Each task is test-first (RED, then GREEN) with Arrange-Act-Assert tests. 🔒 ma
   - `on_unknown_model` becomes `on_unpriced_model`, and `charge_reservation` becomes `hold_estimate`, in config, the seed and the admin API. They map to the existing schema values at the edge, with no migration.
   - `developer` becomes `member` in the admin API and seed (Decision 5).
   - `[upstream]` gets a deprecation warning. `garmr init` writes only `[[providers]]`.
+  - Reserve ADR 0006's names in the glossary and docs, with no config yet: *model alias* (the canonical name clients send), *pinned alias* (an operator-declared name that goes to one provider, never falling back), *provider location* (a provider slug per location, such as `vertex-global`). Milestone 8 adds them without renaming anything after the first public release.
   - Every alias is accepted on input, warns once at load or per admin call (logged), and is documented with its removal at 1.0.
   - Output always uses the new names.
 - **Validate**: `tests/aliases.rs`:
