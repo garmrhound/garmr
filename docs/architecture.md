@@ -64,7 +64,7 @@ What crosses each boundary:
 ```mermaid
 flowchart TB
     main["main.rs<br/>CLI dispatch, startup, shutdown"]
-    cli["cli<br/>argument parsing"]
+    cli["cli<br/>argument parsing,<br/>init, check, version"]
     keygen["keygen<br/>new keys + seed entry"]
     logging["logging<br/>log filter"]
     lib["lib.rs<br/>AppState, build_app"]
@@ -89,6 +89,7 @@ flowchart TB
     error["error<br/>GatewayError"]
 
     main --> cli & keygen & logging & config & provider & lib & control & store & metrics & metricsapi
+    cli --> config & provider & control
     provider --> config & pricing
     config -.->|WireFormat, UpstreamAuth| provider
     pricing -.->|WireFormat, is_valid| provider
@@ -138,7 +139,7 @@ The dotted edges are the deliberate cycles. `error` renders OpenAI's body throug
 | `model_name` | Cleans model names (requested and reported) into safe labels. |
 | `request_id` | Gives every response an `x-garmr-request-id` and opens a tracing span with it. |
 | `error` | `GatewayError`: static messages, rendered in an `ErrorShape`: Anthropic's by default, OpenAI's (`provider::openai::error`) on `/v1/chat/completions`. The retry headers are the same in both. |
-| `cli`, `keygen`, `logging` | Command-line parsing, key generation, and a log filter that always keeps usage records. |
+| `cli`, `keygen`, `logging` | Command-line parsing and the commands besides `serve`: `init` (a starter config, never overwriting a file), `check` (loads the config, secrets, ephemeral settings and any seed file as `serve` would, with no network, and prints the routing table built from `Providers`), `version` (with the build commit from `build.rs`); key generation; and a log filter that always keeps usage records. |
 
 ## Router and middleware stack
 

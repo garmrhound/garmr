@@ -11,7 +11,7 @@ use garmr::{
     admin::seed::{Seed, SeedOutcome},
     admin_api::{AdminState, build_admin_app},
     build_app,
-    cli::{Command, USAGE, parse_args},
+    cli::{self, Command, USAGE, parse_args},
     config::{
         AdminConfig, CONFIG_PATH_ENV, Config, ConfigLocation, DATABASE_URL_ENV,
         DEFAULT_CONFIG_PATH, DEPRECATED_CONFIG_PATH_ENV, DatabaseConfig, MetricsConfig,
@@ -53,6 +53,9 @@ fn main() -> ExitCode {
         .and_then(parse_args);
     match command {
         Ok(Command::Serve) => serve(),
+        Ok(Command::Init { path }) => cli::init::run(&path),
+        Ok(Command::Check { config }) => cli::check::run(config.as_deref()),
+        Ok(Command::Version) => print_stdout(&cli::version::version_text()),
         Ok(Command::Keygen) => keygen(),
         Ok(Command::Help) => print_stdout(USAGE),
         Err(message) => {

@@ -1,10 +1,28 @@
-//! Command-line arguments. Small enough not to need a parsing crate.
+//! Command-line arguments. Small enough not to need a parsing crate. The
+//! commands other than `serve` and `keygen` live in the submodules; `main`
+//! only dispatches.
+
+use std::{io::Write, path::PathBuf, process::ExitCode};
+
+pub mod check;
+pub mod init;
+pub mod version;
+
+/// Where `garmr init` writes without `--path`.
+pub const DEFAULT_INIT_PATH: &str = "garmr.toml";
 
 /// What the `garmr` binary was asked to do.
 #[derive(Debug, PartialEq, Eq)]
 pub enum Command {
-    /// Run the gateway (no arguments).
+    /// Run the gateway (no arguments, or `serve`).
     Serve,
+    /// Write a commented starter config file, never overwriting one.
+    Init { path: PathBuf },
+    /// Validate the config and secrets, and print the routing table.
+    /// `None`: the file `serve` would read.
+    Check { config: Option<PathBuf> },
+    /// Print the version, build commit, built-in catalogs and MSRV.
+    Version,
     /// Print a new gateway key and its config entry.
     Keygen,
     /// Print usage.
@@ -15,9 +33,17 @@ pub const USAGE: &str = "\
 garmr: lean LLM gateway with per-developer and per-team budgets
 
 Usage:
-  garmr            Run the gateway
-  garmr keygen     Print a new gateway key and the config entry for it
-  garmr help       Show this help
+  garmr, garmr serve         Run the gateway
+  garmr init [--path P]      Write a commented starter config to P (default:
+                             garmr.toml); never overwrites a file
+  garmr check [--config P]   Validate the config and secrets (values never
+                             printed) and print the routing table; opens no
+                             network connection; exit 1 if invalid. Without
+                             --config, reads the file `serve` would
+  garmr version              Print the version, build commit, built-in price
+                             catalogs and minimum Rust version
+  garmr keygen               Print a new gateway key and the config entry for it
+  garmr help                 Show this help
 
 Environment:
   GARMR_CONFIG       Config file path (default: config/gateway.toml if present;
@@ -49,14 +75,52 @@ Each secret (and GARMR_DEV_KEY) may instead be read from the file that
 /// Unknown or extra arguments; the message is meant for the user.
 pub fn parse_args<I: IntoIterator<Item = String>>(args: I) -> Result<Command, String> {
     let args: Vec<String> = args.into_iter().collect();
-    match args.as_slice() {
-        [] => Ok(Command::Serve),
-        [command] => match command.as_str() {
-            "keygen" => Ok(Command::Keygen),
-            "help" | "--help" | "-h" => Ok(Command::Help),
-            other => Err(format!("unknown command `{other}`")),
-        },
-        [_, extra, ..] => Err(format!("unexpected argument `{extra}`")),
+    let Some((command, rest)) = args.split_first() else {
+        return Ok(Command::Serve);
+    };
+    match command.as_str() {
+        "serve" => no_more(rest).map(|()| Command::Serve),
+        "init" => Ok(Command::Init {
+            path: path_option(rest, "--path")?.unwrap_or_else(|| PathBuf::from(DEFAULT_INIT_PATH)),
+        }),
+        "check" => Ok(Command::Check {
+            config: path_option(rest, "--config")?,
+        }),
+        "version" | "--version" | "-V" => no_more(rest).map(|()| Command::Version),
+        "keygen" => no_more(rest).map(|()| Command::Keygen),
+        "help" | "--help" | "-h" => no_more(rest).map(|()| Command::Help),
+        other => Err(format!("unknown command `{other}`")),
+    }
+}
+
+/// Writes to stdout without panicking if the reader has gone (`| head`).
+#[must_use]
+pub fn print_stdout(text: &str) -> ExitCode {
+    match std::io::stdout().lock().write_all(text.as_bytes()) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(_) => ExitCode::FAILURE,
+    }
+}
+
+/// Refuses anything after a command that takes no options.
+fn no_more(rest: &[String]) -> Result<(), String> {
+    match rest.first() {
+        None => Ok(()),
+        Some(extra) => Err(format!("unexpected argument `{extra}`")),
+    }
+}
+
+/// The value of the one option a command takes (`<name> <path>`), if given.
+fn path_option(rest: &[String], name: &str) -> Result<Option<PathBuf>, String> {
+    match rest {
+        [] => Ok(None),
+        [option] if option == name => Err(format!("{name} needs a file path")),
+        [option, value] if option == name && value.is_empty() => {
+            Err(format!("{name} needs a file path, not an empty one"))
+        }
+        [option, value] if option == name => Ok(Some(PathBuf::from(value))),
+        [option, _, extra, ..] if option == name => Err(format!("unexpected argument `{extra}`")),
+        [other, ..] => Err(format!("unknown option `{other}` (expected {name})")),
     }
 }
 
@@ -82,6 +146,79 @@ mod tests {
     }
 
     #[test]
+    fn serve_is_an_explicit_alias_for_no_arguments() {
+        assert_eq!(parse(&["serve"]), Ok(Command::Serve));
+        assert!(parse(&["serve", "extra"]).is_err());
+    }
+
+    #[test]
+    fn version_is_recognised_with_its_flags() {
+        for version in ["version", "--version", "-V"] {
+            assert_eq!(parse(&[version]), Ok(Command::Version));
+        }
+        assert!(parse(&["version", "extra"]).is_err());
+    }
+
+    #[test]
+    fn init_writes_garmr_toml_unless_given_a_path() {
+        assert_eq!(
+            parse(&["init"]),
+            Ok(Command::Init {
+                path: PathBuf::from(DEFAULT_INIT_PATH)
+            })
+        );
+        assert_eq!(
+            parse(&["init", "--path", "conf/garmr.toml"]),
+            Ok(Command::Init {
+                path: PathBuf::from("conf/garmr.toml")
+            })
+        );
+    }
+
+    #[test]
+    fn init_refuses_a_missing_empty_or_unknown_option() {
+        assert!(parse(&["init", "--path"]).unwrap_err().contains("--path"));
+        assert!(
+            parse(&["init", "--path", ""])
+                .unwrap_err()
+                .contains("--path")
+        );
+        assert!(parse(&["init", "--force"]).unwrap_err().contains("--force"));
+        assert!(parse(&["init", "--path", "a", "b"]).is_err());
+    }
+
+    #[test]
+    fn check_reads_the_config_location_unless_given_one() {
+        assert_eq!(parse(&["check"]), Ok(Command::Check { config: None }));
+        assert_eq!(
+            parse(&["check", "--config", "garmr.toml"]),
+            Ok(Command::Check {
+                config: Some(PathBuf::from("garmr.toml"))
+            })
+        );
+    }
+
+    #[test]
+    fn check_refuses_a_missing_empty_or_unknown_option() {
+        assert!(
+            parse(&["check", "--config"])
+                .unwrap_err()
+                .contains("--config")
+        );
+        assert!(
+            parse(&["check", "--config", ""])
+                .unwrap_err()
+                .contains("--config")
+        );
+        assert!(
+            parse(&["check", "--path", "x"])
+                .unwrap_err()
+                .contains("--path")
+        );
+        assert!(parse(&["check", "--config", "a", "b"]).is_err());
+    }
+
+    #[test]
     fn unknown_and_extra_arguments_are_errors() {
         assert!(parse(&["serve-all"]).unwrap_err().contains("serve-all"));
         assert!(parse(&["keygen", "extra"]).is_err());
@@ -90,6 +227,10 @@ mod tests {
     #[test]
     fn usage_mentions_every_command_and_the_config_variable() {
         for word in [
+            "serve",
+            "init",
+            "check",
+            "version",
             "keygen",
             "help",
             "GARMR_CONFIG",

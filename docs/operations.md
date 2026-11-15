@@ -115,6 +115,23 @@ sequenceDiagram
 
 Exit codes: `0` after a clean shutdown, `1` for startup or server errors, `64` for bad command-line usage.
 
+### Checking a config before starting
+
+`garmr check [--config P]` runs the steps above up to the store, with no network connection: it loads the config and every secret it names, sets up the providers, refuses the ephemeral variables in durable mode, and validates the ephemeral settings and any seed file (`[database] seed_file`, or `GARMR_SEED_FILE` loaded into memory). It never contacts Postgres or a provider. Without `--config` it reads the file `serve` would (`GARMR_CONFIG`, else `config/gateway.toml` if present, else none).
+
+On success it prints, and exits `0`: the config file, the store mode, where keys come from, the listen, admin and metrics addresses, one row per provider (slug, format, the header its key goes in, its price source) and the routing table, one row per listed model:
+
+```text
+routes
+  ENDPOINT              MODEL             PROVIDER   PRICES
+  /v1/chat/completions  llama3.1:latest   ollama     config
+  /v1/messages          claude-fable-5-1  anthropic  catalog 2026-11-05
+```
+
+The price source is `catalog <version>` (a built-in catalog), `config` (rates in `[providers.models]`), or, on the extra `(any unlisted model)` row of a provider with `unlisted_models = "forward"`, `forward: config (default_model)` or `forward: unpriced`. Listed names only, as `GET /v1/models` shows them: dated snapshots and Ollama spellings that also route are not repeated. Then the warnings `serve` would log (no provider, no `anthropic`, no prices, cleartext beyond loopback, ephemeral). It never prints a secret value or a base URL. An invalid config prints the error to stderr and exits `1`.
+
+`garmr init [--path P]` writes a commented starter config (default `garmr.toml`) that passes `check` once `ANTHROPIC_API_KEY` and `DATABASE_URL` (or `GARMR_ALLOW_EPHEMERAL=1`) are set. It uses `[[providers]]` only, and refuses to overwrite anything already at the path, a link included.
+
 ## Ephemeral mode
 
 Without `DATABASE_URL`, Garmr runs **ephemeral**: keys, budgets and spend live in memory and are lost on restart. One provider key is enough:
