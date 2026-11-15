@@ -13,3 +13,9 @@
 
 # Coverage data from cargo llvm-cov
 *.profraw
+
+# Cloud credentials: never commit a key file
+sa-key*.json
+*service-account*.json
+*-credentials.json
+application_default_credentials.json
