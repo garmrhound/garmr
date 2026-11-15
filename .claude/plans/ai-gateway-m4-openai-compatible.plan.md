@@ -410,6 +410,23 @@ The Rust and security reviews of the whole milestone found nothing CRITICAL or H
 
 `/v1/messages` is unchanged after Tasks 2, 3, 8 and 12. Anthropic's response now carries fields added since milestone 3 (`output_tokens_details.thinking_tokens`, `stop_details`, `diagnostics`). They pass through, and metering is unaffected.
 
+### Live check against OpenRouter (2026-11-15)
+
+OpenAI's own API couldn't be tested: the account returns `credit_balance_exhausted`, and GitHub Models was retired on 2026-07-30. So `scripts/live-openai-compatible.sh` gained `PROVIDER=openrouter`, a free hosted OpenAI-format API. It was run with the user's free key against `nvidia/nemotron-3.5-lightning:free`; OpenRouter no longer lists a free gpt-oss model. Garmr treated it as config-priced at $0.
+
+Every check passed against a real hosted service over TLS:
+- the cap held (5 tokens or fewer);
+- a stream sent with `include_usage: false` ended with one usage chunk, then `[DONE]`;
+- with no cap, the request arrived with `max_tokens = 200`;
+- budget and spend showed 307 tokens at $0;
+- 3 settle rows, `provider = openrouter`, `configured_free`;
+- metrics labelled `provider="openrouter"` with the model name;
+- every refusal behaved as expected;
+- for a model OpenRouter doesn't have, the client got a 400 `upstream_error` with Garmr's fixed body and none of OpenRouter's text;
+- the revoked key got a 401, and no key appeared in the log.
+
+The first run failed. Its first request had no budget header, because the script created the budget after the key and sent the request before the budget reached the gateway's snapshot. Garmr was right: no budget applied yet. The script now waits until `GET /garmr/v1/budget` shows the budget, and both OpenRouter and Ollama pass after the change. Still not tested live: OpenAI's own API and price catalog, which wait for account credit.
+
 ## Review follow-ups
 
 - **Deferred (Rust LOW 9):** `AppState::new` should take `Upstream` by value, not an `Arc` it unwraps with `unwrap_or_clone`. Do it the next time its test call sites change for another reason.

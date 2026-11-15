@@ -1,14 +1,19 @@
 #!/usr/bin/env bash
 # Manual live check of POST /v1/chat/completions against a local Ollama or
-# vLLM (PROVIDER=ollama, the default, or vllm; all runs both in turn).
-# Free: the local models are priced at $0 in the config this script writes.
-# Needs docker, cargo, curl, jq, openssl and Ollama with the model pulled, or
-# a running vLLM.
+# vLLM (PROVIDER=ollama, the default, or vllm; all runs both in turn), or
+# OpenRouter's hosted free models (PROVIDER=openrouter).
+# Free: the models are priced at $0 in the config this script writes, and
+# OpenRouter's ":free" models cost nothing within its free limits (20
+# requests a minute, 50 a day without bought credits); this run sends 4.
+# Needs docker, cargo, curl, jq, openssl and Ollama with the model pulled, a
+# running vLLM, or an OpenRouter key.
 #
 #   scripts/live-openai-compatible.sh
 #   OLLAMA_MODEL=qwen3-coder:latest scripts/live-openai-compatible.sh
 #   PROVIDER=vllm scripts/live-openai-compatible.sh   # VLLM_URL, VLLM_MODEL, VLLM_API_KEY
 #   PROVIDER=all scripts/live-openai-compatible.sh    # Ollama, then vLLM
+#   OPENROUTER_API_KEY=... PROVIDER=openrouter scripts/live-openai-compatible.sh
+#     # OPENROUTER_MODEL (a ":free" model), OPENROUTER_URL
 #   OPENAI_API_KEY=sk-... scripts/live-openai-compatible.sh   # also OpenAI: a few tokens
 #   OPENAI_UNLISTED_MODEL=gpt-5.4-mini OPENAI_API_KEY=sk-... scripts/live-openai-compatible.sh
 #
@@ -25,19 +30,25 @@
 #   3. with no cap, output stops at the configured max_output_tokens (200);
 #      on vLLM with ignore_eos: true, so the model can't stop early and
 #      exactly 200 tokens show the cap arrived as max_tokens (without it vLLM
-#      would generate up to its context window);
+#      would generate up to its context window); on OpenRouter at most 200;
 #   vLLM only: 3a. "stream": false succeeds (vLLM answers 400 to a request
 #      that isn't streamed but carries stream_options, so none was added);
 #      3b. n: 2, max_tokens: 3 gives 2 choices, metered at total_tokens;
 #   4. GET /garmr/v1/budget and admin spend count the requests' tokens at $0;
-#   5. the ledger has one settle per request: provider ollama or vllm, $0,
+#   5. the ledger has one settle per request: provider ollama, vllm or
+#      openrouter, $0,
 #      completed, the response's total_tokens, usage_detail.configured_free;
 #   6. the metrics label the requests provider="<slug>", model="<model>";
 #   7. refusals in OpenAI's shape: a request too big for the budget (403
 #      insufficient_quota), an unknown and a Claude model (404
 #      model_not_found), MAX_TOKENS (400, param max_tokens), a bad key (401);
-#   8. a configured model the server doesn't have: 404 upstream_error, with
-#      none of the server's own text (vLLM's lists the models it serves);
+#   8. a configured model the server doesn't have: 404 upstream_error (any
+#      4xx from OpenRouter), with none of the server's own text (vLLM's lists
+#      the models it serves);
+# OpenRouter: a 429 stops the run ("rate limited by OpenRouter's free tier"),
+# with no retry; a 5xx is reported as OpenRouter or its free model being
+# unavailable, not as a Garmr failure. Its usage chunk carries a choice
+# (OpenRouter keeps "choices" non-empty), and it doesn't support n.
 # then, with OPENAI_API_KEY set only, one plain and one streamed request to
 # OpenAI (${OPENAI_MODEL:-gpt-6-luna}, the cheapest model in
 # catalog/openai.toml), checking they are metered and priced above $0; then
@@ -57,7 +68,7 @@ for tool in docker cargo curl jq openssl; do
 done
 PROVIDER="${PROVIDER:-ollama}"
 case "$PROVIDER" in
-  ollama | vllm) ;;
+  ollama | vllm | openrouter) ;;
   all)
     # One run per provider, each with its own org and gateway. vLLM first:
     # Ollama keeps a model in GPU memory for minutes after use, and on a Mac
@@ -67,13 +78,18 @@ case "$PROVIDER" in
     echo
     exec env PROVIDER=ollama "$0"
     ;;
-  *) echo "FAIL: PROVIDER must be ollama, vllm or all" >&2; exit 1 ;;
+  *) echo "FAIL: PROVIDER must be ollama, vllm, openrouter or all" >&2; exit 1 ;;
 esac
 MISSING_MODEL="garmr-live-not-installed:latest"
+[[ "$PROVIDER" == openrouter ]] && MISSING_MODEL="openai/garmr-does-not-exist"
 OPENAI_MODEL="${OPENAI_MODEL:-gpt-6-luna}"
 OPENAI_UNLISTED_MODEL="${OPENAI_UNLISTED_MODEL:-gpt-5.4-nano}"
 OLLAMA="${OLLAMA_URL:-http://127.0.0.1:11434}"
 VLLM="${VLLM_URL:-http://127.0.0.1:8000}"
+OPENROUTER="${OPENROUTER_URL:-https://openrouter.ai/api/v1}"
+# Free models can be slow: generous timeouts there, the local ones' default
+# elsewhere.
+CHAT_MAX_TIME=120
 DATABASE_URL="${DATABASE_URL:-postgres://garmr:garmr-dev-only@127.0.0.1:5432/garmr}"
 GATEWAY_PORT=18080
 ADMIN_PORT=18081
@@ -96,6 +112,17 @@ if [[ "$PROVIDER" == ollama ]]; then
   [[ "$MODEL" =~ $MODEL_NAME_RE ]] || { echo "FAIL: OLLAMA_MODEL is not a plain model name" >&2; exit 1; }
   [[ "$OLLAMA" =~ $LOCAL_URL_RE ]] \
     || { echo "FAIL: OLLAMA_URL must be http://127.0.0.1:<port>" >&2; exit 1; }
+elif [[ "$PROVIDER" == openrouter ]]; then
+  [[ -n "${OPENROUTER_API_KEY:-}" ]] || {
+    echo "FAIL: PROVIDER=openrouter needs OPENROUTER_API_KEY (a free key from https://openrouter.ai/settings/keys)" >&2
+    exit 1
+  }
+  MODEL="${OPENROUTER_MODEL:-nvidia/nemotron-3.5-lightning:free}"
+  [[ "$MODEL" =~ $MODEL_NAME_RE ]] || { echo "FAIL: OPENROUTER_MODEL is not a plain model name" >&2; exit 1; }
+  [[ "$MODEL" == *:free ]] || { echo "FAIL: OPENROUTER_MODEL must be a free model (ending :free)" >&2; exit 1; }
+  [[ "$OPENROUTER" =~ ^https://[A-Za-z0-9.-]+(/[A-Za-z0-9._-]+)*$ ]] \
+    || { echo "FAIL: OPENROUTER_URL must be https://<host>[/<path>], with no trailing slash" >&2; exit 1; }
+  CHAT_MAX_TIME=300
 else
   # Known after the preflight: VLLM_MODEL, else the first model vLLM serves.
   MODEL=""
@@ -146,7 +173,7 @@ preflight_ollama() {
   curl -sf --noproxy '*' --max-time 5 "$OLLAMA/api/tags" \
     | jq -e --arg m "$MODEL" 'any(.models[]; .name == $m)' >/dev/null \
     || fail "Ollama $version has no $MODEL (run \`ollama pull $MODEL\`)"
-  SLUG=ollama BASE="$OLLAMA" CONTEXT_WINDOW=131072 PROVIDER_LINES='quirks = ["ollama"]'
+  SLUG=ollama BASE_URL="$OLLAMA/v1" CONTEXT_WINDOW=131072 PROVIDER_LINES='quirks = ["ollama"]'
   echo "ok: Ollama $version has $MODEL"
 }
 
@@ -169,7 +196,7 @@ preflight_vllm() {
   CONTEXT_WINDOW="$(jq -r --arg m "$MODEL" '[.data[] | select(.id == $m) | .max_model_len] | first // empty' \
     <<<"$models")"
   [[ "$CONTEXT_WINDOW" =~ ^[0-9]+$ ]] || fail "vLLM $version does not serve $MODEL"
-  SLUG=vllm BASE="$VLLM"
+  SLUG=vllm BASE_URL="$VLLM/v1"
   echo "ok: vLLM $version serves $MODEL, max_model_len $CONTEXT_WINDOW"
   # Sharing one GPU: a model Ollama still holds can starve vLLM.
   resident="$(curl -sf --noproxy '*' --max-time 2 "$OLLAMA/api/ps" 2>/dev/null \
@@ -179,6 +206,42 @@ preflight_vllm() {
   fi
 }
 
+preflight_openrouter() {
+  local key endpoints remaining
+  echo "== checking OpenRouter at $OPENROUTER (no model is called yet)"
+  # Kept out of argv, as the other secrets.
+  printf 'authorization: Bearer %s\n' "$OPENROUTER_API_KEY" >"$work/openrouter-header"
+  # GET /key reads the key's limits; it uses none of the free requests.
+  key="$(curl -sf --max-time 20 -H @"$work/openrouter-header" "$OPENROUTER/key")" \
+    || fail "OpenRouter refused the key at $OPENROUTER/key (is OPENROUTER_API_KEY right?)"
+  remaining="$(jq -r '.data.free_model_daily_requests.remaining // empty' <<<"$key")"
+  if [[ "$remaining" =~ ^[0-9]+$ ]]; then
+    [[ "$remaining" -ge 4 ]] \
+      || fail "rate limited by OpenRouter's free tier: $remaining free requests left today; retry later"
+    echo "ok: the key works, $remaining free-model requests left today"
+  else
+    echo "ok: the key works (OpenRouter did not say how many free requests are left today)"
+  fi
+  # The model's endpoints: public, no key. All must be free, and the
+  # smallest context window is the one configured.
+  endpoints="$(curl -sf --max-time 20 "$OPENROUTER/models/$MODEL/endpoints")" \
+    || fail "OpenRouter does not list $MODEL (pick a current one: https://openrouter.ai/models?max_price=0)"
+  jq -e '(.data.endpoints | length) > 0
+         and all(.data.endpoints[]; .pricing.prompt == "0" and .pricing.completion == "0")' \
+    <<<"$endpoints" >/dev/null || fail "OpenRouter serves $MODEL on no endpoint, or not for free"
+  CONTEXT_WINDOW="$(jq -r '[.data.endpoints[].context_length] | min // empty' <<<"$endpoints")"
+  [[ "$CONTEXT_WINDOW" =~ ^[0-9]+$ ]] || fail "OpenRouter gives no context length for $MODEL"
+  # OpenRouter may report the model without its ":free" variant; both are
+  # listed at $0, so either is priced (here only) and labelled.
+  SLUG=openrouter BASE_URL="$OPENROUTER"
+  PROVIDER_LINES='api_key_env = "OPENROUTER_API_KEY"
+connect_timeout_secs = 20
+read_timeout_secs = 300'
+  EXTRA_MODEL="${MODEL%:free}"
+  echo "ok: $MODEL is free on $(jq '.data.endpoints | length' <<<"$endpoints") endpoint(s), context $CONTEXT_WINDOW"
+}
+
+EXTRA_MODEL=""
 "preflight_$PROVIDER"
 
 echo "== starting Postgres and building the gateway"
@@ -205,7 +268,7 @@ listen_addr = "127.0.0.1:$METRICS_PORT"
 [[providers]]
 slug = "$SLUG"
 format = "openai_chat"
-base_url = "$BASE/v1"
+base_url = "$BASE_URL"
 $PROVIDER_LINES
 
 [providers.models."$MODEL"]
@@ -214,14 +277,24 @@ output_usd_per_mtok = "0"
 context_window = $CONTEXT_WINDOW
 max_output_tokens = $MAX_OUTPUT
 
-# Listed here, but the server doesn't have it: its 404 must reach the client
-# with Garmr's fixed body.
+# Listed here, but the server doesn't have it: its error status must reach
+# the client with Garmr's fixed body.
 [providers.models."$MISSING_MODEL"]
 input_usd_per_mtok = "0"
 output_usd_per_mtok = "0"
 context_window = 8192
 max_output_tokens = $MAX_OUTPUT
 EOF
+if [[ -n "$EXTRA_MODEL" ]]; then
+  cat >>"$work/gateway.toml" <<EOF
+
+[providers.models."$EXTRA_MODEL"]
+input_usd_per_mtok = "0"
+output_usd_per_mtok = "0"
+context_window = $CONTEXT_WINDOW
+max_output_tokens = $MAX_OUTPUT
+EOF
+fi
 if [[ -n "${OPENAI_API_KEY:-}" ]]; then
   cat >>"$work/gateway.toml" <<'EOF'
 
@@ -310,9 +383,19 @@ probe() {
 for _ in $(seq 30); do [[ "$(probe)" == 400 ]] && break; sleep 0.1; done
 [[ "$(probe)" == 400 ]] || fail "the new key was not live within 3 s"
 
+# The budget was created after the key, so it can reach the gateway's
+# snapshot a moment later. Wait until it applies, or the first request
+# runs with no budget (and no x-garmr-budget-* headers).
+budget_live() {
+  curl -s --noproxy '*' "$GATEWAY/garmr/v1/budget" -H @"$work/key-header" \
+    | jq -e --argjson t "$TOKEN_LIMIT" '[.. | objects | select(.limit_tokens? == $t)] | length > 0' >/dev/null 2>&1
+}
+for _ in $(seq 30); do budget_live && break; sleep 0.1; done
+budget_live || fail "the new budget was not live within 3 s"
+
 chat() { # $1 = name (files land in $work/<name>.{body,headers}), $2 = JSON body,
          # $3 = key header file (optional); prints the status
-  curl -sS --noproxy '*' --max-time 120 -o "$work/$1.body" -D "$work/$1.headers" \
+  curl -sS --noproxy '*' --max-time "$CHAT_MAX_TIME" -o "$work/$1.body" -D "$work/$1.headers" \
     -w '%{http_code}' "$GATEWAY/v1/chat/completions" -H @"${3:-$work/key-header}" \
     -H 'content-type: application/json' -d "$2"
 }
@@ -321,8 +404,19 @@ header() { # $1 = name, $2 = header: prints its value, or nothing
   grep -i "^$2:" "$work/$1.headers" | head -n1 | cut -d: -f2- | tr -d '\r' | sed 's/^ *//'
 }
 
+openrouter_trouble() { # $1 = name, $2 = status: stops the run if OpenRouter is why
+  [[ "$PROVIDER" == openrouter ]] || return 0
+  case "$2" in
+    429) echo "rate limited by OpenRouter's free tier; retry later ($1)" >&2; exit 1 ;;
+    402) fail "$1: OpenRouter refused for credit (402): a negative balance blocks free models too" ;;
+    5??) fail "$1: OpenRouter or $MODEL is unavailable right now (HTTP $2): an upstream availability issue, not a Garmr failure; retry later" ;;
+  esac
+}
+
 expect_status() { # $1 = name, $2 = status seen, $3 = status expected
-  [[ "$2" == "$3" ]] || fail "$1 returned $2, expected $3: $(head -c 400 "$work/$1.body")"
+  [[ "$2" == "$3" ]] && return 0
+  openrouter_trouble "$1" "$2"
+  fail "$1 returned $2, expected $3: $(head -c 400 "$work/$1.body")"
 }
 
 messages() { # $1 = prompt: a messages array
@@ -333,15 +427,20 @@ echo "== 1. max_completion_tokens: 5"
 request="{\"model\":\"$MODEL\",\"max_completion_tokens\":5,\"messages\":$(messages 'Count from 1 to 50.')}"
 code="$(chat capped "$request")"
 expect_status capped "$code" 200
-jq -e '.usage.completion_tokens == 5 and .choices[0].finish_reason == "length"' \
-  "$work/capped.body" >/dev/null \
+if [[ "$PROVIDER" == openrouter ]]; then
+  # A hosted model's count is its provider's: at most the cap.
+  capped_check='.usage.completion_tokens > 0 and .usage.completion_tokens <= 5'
+else
+  capped_check='.usage.completion_tokens == 5 and .choices[0].finish_reason == "length"'
+fi
+jq -e "$capped_check" "$work/capped.body" >/dev/null \
   || fail "capped request: $(jq -c '{usage, finish: .choices[0].finish_reason}' "$work/capped.body")"
 [[ -n "$(header capped x-garmr-budget-remaining-tokens)" ]] || fail "no x-garmr-budget-remaining-tokens header"
 id_capped="$(header capped x-garmr-request-id)"
 [[ "$id_capped" =~ ^req_garmr_[0-9a-f]{32}$ ]] || fail "no x-garmr-request-id header"
 # Every request that reaches the server, as request ID:total_tokens.
 metered=("$id_capped:$(jq .usage.total_tokens "$work/capped.body")")
-echo "ok: 5 tokens, finish_reason length, $(header capped x-garmr-budget-remaining-tokens) tokens left"
+echo "ok: $(jq .usage.completion_tokens "$work/capped.body") tokens, finish_reason $(jq -c .choices[0].finish_reason "$work/capped.body"), $(header capped x-garmr-budget-remaining-tokens) tokens left"
 
 echo "== 2. a stream with include_usage: false"
 request="{\"model\":\"$MODEL\",\"max_completion_tokens\":20,\"stream\":true,\"stream_options\":{\"include_usage\":false},\"messages\":$(messages 'Say hi.')}"
@@ -351,8 +450,11 @@ id_stream="$(header stream x-garmr-request-id)"
 [[ "$id_stream" =~ ^req_garmr_[0-9a-f]{32}$ ]] || fail "no x-garmr-request-id header on the stream"
 grep '^data: ' "$work/stream.body" | sed 's/^data: //' | tr -d '\r' >"$work/stream.data"
 [[ "$(tail -n1 "$work/stream.data")" == "[DONE]" ]] || fail "the stream did not end with [DONE]"
-sed '$d' "$work/stream.data" | jq -s -e '[.[] | select(.choices == [] and .usage != null)] | length == 1' \
-  >/dev/null || fail "the stream has no single usage chunk with \"choices\": []"
+# OpenRouter keeps a choice in its usage chunk; OpenAI's shape has none.
+usage_chunk='.choices == [] and .usage != null'
+[[ "$PROVIDER" == openrouter ]] && usage_chunk='.usage != null'
+sed '$d' "$work/stream.data" | jq -s -e "[.[] | select($usage_chunk)] | length == 1" \
+  >/dev/null || fail "the stream has no single usage chunk ($usage_chunk)"
 tokens_stream="$(sed '$d' "$work/stream.data" | jq -s '[.[] | select(.usage != null)][0].usage.total_tokens')"
 metered+=("$id_stream:$tokens_stream")
 echo "ok: usage chunk ($tokens_stream tokens) then [DONE], $(wc -l <"$work/stream.data" | tr -d ' ') data lines"
@@ -366,14 +468,18 @@ no_eos=""
 request="{\"model\":\"$MODEL\",$no_eos\"messages\":$(messages 'Write the numbers from 1 to 1000, separated by commas, and nothing else.')}"
 code="$(chat uncapped "$request")"
 expect_status uncapped "$code" 200
-jq -e --argjson max "$MAX_OUTPUT" '.usage.completion_tokens == $max' "$work/uncapped.body" >/dev/null \
-  || fail "uncapped request: $(jq -c .usage "$work/uncapped.body"), expected $MAX_OUTPUT completion tokens"
+uncapped_check='.usage.completion_tokens == $max'
+# A hosted model's count is its provider's: at most the cap. Unasked, a
+# reasoning model writing 1,000 numbers runs far past it.
+[[ "$PROVIDER" == openrouter ]] && uncapped_check='.usage.completion_tokens > 0 and .usage.completion_tokens <= $max'
+jq -e --argjson max "$MAX_OUTPUT" "$uncapped_check" "$work/uncapped.body" >/dev/null \
+  || fail "uncapped request: $(jq -c .usage "$work/uncapped.body"), expected $MAX_OUTPUT completion tokens${EXTRA_MODEL:+ at most}"
 if [[ "$PROVIDER" == vllm ]]; then
   jq -e '.choices[0].finish_reason == "length"' "$work/uncapped.body" >/dev/null \
     || fail "uncapped request: finish_reason $(jq -c .choices[0].finish_reason "$work/uncapped.body")"
 fi
 metered+=("$(header uncapped x-garmr-request-id):$(jq .usage.total_tokens "$work/uncapped.body")")
-echo "ok: stopped at $MAX_OUTPUT completion tokens${no_eos:+ (ignore_eos: the cap arrived as max_tokens = $MAX_OUTPUT)}"
+echo "ok: stopped at $(jq .usage.completion_tokens "$work/uncapped.body") completion tokens (cap $MAX_OUTPUT)${no_eos:+ (ignore_eos: the cap arrived as max_tokens = $MAX_OUTPUT)}"
 
 if [[ "$PROVIDER" == vllm ]]; then
   echo "== 3a. not streamed (vLLM refuses stream_options there)"
@@ -435,13 +541,17 @@ echo "ok: $count settle rows, provider $SLUG, \$0, completed, configured_free, t
 
 echo "== 6. metrics"
 scrape="$(curl -sS --noproxy '*' "$METRICS")"
-grep '^garmr_requests_total{' <<<"$scrape" \
-  | grep -F "model=\"$MODEL\",provider=\"$SLUG\",status=\"200\"" | grep -q " $count\$" \
-  || fail "no garmr_requests_total series for provider $SLUG, model $MODEL, counting $count"
+# Summed over the listed names (OpenRouter may report its model's base name).
+counted="$(grep '^garmr_requests_total{' <<<"$scrape" \
+  | grep -F -e "model=\"$MODEL\",provider=\"$SLUG\",status=\"200\"" \
+    ${EXTRA_MODEL:+-e "model=\"$EXTRA_MODEL\",provider=\"$SLUG\",status=\"200\""} \
+  | awk '{ s += $NF } END { printf "%d", s }')"
+[[ "$counted" == "$count" ]] \
+  || fail "garmr_requests_total for provider $SLUG, model $MODEL${EXTRA_MODEL:+ or $EXTRA_MODEL}: $counted, expected $count"
 if grep '^garmr_requests_total{' <<<"$scrape" | grep -qF "model=\"other\",provider=\"$SLUG\""; then
   fail "the metrics label a $SLUG model \"other\""
 fi
-echo "ok: garmr_requests_total{model=\"$MODEL\",provider=\"$SLUG\",status=\"200\",...} $count"
+echo "ok: garmr_requests_total{model=\"$MODEL\"${EXTRA_MODEL:+ or \"$EXTRA_MODEL\"},provider=\"$SLUG\",status=\"200\",...} $count"
 
 echo "== 7. refusals"
 request="{\"model\":\"$MODEL\",\"n\":128,\"max_tokens\":$MAX_OUTPUT,\"messages\":$(messages hi)}"
@@ -476,17 +586,24 @@ echo "ok: bad key: 401 invalid_api_key"
 echo "== 8. a model $PROVIDER doesn't have"
 request="{\"model\":\"$MISSING_MODEL\",\"messages\":$(messages hi)}"
 code="$(chat missing "$request")"
-expect_status missing "$code" 404
+if [[ "$PROVIDER" == openrouter ]]; then
+  # OpenRouter's status for a model it doesn't know is its own (a 4xx).
+  [[ "$code" == 4?? && "$code" != 429 ]] || openrouter_trouble missing "$code"
+  [[ "$code" == 4?? ]] || fail "missing model returned $code, expected a 4xx: $(head -c 400 "$work/missing.body")"
+else
+  expect_status missing "$code" 404
+fi
 jq -e '.error.type == "upstream_error"' "$work/missing.body" >/dev/null \
   || fail "missing model: $(cat "$work/missing.body")"
 # Ollama says "not found"; vLLM says "does not exist. Valid aliases: <the
 # models it serves>". None of it may reach the client.
-for text in 'not found' 'NotFoundError' 'does not exist' 'Valid aliases' "$MODEL"; do
+for text in 'not found' 'NotFoundError' 'does not exist' 'Valid aliases' 'not a valid' 'OpenRouter' \
+  'garmr-does-not-exist' "$MODEL"; do
   if grep -qiF -- "$text" "$work/missing.body"; then
     fail "$PROVIDER's own error text reached the client: $(cat "$work/missing.body")"
   fi
 done
-echo "ok: 404 upstream_error, Garmr's fixed body: $(jq -r .error.message "$work/missing.body")"
+echo "ok: $code upstream_error, Garmr's fixed body: $(jq -r .error.message "$work/missing.body")"
 
 if [[ -n "${OPENAI_API_KEY:-}" ]]; then
   echo "== OpenAI: $OPENAI_MODEL (costs a few tokens)"
@@ -548,6 +665,7 @@ echo "== gateway log"
 { jq -r .secret "$work/key.json"; cat "$work/admin-token"; echo; } >"$work/secrets"
 if [[ -n "${OPENAI_API_KEY:-}" ]]; then printf '%s\n' "$OPENAI_API_KEY" >>"$work/secrets"; fi
 if [[ -n "${VLLM_API_KEY:-}" ]]; then printf '%s\n' "$VLLM_API_KEY" >>"$work/secrets"; fi
+if [[ "$PROVIDER" == openrouter ]]; then printf '%s\n' "$OPENROUTER_API_KEY" >>"$work/secrets"; fi
 if grep -qF -f "$work/secrets" "$work/gateway.log"; then
   fail "a key or token appeared in the gateway log"
 fi
