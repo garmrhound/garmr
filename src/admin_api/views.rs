@@ -144,22 +144,50 @@ impl From<Policy> for PolicyView {
     }
 }
 
+/// An audit row as the API shows it: the admin caller is `changed_by`, the
+/// way `created_by` names who made a budget or a policy.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct AuditEntryView {
+    id: i64,
+    #[serde(with = "time::serde::rfc3339")]
+    at: OffsetDateTime,
+    changed_by: String,
+    action: String,
+    entity_kind: String,
+    entity_id: Uuid,
+    before: Option<Value>,
+    after: Option<Value>,
+    request_id: Option<String>,
+}
+
+impl AuditEntryView {
+    #[must_use]
+    pub fn id(&self) -> i64 {
+        self.id
+    }
+}
+
 /// The audit row as the API shows it. Rows are stored once, in the schema's
 /// words, and translated here on every read, so none ever needs rewriting:
 /// the `developer` entity kind and its `developer.*` actions are a member's,
 /// and the top-level keys of the before and after documents are renamed
 /// (`developer_id`, `on_unknown_model` with its `charge_reservation` value,
-/// and a budget's `scope`). Nothing else is touched: a slug that happens to
-/// be `developer` stays.
+/// and a budget's `scope`). The stored `actor` is shown as `changed_by`,
+/// its value as written. Nothing else is touched: a slug that happens to be
+/// `developer` stays.
 #[must_use]
-pub fn public_audit_entry(entry: AuditEntry) -> AuditEntry {
+pub fn public_audit_entry(entry: AuditEntry) -> AuditEntryView {
     let kind = EntityKind::from_stored(&entry.entity_kind);
-    AuditEntry {
+    AuditEntryView {
+        id: entry.id,
+        at: entry.at,
+        changed_by: entry.caller,
         action: public_action(&entry.action),
         entity_kind: kind.map_or(entry.entity_kind, |kind| kind.label().to_owned()),
+        entity_id: entry.entity_id,
         before: entry.before.map(|document| public_document(kind, document)),
         after: entry.after.map(|document| public_document(kind, document)),
-        ..entry
+        request_id: entry.request_id,
     }
 }
 
@@ -276,7 +304,7 @@ mod tests {
         AuditEntry {
             id: 7,
             at: datetime!(2026-11-16 12:00 UTC),
-            actor: "bootstrap-admin".to_owned(),
+            caller: "bootstrap-admin".to_owned(),
             action: action.to_owned(),
             entity_kind: kind.to_owned(),
             entity_id: id(9),
@@ -447,14 +475,41 @@ mod tests {
         assert_eq!(shown.action, "member.create");
         assert_eq!(shown.entity_kind, "member");
         assert_eq!(
-            AuditEntry {
-                action: stored.action,
-                entity_kind: stored.entity_kind,
-                ..shown
-            },
-            entry("developer.create", "developer", None, None),
+            (
+                shown.id,
+                shown.at,
+                &shown.changed_by,
+                shown.entity_id,
+                &shown.before,
+                &shown.after,
+                &shown.request_id,
+            ),
+            (
+                stored.id,
+                stored.at,
+                &stored.caller,
+                stored.entity_id,
+                &stored.before,
+                &stored.after,
+                &stored.request_id,
+            ),
             "nothing else about the entry changes"
         );
+    }
+
+    #[test]
+    fn an_audit_entry_shows_its_caller_as_changed_by_and_no_actor() {
+        // Arrange
+        let stored = entry("org.create", "org", None, None);
+
+        // Act
+        let shown = json_of(&public_audit_entry(stored));
+
+        // Assert
+        assert_eq!(shown["changed_by"], "bootstrap-admin");
+        for gone in ["actor", "caller"] {
+            assert!(shown.get(gone).is_none(), "{gone} in {shown}");
+        }
     }
 
     #[test]
@@ -647,21 +702,29 @@ mod tests {
 
     #[test]
     fn translating_is_the_same_for_a_row_of_any_age() {
-        // Arrange: a row as stored today, translated twice.
+        // Arrange: a row as stored today, and one already in the public
+        // names.
+        let document = json!({"slug": "alice"});
         let stored = entry(
             "developer.update",
             "developer",
-            Some(json!({"slug": "alice"})),
-            Some(json!({"slug": "alice"})),
+            Some(document.clone()),
+            Some(document.clone()),
+        );
+        let public = entry(
+            "member.update",
+            "member",
+            Some(document.clone()),
+            Some(document),
         );
 
         // Act
-        let once = public_audit_entry(stored.clone());
-        let again = public_audit_entry(once.clone());
+        let from_stored = public_audit_entry(stored);
+        let from_public = public_audit_entry(public);
 
         // Assert: the public names are not stored names, so nothing shifts.
-        assert_eq!(once, again);
-        assert_eq!(again.entity_kind, "member");
+        assert_eq!(from_stored, from_public);
+        assert_eq!(from_public.entity_kind, "member");
     }
 
     /// The keys `value` serialises with.
@@ -758,6 +821,25 @@ mod tests {
             &row,
             &PolicyView::from(row.clone()),
             &[("on_unknown_model", "on_unpriced_model")],
+            &[],
+        );
+    }
+
+    #[test]
+    fn an_audit_view_has_every_field_of_its_entry() {
+        // Arrange: both documents set, so neither is missing for being null.
+        let row = entry(
+            "x.y",
+            "org",
+            Some(json!({"slug": "a"})),
+            Some(json!({"slug": "b"})),
+        );
+
+        // Act + Assert
+        assert_parity(
+            &row,
+            &public_audit_entry(row.clone()),
+            &[("caller", "changed_by")],
             &[],
         );
     }

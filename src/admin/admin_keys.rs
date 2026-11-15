@@ -58,7 +58,7 @@ pub async fn create_admin_key(
     ))
     .bind(name)
     .bind(generated.sha256().as_slice())
-    .bind(&ctx.actor)
+    .bind(&ctx.caller)
     .bind(expires_at)
     .fetch_one(&mut *tx)
     .await?;

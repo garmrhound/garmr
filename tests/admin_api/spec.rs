@@ -136,6 +136,52 @@ fn every_deprecated_operation_documents_its_two_response_headers() {
     }
 }
 
+/// The lines of the `components.schemas` entry `name`: schemas sit at four
+/// spaces of indent, their keys deeper.
+fn schema(name: &str) -> String {
+    let header = format!("    {name}:");
+    let mut lines = SPEC.lines().skip_while(|line| line.trim_end() != header);
+    assert!(lines.next().is_some(), "no schema {name}");
+    lines
+        .take_while(|line| line.starts_with("     "))
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+#[test]
+fn the_spec_shows_an_audit_entry_s_caller_as_changed_by() {
+    // Act
+    let entry = schema("AuditEntry");
+    let required = entry
+        .lines()
+        .find(|line| line.trim_start().starts_with("required:"))
+        .expect("a required list");
+
+    // Assert
+    assert!(required.contains("changed_by"), "{required}");
+    assert!(
+        entry
+            .lines()
+            .any(|line| line.starts_with("        changed_by:")),
+        "{entry}"
+    );
+}
+
+#[test]
+fn the_spec_keeps_the_word_actor_out() {
+    // Act: whole words only, so `extractor` and the like pass.
+    let used: Vec<&str> = SPEC
+        .lines()
+        .filter(|line| {
+            line.split(|c: char| !c.is_alphanumeric() && c != '_')
+                .any(|word| word.eq_ignore_ascii_case("actor"))
+        })
+        .collect();
+
+    // Assert: the request's actor type (milestone 6a) has the word to itself.
+    assert!(used.is_empty(), "{used:?}");
+}
+
 #[sqlx::test]
 async fn every_listed_route_exists_and_needs_the_token(pool: PgPool) {
     // Arrange

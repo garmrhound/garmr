@@ -386,7 +386,7 @@ pub struct AuditEntry {
     pub id: i64,
     #[serde(with = "time::serde::rfc3339")]
     pub at: OffsetDateTime,
-    pub actor: String,
+    pub caller: String,
     pub action: String,
     pub entity_kind: String,
     pub entity_id: Uuid,
@@ -399,7 +399,7 @@ pub struct AuditEntry {
 struct AuditRow {
     id: i64,
     at: OffsetDateTime,
-    actor: String,
+    caller: String,
     action: String,
     entity_kind: String,
     entity_id: Uuid,
@@ -417,7 +417,7 @@ pub async fn list_audit(
     page: Page<i64>,
 ) -> Result<Vec<AuditEntry>, AdminError> {
     let rows: Vec<AuditRow> = sqlx::query_as(
-        "SELECT id, at, actor, action, entity_kind, entity_id, before::text AS before,
+        "SELECT id, at, actor AS caller, action, entity_kind, entity_id, before::text AS before,
                 after::text AS after, request_id
          FROM admin_audit WHERE id > COALESCE($1::bigint, 0) ORDER BY id LIMIT $2",
     )
@@ -435,7 +435,7 @@ pub async fn list_audit(
             Ok(AuditEntry {
                 id: row.id,
                 at: row.at,
-                actor: row.actor,
+                caller: row.caller,
                 action: row.action,
                 entity_kind: row.entity_kind,
                 entity_id: row.entity_id,

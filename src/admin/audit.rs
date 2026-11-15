@@ -67,7 +67,7 @@ pub(super) async fn record(
         "INSERT INTO admin_audit (actor, action, entity_kind, entity_id, before, after, request_id)
          VALUES ($1, $2, $3, $4, $5::jsonb, $6::jsonb, $7)",
     )
-    .bind(&ctx.actor)
+    .bind(&ctx.caller)
     .bind(change.action)
     .bind(change.kind.as_str())
     .bind(change.id)

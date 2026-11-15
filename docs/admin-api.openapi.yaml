@@ -17,7 +17,8 @@ info:
       never accepted.
     - Bodies are JSON, at most 64 KiB; unknown fields are refused (400).
     - Every change writes one audit row naming the caller (`bootstrap-admin`,
-      or `admin-key:<name>`), with the response's `x-garmr-request-id`.
+      or `admin-key:<name>`) as `changed_by`, with the response's
+      `x-garmr-request-id`.
     - Money is sent as decimal dollar strings (`"12.50"`) and returned twice:
       as integer micro-dollars (`*_micros`) and, beside each, as a decimal
       dollar string (`*_usd`) equal to the micros ÷ 10⁶ exactly. Times are
@@ -921,7 +922,7 @@ components:
         id: { type: string, format: uuid }
         name: { type: string }
         status: { type: string, enum: [active, revoked] }
-        created_by: { type: string, description: The actor that issued it. }
+        created_by: { type: string, description: Who issued it (as the audit log's changed_by). }
         created_at: { $ref: '#/components/schemas/Timestamp' }
         expires_at: { $ref: '#/components/schemas/NullableTimestamp' }
         revoked_at: { $ref: '#/components/schemas/NullableTimestamp' }
@@ -1248,7 +1249,7 @@ components:
         output: { $ref: '#/components/schemas/UsdOut' }
     AuditEntry:
       type: object
-      required: [id, at, actor, action, entity_kind, entity_id, before, after, request_id]
+      required: [id, at, changed_by, action, entity_kind, entity_id, before, after, request_id]
       description: |
         Rows are stored once and shown in the current names whatever their
         age: a member's `entity_kind` is `member` and its actions are
@@ -1259,7 +1260,7 @@ components:
       properties:
         id: { type: integer, format: int64 }
         at: { $ref: '#/components/schemas/Timestamp' }
-        actor: { type: string }
+        changed_by: { type: string, description: 'Who made the change: `seed`, `bootstrap-admin` or `admin-key:<name>`.' }
         action: { type: string, examples: [key.revoke] }
         entity_kind: { type: string, examples: [member] }
         entity_id: { type: string, format: uuid }

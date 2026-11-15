@@ -1,6 +1,6 @@
 # Deprecations
 
-Milestone 4b froze Garmr's vocabulary before 1.0: a person or an agent that holds keys is a **member** (earlier releases said "developer"), a model nothing prices is **unpriced** (earlier: "unknown"), and a policy that holds the estimate says `hold_estimate` (earlier: `charge_reservation`). The [glossary](glossary.md) defines the words.
+Milestone 4b froze Garmr's vocabulary before 1.0: a person or an agent that holds keys is a **member** (earlier releases said "developer"), a model nothing prices is **unpriced** (earlier: "unknown"), and a policy that holds the estimate says `hold_estimate` (earlier: `charge_reservation`). The admin audit log's `actor` is `changed_by`, so "actor" stays free for the request's actor type. The [glossary](glossary.md) defines the words.
 
 Every renamed name that Garmr reads as input still works until **Garmr 1.0**, in its old spelling, and says so. Output never uses an old name. This page is where the docs name the old ones; the schema in [data-model.md](data-model.md), the [ADRs](adr/README.md) and the PRD also keep the words of their day.
 
@@ -62,13 +62,14 @@ These are output, and no input takes the old name, so nothing reads them as an a
 | Admin API responses | `developer_id` on a membership; budget scope `developer` and `team_default_developer`; policy key `on_unknown_model` and value `charge_reservation` | `member_id`; `member` and `team_default_member`; `on_unpriced_model` and `hold_estimate` |
 | Admin API error text | "developer not found" and the like | "member not found" and the like |
 | `GET /admin/v1/audit` | entity kind `developer`, action `developer.create` and `developer.update`, and the old names inside the documents | `member`, `member.create` and `member.update`, and the new names |
+| `GET /admin/v1/audit`, each entry's key for who made the change | `actor` | `changed_by` (the values, `seed`, `bootstrap-admin` and `admin-key:<name>`, are unchanged) |
 | `garmr keygen`'s seed entry, `garmr help`, seed error messages, and the seed-applied log line's count (`developers`) | developer | member (`members`) |
 
 Prometheus sees these as new series: a counter restarts from zero under the new label, and the old series go stale. A dashboard, recording rule or alert that matches `developer`, `exhausted`, `unpriceable` or `no_price_book` needs the new name. So does a log query on the usage line's `developer` field.
 
 ## What keeps its name
 
-- **The schema.** Tables, columns, `CHECK` values and constraint names keep the old words (`developers`, `developer_id`, `team_default_developer`, `policies.on_unknown_model`, `charge_reservation`). [Data model](data-model.md#schema-names-and-public-names) maps each to its public name.
+- **The schema.** Tables, columns, `CHECK` values and constraint names keep the old words (`developers`, `developer_id`, `team_default_developer`, `policies.on_unknown_model`, `charge_reservation`, and the audit log's `admin_audit.actor` column and `garmr_actor` domain). [Data model](data-model.md#schema-names-and-public-names) maps each to its public name.
 - **Stored audit rows.** `admin_audit` rows keep the schema vocabulary they were written with, whatever their age. `GET /admin/v1/audit` shows them translated, so a reader of the table sees `developer.create` where the API shows `member.create`.
 - **Constraint names in error text.** A `409` or `422` from the admin API can name the constraint that refused the change, and four of them carry the old word: `developers_slug_unique`, `developers_email_format`, `developers_org_fk` and `memberships_developer_fk`. They are stable schema identifiers, the one place an old name still reaches an admin API response.
 - **Membership.** `membership`, `membership_id`, `[[memberships]]` and `/memberships/{id}` are not renamed: a membership is a member's place in one team.

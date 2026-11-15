@@ -165,10 +165,10 @@ admin POST "/keys/$key_id/revoke"                                   # stops with
 
 ## Read the audit log
 
-Every change, from the seed or this API, is one audit row: the actor (`seed`, `bootstrap-admin`, or `admin-key:<name>`), the request ID from the response's `x-garmr-request-id`, and the row before and after (`before`, `after`).
+Every change, from the seed or this API, is one audit row: who made it (`changed_by`: `seed`, `bootstrap-admin`, or `admin-key:<name>`), the request ID from the response's `x-garmr-request-id`, and the row before and after (`before`, `after`).
 
 ```sh
-admin GET "/audit?limit=20" | jq '.data[] | {at, actor, action, entity_kind, entity_id}'
+admin GET "/audit?limit=20" | jq '.data[] | {at, changed_by, action, entity_kind, entity_id}'
 ```
 
 ## Renamed names

@@ -10,13 +10,13 @@ use super::{
     AdminState,
     error::ApiError,
     extract::{Id, Listed, PageParams, Params},
-    views::public_audit_entry,
+    views::{AuditEntryView, public_audit_entry},
 };
 use crate::{
     admin::{
         AdminError, EntityKind,
         lookup::{self, EntityRef},
-        queries::{self, AuditEntry, SubjectSpend},
+        queries::{self, SubjectSpend},
     },
     budget::rules::Policies,
     period::PeriodStarts,
@@ -42,12 +42,12 @@ pub async fn org_spend(
 pub async fn audit(
     State(state): State<AdminState>,
     Params(params): Params<PageParams<i64>>,
-) -> Result<Json<Listed<AuditEntry, i64>>, ApiError> {
+) -> Result<Json<Listed<AuditEntryView, i64>>, ApiError> {
     let page = params.page()?;
     let mut conn = state.conn().await?;
     let entries = queries::list_audit(&mut conn, page).await?;
     let entries = entries.into_iter().map(public_audit_entry).collect();
-    Ok(Json(Listed::new(entries, page, |entry| entry.id)))
+    Ok(Json(Listed::new(entries, page, AuditEntryView::id)))
 }
 
 /// The policies in effect, as the gateway enforces them now.

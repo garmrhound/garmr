@@ -13,7 +13,7 @@ use time::OffsetDateTime;
 use uuid::Uuid;
 
 use super::{
-    Actor, AdminState, change,
+    AdminCaller, AdminState, change,
     error::ApiError,
     extract::{Body, Id, Listed, PageParams, Params},
 };
@@ -45,20 +45,21 @@ struct Issued<'a> {
 pub async fn create_admin_key(
     State(state): State<AdminState>,
     Extension(id): Extension<RequestId>,
-    Extension(actor): Extension<Actor>,
+    Extension(caller): Extension<AdminCaller>,
     Body(new): Body<NewAdminKey>,
 ) -> Result<Response, ApiError> {
     // Only the bootstrap token issues admin keys, so a leaked admin key
     // can't mint another that outlives its own revocation. Revoking stays
     // open to every admin key: it can't extend anyone's access.
-    if actor != Actor::Bootstrap {
+    if caller != AdminCaller::Bootstrap {
         return Err(ApiError::forbidden(
             "only the bootstrap admin token can issue admin keys",
         ));
     }
     let mut conn = state.conn().await?;
     let (key, generated) =
-        admin::create_admin_key(&mut conn, &change(&actor, &id), &new.name, new.expires_at).await?;
+        admin::create_admin_key(&mut conn, &change(&caller, &id), &new.name, new.expires_at)
+            .await?;
     let issued = Issued {
         key,
         secret: generated.key(),
@@ -83,11 +84,11 @@ pub async fn list_admin_keys(
 pub async fn revoke_admin_key(
     State(state): State<AdminState>,
     Extension(id): Extension<RequestId>,
-    Extension(actor): Extension<Actor>,
+    Extension(caller): Extension<AdminCaller>,
     Id(key): Id<EntityRef>,
 ) -> Result<Json<AdminKey>, ApiError> {
     let mut conn = state.conn().await?;
     let key_id = lookup::admin_key_id(&mut conn, &key).await?;
-    let key = admin::revoke_admin_key(&mut conn, &change(&actor, &id), key_id).await?;
+    let key = admin::revoke_admin_key(&mut conn, &change(&caller, &id), key_id).await?;
     Ok(Json(key))
 }

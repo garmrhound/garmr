@@ -1,8 +1,7 @@
 //! The admin HTTP API (`/admin/v1`), on its own listener (or, with
 //! `server.single_port`, mounted whole on the gateway's: `single_port`). Every change goes
 //! through the admin service (`admin`), so it is validated by the schema
-//! and audited, with the caller as actor (see `Actor`) and the request's
-//! ID.
+//! and audited, naming the caller (see `AdminCaller`) and the request's ID.
 //!
 //! - **Login:** the bootstrap admin token or an admin key, as a bearer
 //!   token (`auth`). An admin key may do everything the bootstrap token
@@ -52,7 +51,7 @@ use axum::{
 use sqlx::{PgPool, Postgres, pool::PoolConnection};
 use tokio::sync::Semaphore;
 
-pub use auth::{ADMIN_ACTOR, ADMIN_KEY_ACTOR_PREFIX, AdminToken};
+pub use auth::{ADMIN_CALLER, ADMIN_KEY_CALLER_PREFIX, AdminToken};
 pub use error::ApiError;
 
 use crate::{
@@ -112,29 +111,29 @@ impl AdminState {
     }
 }
 
-/// Who is calling. The login middleware sets it on every request it lets
-/// in.
+/// Who is calling the admin API (not a gateway request's actor type,
+/// milestone 6a). The login middleware sets it on every request it lets in.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) enum Actor {
-    /// The bootstrap admin token. Audited as [`ADMIN_ACTOR`].
+pub(crate) enum AdminCaller {
+    /// The bootstrap admin token. Audited as [`ADMIN_CALLER`].
     Bootstrap,
     /// An admin key. Audited as `admin-key:<name>`.
     AdminKey { name: String },
 }
 
-impl Actor {
+impl AdminCaller {
     /// The name the audit log records.
     fn audit_name(&self) -> String {
         match self {
-            Self::Bootstrap => ADMIN_ACTOR.to_owned(),
-            Self::AdminKey { name } => format!("{ADMIN_KEY_ACTOR_PREFIX}{name}"),
+            Self::Bootstrap => ADMIN_CALLER.to_owned(),
+            Self::AdminKey { name } => format!("{ADMIN_KEY_CALLER_PREFIX}{name}"),
         }
     }
 }
 
 /// Who made a change: the caller, and this request's ID.
-fn change(actor: &Actor, request_id: &RequestId) -> ChangeContext {
-    ChangeContext::new(actor.audit_name(), Some(request_id))
+fn change(caller: &AdminCaller, request_id: &RequestId) -> ChangeContext {
+    ChangeContext::new(caller.audit_name(), Some(request_id))
 }
 
 /// Every admin route: method, path under [`ADMIN_PREFIX`], handler.
