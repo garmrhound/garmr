@@ -1,0 +1,50 @@
+# Checks that every commit in a pull request is signed off under the
+# Developer Certificate of Origin (CONTRIBUTING.md). The check is a plain
+# git script (scripts/check-dco.sh), no third-party action. The only
+# action is GitHub's checkout, pinned by full commit SHA.
+name: DCO
+
+on:
+  pull_request:
+    types: [opened, synchronize, reopened]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: dco-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  sign-off:
+    name: Sign-off on every commit
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      # actions/checkout v7.0.1, looked up on 2026-11-15.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Test the check
+        run: scripts/check-dco-test.sh
+
+      - name: Check sign-offs
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        # Runs the base branch's copy of the check, so a pull request
+        # can't pass by changing the script. The head copy runs only on
+        # the pull request that adds it, when the base has none. The step
+        # above still tests the head copy.
+        run: |
+          check="$RUNNER_TEMP/check-dco.sh"
+          if git cat-file -e "$BASE_SHA:scripts/check-dco.sh" 2>/dev/null; then
+            git show "$BASE_SHA:scripts/check-dco.sh" > "$check"
+          else
+            echo "The base branch has no DCO check yet: running the pull request's copy."
+            cp scripts/check-dco.sh "$check"
+          fi
+          bash "$check" "$BASE_SHA" "$HEAD_SHA"
