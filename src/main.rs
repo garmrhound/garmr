@@ -28,6 +28,7 @@ use garmr::{
     pricing::Catalogs,
     provider::{ANTHROPIC, Providers},
     record::UsageSink,
+    single_port,
     store::{self, Outage, PgBudgetGate, PgStore, PoolSettings, Refresher, ledger, memory_store},
 };
 use time::UtcDateTime;
@@ -183,11 +184,11 @@ async fn run_durable(
     let listener = TcpListener::bind(config.listen_addr)
         .await
         .with_context(|| format!("failed to bind {}", config.listen_addr))?;
-    let admin = match &config.admin {
+    let admin = match own_listener(config, config.admin.as_ref()) {
         Some(admin) => Some(admin_listener(admin).await?),
         None => None,
     };
-    let metrics_bound = match &config.metrics {
+    let metrics_bound = match own_listener(config, config.metrics.as_ref()) {
         Some(metrics) => Some(metrics_listener(metrics).await?),
         None => None,
     };
@@ -216,7 +217,8 @@ async fn run_durable(
         Some(metrics) => state.with_metrics(metrics),
         None => state,
     };
-    let gateway_app = build_app(state);
+    let (gateway_app, admin_app, metrics_app) =
+        place(config, build_app(state), admin_app, metrics_app);
     let served = serve_until_stopped(
         listener,
         gateway_app,
@@ -260,7 +262,7 @@ async fn run_ephemeral(config: &Config, providers: Arc<Providers>) -> anyhow::Re
     let listener = TcpListener::bind(config.listen_addr)
         .await
         .with_context(|| format!("failed to bind {}", config.listen_addr))?;
-    let metrics_bound = match &config.metrics {
+    let metrics_bound = match own_listener(config, config.metrics.as_ref()) {
         Some(metrics) => Some(metrics_listener(metrics).await?),
         None => None,
     };
@@ -273,13 +275,50 @@ async fn run_ephemeral(config: &Config, providers: Arc<Providers>) -> anyhow::Re
         Some(metrics) => state.with_metrics(metrics),
         None => state,
     };
-    serve_until_stopped(
-        listener,
-        build_app(state),
-        None,
-        metrics_bound.zip(metrics_app),
-    )
-    .await
+    let (gateway_app, _, metrics_app) = place(config, build_app(state), None, metrics_app);
+    serve_until_stopped(listener, gateway_app, None, metrics_bound.zip(metrics_app)).await
+}
+
+/// `section`, when it has a listener of its own: never in single-port mode.
+fn own_listener<'a, T>(config: &Config, section: Option<&'a T>) -> Option<&'a T> {
+    section.filter(|_| !config.single_port)
+}
+
+/// The routers to serve. In single-port mode the admin API and metrics join
+/// the gateway's router, each behind its own token, and get no listener.
+fn place(
+    config: &Config,
+    gateway: axum::Router,
+    admin: Option<axum::Router>,
+    metrics: Option<axum::Router>,
+) -> (axum::Router, Option<axum::Router>, Option<axum::Router>) {
+    if !config.single_port {
+        return (gateway, admin, metrics);
+    }
+    let addr = config.listen_addr;
+    let beyond_loopback = !addr.ip().is_loopback();
+    if admin.is_some() {
+        if beyond_loopback {
+            tracing::warn!(
+                %addr,
+                "single-port mode: the admin API is on the gateway's listener, beyond loopback: \
+                 keep it off the public internet (block /admin/ at the proxy), behind TLS; \
+                 anyone who reaches it can fill its request slots with made-up admin keys"
+            );
+        }
+        tracing::info!(%addr, path = "/admin/v1", "admin API on the gateway listener");
+    }
+    if let Some(settings) = config.metrics.as_ref().filter(|_| metrics.is_some()) {
+        if beyond_loopback && settings.token.is_none() {
+            tracing::warn!(
+                %addr,
+                "single-port mode: metrics are on the gateway's listener with no token: anyone \
+                 who reaches it can read spend by team and model; set GARMR_METRICS_TOKEN"
+            );
+        }
+        tracing::info!(%addr, path = "/metrics", "metrics on the gateway listener");
+    }
+    (single_port::mount(gateway, admin, metrics), None, None)
 }
 
 /// The dev identity's snapshot. A generated key is shown once, on stderr:

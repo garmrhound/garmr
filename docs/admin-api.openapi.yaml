@@ -8,7 +8,8 @@ info:
     views of spend, prices and the audit log.
 
     - Served on its own listener (`[admin] listen_addr`, default
-      `127.0.0.1:8081`), never on the gateway port.
+      `127.0.0.1:8081`), never on the gateway port unless
+      `server.single_port = true` mounts it there (same paths, same login).
     - Every request needs `Authorization: Bearer <token>`: the bootstrap
       token (`GARMR_ADMIN_TOKEN`) or an active admin key (`sk-garmr-admin-…`,
       issued under `/admin/v1/admin-keys`). An admin key can do everything

@@ -1,4 +1,5 @@
-//! The admin HTTP API (`/admin/v1`), on its own listener. Every change goes
+//! The admin HTTP API (`/admin/v1`), on its own listener (or, with
+//! `server.single_port`, mounted whole on the gateway's: `single_port`). Every change goes
 //! through the admin service (`admin`), so it is validated by the schema
 //! and audited, with the caller as actor (see `Actor`) and the request's
 //! ID.
@@ -6,7 +7,8 @@
 //! - **Login:** the bootstrap admin token or an admin key, as a bearer
 //!   token (`auth`). An admin key may do everything the bootstrap token
 //!   may, except issue admin keys (403). Gateway keys never work here, and
-//!   admin routes don't exist on the gateway port.
+//!   admin routes don't exist on the gateway port unless single-port mode
+//!   mounts this router there.
 //! - **Bodies:** JSON, at most 64 KiB, unknown fields refused.
 //! - **Errors:** one shape with a stable `type` (`error`); database text is
 //!   never echoed.
@@ -237,7 +239,8 @@ pub fn routes() -> Vec<(Method, String)> {
         .collect()
 }
 
-/// Builds the admin router. `main` serves it on `[admin] listen_addr`.
+/// Builds the admin router. `main` serves it on `[admin] listen_addr`, or
+/// mounts it on the gateway's listener in single-port mode.
 pub fn build_admin_app(state: AdminState) -> Router {
     let token = from_fn_with_state(state.clone(), auth::require_admin);
     let api = table()

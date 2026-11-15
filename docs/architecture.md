@@ -54,7 +54,7 @@ What crosses each boundary:
 | Garmr → an OpenAI-compatible provider | The body unchanged, except two fields Garmr sets: `stream_options.include_usage` on streams, and, for a self-hosted provider, `max_tokens` (`max_completion_tokens` removed). Headers from an allowlist (`content-type`, `accept`), plus `Authorization: Bearer` with that provider's key, if it has one. The client's `OpenAI-Organization` and `OpenAI-Project` headers are never forwarded. Redirects are never followed. |
 | Anthropic → client | Status and body unchanged, except that 401, 403 and 3xx become 502. Headers from an allowlist only: `content-type`, `content-encoding`, `retry-after`, `request-id`, `x-should-retry`, `anthropic-ratelimit-*`. Garmr then adds its own `x-garmr-budget-*` headers, which upstream can't set and which never describe the org's budget. Garmr's own errors add `x-should-retry` and `retry-after` where they apply. |
 | Provider → client (`/v1/chat/completions`) | As above, with OpenAI's allowlist (`content-type`, `content-encoding`, `retry-after`, `x-request-id`, `x-should-retry`, up to 16 `x-ratelimit-*`). A hosted provider's error body passes through; a self-hosted one's is replaced by a static body and only its status, `retry-after`, `x-ratelimit-*` and `x-request-id` come back. Errors are in OpenAI's shape. |
-| Prometheus → metrics listener | `GET /metrics` only, on its own port (`[metrics] listen_addr`). Optional bearer token (`GARMR_METRICS_TOKEN`). Counters and gauges from memory; never Postgres. Team and model labels only, developer only if enabled. |
+| Prometheus → metrics listener | `GET /metrics` only, on its own port (`[metrics] listen_addr`), or on the gateway's with `server.single_port`. Optional bearer token (`GARMR_METRICS_TOKEN`). Counters and gauges from memory; never Postgres. Team and model labels only, developer only if enabled. |
 | Operator → admin API | Only on the admin listener, only with the admin token or an active admin key (looked up by SHA-256 in Postgres on each request). JSON bodies up to 64 KiB, unknown fields refused. Responses never include a key hash; a new key's secret only in its create response. |
 | Garmr ↔ Postgres | Reads the key snapshot (hashes, ids, slugs) and listens on `garmr_control`. Applies migrations and the seed file at startup. Never touched by a request: authentication reads memory only. |
 | Garmr → logs | One usage record per authenticated request, plus operational events. Never prompts, responses, keys or the database URL. |
@@ -174,7 +174,7 @@ flowchart TB
     tok -- "no token, or matching" --> render["metrics::render<br/>memory only: counters, outage state,<br/>snapshot age (never Postgres)"]
 ```
 
-The admin API is a separate router (`admin_api::build_admin_app`) on its own listener, so neither router can serve the other's routes:
+The admin API is a separate router (`admin_api::build_admin_app`) on its own listener, so neither router can serve the other's routes. In single-port mode (`server.single_port`), `single_port::mount` puts the admin router (everything under `/admin/`) and the metrics router (`/metrics`) in front of the gateway's, each whole, so each still checks only its own credential; any other path falls through to the gateway router:
 
 ```mermaid
 flowchart TB
