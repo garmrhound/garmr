@@ -1,4 +1,4 @@
-//! Renamed admin API paths, still served until Garmr 1.0 (see
+//! Renamed admin API names, still served until Garmr 1.0 (see
 //! `docs/deprecations.md`).
 //!
 //! An old path is the new route's handler behind [`alias_route`]: every
@@ -8,6 +8,11 @@
 //! successor version, on any status the handler returns. The login layer
 //! wraps the alias, so a call without a valid token is a plain 401 with
 //! none of this.
+//!
+//! An old name in a request body is read by the handler that owns the body,
+//! through one [`Spellings`] per request; [`finish`] logs the same warning
+//! for each old name used, and refuses a body that spells one name both
+//! ways.
 
 use axum::{
     Extension,
@@ -18,8 +23,9 @@ use axum::{
     routing::MethodRouter,
 };
 
+use super::error::ApiError;
 use crate::{
-    alias::{Deprecation, Rename},
+    alias::{Deprecation, Rename, Spellings},
     request_id::RequestId,
 };
 
@@ -37,9 +43,25 @@ where
     router.layer(from_fn_with_state(rename, mark_deprecated))
 }
 
+/// The 400 for a body that spells one name both ways: the rename's own
+/// text, which names both spellings and no value from the body.
+pub(super) fn both_spellings(rename: Rename) -> ApiError {
+    ApiError::bad_request(rename.both)
+}
+
+/// Ends a request body's [`Spellings`]: one warning for each old name it
+/// used, or the 400 if it used both spellings of one. Called as soon as the
+/// body is read, so an old name is noticed whatever the rest of the call
+/// does.
+pub(super) fn finish(id: &RequestId, spellings: Spellings) -> Result<(), ApiError> {
+    let notices = spellings.finish().map_err(both_spellings)?;
+    log_names(id, &notices);
+    Ok(())
+}
+
 /// One warning per name in `notices`: the old and the new spelling, and the
-/// request's ID. The same static line for a path alias and, later, a body
-/// alias, so a log search finds either.
+/// request's ID. The same static line for a path alias and a body alias, so
+/// a log search finds either.
 pub(super) fn log_names(id: &RequestId, notices: &[Deprecation]) {
     for notice in notices {
         let rename = notice.rename();
@@ -113,9 +135,37 @@ mod tests {
 
     use super::*;
     use crate::{
-        alias::{MEMBER_PATH, ORG_MEMBERS_PATH},
+        alias::{MEMBER_ID, MEMBER_PATH, ON_UNPRICED_MODEL, ORG_MEMBERS_PATH},
         request_id::assign_request_id,
     };
+
+    #[test]
+    fn a_body_naming_both_spellings_is_a_400_with_the_renames_own_text() {
+        // Arrange
+        let mut spellings = Spellings::default();
+        spellings.saw(MEMBER_ID, false);
+        spellings.saw(MEMBER_ID, true);
+
+        // Act
+        let error = finish(&RequestId::generate(), spellings).expect_err("both spellings");
+
+        // Assert
+        assert_eq!(error.status(), StatusCode::BAD_REQUEST);
+        assert_eq!(error.kind(), "invalid_request");
+        assert!(format!("{error:?}").contains(MEMBER_ID.both), "{error:?}");
+    }
+
+    #[test]
+    fn a_body_with_one_spelling_of_each_name_is_accepted() {
+        // Arrange
+        let mut spellings = Spellings::default();
+        spellings.saw(MEMBER_ID, true);
+        spellings.saw(ON_UNPRICED_MODEL, false);
+
+        // Act + Assert
+        assert!(finish(&RequestId::generate(), spellings).is_ok());
+        assert!(finish(&RequestId::generate(), Spellings::default()).is_ok());
+    }
 
     #[test]
     fn the_deprecation_date_is_the_day_the_aliases_began() {

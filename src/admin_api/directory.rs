@@ -5,7 +5,7 @@ use serde::Deserialize;
 use uuid::Uuid;
 
 use super::{
-    Actor, AdminState, change,
+    Actor, AdminState, change, deprecated,
     error::ApiError,
     extract::{Body, Id, Listed, PageParams, Params, nullable},
     views::MembershipView,
@@ -16,6 +16,7 @@ use crate::{
         lookup::{self, EntityRef},
         queries,
     },
+    alias::{MEMBER_ID, Spellings},
     request_id::RequestId,
 };
 
@@ -192,10 +193,24 @@ pub async fn update_developer(
     Ok(Json(developer))
 }
 
+/// The member to add: `member_id`, or its deprecated spelling
+/// `developer_id`, read until Garmr 1.0. (Written out as two fields: serde
+/// can't say which of two aliases was read, nor refuse both.)
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct NewMembership {
-    developer_id: Uuid,
+    member_id: Option<Uuid>,
+    developer_id: Option<Uuid>,
+}
+
+impl NewMembership {
+    /// The member's id, noting in `spellings` which name carried it.
+    fn member(self, spellings: &mut Spellings) -> Result<Uuid, ApiError> {
+        spellings
+            .pick(MEMBER_ID, self.member_id, self.developer_id)
+            .map_err(deprecated::both_spellings)?
+            .ok_or_else(|| ApiError::bad_request("member_id is required"))
+    }
 }
 
 pub async fn add_membership(
@@ -205,10 +220,13 @@ pub async fn add_membership(
     Id(team): Id<EntityRef>,
     Body(new): Body<NewMembership>,
 ) -> Result<Created<MembershipView>, ApiError> {
+    let mut spellings = Spellings::default();
+    let member_id = new.member(&mut spellings)?;
+    deprecated::finish(&id, spellings)?;
     let mut conn = state.conn().await?;
     let team_id = lookup::team_id(&mut conn, &team).await?;
     let membership =
-        admin::add_membership(&mut conn, &change(&actor, &id), team_id, new.developer_id).await?;
+        admin::add_membership(&mut conn, &change(&actor, &id), team_id, member_id).await?;
     Ok((StatusCode::CREATED, Json(membership.into())))
 }
 
@@ -236,4 +254,84 @@ pub async fn remove_membership(
     let membership =
         admin::remove_membership(&mut conn, &change(&actor, &id), membership_id).await?;
     Ok(Json(membership.into()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const ID: &str = "6f1c2b0e-0000-4000-8000-000000000001";
+
+    fn body(json: &str) -> NewMembership {
+        serde_json::from_str(json).expect("a membership body")
+    }
+
+    fn member_of(json: &str) -> (Result<Uuid, ApiError>, Spellings) {
+        let mut spellings = Spellings::default();
+        let member = body(json).member(&mut spellings);
+        (member, spellings)
+    }
+
+    #[test]
+    fn member_id_names_the_member_without_a_notice() {
+        // Act
+        let (member, spellings) = member_of(&format!(r#"{{"member_id": "{ID}"}}"#));
+
+        // Assert
+        assert_eq!(member.unwrap(), Uuid::parse_str(ID).unwrap());
+        assert!(spellings.finish().unwrap().is_empty());
+    }
+
+    #[test]
+    fn developer_id_names_the_member_with_one_notice() {
+        // Act
+        let (member, spellings) = member_of(&format!(r#"{{"developer_id": "{ID}"}}"#));
+
+        // Assert
+        assert_eq!(member.unwrap(), Uuid::parse_str(ID).unwrap());
+        let notices = spellings.finish().unwrap();
+        assert_eq!(notices.len(), 1);
+        assert_eq!(notices[0].rename(), MEMBER_ID);
+    }
+
+    #[test]
+    fn both_names_are_refused_with_the_renames_text() {
+        // Act
+        let (member, _) = member_of(&format!(
+            r#"{{"member_id": "{ID}", "developer_id": "{ID}"}}"#
+        ));
+
+        // Assert
+        let error = member.unwrap_err();
+        assert_eq!(error.status(), StatusCode::BAD_REQUEST);
+        assert!(format!("{error:?}").contains(MEMBER_ID.both), "{error:?}");
+    }
+
+    #[test]
+    fn neither_name_is_refused_as_a_missing_member() {
+        for json in ["{}", r#"{"member_id": null}"#, r#"{"developer_id": null}"#] {
+            // Act
+            let (member, spellings) = member_of(json);
+
+            // Assert
+            let error = member.unwrap_err();
+            assert_eq!(error.status(), StatusCode::BAD_REQUEST, "{json}");
+            assert!(
+                format!("{error:?}").contains("member_id is required"),
+                "{json}"
+            );
+            assert!(spellings.finish().unwrap().is_empty(), "{json}");
+        }
+    }
+
+    #[test]
+    fn an_unknown_field_is_refused() {
+        // Act
+        let parsed = serde_json::from_str::<NewMembership>(&format!(
+            r#"{{"member_id": "{ID}", "sneaky": 1}}"#
+        ));
+
+        // Assert
+        assert!(parsed.is_err());
+    }
 }

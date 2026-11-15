@@ -12,7 +12,7 @@ use super::{
     },
 };
 use crate::{
-    admin::{BudgetLimit, LimitError, NewDeveloper, Scope, ScopeInput},
+    admin::{BudgetLimit, LimitError, NewDeveloper, Scope},
     alias::{Deprecation, MEMBER_KEY, MEMBERS_TABLE, ON_UNPRICED_MODEL, Spellings},
     money::Micros,
     period::Period,
@@ -499,14 +499,6 @@ fn budget_label(
     )
 }
 
-/// The scope a budget names, noting which spelling was used.
-fn scope_of(spellings: &mut Spellings, input: ScopeInput) -> Scope {
-    if let Some((rename, old)) = input.spelling() {
-        spellings.saw(rename, old);
-    }
-    input.resolve().0
-}
-
 /// What a budget of `scope` applies to, checked against the seed.
 fn budget_target(
     known: &Known,
@@ -556,7 +548,7 @@ pub(super) fn validate_budget(
         limit_tokens,
         effective_from,
     } = budget;
-    let scope = scope_of(spellings, scope);
+    let scope = scope.resolve_noting(spellings);
     let member = spellings
         .pick(MEMBER_KEY, member, developer)
         .map_err(|rename| {
@@ -608,12 +600,7 @@ fn unpriced_policy(
             policy.on_unknown_model,
         )
         .map_err(|rename| invalid(entry, rename.both))?;
-    Ok(input.map(|input| {
-        if let Some((rename, old)) = input.spelling() {
-            spellings.saw(rename, old);
-        }
-        input.resolve().0
-    }))
+    Ok(input.map(|input| input.resolve_noting(spellings)))
 }
 
 pub(super) fn validate_policy(

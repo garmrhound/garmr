@@ -224,7 +224,7 @@ async fn every_change_writes_one_audit_row_as(pool: PgPool, token: &str, actor: 
             token,
             "POST",
             &format!("/admin/v1/teams/{team}/memberships"),
-            Some(json!({"developer_id": member})),
+            Some(json!({"member_id": member})),
         ),
     )
     .await
@@ -269,7 +269,7 @@ async fn every_change_writes_one_audit_row_as(pool: PgPool, token: &str, actor: 
         ),
     )
     .await;
-    audited(&pool, actor, "budget.create", call_as(&app, token, "POST", &format!("{orgs}/budgets"), Some(json!({"scope": "developer", "membership_id": membership, "period": "monthly", "limit_usd": "12.50"})))).await;
+    audited(&pool, actor, "budget.create", call_as(&app, token, "POST", &format!("{orgs}/budgets"), Some(json!({"scope": "member", "membership_id": membership, "period": "monthly", "limit_usd": "12.50"})))).await;
     audited(
         &pool,
         actor,
@@ -279,7 +279,7 @@ async fn every_change_writes_one_audit_row_as(pool: PgPool, token: &str, actor: 
             token,
             "POST",
             &format!("{orgs}/budgets/disable"),
-            Some(json!({"scope": "developer", "membership_id": membership, "period": "monthly"})),
+            Some(json!({"scope": "member", "membership_id": membership, "period": "monthly"})),
         ),
     )
     .await;
@@ -609,20 +609,20 @@ async fn responses_speak_of_members_while_the_rows_keep_the_schema_s_words(pool:
         &app,
         "POST",
         &format!("/admin/v1/teams/{}/memberships", tenant.team),
-        Some(json!({"developer_id": bob})),
+        Some(json!({"member_id": bob})),
     )
     .await;
     let member_budget = daily_budget(
         &app,
         &orgs,
-        "developer",
+        "member",
         json!({"membership_id": tenant.membership}),
     )
     .await;
     let default_budget = daily_budget(
         &app,
         &orgs,
-        "team_default_developer",
+        "team_default_member",
         json!({"team_id": tenant.team}),
     )
     .await;
@@ -630,21 +630,21 @@ async fn responses_speak_of_members_while_the_rows_keep_the_schema_s_words(pool:
         &app,
         "POST",
         &format!("{orgs}/budgets/disable"),
-        Some(json!({"scope": "developer", "membership_id": tenant.membership, "period": "daily"})),
+        Some(json!({"scope": "member", "membership_id": tenant.membership, "period": "daily"})),
     )
     .await;
     let policy = call(
         &app,
         "POST",
         &format!("{orgs}/policies"),
-        Some(json!({"on_unknown_model": "charge_reservation"})),
+        Some(json!({"on_unpriced_model": "hold_estimate"})),
     )
     .await;
     let blocking = call(
         &app,
         "POST",
         &format!("{orgs}/policies"),
-        Some(json!({"on_unknown_model": "block"})),
+        Some(json!({"on_unpriced_model": "block"})),
     )
     .await;
     let memberships = call(

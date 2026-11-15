@@ -1,6 +1,6 @@
 # Connecting clients
 
-Anything that speaks Anthropic's Messages API, or OpenAI's Chat Completions API, can use Garmr by changing two settings: the base URL (Garmr's) and the key (a Garmr key, `sk-garmr-…`, from the [admin API](admin-api.md#give-a-developer-a-key)). Garmr accepts the key as `x-api-key` or `Authorization: Bearer`, and sends each provider's own key upstream itself. Anthropic clients use `/v1/messages`; OpenAI SDK clients use [`/v1/chat/completions`](#openai-sdk-clients).
+Anything that speaks Anthropic's Messages API, or OpenAI's Chat Completions API, can use Garmr by changing two settings: the base URL (Garmr's) and the key (a Garmr key, `sk-garmr-…`, from the [admin API](admin-api.md#give-a-member-a-key)). Garmr accepts the key as `x-api-key` or `Authorization: Bearer`, and sends each provider's own key upstream itself. Anthropic clients use `/v1/messages`; OpenAI SDK clients use [`/v1/chat/completions`](#openai-sdk-clients).
 
 Two kinds of client call Garmr, and they need different things:
 

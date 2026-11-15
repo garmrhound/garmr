@@ -7,7 +7,7 @@
 
 use serde::Deserialize;
 
-use crate::alias::{Rename, SCOPE_MEMBER, SCOPE_TEAM_DEFAULT_MEMBER};
+use crate::alias::{Rename, SCOPE_MEMBER, SCOPE_TEAM_DEFAULT_MEMBER, Spellings};
 
 /// Whom a budget applies to, as users name it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -74,6 +74,16 @@ impl ScopeInput {
             .spelling()
             .and_then(|(rename, old)| old.then_some(rename));
         (scope, old)
+    }
+
+    /// The scope this input stands for, noting in `spellings` which
+    /// spelling of its rename was used (see [`Self::spelling`]).
+    #[must_use]
+    pub fn resolve_noting(self, spellings: &mut Spellings) -> Scope {
+        if let Some((rename, old)) = self.spelling() {
+            spellings.saw(rename, old);
+        }
+        self.resolve().0
     }
 
     /// Which rename this value belongs to and whether it is the old
@@ -160,6 +170,43 @@ mod tests {
                 Some((SCOPE_MEMBER, true)),
             ]
         );
+    }
+
+    #[test]
+    fn resolving_notes_the_old_spelling_and_only_that() {
+        // Arrange
+        let mut spellings = Spellings::default();
+
+        // Act
+        let scopes = ["org", "member", "team_default_developer"]
+            .map(input)
+            .map(|scope| scope.resolve_noting(&mut spellings));
+        let notices = spellings
+            .finish()
+            .expect("different renames are independent");
+
+        // Assert: one notice, for the old spelling only.
+        assert_eq!(
+            scopes,
+            [Scope::Org, Scope::Member, Scope::TeamDefaultMember]
+        );
+        let renames: Vec<_> = notices.iter().map(|notice| notice.rename()).collect();
+        assert_eq!(renames, [SCOPE_TEAM_DEFAULT_MEMBER]);
+    }
+
+    #[test]
+    fn resolving_both_spellings_of_one_scope_is_refused() {
+        // Arrange
+        let mut spellings = Spellings::default();
+
+        // Act
+        let scopes = ["member", "developer"]
+            .map(input)
+            .map(|scope| scope.resolve_noting(&mut spellings));
+
+        // Assert: the same scope twice, and a refusal for the rename.
+        assert_eq!(scopes, [Scope::Member; 2]);
+        assert_eq!(spellings.finish().unwrap_err(), SCOPE_MEMBER);
     }
 
     #[test]

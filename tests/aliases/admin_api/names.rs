@@ -86,7 +86,7 @@ async fn a_shared_or_archived_member_is_refused_as_a_member(pool: PgPool) {
         &app,
         "POST",
         &format!("{V1}/teams/{}/memberships", first.team),
-        Some(json!({"developer_id": bob.id()})),
+        Some(json!({"member_id": bob.id()})),
     )
     .await;
 
@@ -217,8 +217,56 @@ fn keep(bodies: &mut Vec<(String, Value)>, label: &str, reply: Reply) -> Reply {
     reply
 }
 
-#[sqlx::test]
-async fn no_response_uses_an_old_name(pool: PgPool) {
+/// How a flow spells the names renamed in the vocabulary freeze.
+struct Spelled {
+    /// The route segment for members: `/orgs/{id}/<it>`, `/<it>/{id}`.
+    members: &'static str,
+    member_id: &'static str,
+    member_scope: &'static str,
+    default_scope: &'static str,
+    unpriced_key: &'static str,
+    hold_value: &'static str,
+}
+
+const NEW_SPELLING: Spelled = Spelled {
+    members: "members",
+    member_id: "member_id",
+    member_scope: "member",
+    default_scope: "team_default_member",
+    unpriced_key: "on_unpriced_model",
+    hold_value: "hold_estimate",
+};
+
+const OLD_SPELLING: Spelled = Spelled {
+    members: "developers",
+    member_id: "developer_id",
+    member_scope: "developer",
+    default_scope: "team_default_developer",
+    unpriced_key: "on_unknown_model",
+    hold_value: "charge_reservation",
+};
+
+/// Schema constraint names, which 409 and 422 messages quote as the schema
+/// spells them: the one place a response may use an old word
+/// (`docs/deprecations.md`).
+const CONSTRAINT_NAMES: [&str; 4] = [
+    "developers_slug_unique",
+    "developers_email_format",
+    "developers_org_fk",
+    "memberships_developer_fk",
+];
+
+/// `text` without the schema's constraint names.
+fn without_constraint_names(text: &str) -> String {
+    CONSTRAINT_NAMES
+        .iter()
+        .fold(text.to_owned(), |text, name| text.replace(name, ""))
+}
+
+/// One flow through the API, every read after it, and the errors it can
+/// make, with `spelled` names in the requests: no response body uses an old
+/// name, whichever the request used.
+async fn no_response_uses_an_old_name_after(pool: PgPool, spelled: &Spelled) {
     // Arrange: slugs that don't contain an old name by accident.
     let (app, cache, _refresher) = admin_with_refresher(&pool).await;
     let mut bodies = Vec::new();
@@ -248,15 +296,15 @@ async fn no_response_uses_an_old_name(pool: PgPool) {
     )
     .id();
 
-    // Act: a member through each path, memberships, budgets and policies
-    // (the request bodies still take their old names), then every read.
+    // Act: members, memberships, budgets and policies, then every read.
+    let members = spelled.members;
     let alice = keep(
         &mut bodies,
         "create",
         call(
             &app,
             "POST",
-            &format!("{orgs}/members"),
+            &format!("{orgs}/{members}"),
             Some(json!({"slug": "alice", "display_name": "Alice"})),
         )
         .await,
@@ -264,34 +312,12 @@ async fn no_response_uses_an_old_name(pool: PgPool) {
     .id();
     keep(
         &mut bodies,
-        "create (old path)",
-        call(
-            &app,
-            "POST",
-            &format!("{orgs}/developers"),
-            Some(json!({"slug": "bob", "display_name": "Bob"})),
-        )
-        .await,
-    );
-    keep(
-        &mut bodies,
         "update",
         call(
             &app,
             "PATCH",
-            &format!("{V1}/members/alice"),
+            &format!("{V1}/{members}/alice"),
             Some(json!({"display_name": "Alice A"})),
-        )
-        .await,
-    );
-    keep(
-        &mut bodies,
-        "update (old path)",
-        call(
-            &app,
-            "PATCH",
-            &format!("{V1}/developers/bob"),
-            Some(json!({"display_name": "Bob B"})),
         )
         .await,
     );
@@ -302,7 +328,7 @@ async fn no_response_uses_an_old_name(pool: PgPool) {
             &app,
             "POST",
             &format!("{V1}/teams/{team}/memberships"),
-            Some(json!({"developer_id": alice})),
+            Some(json!({ spelled.member_id: alice })),
         )
         .await,
     )
@@ -310,11 +336,11 @@ async fn no_response_uses_an_old_name(pool: PgPool) {
     for (label, body) in [
         (
             "member budget",
-            json!({"scope": "developer", "membership_id": membership, "period": "daily", "limit_usd": "1"}),
+            json!({"scope": spelled.member_scope, "membership_id": membership, "period": "daily", "limit_usd": "1"}),
         ),
         (
             "default budget",
-            json!({"scope": "team_default_developer", "team_id": team, "period": "weekly", "limit_tokens": 100}),
+            json!({"scope": spelled.default_scope, "team_id": team, "period": "weekly", "limit_tokens": 100}),
         ),
     ] {
         keep(
@@ -330,11 +356,11 @@ async fn no_response_uses_an_old_name(pool: PgPool) {
             &app,
             "POST",
             &format!("{orgs}/budgets/disable"),
-            Some(json!({"scope": "developer", "membership_id": membership, "period": "daily"})),
+            Some(json!({"scope": spelled.member_scope, "membership_id": membership, "period": "daily"})),
         )
         .await,
     );
-    for (label, setting) in [("hold", "charge_reservation"), ("block", "block")] {
+    for (label, setting) in [("hold", spelled.hold_value), ("block", "block")] {
         keep(
             &mut bodies,
             label,
@@ -342,7 +368,7 @@ async fn no_response_uses_an_old_name(pool: PgPool) {
                 &app,
                 "POST",
                 &format!("{orgs}/policies"),
-                Some(json!({"on_unknown_model": setting})),
+                Some(json!({ spelled.unpriced_key: setting })),
             )
             .await,
         );
@@ -384,34 +410,82 @@ async fn no_response_uses_an_old_name(pool: PgPool) {
         "audit",
         call(&app, "GET", &format!("{V1}/audit"), None).await,
     );
-    for (label, path, method, body) in [
+    let duplicate = json!({"slug": "alice", "display_name": "Again"});
+    for (label, path, method, body, status) in [
         (
             "missing member",
-            format!("{V1}/members/nobody"),
+            format!("{V1}/{members}/nobody"),
             "PATCH",
             json!({"display_name": "N"}),
-        ),
-        (
-            "missing member (old path)",
-            format!("{V1}/developers/nobody"),
-            "PATCH",
-            json!({"display_name": "N"}),
+            StatusCode::NOT_FOUND,
         ),
         (
             "bad scope target",
             format!("{orgs}/budgets"),
             "POST",
-            json!({"scope": "developer", "period": "daily", "limit_usd": "1"}),
+            json!({"scope": spelled.member_scope, "period": "daily", "limit_usd": "1"}),
+            StatusCode::BAD_REQUEST,
+        ),
+        (
+            "no member for a membership",
+            format!("{V1}/teams/{team}/memberships"),
+            "POST",
+            json!({}),
+            StatusCode::BAD_REQUEST,
+        ),
+        (
+            "a member slug taken",
+            format!("{orgs}/{members}"),
+            "POST",
+            duplicate,
+            StatusCode::CONFLICT,
         ),
     ] {
         let reply = call(&app, method, &path, Some(body)).await;
-        assert!(reply.status.is_client_error(), "{label}: {reply:?}");
+        assert_eq!(reply.status, status, "{label}: {reply:?}");
         bodies.push((label.to_owned(), reply.body));
     }
 
-    // Assert
-    assert!(bodies.len() >= 25, "{}", bodies.len());
+    // Assert: no old name in any body, the schema's constraint names
+    // excepted (Decision 3). (The refusal of a body that spells one name both
+    // ways names the old one on purpose; `bodies` tests it.)
+    assert!(bodies.len() >= 24, "{}", bodies.len());
     for (label, body) in bodies {
-        assert_eq!(old_name_in(&body.to_string()), None, "{label}: {body}");
+        let text = without_constraint_names(&body.to_string());
+        assert_eq!(old_name_in(&text), None, "{label}: {body}");
     }
+}
+
+#[sqlx::test]
+async fn no_response_uses_an_old_name(pool: PgPool) {
+    no_response_uses_an_old_name_after(pool, &NEW_SPELLING).await;
+}
+
+#[sqlx::test]
+async fn no_response_uses_an_old_name_when_the_request_did(pool: PgPool) {
+    no_response_uses_an_old_name_after(pool, &OLD_SPELLING).await;
+}
+
+#[sqlx::test]
+async fn a_constraint_name_in_an_error_keeps_the_schema_s_words(pool: PgPool) {
+    // Arrange
+    let app = admin(&pool);
+    tenant(&app).await;
+
+    // Act: a member slug taken.
+    let reply = call(
+        &app,
+        "POST",
+        &format!("{V1}/orgs/acme/members"),
+        Some(json!({"slug": "alice", "display_name": "Again"})),
+    )
+    .await;
+
+    // Assert: the one known exception to "responses use the new names".
+    assert_eq!(reply.status, StatusCode::CONFLICT, "{reply:?}");
+    assert_eq!(reply.message(), "already exists (developers_slug_unique)");
+    assert_eq!(
+        old_name_in(&without_constraint_names(reply.message())),
+        None
+    );
 }

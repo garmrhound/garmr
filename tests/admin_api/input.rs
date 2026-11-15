@@ -145,6 +145,61 @@ async fn a_budget_target_must_match_its_scope(pool: PgPool) {
 }
 
 #[sqlx::test]
+async fn member_scopes_must_be_aimed_at_a_membership_or_a_team(pool: PgPool) {
+    // Arrange
+    let app = admin(&pool);
+    let tenant = tenant(&app).await;
+    let path = format!("/admin/v1/orgs/{}/budgets", tenant.org);
+
+    for (scope, aimed_at) in [
+        ("member", json!({"team_id": tenant.team})),
+        ("member", json!({})),
+        (
+            "team_default_member",
+            json!({"membership_id": tenant.membership}),
+        ),
+        ("team_default_member", json!({})),
+    ] {
+        // Act
+        let mut body = json!({"scope": scope, "period": "daily", "limit_tokens": 5});
+        body.as_object_mut()
+            .unwrap()
+            .extend(aimed_at.as_object().unwrap().clone());
+        let reply = call(&app, "POST", &path, Some(body.clone())).await;
+
+        // Assert
+        assert_eq!(reply.status, StatusCode::BAD_REQUEST, "{body}: {reply:?}");
+        assert_eq!(
+            reply.message(),
+            "scope org takes no ids; team and team_default_member take team_id; \
+             member takes membership_id",
+            "{body}"
+        );
+    }
+}
+
+#[sqlx::test]
+async fn a_membership_needs_a_member(pool: PgPool) {
+    // Arrange
+    let app = admin(&pool);
+    let tenant = tenant(&app).await;
+
+    // Act
+    let reply = call(
+        &app,
+        "POST",
+        &format!("/admin/v1/teams/{}/memberships", tenant.team),
+        Some(json!({})),
+    )
+    .await;
+
+    // Assert
+    assert_eq!(reply.status, StatusCode::BAD_REQUEST);
+    assert_eq!(reply.kind(), "invalid_request");
+    assert_eq!(reply.message(), "member_id is required");
+}
+
+#[sqlx::test]
 async fn a_bad_id_or_page_is_a_400(pool: PgPool) {
     // Arrange
     let app = admin(&pool);

@@ -5,7 +5,7 @@
 
 use serde::Deserialize;
 
-use crate::alias::{HOLD_ESTIMATE, Rename};
+use crate::alias::{HOLD_ESTIMATE, Rename, Spellings};
 
 /// The budget store can't be reached.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
@@ -27,9 +27,10 @@ pub enum BudgetExhausted {
     Alert,
 }
 
-/// The requested model isn't in the price catalog.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
-#[serde(rename_all = "snake_case")]
+/// The requested model isn't in the price catalog. Read from the schema's
+/// values ([`Self::from_stored`]) and from users through
+/// [`UnpricedModelInput`], never directly.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum UnknownModel {
     /// Reserve at the catalog's dearest rates. Users know it as
     /// `hold_estimate`; the schema stores `charge_reservation`.
@@ -60,6 +61,16 @@ impl UnpricedModelInput {
             Self::Block => (UnknownModel::Block, None),
             Self::ChargeReservation => (UnknownModel::ChargeReservation, Some(HOLD_ESTIMATE)),
         }
+    }
+
+    /// The setting this input stands for, noting in `spellings` which
+    /// spelling of its rename was used (see [`Self::spelling`]).
+    #[must_use]
+    pub fn resolve_noting(self, spellings: &mut Spellings) -> UnknownModel {
+        if let Some((rename, old)) = self.spelling() {
+            spellings.saw(rename, old);
+        }
+        self.resolve().0
     }
 
     /// Which rename this value belongs to and whether it is the old
@@ -185,7 +196,6 @@ mod tests {
     struct Settings {
         store: StoreUnavailable,
         exhausted: BudgetExhausted,
-        unknown: UnknownModel,
         enforcement: Enforcement,
     }
 
@@ -205,7 +215,6 @@ mod tests {
         let source = r#"
             store = "allow"
             exhausted = "alert"
-            unknown = "charge_reservation"
             enforcement = "loose"
         "#;
 
@@ -215,7 +224,6 @@ mod tests {
         // Assert
         assert_eq!(parsed.store, StoreUnavailable::Allow);
         assert_eq!(parsed.exhausted, BudgetExhausted::Alert);
-        assert_eq!(parsed.unknown, UnknownModel::ChargeReservation);
         assert_eq!(parsed.enforcement, Enforcement::Loose);
     }
 
@@ -253,6 +261,44 @@ mod tests {
                 None
             ]
         );
+    }
+
+    #[test]
+    fn resolving_both_spellings_of_the_value_is_refused() {
+        // Arrange
+        let mut spellings = Spellings::default();
+
+        // Act
+        let settings = ["block", "hold_estimate", "charge_reservation"]
+            .map(input)
+            .map(|setting| setting.resolve_noting(&mut spellings));
+        let error = spellings.finish();
+
+        // Assert: both spellings of one value in one document are refused.
+        assert_eq!(
+            settings,
+            [
+                UnknownModel::Block,
+                UnknownModel::ChargeReservation,
+                UnknownModel::ChargeReservation
+            ]
+        );
+        assert_eq!(error.unwrap_err(), HOLD_ESTIMATE);
+    }
+
+    #[test]
+    fn resolving_the_old_value_alone_gives_one_notice() {
+        // Arrange
+        let mut spellings = Spellings::default();
+
+        // Act
+        let setting = input("charge_reservation").resolve_noting(&mut spellings);
+        let notices = spellings.finish().expect("one spelling");
+
+        // Assert
+        assert_eq!(setting, UnknownModel::ChargeReservation);
+        assert_eq!(notices.len(), 1);
+        assert_eq!(notices[0].rename(), HOLD_ESTIMATE);
     }
 
     #[test]

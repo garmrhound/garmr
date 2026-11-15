@@ -4,11 +4,12 @@
 //! authenticated call, and every response uses the new names, audit rows
 //! written under the old ones included.
 //!
-//! Request bodies still take `developer_id`, the `developer` scope and
-//! `on_unknown_model` here: their aliases are tested with the bodies.
+//! The old body names (`developer_id`, the `developer` scopes,
+//! `on_unknown_model`, `charge_reservation`) are read the same way, and
+//! refused beside their new names.
 //!
-//! `paths`: the routes and their headers. `logs`: the notice each call
-//! logs. `names`: the names in every response.
+//! `paths`: the routes and their headers. `bodies`: the body names. `logs`:
+//! the notice each call logs. `names`: the names in every response.
 
 use std::sync::LazyLock;
 
@@ -19,6 +20,7 @@ use crate::{
     is_deprecation_notice,
 };
 
+mod bodies;
 mod logs;
 mod names;
 mod paths;

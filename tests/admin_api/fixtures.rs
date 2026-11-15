@@ -223,7 +223,7 @@ pub async fn tenant(app: &Router) -> Tenant {
             app,
             "POST",
             &format!("/admin/v1/teams/{team}/memberships"),
-            Some(json!({"developer_id": member})),
+            Some(json!({"member_id": member})),
         )
         .await,
     );
