@@ -255,6 +255,27 @@ max_output_tokens = 8192
   - **Upstream error bodies: "pass hosted, replace self-hosted"** (decided by the user, 2026-11-15). The rule is `Provider::passes_upstream_error_bodies()` (`!is_config_priced()`). A non-2xx answer that isn't 401/403/3xx (still 502): from a hosted provider (OpenAI, Anthropic) the body and allowlisted headers pass as before; from a self-hosted one (vLLM, Ollama) the status is kept, the upstream body is dropped unread (the connection closes; nothing buffered), and the client gets `provider::openai::error::upstream_error_body`: `type` `upstream_error`, `code` `rate_limit_exceeded` (429), `client_error` (other 4xx) or `server_error`, message "the upstream provider returned an error". Only `retry-after`, `x-ratelimit-*` and `x-request-id` (from the allowlisted set) are kept, plus `content-type: application/json`, on any status (a 503's `retry-after` helps too). Logged at warn with the status and slug; **no body text is logged**, not even an excerpt. Accounting unchanged: the same `Unmetered` meter wraps the static body, so the record and settlement (0, `upstream_error`) are as before. Tests: an Ollama 500 naming an internal host (static body, host nowhere in the response, settled 0 `upstream_error`), an Ollama 429 (`retry-after`, `x-ratelimit-*` kept, `server` dropped), an OpenAI 400 passed through byte for byte. A mutation (always pass) failed the two Ollama tests.
   - Chat test helpers moved to `tests/common/openai.rs`.
 
+### Live check against Ollama (2026-11-15)
+
+The gateway ran locally against Ollama 0.40.15 (`llama3.1:latest`, $0 in config, `max_output_tokens = 200`), with a seeded key and a daily budget of $1.00 and 10,000 tokens. Every check passed:
+
+- `max_completion_tokens: 5` stopped at 5 tokens (`finish_reason: length`), because Garmr sent it as `max_tokens`.
+- A stream sent with `include_usage: false` still ended with the usage chunk and `[DONE]`.
+- With no cap, output stopped at 200, the configured maximum.
+- The `x-garmr-budget-*` headers were present. `GET /garmr/v1/budget` and admin spend both showed 267 tokens, $0.
+- The ledger had one reserve and one settle per request, with `provider = ollama`, catalog `config`, Ollama's real counts (cached tokens split out of input) and $0.
+- Error cases:
+  - a request too large for the budget got 403 `insufficient_quota` with `x-should-retry: false`;
+  - an unknown model and a Claude model got 404 `model_not_found`;
+  - an odd-case key got 400 with `param: max_tokens`;
+  - a bad key got 401 `invalid_api_key`.
+- When Ollama returned 404 for a model it doesn't have, the client got the 404 with Garmr's fixed body, and the log recorded the status and the provider only.
+
+Found for later tasks:
+- (Task 9) The metrics label Ollama models `model="other"`, because the model labels come only from the Anthropic catalog.
+- (Task 11) `config/gateway.example.toml` still says requests to these providers "aren't served yet".
+- (Minor, existing wording) A request too big for what is left is refused with "daily budget exhausted", even when the budget isn't used up.
+
 ## Review follow-ups
 
 - **Deferred (Rust LOW 9):** `AppState::new` should take `Upstream` by value, not an `Arc` it unwraps with `unwrap_or_clone`. Do it the next time its test call sites change for another reason.
