@@ -69,7 +69,18 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          fetch-depth: 0
           persist-credentials: false
+      # A tag pushed on any other branch would otherwise publish a signed
+      # release of code that never landed on main.
+      - name: Check the tagged commit is on main
+        run: |
+          set -euo pipefail
+          git fetch --no-tags origin main
+          if ! git merge-base --is-ancestor "$GITHUB_SHA" origin/main; then
+            echo "::error::the tagged commit is not on main: tag a commit from main"
+            exit 1
+          fi
       - name: Read the version and the Rust toolchain
         id: meta
         env:
@@ -464,7 +475,7 @@ jobs:
             echo '```'
             echo
             echo "Signed with cosign (keyless), with an SPDX SBOM attestation and SLSA provenance."
-            echo "Every file below has a Sigstore bundle (\`.sigstore.json\`); \`garmr-$VERSION.intoto.jsonl\` is their SLSA provenance."
+            echo "Each binary, \`SHA256SUMS\` and the source SBOM has a Sigstore bundle (\`.sigstore.json\`). The image SBOM is also attached to the image as a signed attestation, and \`garmr-$VERSION.intoto.jsonl\` is the SLSA provenance, signed in its own envelope."
             echo "See \`.github/workflows/release.yml\` for the verification commands."
           } > "$notes"
           cat "$notes"

@@ -18,6 +18,11 @@ concurrency:
 jobs:
   sign-off:
     name: Sign-off on every commit
+    # Dependabot's commits can't carry a contributor's sign-off: they are
+    # GitHub's, not a contribution. Skipped only when Dependabot both
+    # opened the pull request and triggered this run; if anyone else
+    # pushes to it, the check runs on every commit.
+    if: github.event.pull_request.user.login != 'dependabot[bot]' || github.actor != 'dependabot[bot]'
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:
@@ -35,10 +40,12 @@ jobs:
         env:
           BASE_SHA: ${{ github.event.pull_request.base.sha }}
           HEAD_SHA: ${{ github.event.pull_request.head.sha }}
-        # Runs the base branch's copy of the check, so a pull request
-        # can't pass by changing the script. The head copy runs only on
-        # the pull request that adds it, when the base has none. The step
-        # above still tests the head copy.
+        # Runs the base branch's copy of the script, so a pull request
+        # can't pass by editing the script alone. It can still edit this
+        # workflow: what makes the check binding is branch protection
+        # (a required status) plus review of workflow changes. The head
+        # copy runs only on the pull request that adds it, when the base
+        # has none. The step above still tests the head copy.
         run: |
           check="$RUNNER_TEMP/check-dco.sh"
           if git cat-file -e "$BASE_SHA:scripts/check-dco.sh" 2>/dev/null; then

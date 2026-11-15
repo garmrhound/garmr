@@ -58,9 +58,22 @@ stop() { # $1 = pid; SIGTERM, then wait for it
   wait "$1" 2>/dev/null || true
 }
 
+# psql against DATABASE_URL's server with the password in PGPASSWORD, not
+# in argv, where any local user could read it in `ps`. A percent-encoded
+# password isn't decoded: use a plain one, or leave it out of the URL and
+# set PGPASSWORD yourself.
+psql_admin() {
+  local url="$DATABASE_URL"
+  if [[ "$url" =~ ^(postgres(ql)?://[^:/@]+):([^@]*)@(.*)$ ]]; then
+    PGPASSWORD="${BASH_REMATCH[3]}" psql -q "${BASH_REMATCH[1]}@${BASH_REMATCH[4]}" "$@"
+  else
+    psql -q "$url" "$@"
+  fi
+}
+
 drop_database() {
   [[ -n "$database" ]] || return 0
-  psql -q "$DATABASE_URL" -c "DROP DATABASE IF EXISTS $database WITH (FORCE)" >/dev/null 2>&1 \
+  psql_admin -c "DROP DATABASE IF EXISTS $database WITH (FORCE)" >/dev/null 2>&1 \
     || echo "WARN: could not drop database $database" >&2
   database=""
 }
@@ -220,7 +233,7 @@ EOF
 
 start_durable() { # $1 = strategy; sets gateway_pid and gateway_port
   database="garmr_bench_${1}_$$"
-  psql -q "$DATABASE_URL" -c "CREATE DATABASE $database" >/dev/null \
+  psql_admin -c "CREATE DATABASE $database" >/dev/null \
     || fail "cannot create database $database (is Postgres up, may the user create databases?)"
   write_seed "$1"
   gateway_port="$(free_port)"

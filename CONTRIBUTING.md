@@ -30,7 +30,7 @@ Signed-off-by: Your Name <you@example.invalid>
 
 - The address above is a placeholder: yours comes from `git config user.email`.
 - The trailer must match the commit's author name and email. Your GitHub no-reply address is fine.
-- A check on every pull request (`.github/workflows/dco.yml`) fails if any commit lacks it. Merge commits are skipped.
+- A check on every pull request (`.github/workflows/dco.yml`) fails if any commit lacks it. Merge commits are skipped, and so are Dependabot's own pull requests (its commits are GitHub's, not a contribution).
 - Forgot? Sign the last commit with `git commit --amend -s --no-edit`, or every commit on your branch with `git rebase --signoff main`. Then force-push your branch.
 - Check before you push: `scripts/check-dco.sh main HEAD`.
 

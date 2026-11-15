@@ -682,7 +682,6 @@ fn validate_metrics(
     })
 }
 
-/// Like [`secret`], but `None` when neither `name` nor `<name>_FILE` is set.
 /// The secret in `name` or the file `<name>_FILE` names, if either is set,
 /// with the rules every Garmr secret follows (never both, trimmed, never
 /// empty). For secrets read outside [`Config`], such as the ephemeral dev
@@ -698,6 +697,7 @@ pub fn read_optional_secret(
     optional_secret(env, name)
 }
 
+/// Like [`secret`], but `None` when neither `name` nor `<name>_FILE` is set.
 fn optional_secret(
     env: &impl Fn(&str) -> Option<String>,
     name: &str,
