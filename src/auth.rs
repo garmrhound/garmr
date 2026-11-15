@@ -187,6 +187,18 @@ pub async fn require_identity_openai(
     identify(&state, request, next, ErrorShape::OpenAi).await
 }
 
+/// [`require_identity`] for a route both kinds of client call
+/// (`GET /v1/models`): refusals in the shape [`ErrorShape::of_client`]
+/// picks from the request's headers.
+pub async fn require_identity_by_client(
+    State(state): State<AppState>,
+    request: Request,
+    next: Next,
+) -> Response {
+    let shape = ErrorShape::of_client(request.headers());
+    identify(&state, request, next, shape).await
+}
+
 async fn identify(
     state: &AppState,
     mut request: Request,

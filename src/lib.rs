@@ -15,6 +15,7 @@ pub mod metering;
 pub mod metrics;
 pub mod metrics_api;
 pub mod model_name;
+pub mod models;
 pub mod money;
 pub mod my_budget;
 pub mod period;
@@ -140,7 +141,8 @@ impl AppState {
 pub fn build_app(state: AppState) -> Router {
     // Everything under `/v1` and `/garmr/v1` needs a gateway key; `/healthz`
     // does not. Each route's errors, authentication's included, are in its
-    // clients' shape: OpenAI's on `/v1/chat/completions`, else Anthropic's.
+    // clients' shape: OpenAI's on `/v1/chat/completions`, either on
+    // `/v1/models` (by `anthropic-version`), else Anthropic's.
     let anthropic_shaped = Router::new()
         .route("/v1/messages", post(proxy::messages))
         .route("/garmr/v1/budget", get(my_budget::my_budget))
@@ -151,8 +153,16 @@ pub fn build_app(state: AppState) -> Router {
             state.clone(),
             auth::require_identity_openai,
         ));
+    // Both kinds of client list models: the shape follows the request.
+    let either_shaped = Router::new()
+        .route("/v1/models", get(models::list_models))
+        .route_layer(from_fn_with_state(
+            state.clone(),
+            auth::require_identity_by_client,
+        ));
     let api = anthropic_shaped
         .merge(openai_shaped)
+        .merge(either_shaped)
         .layer(DefaultBodyLimit::max(proxy::MAX_REQUEST_BODY_BYTES));
 
     Router::new()

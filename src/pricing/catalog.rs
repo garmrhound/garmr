@@ -317,6 +317,18 @@ impl Catalog {
         })
     }
 
+    /// The human-readable name of `model_id` in an Anthropic catalog, from
+    /// its latest entry; `None` in another format's catalog or for an ID it
+    /// doesn't list. For `GET /v1/models`.
+    #[must_use]
+    pub fn display_name(&self, model_id: &str) -> Option<&str> {
+        self.anthropic_models()
+            .iter()
+            .filter(|model| model.ids.iter().any(|id| id == model_id))
+            .max_by_key(|model| model.effective_from)
+            .map(ModelPrice::name)
+    }
+
     /// Every model ID this catalog lists, in any format, for routing.
     pub fn model_ids(&self) -> Vec<&str> {
         match &self.prices {
