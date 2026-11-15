@@ -137,7 +137,7 @@ sequenceDiagram
     end
     Note over G: request runs
     alt strict
-        G->>L: insert settle (same ids, start, provider and strategy; final amount, usage)
+        G->>L: insert settle (same ids, start, provider and strategy, final amount, usage)
         G->>C: add final − held to the same 9 counters
     else loose
         G->>L: insert reserve (amount 0) and settle together

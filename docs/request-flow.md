@@ -40,7 +40,7 @@ sequenceDiagram
     H->>Rec: start(sink, request_id, identity)
     H->>H: RequestFacts::parse(body): model label,<br/>max_tokens, server-tool max_uses
     H->>Rec: with_model(label)
-    H->>H: admit (own task, owns the Recorder): estimate<br/>(bytes ÷ 3, or the whole window for files, URLs,<br/>MCP and server tools; × tool rounds; max_tokens)<br/>priced at the dearest rates
+    H->>H: admit (own task, owns the Recorder): estimate<br/>(bytes ÷ 3, or the whole window for files, URLs,<br/>MCP and server tools, × tool rounds, max_tokens)<br/>priced at the dearest rates
     Note over H: strict: hold the estimate against every budget<br/>loose: check no budget is used up, hold nothing
     H->>Rec: with_admission(ticket).sent_upstream()
     H->>AN: POST {base_url}/v1/messages<br/>allowlisted headers + operator x-api-key
@@ -152,9 +152,9 @@ sequenceDiagram
         H-->>C: 413 request_too_large
     else body not one JSON object, max_tokens missing or not positive,<br/>a field repeated, or a tool max_uses over 1000
         H->>Rec: fail(400, upstream none, uncertain = false)
-        Rec->>S: record (no ticket; the gate is never asked)
+        Rec->>S: record (no ticket, the gate is never asked)
         H-->>C: 400 invalid_request_error
-    else a budget refuses (strict: the estimate doesn't fit; loose: already used up)
+    else a budget refuses (strict: the estimate doesn't fit, loose: already used up)
         H->>Rec: fail(403, upstream none, uncertain = false)
         Rec->>S: record (no ticket, nothing held)
         H-->>C: 403 permission_error, x-should-retry: false,<br/>x-garmr-budget-exhausted: developer/daily (not for the org)
@@ -324,7 +324,7 @@ sequenceDiagram
     A->>H: request + identity + request ID
     H->>Rec: start(…), error shape OpenAI
     H->>H: ChatFacts::parse (blocking thread above 1 MiB)<br/>bad field → 400 with its param
-    H->>H: providers.route(OpenAiChat, model.exact)<br/>listed → its provider; unlisted → the forward provider, if any<br/>none (unlisted with no forward, malformed, missing) → 404 model_not_found
+    H->>H: providers.route(OpenAiChat, model.exact)<br/>listed → its provider, unlisted → the forward provider, if any<br/>none (unlisted with no forward, malformed, missing) → 404 model_not_found
     H->>Rec: with_model(label), with_provider(slug)
     H->>H: ChatRewrite::for_provider (a config gap → 500, nothing held)
     H->>G: admit(provider = slug, chat estimate)
@@ -334,7 +334,7 @@ sequenceDiagram
     P-->>H: 200 JSON or SSE + x-request-id
     H->>H: Meter::for_response(OpenAiChat): chat_summary or ChatSseParser<br/>a non-2xx from a self-hosted provider: body dropped unread,<br/>status kept, static upstream_error body (retry-after, x-ratelimit-* kept)
     H->>B: wrap the body, move the Recorder into it
-    H-->>C: OpenAI's allowlisted headers + x-garmr-budget-*<br/>(an upstream x-garmr-* is dropped; 401/403 → 502)
+    H-->>C: OpenAI's allowlisted headers + x-garmr-budget-*<br/>(an upstream x-garmr-* is dropped, 401/403 → 502)
     B->>Rec: finish_body(report): usage, the usage chunk passed through
 ```
 

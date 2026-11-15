@@ -323,7 +323,7 @@ sequenceDiagram
     Req->>C: lookup(SHA-256 of key, now)
     Note over Req,C: reads memory only, so it keeps<br/>working while Postgres is down
     alt listener connection lost
-        L->>PG: reconnect (1 s, doubling to 30 s;<br/>also after 5 min of silence)
+        L->>PG: reconnect (1 s, doubling to 30 s,<br/>also after 5 min of silence)
         L->>R: reload (notices in between were lost)
     end
     loop every refresh_interval_secs (30)

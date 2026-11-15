@@ -13,11 +13,12 @@ cargo llvm-cov --ignore-filename-regex 'src/main\.rs' --fail-under-lines 80
 cargo deny check
 ANTHROPIC_API_KEY=... scripts/smoke-test.sh   # manual, real API, costs tokens; runs the compose stack
 scripts/live-openai-compatible.sh             # manual, needs a local Ollama; free unless OPENAI_API_KEY is set (then a few OpenAI tokens)
+scripts/check-diagrams.sh                     # renders every Mermaid diagram in docs/ (needs Node; first run downloads Chromium)
 docker compose up -d --build                  # Postgres plus the gateway (needs ANTHROPIC_API_KEY, GARMR_ADMIN_TOKEN)
 docker build -t garmr .                       # ~14 MB distroless image, non-root
 ```
 
-Diagrams of the architecture, request flows, usage accounting and operations are in `docs/`. Update them in the same commit as the code they describe.
+Diagrams of the architecture, request flows, usage accounting and operations are in `docs/`. Update them in the same commit as the code they describe. Run `scripts/check-diagrams.sh` after changing one: in a sequence diagram a `;` in message text ends the statement, so use `,`.
 
 ## Module map
 
