@@ -80,7 +80,7 @@ async fn org_budget(pool: &PgPool, org: Uuid, micros: Option<i64>, tokens: Optio
         target: BudgetTarget::Org,
         period: Period::Daily,
         limit,
-        effective_from: None,
+        effective_from: super::already_in_force(),
     };
     admin::create_budget(&mut conn, &ctx(), new)
         .await
@@ -196,7 +196,7 @@ async fn on_unknown_model_block_refuses_a_forwarded_unpriced_model_holding_nothi
         on_budget_exhausted: None,
         on_unknown_model: Some(UnknownModel::Block),
         enforcement: None,
-        effective_from: None,
+        effective_from: super::already_in_force(),
     };
     admin::set_policy(&mut conn, &ctx(), block)
         .await
