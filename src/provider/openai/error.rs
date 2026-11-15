@@ -4,7 +4,9 @@
 //! ([`GatewayError::into_response_as`]); only the body differs.
 //!
 //! Every value is static: the message is the variant's text and `param`
-//! names a request field, never its value.
+//! names a request field, never its value. Beside OpenAI's four fields,
+//! `error.garmr` carries Garmr's reason code and request ID (decision 4 of
+//! milestone 4b); `code` keeps OpenAI's values, which SDKs branch on.
 //!
 //! **Budget refusals are `insufficient_quota`.** It is the type OpenAI
 //! clients and tools already read as "out of credit, don't retry", unlike
@@ -15,7 +17,7 @@
 use axum::http::StatusCode;
 use serde_json::{Value, json};
 
-use crate::error::GatewayError;
+use crate::error::{GatewayError, ReasonCode, garmr_object};
 
 /// OpenAI's `type` for errors it would call its own fault.
 const SERVER_ERROR: &str = "server_error";
@@ -31,6 +33,7 @@ pub fn body(error: &GatewayError) -> Value {
             "type": error_type,
             "param": param(error),
             "code": code,
+            "garmr": error.garmr_object(),
         }
     })
 }
@@ -40,7 +43,8 @@ pub const UPSTREAM_ERROR_MESSAGE: &str = "the upstream provider returned an erro
 
 /// The static body sent for a self-hosted provider's error answer (see
 /// `Provider::passes_upstream_error_bodies`): OpenAI's shape, its `code`
-/// by status class, and nothing from the upstream.
+/// by status class, Garmr's `upstream_error` reason, and nothing from the
+/// upstream.
 #[must_use]
 pub fn upstream_error_body(status: StatusCode) -> Value {
     let code = if status == StatusCode::TOO_MANY_REQUESTS {
@@ -56,6 +60,7 @@ pub fn upstream_error_body(status: StatusCode) -> Value {
             "type": "upstream_error",
             "param": null,
             "code": code,
+            "garmr": garmr_object(ReasonCode::UpstreamError, None),
         }
     })
 }
@@ -70,8 +75,10 @@ fn type_and_code(error: &GatewayError) -> (&'static str, Option<&'static str>) {
         GatewayError::NotFound => (INVALID_REQUEST, Some("unknown_url")),
         GatewayError::ModelNotFound => (INVALID_REQUEST, Some("model_not_found")),
         GatewayError::PayloadTooLarge => (INVALID_REQUEST, Some("request_too_large")),
-        GatewayError::BudgetExhausted(_) => ("insufficient_quota", Some("insufficient_quota")),
-        GatewayError::ModelNotPriced => (INVALID_REQUEST, Some("model_not_priced")),
+        GatewayError::BudgetExhausted { .. } => ("insufficient_quota", Some("insufficient_quota")),
+        GatewayError::ModelNotPriced | GatewayError::ProviderNotPriced => {
+            (INVALID_REQUEST, Some("model_not_priced"))
+        }
         GatewayError::UpstreamUnavailable
         | GatewayError::UpstreamTimeout
         | GatewayError::AuthUnavailable
@@ -86,7 +93,9 @@ fn type_and_code(error: &GatewayError) -> (&'static str, Option<&'static str>) {
 fn param(error: &GatewayError) -> Option<&'static str> {
     match error {
         GatewayError::InvalidField { param, .. } => Some(param),
-        GatewayError::ModelNotFound | GatewayError::ModelNotPriced => Some("model"),
+        GatewayError::ModelNotFound
+        | GatewayError::ModelNotPriced
+        | GatewayError::ProviderNotPriced => Some("model"),
         _ => None,
     }
 }
@@ -98,6 +107,13 @@ mod tests {
     use super::*;
     use crate::error::ErrorShape;
 
+    fn exhausted() -> GatewayError {
+        GatewayError::BudgetExhausted {
+            message: "daily budget exhausted for this team",
+            resets_at: None,
+        }
+    }
+
     async fn rendered(error: GatewayError) -> (StatusCode, axum::http::HeaderMap, Value) {
         let response = error.into_response_as(ErrorShape::OpenAi);
         let status = response.status();
@@ -107,13 +123,13 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn every_error_has_openai_s_four_fields_and_nothing_else() {
+    async fn every_error_has_openai_s_four_fields_and_the_garmr_object_only() {
         for error in [
             GatewayError::MissingKey,
             GatewayError::InvalidKey,
             GatewayError::BadRequest("x"),
             GatewayError::ModelNotFound,
-            GatewayError::BudgetExhausted("daily budget exhausted for this team"),
+            exhausted(),
             GatewayError::Internal,
         ] {
             // Act
@@ -124,7 +140,10 @@ mod tests {
             assert_eq!(object.len(), 1, "{body}");
             let mut keys: Vec<_> = body["error"].as_object().unwrap().keys().collect();
             keys.sort_unstable();
-            assert_eq!(keys, ["code", "message", "param", "type"]);
+            assert_eq!(keys, ["code", "garmr", "message", "param", "type"]);
+            let mut garmr: Vec<_> = body["error"]["garmr"].as_object().unwrap().keys().collect();
+            garmr.sort_unstable();
+            assert_eq!(garmr, ["reason", "request_id"]);
         }
     }
 
@@ -164,7 +183,7 @@ mod tests {
                 json!("n"),
             ),
             (
-                GatewayError::BudgetExhausted("daily budget exhausted for this team"),
+                exhausted(),
                 StatusCode::FORBIDDEN,
                 "insufficient_quota",
                 json!("insufficient_quota"),
@@ -172,6 +191,13 @@ mod tests {
             ),
             (
                 GatewayError::ModelNotPriced,
+                StatusCode::FORBIDDEN,
+                "invalid_request_error",
+                json!("model_not_priced"),
+                json!("model"),
+            ),
+            (
+                GatewayError::ProviderNotPriced,
                 StatusCode::FORBIDDEN,
                 "invalid_request_error",
                 json!("model_not_priced"),
@@ -221,16 +247,14 @@ mod tests {
             assert_eq!(body["error"]["type"], "upstream_error");
             assert_eq!(body["error"]["message"], UPSTREAM_ERROR_MESSAGE);
             assert!(body["error"]["param"].is_null());
+            assert_eq!(body["error"]["garmr"]["reason"], "upstream_error");
         }
     }
 
     #[tokio::test]
     async fn the_message_is_the_static_text_and_retry_headers_are_kept() {
         // Act
-        let (_, refused, refusal) = rendered(GatewayError::BudgetExhausted(
-            "daily budget exhausted for this team",
-        ))
-        .await;
+        let (_, refused, refusal) = rendered(exhausted()).await;
         let (_, busy, _) = rendered(GatewayError::BudgetUnavailable).await;
         let (status, crowded, body) = rendered(GatewayError::Busy).await;
         assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);

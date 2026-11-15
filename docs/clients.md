@@ -91,7 +91,7 @@ The TypeScript, Java, Go and other SDKs take the same two settings (`baseURL`/`b
 - **503 `api_error`**: Garmr is busy or Postgres is unreachable. Sent with `x-should-retry: true` and `retry-after: 1`.
 - **401 `authentication_error`**: the key is unknown, revoked or expired.
 
-Anthropic's SDKs read `x-should-retry` before the status code. Other errors (502, 504 and the rest) carry neither header, so the client's own defaults apply.
+Anthropic's SDKs read `x-should-retry` before the status code. Other errors (502, 504 and the rest) carry neither header, so the client's own defaults apply. Every error also names its cause in `error.garmr.reason` and `x-garmr-reason` (see [reason codes](#reason-codes)).
 
 ## OpenAI SDK clients
 
@@ -135,7 +135,7 @@ for chunk in stream:
 
 A stream that ends without that chunk is charged its estimate, and its record is marked uncertain. Garmr doesn't change anything else in the body except `max_tokens`, which it sends for self-hosted providers in place of `max_completion_tokens` (see the [README](../README.md#api-surface)).
 
-**Errors.** Errors on this route use OpenAI's shape, `{"error": {"message", "type", "param", "code"}}`, whatever the status:
+**Errors.** Errors on this route use OpenAI's shape, `{"error": {"message", "type", "param", "code"}}`, whatever the status, plus Garmr's `garmr` object (see [reason codes](#reason-codes)):
 
 | Situation | Status | `type` / `code` | Notes |
 |---|---|---|---|
@@ -149,6 +149,47 @@ A stream that ends without that chunk is charged its estimate, and its record is
 | Provider unreachable, timed out, or its key rejected (401/403) | 502 or 504 | `server_error` | the provider's key is never named |
 | Hosted provider's own error (OpenAI) | as sent | as sent | passed through |
 | Self-hosted provider's error (vLLM, Ollama) | as sent | `upstream_error` / `rate_limit_exceeded`, `client_error` or `server_error` | the provider's text is never shown |
+
+## Reason codes
+
+Every error Garmr writes, on any route and in either shape, names its cause twice: in an `x-garmr-reason` header and in a `garmr` object inside `error`. `code` and `type` keep the values above, so code that already branches on them keeps working. SDKs ignore the extra field.
+
+```json
+{"type": "error",
+ "error": {"type": "permission_error",
+           "message": "daily budget exhausted for this team",
+           "garmr": {"reason": "budget_exhausted",
+                     "request_id": "req_garmr_3f2a…",
+                     "resets_at": "2026-11-16T00:00:00Z"}}}
+```
+
+- `reason` is one of the codes below. Codes are stable: one is never renamed or reused for another cause, and new causes get new codes. Branch on `reason`, not on `message`.
+- `request_id` is the same as the `x-garmr-request-id` header. Quote it to your admin: every log line for the request carries it.
+- `resets_at` appears on budget refusals only. It is the start, in UTC (RFC 3339), of the next period of the budget that refused: the next midnight for a daily budget, the next Monday for a weekly one, the first of the next month for a monthly one. Under strict enforcement a smaller request may fit before then. A budget an admin raises takes effect sooner.
+- Nothing in the object or the message comes from your request.
+
+| `reason` | Status | What it means | What to do next |
+|---|---|---|---|
+| `missing_api_key` | 401 | No gateway key was sent. | Send it as `x-api-key` or `Authorization: Bearer`. |
+| `invalid_api_key` | 401 | The key is unknown, revoked or expired. | Get a new key from your admin. Don't retry. |
+| `unknown_route` | 404 | Garmr doesn't serve that path. | Check the base URL. See [what doesn't work yet](#what-doesnt-work-yet). |
+| `invalid_request` | 400 | The body is malformed, or uses something Garmr refuses. | Fix the request. Retrying it unchanged fails the same way. |
+| `invalid_field` | 400 | One field is invalid. OpenAI's `param` names it. | Fix or drop that field. |
+| `model_not_found` | 404 | No provider on this route serves the model. | Use a model the gateway lists, on the route for its format. |
+| `request_too_large` | 413 | The body is over 32 MiB. | Send less: smaller files, or fewer of them. |
+| `upstream_unavailable` | 502 | The provider couldn't be reached, redirected, or refused the operator's key. | Retry later with back-off. If it persists, tell your admin. |
+| `upstream_timeout` | 504 | The provider didn't answer in time. | Retry with back-off, or ask for less output. |
+| `upstream_error` | as sent | A self-hosted provider answered with an error, and Garmr replaced its body. | Back off by `retry-after` and `x-ratelimit-*` if sent, else as for the status. |
+| `auth_unavailable` | 503 | The key store couldn't be consulted. | Retry after `retry-after` (1 s). |
+| `budget_exhausted` | 403 | A budget is used up, or this request's estimate doesn't fit it. The message says whose. | Don't retry before `resets_at`. Ask your admin to raise the budget, or send a smaller request. |
+| `budget_unavailable` | 503 | The budget store is unreachable or behind. | Retry after `retry-after` (1 s). |
+| `gateway_busy` | 503 | Too many large bodies are being read at once. | Retry after `retry-after` (1 s). |
+| `model_not_priced` | 403 | The model has no price, and the policy refuses unpriced models. | Use a priced model, or ask your admin to price this one. Don't retry. |
+| `provider_not_priced` | 403 | The model's provider has no prices at all. | Ask your admin to configure its prices. Don't retry. |
+| `cost_not_estimable` | 500 | The request's cost can't be estimated (a catalog problem). | Tell your admin. Retrying fails the same way. |
+| `internal_error` | 500 | Something else went wrong inside Garmr. | Retry once. If it persists, tell your admin, with the `request_id`. |
+
+A hosted provider's own error (OpenAI's, Anthropic's) is passed through as the provider sent it, so it has no `garmr` object and no `x-garmr-reason` header. That absence tells you the error came from the provider, not from Garmr.
 
 ## Seeing what is left
 

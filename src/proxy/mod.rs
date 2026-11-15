@@ -43,7 +43,7 @@ use crate::{
         AdmitFacts, AdmitRequest, BudgetGate, BudgetView, RequestFacts,
         headers::{refusal_headers, view_headers},
     },
-    error::{ErrorShape, GatewayError},
+    error::{ErrorShape, GatewayError, REASON_HEADER, ReasonCode, reason_header},
     identity::Identity,
     metering::{Meter, MeteredBody},
     metrics::Metrics,
@@ -53,7 +53,7 @@ use crate::{
         openai,
     },
     record::UsageRecorder,
-    request_id::RequestId,
+    request_id::{self, RequestId},
 };
 
 /// Largest request body accepted. Matches the Messages API limit; images and
@@ -283,7 +283,8 @@ where
 
 /// The headers kept with a replaced upstream error: those a client backs
 /// off by (`retry-after`, `x-ratelimit-*`) and the provider's request ID,
-/// from the already allowlisted set, plus the new body's type.
+/// from the already allowlisted set, plus the new body's type and its
+/// reason code (`upstream_error`).
 fn replaced_error_headers(allowlisted: &HeaderMap) -> HeaderMap {
     let mut headers: HeaderMap = allowlisted
         .iter()
@@ -297,6 +298,7 @@ fn replaced_error_headers(allowlisted: &HeaderMap) -> HeaderMap {
         axum::http::header::CONTENT_TYPE,
         HeaderValue::from_static("application/json"),
     );
+    headers.insert(REASON_HEADER, reason_header(ReasonCode::UpstreamError));
     headers
 }
 
@@ -382,9 +384,11 @@ impl AdmissionTask {
         recorder: UsageRecorder,
     ) -> Result<(UsageRecorder, BudgetView), Box<Response>> {
         let shape = self.shape;
-        // In the request's span, so the gate's log lines carry its ID.
+        let request_id = self.request_id.clone();
+        // In the request's span, so the gate's log lines carry its ID, and
+        // its request-ID scope, so a refusal's body does.
         let task = tokio::spawn(tracing::Instrument::instrument(
-            async move {
+            request_id::scope(request_id, async move {
                 let asked = std::time::Instant::now();
                 let admitted = self
                     .gate
@@ -406,12 +410,13 @@ impl AdmissionTask {
                     }
                     // No ticket: nothing was held, so nothing is settled.
                     Err(error) => {
-                        let mut refused = recorder.fail(error.into(), None, false);
+                        let client = error.into_gateway_error(self.started_at);
+                        let mut refused = recorder.fail(client, None, false);
                         refused.headers_mut().extend(refusal_headers(&error));
                         Err(Box::new(refused))
                     }
                 }
-            },
+            }),
             tracing::Span::current(),
         ));
         task.await.unwrap_or_else(|error| {

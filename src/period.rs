@@ -2,7 +2,7 @@
 //! started in, even if it finishes after midnight (ADR 0002).
 
 use serde::Deserialize;
-use time::{Date, Duration, UtcDateTime};
+use time::{Date, Duration, Month, UtcDateTime};
 
 /// How often a budget resets.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Deserialize)]
@@ -53,6 +53,26 @@ impl Period {
             Self::Monthly => date.day() - 1,
         };
         date.saturating_sub(Duration::days(i64::from(days_back)))
+    }
+
+    /// Midnight UTC at the start of the period after the one that contains
+    /// `at`: when a budget of this period that refused at `at` resets.
+    /// `None` only at the end of the calendar.
+    #[must_use]
+    pub fn next_start(self, at: UtcDateTime) -> Option<UtcDateTime> {
+        let start = self.start(at);
+        let next = match self {
+            Self::Daily => start.next_day()?,
+            Self::Weekly => start.checked_add(Duration::weeks(1))?,
+            Self::Monthly => {
+                let year = match start.month() {
+                    Month::December => start.year().checked_add(1)?,
+                    _ => start.year(),
+                };
+                Date::from_calendar_date(year, start.month().next(), 1).ok()?
+            }
+        };
+        Some(next.midnight().as_utc())
     }
 }
 
@@ -173,6 +193,104 @@ mod tests {
         assert_eq!(starts.get(Period::Daily), date!(2026 - 12 - 31));
         assert_eq!(starts.get(Period::Weekly), date!(2026 - 12 - 28));
         assert_eq!(starts.get(Period::Monthly), date!(2026 - 12 - 01));
+    }
+
+    #[test]
+    fn a_daily_budget_resets_at_the_next_utc_midnight() {
+        // Arrange
+        let cases = [
+            (
+                utc_datetime!(2026-11-15 00:00),
+                utc_datetime!(2026-11-16 00:00),
+            ),
+            (
+                utc_datetime!(2026-11-15 23:59:59.999_999_999),
+                utc_datetime!(2026-11-16 00:00),
+            ),
+            (
+                utc_datetime!(2026-12-31 12:00),
+                utc_datetime!(2027-01-01 00:00),
+            ),
+        ];
+
+        for (at, expected) in cases {
+            // Act
+            let next = Period::Daily.next_start(at);
+
+            // Assert
+            assert_eq!(next, Some(expected), "{at}");
+        }
+    }
+
+    #[test]
+    fn a_weekly_budget_resets_at_the_next_iso_monday() {
+        // Arrange
+        let cases = [
+            // Sunday 2026-11-15, Monday 2026-11-16.
+            (
+                utc_datetime!(2026-11-15 23:59),
+                utc_datetime!(2026-11-16 00:00),
+            ),
+            (
+                utc_datetime!(2026-11-16 00:00),
+                utc_datetime!(2026-11-23 00:00),
+            ),
+            // Across New Year.
+            (
+                utc_datetime!(2027-01-01 12:00),
+                utc_datetime!(2027-01-04 00:00),
+            ),
+        ];
+
+        for (at, expected) in cases {
+            // Act
+            let next = Period::Weekly.next_start(at);
+
+            // Assert
+            assert_eq!(next, Some(expected), "{at}");
+        }
+    }
+
+    #[test]
+    fn a_monthly_budget_resets_on_the_next_first() {
+        // Arrange
+        let cases = [
+            (
+                utc_datetime!(2026-11-01 00:00),
+                utc_datetime!(2026-12-01 00:00),
+            ),
+            (
+                utc_datetime!(2026-12-31 23:59),
+                utc_datetime!(2027-01-01 00:00),
+            ),
+            (
+                utc_datetime!(2028-02-29 18:00),
+                utc_datetime!(2028-03-01 00:00),
+            ),
+            (
+                utc_datetime!(2027-01-31 12:00),
+                utc_datetime!(2027-02-01 00:00),
+            ),
+        ];
+
+        for (at, expected) in cases {
+            // Act
+            let next = Period::Monthly.next_start(at);
+
+            // Assert
+            assert_eq!(next, Some(expected), "{at}");
+        }
+    }
+
+    #[test]
+    fn no_reset_is_given_past_the_end_of_the_calendar() {
+        // Arrange
+        let last = Date::MAX.midnight().as_utc();
+
+        // Act + Assert
+        for period in Period::ALL {
+            assert_eq!(period.next_start(last), None, "{period:?}");
+        }
     }
 
     #[test]
