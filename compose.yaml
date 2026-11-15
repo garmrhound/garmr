@@ -36,6 +36,8 @@ services:
       - GARMR_ADMIN_TOKEN
       # The compose database, by its service name; the throwaway password.
       - DATABASE_URL=postgres://garmr:garmr-dev-only@postgres:5432/garmr
+      # The mounted config below (the image sets no config path).
+      - GARMR_CONFIG=/etc/garmr/gateway.toml
     volumes:
       - ./config/gateway.compose.toml:/etc/garmr/gateway.toml:ro
       - ./config/seed.example.toml:/etc/garmr/seed.toml:ro

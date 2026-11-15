@@ -17,6 +17,7 @@ use garmr::{
     metrics::{CONTENT_TYPE, Metrics},
     metrics_api::{MetricsState, build_metrics_app},
     store::Outage,
+    store_mode::StoreMode,
 };
 use http_body_util::BodyExt;
 use serde_json::json;
@@ -80,6 +81,44 @@ async fn a_scrape_is_prometheus_text_with_the_live_gauges() {
         "{text}"
     );
     assert!(text.ends_with('\n'));
+}
+
+#[tokio::test]
+async fn a_scrape_names_the_store_mode() {
+    for (mode, line) in [
+        (
+            StoreMode::Ephemeral,
+            "garmr_store_mode{mode=\"ephemeral\"} 1\n",
+        ),
+        (StoreMode::Durable, "garmr_store_mode{mode=\"durable\"} 1\n"),
+    ] {
+        // Arrange
+        let cache = Arc::new(ControlCache::new(ControlSnapshot::new([])));
+        let state = MetricsState::new(Arc::new(Metrics::new(false)), None, cache, None)
+            .with_store_mode(mode);
+
+        // Act
+        let (status, _, text) = send(build_metrics_app(state), get("/metrics", None)).await;
+
+        // Assert: one series, the mode in force.
+        assert_eq!(status, StatusCode::OK);
+        assert!(text.contains(line), "{text}");
+        assert_eq!(text.matches("garmr_store_mode{").count(), 1, "{text}");
+        assert!(text.contains("# TYPE garmr_store_mode gauge\n"), "{text}");
+    }
+}
+
+#[tokio::test]
+async fn a_scrape_without_a_store_mode_has_no_store_mode_series() {
+    // Act
+    let (_, _, text) = send(
+        app(Arc::new(Metrics::new(false)), None, None),
+        get("/metrics", None),
+    )
+    .await;
+
+    // Assert
+    assert!(!text.contains("garmr_store_mode"), "{text}");
 }
 
 #[tokio::test]

@@ -491,6 +491,51 @@ async fn a_generated_key_is_printed_once_to_stderr_and_never_to_the_log() {
 }
 
 #[tokio::test]
+async fn the_binary_is_ready_says_ephemeral_and_prints_a_banner_to_stderr() {
+    // Arrange
+    let mut gateway = Gateway::start(&[]);
+    gateway.ready().await;
+    let client = reqwest::Client::new();
+
+    // Act
+    let readyz = client
+        .get(gateway.url("/readyz"))
+        .send()
+        .await
+        .expect("answers");
+    let status = readyz.status();
+    let store = readyz
+        .headers()
+        .get("x-garmr-store")
+        .map(|value| value.to_str().unwrap_or_default().to_owned());
+    let (stdout, stderr) = gateway.stop();
+
+    // Assert
+    assert_eq!(status, reqwest::StatusCode::OK);
+    assert_eq!(store.as_deref(), Some("ephemeral"));
+    let banner = &stderr[stderr.find("garmr ").unwrap_or(0)..];
+    for expected in [
+        &format!("http://127.0.0.1:{}", gateway.port),
+        "ephemeral",
+        "lost on restart",
+        "providers",
+        "dev key",
+        "stderr",
+    ] {
+        assert!(banner.contains(expected), "missing {expected:?}: {stderr}");
+    }
+    assert!(
+        !stdout.contains("listening on http"),
+        "the banner never reaches the JSON log: {stdout}"
+    );
+    assert_eq!(
+        keys_in(&stderr).len(),
+        1,
+        "the banner holds no key: {stderr}"
+    );
+}
+
+#[tokio::test]
 async fn the_generated_key_works_with_a_five_dollar_daily_cap() {
     // Arrange: read the key from stderr while the process runs.
     let port = free_port();
@@ -586,4 +631,33 @@ async fn a_seed_file_without_the_opt_in_is_refused_with_a_pointer() {
     let output = format!("{stdout}{stderr}");
     assert!(output.contains(ALLOW_EPHEMERAL_ENV), "{output}");
     assert!(output.contains("seed_file"), "{output}");
+}
+
+#[tokio::test]
+async fn the_banner_shows_the_metrics_port_really_bound_not_the_configured_zero() {
+    // Arrange: a config file asking for any free metrics port.
+    let dir = empty_dir();
+    let file = dir.join("gateway.toml");
+    std::fs::write(&file, "[metrics]\nlisten_addr = \"127.0.0.1:0\"\n").expect("config");
+    let file = file.display().to_string();
+    let mut gateway = Gateway::start(&[("GARMR_CONFIG", &file), (ALLOW_EPHEMERAL_ENV, "1")]);
+    gateway.ready().await;
+
+    // Act
+    let (_, stderr) = gateway.stop();
+
+    // Assert
+    let metrics_url = stderr
+        .lines()
+        .find_map(|line| line.trim().strip_prefix("metrics"))
+        .map(|rest| rest.trim().to_owned())
+        .unwrap_or_else(|| panic!("a metrics line: {stderr}"));
+    let port = metrics_url
+        .strip_prefix("http://127.0.0.1:")
+        .and_then(|rest| rest.strip_suffix("/metrics"))
+        .and_then(|port| port.parse::<u16>().ok());
+    assert!(
+        port.is_some_and(|port| port != 0),
+        "the bound port, not the configured 0: {stderr}"
+    );
 }

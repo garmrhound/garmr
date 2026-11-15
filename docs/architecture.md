@@ -138,6 +138,7 @@ The dotted edges are the deliberate cycles. `error` renders OpenAI's body throug
 | `pricing` | The versioned price catalog and `PriceBook` (ADR 0001): costs from reported usage (matching on its `UsageDetail`), reservations at the dearest rates, org overrides. `Catalogs` (each provider's base catalog) and `PriceBooks` (one org's book per provider, in `OrgRules`). A provider without a book is refused, and unpriced requests are flagged, never free. |
 | `model_name` | Cleans model names (requested and reported) into safe labels. |
 | `request_id` | Gives every response an `x-garmr-request-id` and opens a tracing span with it. |
+| `readiness`, `store_mode`, `banner` | `Readiness`, the flag `/readyz` reads (starting, ready, draining; it only moves forward). `StoreMode` (durable or ephemeral): in ephemeral mode a layer marks every response `x-garmr-store: ephemeral`, and the metrics listener reports `garmr_store_mode`. `Banner`: the startup lines on stderr. |
 | `error` | `GatewayError`: static messages, rendered in an `ErrorShape`: Anthropic's by default, OpenAI's (`provider::openai::error`) on `/v1/chat/completions`. The retry headers are the same in both. |
 | `cli`, `keygen`, `logging` | Command-line parsing and the commands besides `serve`: `init` (a starter config, never overwriting a file), `check` (loads the config, secrets, ephemeral settings and any seed file as `serve` would, with no network, and prints the routing table built from `Providers`), `version` (with the build commit from `build.rs`); key generation; and a log filter that always keeps usage records. |
 
@@ -147,10 +148,12 @@ The request passes through the layers from the outside in. Each layer can answer
 
 ```mermaid
 flowchart TB
-    req(["Incoming request"]) --> rid
+    req(["Incoming request"]) --> storehdr
+    storehdr["store_mode::mark_ephemeral<br/>(ephemeral mode only, every route)<br/>adds x-garmr-store: ephemeral to response"] --> rid
     rid["request_id::assign_request_id<br/>(every route)<br/>adds ID to extensions + tracing span<br/>adds x-garmr-request-id to response"]
     rid --> route{"Route?"}
     route -- "GET /healthz" --> health["healthz → 200 ok<br/>(no key needed)"]
+    route -- "GET /readyz" --> ready["readyz → 200 ready, or 503<br/>starting / draining (no key needed)"]
     route -- "POST /v1/messages" --> authmw
     route -- "POST /v1/chat/completions" --> openaiauth
     openaiauth["auth::require_identity_openai<br/>same rules, OpenAI's error shape"] --> openailimit["DefaultBodyLimit<br/>32 MiB"]

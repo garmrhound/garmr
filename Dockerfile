@@ -3,11 +3,19 @@
 # Garmr container image.
 #
 #   docker build -t garmr .
+#   docker run --rm -p 127.0.0.1:8080:8080 -e ANTHROPIC_API_KEY garmr
+#
+# With no config file and no DATABASE_URL, that is ephemeral mode: keys,
+# budgets and spend in memory, a dev key printed once to stderr. For durable
+# mode, mount a config and pass DATABASE_URL:
+#
 #   docker run --rm -p 127.0.0.1:8080:8080 \
 #     -v "$PWD/config/gateway.toml:/etc/garmr/gateway.toml:ro" \
+#     -e GARMR_CONFIG=/etc/garmr/gateway.toml \
 #     -e ANTHROPIC_API_KEY -e DATABASE_URL garmr
 #
-# The config must listen on 0.0.0.0:8080 inside the container. Keep the
+# GARMR_LISTEN_ADDR binds 0.0.0.0:8080 inside the container, replacing any
+# server.listen_addr; a platform's PORT then changes only the port. Keep the
 # gateway behind TLS: it speaks plain HTTP.
 #
 # Base images are pinned by multi-arch digest so builds are reproducible;
@@ -40,7 +48,7 @@ FROM gcr.io/distroless/cc-debian13:nonroot@sha256:08476c244888bfb425bae1ae4dd7c1
 
 COPY --from=build /garmr /usr/local/bin/garmr
 
-ENV GARMR_CONFIG=/etc/garmr/gateway.toml
+ENV GARMR_LISTEN_ADDR=0.0.0.0:8080
 EXPOSE 8080
 USER nonroot:nonroot
 

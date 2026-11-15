@@ -5,6 +5,7 @@
 pub mod admin;
 pub mod admin_api;
 pub mod auth;
+pub mod banner;
 pub mod budget;
 pub mod cli;
 pub mod config;
@@ -25,10 +26,12 @@ pub mod policy;
 pub mod pricing;
 pub mod provider;
 pub mod proxy;
+pub mod readiness;
 pub mod record;
 pub mod request_id;
 pub mod single_port;
 pub mod store;
+pub mod store_mode;
 pub mod toml_error;
 pub mod usage;
 
@@ -51,7 +54,9 @@ use crate::{
     identity::KeyStore,
     metrics::Metrics,
     provider::{Providers, ProvidersError, Upstream},
+    readiness::Readiness,
     record::{LogUsageSink, UsageSink},
+    store_mode::StoreMode,
 };
 
 /// Shared state handed to every request handler.
@@ -73,6 +78,10 @@ pub struct AppState {
     /// Bounds the large bodies parsed or rewritten at once, both routes
     /// ([`proxy::MAX_CONCURRENT_LARGE_BODIES`]).
     large_bodies: proxy::LargeBodies,
+    /// What `/readyz` answers; ready unless `main` says otherwise.
+    readiness: Readiness,
+    /// Ephemeral mode marks every response ([`store_mode::STORE_MODE_HEADER`]).
+    store_mode: StoreMode,
 }
 
 impl AppState {
@@ -106,6 +115,8 @@ impl AppState {
             budget_reads: Arc::new(Semaphore::new(my_budget::MAX_CONCURRENT_BUDGET_READS)),
             metrics: Arc::new(Metrics::new(false)),
             large_bodies: proxy::LargeBodies::default(),
+            readiness: Readiness::default(),
+            store_mode: StoreMode::default(),
         }
     }
 
@@ -133,6 +144,25 @@ impl AppState {
         Self { metrics, ..self }
     }
 
+    /// Answers `/readyz` from `readiness`, which `main` marks ready once
+    /// the snapshot has loaded and draining at shutdown.
+    #[must_use]
+    pub fn with_readiness(self, readiness: Readiness) -> Self {
+        Self { readiness, ..self }
+    }
+
+    /// Sets the store mode (durable by default).
+    #[must_use]
+    pub fn with_store_mode(self, store_mode: StoreMode) -> Self {
+        Self { store_mode, ..self }
+    }
+
+    /// The readiness flag `/readyz` reads.
+    #[must_use]
+    pub fn readiness(&self) -> &Readiness {
+        &self.readiness
+    }
+
     /// Replaces the default log sink, e.g. with a recording sink in tests.
     #[must_use]
     pub fn with_usage_sink(self, usage_sink: Arc<dyn UsageSink>) -> Self {
@@ -142,8 +172,8 @@ impl AppState {
 
 /// Builds the HTTP router. `main` and the integration tests both use this.
 pub fn build_app(state: AppState) -> Router {
-    // Everything under `/v1` and `/garmr/v1` needs a gateway key; `/healthz`
-    // does not. Each route's errors, authentication's included, are in its
+    // Everything under `/v1` and `/garmr/v1` needs a gateway key; `/healthz` and
+    // `/readyz` do not. Each route's errors, authentication's included, are in its
     // clients' shape: OpenAI's on `/v1/chat/completions`, either on
     // `/v1/models` (by `anthropic-version`), else Anthropic's.
     let anthropic_shaped = Router::new()
@@ -168,13 +198,24 @@ pub fn build_app(state: AppState) -> Router {
         .merge(either_shaped)
         .layer(DefaultBodyLimit::max(proxy::MAX_REQUEST_BODY_BYTES));
 
-    Router::new()
+    let store_mode = state.store_mode;
+    let app = Router::new()
         .route("/healthz", get(healthz))
+        .route("/readyz", get(readiness::readyz))
         .merge(api)
         .fallback(no_such_route)
         // Outermost, so every response (auth errors, 404, 405) carries an ID.
         .layer(from_fn(request_id::assign_request_id))
-        .with_state(state)
+        .with_state(state);
+    with_store_mode_header(app, store_mode)
+}
+
+/// In ephemeral mode, every response (refusals and 404s too) says so.
+fn with_store_mode_header(app: Router, store_mode: StoreMode) -> Router {
+    match store_mode {
+        StoreMode::Ephemeral => app.layer(from_fn(store_mode::mark_ephemeral)),
+        StoreMode::Durable => app,
+    }
 }
 
 async fn healthz() -> &'static str {

@@ -220,6 +220,8 @@ They are estimates made at admission. Under `strict` the request's own hold is a
 
 A budget refusal (403) carries only `x-garmr-budget-exhausted: team/daily` (or `developer/…`), naming the team or developer budget that is used up. It carries nothing for the organisation's budget, and no remaining amounts.
 
+**A gateway in ephemeral mode** (no database: a local trial) adds `x-garmr-store: ephemeral` to every response, errors and 404s included. Its spend lives in memory and is lost on restart, so the figures above start again from the full budget. A durable gateway sends no such header.
+
 **The organisation's budget is never shown.** Not its value, and not as the tightest budget. So you can see money left and still get a 403 that says "daily budget exhausted for this organization". The refusal names the organisation; ask your admin about its budget.
 
 ### What a request cost

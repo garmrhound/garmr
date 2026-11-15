@@ -168,6 +168,11 @@ async fn durable_gateway_meters_the_stubs_usage_for_both_formats_streamed_and_no
     wait_healthy(&client, gateway_port, &gateway_log).await;
 
     // Act
+    let readyz = client
+        .get(format!("http://127.0.0.1:{gateway_port}/readyz"))
+        .send()
+        .await
+        .expect("readyz answers");
     let messages = send_messages(&client, gateway_port, key.key(), false).await;
     let messages_stream = send_messages(&client, gateway_port, key.key(), true).await;
     let chat = send_chat(&client, gateway_port, key.key(), false).await;
@@ -193,6 +198,12 @@ async fn durable_gateway_meters_the_stubs_usage_for_both_formats_streamed_and_no
             metered("openai", CHAT_INPUT, CHAT_OUTPUT),
         ]
     );
+    // ...it was ready, durable (no store header), and said so on stderr...
+    assert_eq!(readyz.status(), reqwest::StatusCode::OK);
+    assert!(!readyz.headers().contains_key("x-garmr-store"));
+    let banner = std::fs::read_to_string(&gateway_log).expect("log");
+    assert!(banner.contains("store      durable"), "{banner}");
+    assert!(banner.contains("1 usable, from Postgres"), "{banner}");
     // ...and both stopped cleanly on SIGTERM, logging no prompt.
     assert!(gateway_exit.success(), "gateway exit: {gateway_exit:?}");
     assert!(stub_exit.success(), "stub exit: {stub_exit:?}");

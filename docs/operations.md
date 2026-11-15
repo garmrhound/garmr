@@ -115,8 +115,24 @@ sequenceDiagram
         M->>N: bind listen_addr, [admin] listen_addr and [metrics] listen_addr if set<br/>(warn if the admin or metrics address isn't loopback)
     end
     M->>M: info "admin API listening", "metrics listening", "gateway listening" with the key count
+    M->>M: mark ready: /readyz will answer 200
+    M->>M: the banner on stderr (mode, the addresses bound, providers, where the keys came from)
     M->>S: serve build_app(state), build_admin_app(admin state) and<br/>build_metrics_app(metrics state), with peer addresses
 ```
+
+**The banner.** Once the listeners are bound and the gateway is ready, just before it serves, Garmr prints a few lines to **stderr**, outside the JSON log on stdout:
+
+```text
+garmr 0.1.0 listening on http://0.0.0.0:8080
+  store      ephemeral: keys, budgets and spend are in memory and lost on restart (set DATABASE_URL to keep them)
+  providers  anthropic (anthropic_messages)
+  dev key    printed above, on stderr, once (set GARMR_DEV_KEY to pin one across restarts)
+  probes     /healthz (alive), /readyz (ready for traffic)
+```
+
+In durable mode the store line says `durable` and the keys line counts the keys loaded from Postgres; the admin and metrics addresses follow when they are configured. Every address is the one bound, so a port `0` shows the port the system chose. It never shows a key, a provider's URL or the database URL.
+
+**Liveness and readiness.** `/healthz` answers `200 ok` while the process serves. `/readyz` answers `200 ready` once the key snapshot has loaded and every listener is bound, and `503 draining` from the shutdown signal on. The binary binds its listeners only after the snapshot (and in durable mode the spend counters) have loaded, and marks itself ready before it serves, so while it starts a probe gets a refused connection, not `503 starting`: probes treat both as not ready. `503 starting` answers only from a router built with a readiness flag not yet marked (tests, embedders). Draining is visible only on connections already open: at the signal every listener stops accepting, so a new probe connection is refused while open keep-alive connections, a load balancer's included, read `503 draining` and their in-flight requests finish. Behind a load balancer that needs time to see a failing probe, delay the signal (in Kubernetes, a `preStop` sleep of a few seconds) so it stops routing first. A Postgres outage doesn't make a gateway unready: it keeps serving the keys it last loaded, and admission follows `on_store_unavailable`.
 
 Exit codes: `0` after a clean shutdown, `1` for startup or server errors, `64` for bad command-line usage.
 
@@ -142,8 +158,10 @@ The price source is `catalog <version>` (a built-in catalog), `config` (rates in
 Without `DATABASE_URL`, Garmr runs **ephemeral**: keys, budgets and spend live in memory and are lost on restart. One provider key is enough:
 
 ```sh
-docker run -p 8080:8080 -e ANTHROPIC_API_KEY garmr
+docker run -p 127.0.0.1:8080:8080 -e ANTHROPIC_API_KEY garmr
 ```
+
+The image binds `0.0.0.0:8080` (`GARMR_LISTEN_ADDR`) and needs no mounted config. **Ephemeral mode says so:** the banner on stderr, `x-garmr-store: ephemeral` on every response (errors and 404s included; durable mode sends no such header), and `garmr_store_mode{mode="ephemeral"} 1` when `[metrics]` is set.
 
 With no config file, ephemeral needs no opt-in. A config file without a database needs `GARMR_ALLOW_EPHEMERAL=1`, so a deployment that lost its URL never quietly starts in memory. `[database]` and `[admin]` are refused (the admin API writes to Postgres). `[metrics]` works.
 
@@ -172,7 +190,7 @@ sequenceDiagram
     participant Sink as UsageSink
 
     O->>M: SIGTERM (docker stop, Kubernetes)<br/>or Ctrl-C
-    M->>M: info "shutdown signal received, draining"
+    M->>M: info "shutdown signal received, draining"<br/>/readyz answers 503 draining
     M->>S: every server stops accepting new connections
     par drain (up to 7 s)
         R-->>R: streams keep flowing to clients
@@ -253,7 +271,7 @@ flowchart LR
     CfgFile -. mount .-> G1
     G1 -- HTTPS --> Anthropic
     G1 -- stdout --> LogSys
-    LB -.->|"GET /healthz probe"| G1
+    LB -.->|"GET /healthz and /readyz probes"| G1
 ```
 
 Points to know:
@@ -500,7 +518,8 @@ Counters count from the start of the process, and every family is written from t
 | `garmr_admission_refusals_total` | counter | `reason` | Requests turned away before reaching the provider, by reason (below). |
 | `garmr_admission_duration_seconds` | histogram | | Time to admit or refuse a request, the budget check (buckets from 1 ms to 2.5 s). |
 | `garmr_request_duration_seconds` | histogram | | Time from request to the end of the response, streams included (buckets from 0.1 s to 10 min). |
-| `garmr_store_health` | gauge | | 0 up, 1 recovering (replaying the buffer), 2 down. Absent when Garmr has no store. |
+| `garmr_store_mode` | gauge | `mode` | 1, with `mode` the store in force: `durable` (Postgres) or `ephemeral` (memory, lost on restart). One series. |
+| `garmr_store_health` | gauge | | 0 up, 1 recovering (replaying the buffer), 2 down. Absent when Garmr has no store (ephemeral mode). |
 | `garmr_store_unhealthy_seconds` | gauge | | Seconds the store has been down or recovering; 0 while up. |
 | `garmr_store_down_total` | counter | | Times the store was marked down. |
 | `garmr_outage_buffer_entries` | gauge | | Ledger writes buffered during an outage. |

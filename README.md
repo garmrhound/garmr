@@ -73,7 +73,9 @@ What ephemeral mode can't do:
 - **No admin API.** `[admin]` is refused without a database; keys and budgets come from the dev settings or the seed file, fixed until restart.
 - **No ledger.** Usage records are still logged, and metrics work when `[metrics]` is set.
 
-The container image still expects a mounted config file (`GARMR_CONFIG=/etc/garmr/gateway.toml`), so in Docker ephemeral mode needs that file and `GARMR_ALLOW_EPHEMERAL=1` for now.
+In a container it takes no config file and no flags: `docker run -p 127.0.0.1:8080:8080 -e ANTHROPIC_API_KEY garmr` (see [container](#container)).
+
+At startup Garmr prints a short banner to stderr (never to the JSON log on stdout): the store mode, the listen address, the providers, where the keys came from (and where a generated dev key went), and, in ephemeral mode, that spend is lost on restart. In ephemeral mode every response also carries `x-garmr-store: ephemeral`, and with `[metrics]` set, `garmr_store_mode{mode="ephemeral"}` is 1.
 
 ## Calling the gateway
 
@@ -119,16 +121,20 @@ client.chat.completions.create(
 ```sh
 docker build -t garmr .
 
-# The config must listen on 0.0.0.0 inside the container:
-#   [server]
-#   listen_addr = "0.0.0.0:8080"
+# Ephemeral: no config file, no database, a dev key printed once to stderr.
+docker run --rm -p 127.0.0.1:8080:8080 -e ANTHROPIC_API_KEY garmr
+
+# Durable: a mounted config and Postgres.
 docker run --rm -p 127.0.0.1:8080:8080 --stop-timeout 10 \
   --read-only --cap-drop ALL --security-opt no-new-privileges \
   --pids-limit 64 --memory 512m \
   -v "$PWD/config/gateway.toml:/etc/garmr/gateway.toml:ro" \
+  -e GARMR_CONFIG=/etc/garmr/gateway.toml \
   -e ANTHROPIC_API_KEY -e DATABASE_URL \
   garmr
 ```
+
+The image sets `GARMR_LISTEN_ADDR=0.0.0.0:8080`, so it listens on every interface inside the container whatever the config's `server.listen_addr` says, and a platform's `PORT` (Cloud Run, Heroku-style hosts) changes only the port. It sets no config path: pass `GARMR_CONFIG` with the mount.
 
 A provider's key is passed the same way as `ANTHROPIC_API_KEY` (`-e OPENAI_API_KEY`, or a mounted file and `OPENAI_API_KEY_FILE`). Inside the container, `127.0.0.1` is the container itself: point `DATABASE_URL` at a host the container can reach (with Docker Desktop and the compose Postgres, `host.docker.internal`). Don't publish Postgres beyond loopback, and use `sslmode=verify-full` for a remote one. A seed file needs its own read-only mount, at the path `seed_file` names.
 
@@ -137,7 +143,7 @@ The hardening flags are optional, but Garmr runs fine with all of them. It only 
 - **Small and sparse.** The image is about 14 MB: the release binary on [distroless](https://github.com/GoogleContainerTools/distroless) `cc`, which holds glibc, CA certificates and a non-root user, and no shell or package manager. Base images are pinned by digest in the `Dockerfile`.
 - **Runs as `nonroot`** (uid 65532). The config is mounted read-only. `ANTHROPIC_API_KEY` and `DATABASE_URL` are passed through from your environment (`-e NAME` with no value), so they never appear in the command line. They are still visible to anyone who can run `docker inspect` or reach the Docker socket. To avoid that, mount them as files and set `ANTHROPIC_API_KEY_FILE` and `DATABASE_URL_FILE` to their paths instead, as Docker and Kubernetes secrets do.
 - **`docker stop` is graceful.** On SIGTERM, Garmr stops accepting connections and gives open requests, streams included, up to 7 seconds to finish, then up to 2 more seconds to write their settlements to the ledger. Streams still open after 7 seconds are cut, but still get a usage record and a settlement. Give the container more than 9 seconds before SIGKILL: `--stop-timeout 10` as above. Docker Desktop was seen killing after about 3 seconds without it, which loses those records.
-- **Health check:** `GET /healthz` (no key needed). The image has no shell, so point your orchestrator's HTTP probe at it.
+- **Health checks:** `GET /healthz` is liveness: `200 ok` while the process serves. `GET /readyz` is readiness: `200 ready` once the keys have loaded (before that the port isn't open yet, so a probe is refused) and `503 draining` on connections still open once shutdown has begun (new connections are refused; use a `preStop` sleep so a load balancer stops routing first). Neither needs a key. The image has no shell, so point your orchestrator's HTTP probes at them (Kubernetes `livenessProbe` and `readinessProbe`). A Postgres outage doesn't make a gateway unready: admission follows `on_store_unavailable` instead.
 - **Still needs TLS in front.** Inside the container Garmr listens on `0.0.0.0`, so the `127.0.0.1:` in `-p 127.0.0.1:8080:8080` is what keeps it local. Drop it only when a TLS-terminating proxy or load balancer sits in front. Otherwise gateway keys cross the network in clear text.
 
 ## Configuration
@@ -271,7 +277,8 @@ Records never contain prompts, responses or keys. Requests with a bad gateway ke
 | `POST /v1/chat/completions` | gateway key | OpenAI Chat Completions, streaming and non-streaming, passed through to the `openai_chat` provider that lists the requested model (exact name; under the `ollama` quirk, any name Ollama resolves to a listed model, such as `Llama3.1` for `llama3.1:latest`, which is then priced and capped as that model). A model no provider lists, a Claude model included, is `404 model_not_found` (translation is milestone 8), unless one provider sets `unlisted_models = "forward"`: then it goes there (see "Not there yet"). A dated snapshot of a catalog model (`gpt-6-astra-2026-11-01`) routes and is priced as that model. Garmr changes two things in the body: `stream_options.include_usage` is forced on for streams, and a self-hosted (config-priced) provider gets `max_tokens` capped at what was reserved, in place of `max_completion_tokens`. Errors, authentication's included, are in OpenAI's shape. A provider's own error answer is passed through from a hosted (catalog-priced) provider such as OpenAI; from a self-hosted (config-priced) one such as vLLM or Ollama, only its status, `retry-after`, `x-ratelimit-*` and `x-request-id` come back, with a static `upstream_error` body, since its text may name internal hosts. |
 | `GET /v1/models` | gateway key | The models the caller can route, in the client's shape: with `anthropic-version`, Anthropic's list of the models `/v1/messages` serves; otherwise OpenAI's list of the models `/v1/chat/completions` routes by name, each `owned_by` its provider. Listed names only (a forwarding provider shows its listed models), one page, from configuration alone. See [listing models](docs/clients.md#listing-models). |
 | `GET /garmr/v1/budget` | gateway key | The caller's own and team budgets: what is left, in dollars and tokens, and the tightest of each. Never the org's. Bounded to a quarter of the database pool (four at most) per gateway. See [connecting clients](docs/clients.md#seeing-what-is-left). |
-| `GET /healthz` | none | Returns `ok`. |
+| `GET /healthz` | none | Liveness: `200 ok`. |
+| `GET /readyz` | none | Readiness: `200 ready` once the key snapshot has loaded; `503 draining` during shutdown, on connections already open. The binary's port opens only once the snapshot has loaded; `503 starting` comes only from an embedded router not yet marked ready. |
 | anything else | none | `404 not_found_error` (Anthropic's shape). Logged as "no such route" with the method and path (never the query; a segment that looks like a key, or is over 32 bytes, is `<redacted>`), at most one line a second, so you can see what clients ask for. |
 | `GET /metrics` | none, or `GARMR_METRICS_TOKEN` | Only on the metrics listener (`[metrics] listen_addr`, default `127.0.0.1:9464`, off unless configured), or on the gateway's with `server.single_port`. Prometheus text format, from memory, so it works while Postgres is down. See [metrics](docs/operations.md#metrics). |
 | `/admin/v1/…` | admin token or admin key | Only on the admin listener (`[admin] listen_addr`), or on the gateway's with `server.single_port`. Orgs, teams, developers, memberships, keys, admin keys, budgets, policies and price overrides; current spend, the price catalog and the audit log. Described in [`docs/admin-api.openapi.yaml`](docs/admin-api.openapi.yaml); see [operations](docs/operations.md#admin-api). |
