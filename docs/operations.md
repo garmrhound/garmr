@@ -109,12 +109,12 @@ sequenceDiagram
     end
     M->>N: bind listen_addr, [admin] listen_addr and [metrics] listen_addr if set<br/>(warn if the admin or metrics address isn't loopback)
     M->>M: info "admin API listening", "metrics listening", "gateway listening" with the key count
-    M->>M: the banner on stderr (mode, address, providers, where the keys came from)
+    M->>M: mark ready: /readyz will answer 200
+    M->>M: the banner on stderr (mode, the addresses bound, providers, where the keys came from)
     M->>S: serve build_app(state), build_admin_app(admin state) and<br/>build_metrics_app(metrics state), with peer addresses
-    M->>M: mark ready: /readyz answers 200 (503 starting until now)
 ```
 
-**The banner.** Once the listeners are bound, Garmr prints a few lines to **stderr**, outside the JSON log on stdout:
+**The banner.** Once the listeners are bound and the gateway is ready, just before it serves, Garmr prints a few lines to **stderr**, outside the JSON log on stdout:
 
 ```text
 garmr 0.1.0 listening on http://0.0.0.0:8080
@@ -124,9 +124,9 @@ garmr 0.1.0 listening on http://0.0.0.0:8080
   probes     /healthz (alive), /readyz (ready for traffic)
 ```
 
-In durable mode the store line says `durable` and the keys line counts the keys loaded from Postgres; the admin and metrics addresses follow when they are configured. It never shows a key, a provider's URL or the database URL.
+In durable mode the store line says `durable` and the keys line counts the keys loaded from Postgres; the admin and metrics addresses follow when they are configured. Every address is the one bound, so a port `0` shows the port the system chose. It never shows a key, a provider's URL or the database URL.
 
-**Liveness and readiness.** `/healthz` answers `200 ok` while the process serves. `/readyz` answers `200 ready` once the key snapshot has loaded and every listener is bound, `503 starting` before that, and `503 draining` from the shutdown signal on, so a load balancer stops sending new requests while open ones finish. A Postgres outage doesn't make a gateway unready: it keeps serving the keys it last loaded, and admission follows `on_store_unavailable`.
+**Liveness and readiness.** `/healthz` answers `200 ok` while the process serves. `/readyz` answers `200 ready` once the key snapshot has loaded and every listener is bound, and `503 draining` from the shutdown signal on. The binary binds its listeners only after the snapshot (and in durable mode the spend counters) have loaded, and marks itself ready before it serves, so while it starts a probe gets a refused connection, not `503 starting`: probes treat both as not ready. `503 starting` answers only from a router built with a readiness flag not yet marked (tests, embedders). Draining is visible only on connections already open: at the signal every listener stops accepting, so a new probe connection is refused while open keep-alive connections, a load balancer's included, read `503 draining` and their in-flight requests finish. Behind a load balancer that needs time to see a failing probe, delay the signal (in Kubernetes, a `preStop` sleep of a few seconds) so it stops routing first. A Postgres outage doesn't make a gateway unready: it keeps serving the keys it last loaded, and admission follows `on_store_unavailable`.
 
 Exit codes: `0` after a clean shutdown, `1` for startup or server errors, `64` for bad command-line usage.
 

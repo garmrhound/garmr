@@ -192,15 +192,19 @@ async fn run_durable(
         None => None,
     };
     tracing::info!(addr = %config.listen_addr, keys, "gateway listening");
-    announce(&Banner {
+    // What was bound (port 0 resolved), printed once the gateway is ready.
+    let banner = Banner {
         version: env!("CARGO_PKG_VERSION"),
         listen_addr: local_addr(&listener, config.listen_addr),
         store: StoreMode::Durable,
         providers: Banner::providers_of(&providers),
         keys: KeySource::Database { keys },
-        admin_addr: config.admin.as_ref().map(|admin| admin.listen_addr),
-        metrics_addr: config.metrics.as_ref().map(|metrics| metrics.listen_addr),
-    });
+        admin_addr: bound_addr(admin.as_ref(), config.admin.as_ref().map(|a| a.listen_addr)),
+        metrics_addr: bound_addr(
+            metrics_bound.as_ref(),
+            config.metrics.as_ref().map(|m| m.listen_addr),
+        ),
+    };
 
     let (sink, writer) = ledger(
         store.clone(),
@@ -235,6 +239,7 @@ async fn run_durable(
     let gateway_app = build_app(state.with_readiness(readiness.clone()));
     // The snapshot is loaded and every listener is bound.
     readiness.mark_ready();
+    announce(&banner);
     let served = serve_until_stopped(
         listener,
         gateway_app,
@@ -284,15 +289,19 @@ async fn run_ephemeral(config: &Config, providers: Arc<Providers>) -> anyhow::Re
         None => None,
     };
     tracing::info!(addr = %config.listen_addr, keys, store = "ephemeral", "gateway listening");
-    announce(&Banner {
+    // What was bound (port 0 resolved), printed once the gateway is ready.
+    let banner = Banner {
         version: env!("CARGO_PKG_VERSION"),
         listen_addr: local_addr(&listener, config.listen_addr),
         store: StoreMode::Ephemeral,
         providers: Banner::providers_of(&providers),
         keys: key_source,
         admin_addr: None,
-        metrics_addr: config.metrics.as_ref().map(|metrics| metrics.listen_addr),
-    });
+        metrics_addr: bound_addr(
+            metrics_bound.as_ref(),
+            config.metrics.as_ref().map(|m| m.listen_addr),
+        ),
+    };
 
     let sink = counted(Arc::new(sink), metrics.as_ref(), &providers);
     let metrics_app = metrics_app(config, metrics.as_ref(), None, &cache, StoreMode::Ephemeral);
@@ -307,6 +316,7 @@ async fn run_ephemeral(config: &Config, providers: Arc<Providers>) -> anyhow::Re
     let gateway_app = build_app(state.with_readiness(readiness.clone()));
     // The snapshot is built and every listener is bound.
     readiness.mark_ready();
+    announce(&banner);
     serve_until_stopped(
         listener,
         gateway_app,
@@ -329,6 +339,18 @@ fn announce(banner: &Banner) {
 /// configured one.
 fn local_addr(listener: &TcpListener, configured: SocketAddr) -> SocketAddr {
     listener.local_addr().unwrap_or(configured)
+}
+
+/// An optional listener's bound address, else its configured one.
+fn bound_addr(
+    listener: Option<&TcpListener>,
+    configured: Option<SocketAddr>,
+) -> Option<SocketAddr> {
+    match (listener, configured) {
+        (Some(listener), Some(configured)) => Some(local_addr(listener, configured)),
+        (None, configured) => configured,
+        (Some(listener), None) => listener.local_addr().ok(),
+    }
 }
 
 /// The dev identity's snapshot. A generated key is shown once, on stderr:
