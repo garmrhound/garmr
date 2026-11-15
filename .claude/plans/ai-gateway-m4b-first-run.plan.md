@@ -54,7 +54,8 @@ Today a first request needs Postgres, a config file, a seed file and an Anthropi
    - The ephemeral-only variables are refused in durable mode, never warned about and ignored: `GARMR_DEV_KEY` (and `_FILE`), `GARMR_DEV_DAILY_USD`, `GARMR_SEED_FILE` and `GARMR_ALLOW_EPHEMERAL`.
    - The generated dev key keeps going to stderr. The docs say container runtimes store stderr with stdout, and recommend `GARMR_DEV_KEY` beyond a local trial.
    - The CI and release workflows merge before the repo is public. The Scorecard upload, and possibly the arm64 release jobs, fail until it is.
-   - Still open: what `GARMR_DEV_DAILY_USD=0` should mean for free models, and how the PRD's strict latency target is defined.
+   - `GARMR_DEV_DAILY_USD=0` stays a kill switch that refuses everything, free models included, as a $0 budget does everywhere. Free models cost $0, so a positive cap never stops them. "Free models only" is a model allowlist (milestone 6). A token cap for ephemeral mode is added only if needed.
+   - The strict latency target (under 20 ms p99) is per request, one request at a time on a budget. Concurrent requests on one budget queue on its counter rows: reported separately, with their own target in milestone 5 (reservation redesign). The PRD's Success Metrics say so.
 
 ## Design
 

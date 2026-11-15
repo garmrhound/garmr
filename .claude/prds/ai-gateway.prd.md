@@ -41,7 +41,7 @@ We'll know we're right when **3 design partners from the author's customer conve
 |---|---|---|
 | Design partners in production | 3 | Direct confirmation from partners |
 | First proxied request (developer experience, top priority) | Within 5 minutes and 3 commands, starting from `docker run` | Timed run-through on a clean machine |
-| Added latency from the gateway | soft cap (formerly `loose`): under 5 ms p99; hard cap (formerly `strict`): under 20 ms p99 (decided 2026-11-06: the hard cap makes a durable reservation before sending). Excluding provider time; Postgres round trip ≤ 1 ms | Load test against a mock provider (`tests/overshoot`) |
+| Added latency from the gateway | soft cap (formerly `loose`): under 5 ms p99; hard cap (formerly `strict`): under 20 ms p99 (decided 2026-11-06: the hard cap makes a durable reservation before sending). Both are per request, one request at a time on a budget (decided 2026-11-15); concurrent requests on one budget queue on its counter rows, are reported separately in `docs/benchmarks.md`, and get their own target in milestone 5 with the reservation redesign. Excluding provider time; Postgres round trip ≤ 1 ms | Load test against a mock provider (`tests/overshoot`) |
 | Budget overshoot, hard cap (the default) | no more than 5% over the cap; only usage above the estimate can overshoot (measured 1.042× with input 20% over the estimate) | Concurrency test with simultaneous requests at the cap (`tests/overshoot`) |
 | Budget overshoot, soft cap | not bounded: everything in flight when the budget runs out still counts. Recorded, not a target (measured 10–11× with 200 requests at once on a $1 cap) | Same test under soft cap |
 | Admission throughput per org | TBD. Needs validation: the request rate of a realistic agent fleet | Load test with many keys in one org against a mock provider |
@@ -342,7 +342,7 @@ The design inputs for 4b and 5 are already in this PRD: Developer experience, Ar
 
 **Benchmark** (m4b Task 18)
 - Rerun `scripts/bench/run.sh` on an idle machine (ideally Postgres outside Docker Desktop) and replace the loaded results in `docs/benchmarks.md`.
-- Decide whether the strict target (under 20 ms p99) is per single key at concurrency 1 or under concurrent load on one member or team: strict serialises a member's, team's and org's requests on the same counter rows, and at 4 threads on one key p99 was 22 to 42 ms.
+- Strict target: decided 2026-11-15, per request, one at a time on a budget (see Success Metrics). Concurrent requests on one budget get a target in milestone 5. Rerun `scripts/bench/run.sh` on an idle machine to replace the loaded numbers.
 
 **Test infrastructure**
 - `#[sqlx::test]` names its databases after the test path, so several worktrees running `cargo test` against one Postgres collide: sqlx's cleanup at test-binary start drops other runs' `_sqlx_test` databases (SQLSTATE 55006, or 23505), failing `settle_pg` and others at setup. Give each worktree its own master database (CLAUDE.md, Commands), or run one at a time. CI is unaffected (one run per job).

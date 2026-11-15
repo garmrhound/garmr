@@ -129,7 +129,7 @@ With no config file, ephemeral needs no opt-in. A config file without a database
 | Variable | Default | |
 |---|---|---|
 | `GARMR_DEV_KEY` (or `GARMR_DEV_KEY_FILE`) | generated | Pins the key across restarts. It must be a key `garmr keygen` prints: `sk-garmr-` and 64 hex digits. |
-| `GARMR_DEV_DAILY_USD` | `5` | The daily cap, in dollars, exact to the micro-dollar (`12.50`, `0.000001`). `0` refuses everything. |
+| `GARMR_DEV_DAILY_USD` | `5` | The daily cap, in dollars, exact to the micro-dollar (`12.50`, `0.000001`). `0` refuses everything, free models included, as a $0 budget does. A model priced at `"0"` costs nothing, so a positive cap never stops it. |
 
 Without `GARMR_DEV_KEY`, Garmr generates a key at startup and prints it **once, to stderr, as plain text**. It never goes to stdout, where the JSON log goes, and never into a log event: a log shipper that reads stdout never carries it. The log says where it went. Pin the key with `GARMR_DEV_KEY` when you restart often, or when stderr is collected too.
 
