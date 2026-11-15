@@ -148,7 +148,7 @@ Re-prioritised and confirmed 2026-11-06. Order: budgets stay trustworthy first, 
 | 7 | Rate limits per key | Requests and tokens per minute per key, so a runaway agent loop or a leaked key is stopped before it spends. Limits share state across instances once milestone 11 lands. | pending | — |
 | 8 | Google Vertex AI [was 6, part] | Claude and Gemini through Vertex AI with service-account auth, so agents on Google Cloud's agent platform are metered. Moved ahead of the rest of the providers (decided 2026-11-06). | pending | — |
 | 9 | Amazon Bedrock [was 6, part] | Claude and other models through Bedrock's Converse API with SigV4 signing. | pending | — |
-| 10 | Routing, fallback and cheaper-model action [was 5 and 6] | Fallback to another provider only before the first byte of a response. An org may map a model to a cheaper alias; the alias must be priced and must cost no more than the original. Approval and top-up workflows stay parked. | pending | — |
+| 10 | Routing strategies, fallback and cheaper-model action [was 5 and 6; strategies added 2026-11-15] | Routing becomes **strategies** an admin chooses per org, team or route. A model may be served by more than one provider; today's rule of one provider per model per format gives way to a strategy's choice. **Built-in strategies:** static (today's exact-name routing), weighted, health-aware (recent errors, latency and 429s), cost-aware (the cheapest healthy provider of the same model), budget-aware (a cheaper priced alias near a budget limit), and fallback, only before the first byte. **Composition:** strategies combine where it makes sense, for example a fallback chain over health-aware weighted providers, and nonsensical combinations are refused when loaded. **Custom strategies:** admins can write their own. Every strategy is a file that can be kept in git, validated before use, and loaded or reloaded by an admin when needed, with a dry run that shows where sample requests would go. Every strategy respects budgets: it never routes to a provider or model with no price unless `unlisted_models` allows it, and a cheaper-model action never costs more than the original. Approval and top-up workflows stay parked. Design to be done when this milestone starts (see Open Questions). | pending | — |
 | 11 | Deployment and scale-out [was 4] | Gateway and admin as separate binaries and images, with separate Postgres roles. `PORT` support and readiness after the snapshot loads. Cloud Run guide. Multiple instances with shared rate limits and outage counters (leases). | pending | — |
 | 12 | Control-plane UI [was 2c] | Server-rendered web UI inside the admin service: organisations, teams, developers, keys, budgets, price overrides, policies, reconciliation, and the audit log. | pending | — |
 | 13 | Back-pricing unpriced usage | When prices for a previously unpriced model become available (a catalog update or a price override), re-price the ledger's settle entries flagged `unpriced` (forwarded models recorded at $0, milestone 4), move the dollar spend counters by the difference, write one audited adjustment entry per request (append-only, never editing the settle entry), and report what changed. | pending | — |
@@ -190,6 +190,14 @@ Open items when this session ended. Start the next session here.
 - The CLAUDE.md wording "`Outage::stats` (one lock)" is slightly inaccurate.
 
 ## Open Questions
+- **Routing strategies (milestone 10).** Decide when that milestone starts:
+  - **The custom-strategy format:** declarative TOML or YAML rules, an embedded script (Rhai or Lua), or WebAssembly. Each trades power against safety, sandboxing and determinism.
+  - **The strategy contract:** what a strategy may read (request facts, model, identity, budget remaining, provider health and prices) and what it returns (an ordered list of provider and model choices).
+  - **Composition:** which built-ins combine, and in what order (filter, rank, choose, fall back).
+  - **Loading:** from files in git via config, via the admin API, or both. Versioned and audited like price overrides, with rollback.
+  - **Scope:** where a strategy attaches (gateway, org, team, key or route) and which one wins.
+  - **Shared health state across instances:** milestone 11 leases.
+  - **Testing:** a dry-run endpoint and a replay of recent ledger requests.
 - [x] **One company per deployment, or many?** Decided: one company per deployment, with an organisation level in the data model.
 - [x] **License**: Decided: Apache-2.0. Paid enterprise features may later ship separately under another license (open core).
 - [x] **Request format**: Decided: both Anthropic native and OpenAI-compatible.
