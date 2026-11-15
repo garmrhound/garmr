@@ -10,6 +10,7 @@ use uuid::Uuid;
 use super::{
     AdminError, ChangeContext, EntityKind,
     audit::{self, Change},
+    lookup,
     model::{AdminKey, admin_key_columns},
 };
 use crate::{identity::hash_key, keygen::GeneratedKey};
@@ -38,13 +39,15 @@ pub fn is_admin_key_shaped(presented: &str) -> bool {
 ///
 /// # Errors
 /// [`AdminError::Conflict`] if the name is taken; [`AdminError::Invalid`]
-/// for a bad name or an expiry that isn't in the future.
+/// for a bad name (one shaped like a UUID: `admin_keys_name_not_uuid`) or an
+/// expiry that isn't in the future.
 pub async fn create_admin_key(
     conn: &mut PgConnection,
     ctx: &ChangeContext,
     name: &str,
     expires_at: Option<OffsetDateTime>,
 ) -> Result<(AdminKey, GeneratedKey), AdminError> {
+    lookup::refuse_uuid_shaped(name, "admin_keys_name_not_uuid")?;
     let generated =
         GeneratedKey::generate_with_prefix(ADMIN_KEY_PREFIX).map_err(AdminError::Random)?;
     let mut tx = conn.begin().await?;

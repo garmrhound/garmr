@@ -192,6 +192,22 @@ async fn the_catalog_view_shows_any_configured_provider_s_prices(pool: PgPool) {
     assert!(default["rates_micros_per_mtok"]["input"].as_i64() > Some(0));
     assert!(astra["long_context_above"].as_u64().is_some());
     assert_eq!(astra["tiers"]["ultrafast"]["chat_completions"], false);
+    for (micros, usd) in [
+        ("rates_micros_per_mtok", "rates_usd_per_mtok"),
+        ("long_context", "long_context_usd_per_mtok"),
+    ] {
+        for field in ["input", "cached_input", "output"] {
+            let dollars = default[usd][field].as_str().expect("decimal dollars");
+            let exact = garmr::money::Micros::parse_usd(dollars)
+                .expect("parses")
+                .get();
+            assert_eq!(
+                Some(exact),
+                default[micros][field].as_i64(),
+                "{usd}.{field}"
+            );
+        }
+    }
 
     assert_eq!(ollama.status, StatusCode::OK, "{ollama:?}");
     assert_eq!(ollama.body["source"], "configured");

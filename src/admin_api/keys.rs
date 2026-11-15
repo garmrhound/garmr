@@ -17,7 +17,11 @@ use super::{
     extract::{Body, Id, Listed, PageParams, Params},
 };
 use crate::{
-    admin::{self, Key, queries},
+    admin::{
+        self, Key,
+        lookup::{self, EntityRef},
+        queries,
+    },
     request_id::RequestId,
 };
 
@@ -102,9 +106,10 @@ pub async fn revoke_key(
     State(state): State<AdminState>,
     Extension(id): Extension<RequestId>,
     Extension(actor): Extension<Actor>,
-    Id(key_id): Id<Uuid>,
+    Id(key): Id<EntityRef>,
 ) -> Result<Json<Key>, ApiError> {
     let mut conn = state.conn().await?;
+    let key_id = lookup::key_id(&mut conn, &key).await?;
     let key = admin::revoke_key(&mut conn, &change(&actor, &id), key_id).await?;
     Ok(Json(key))
 }
@@ -121,10 +126,11 @@ pub async fn update_key(
     State(state): State<AdminState>,
     Extension(id): Extension<RequestId>,
     Extension(actor): Extension<Actor>,
-    Id(key_id): Id<Uuid>,
+    Id(key): Id<EntityRef>,
     Body(update): Body<KeyChange>,
 ) -> Result<Json<Key>, ApiError> {
     let mut conn = state.conn().await?;
+    let key_id = lookup::key_id(&mut conn, &key).await?;
     let key =
         admin::set_key_expiry(&mut conn, &change(&actor, &id), key_id, update.expires_at).await?;
     Ok(Json(key))

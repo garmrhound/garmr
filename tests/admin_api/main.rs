@@ -15,4 +15,5 @@ mod input;
 mod limits;
 mod logs;
 mod providers;
+mod slugs;
 mod spec;

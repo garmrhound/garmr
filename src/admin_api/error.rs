@@ -193,6 +193,7 @@ impl From<AdminError> for ApiError {
         let message = error.to_string();
         let (status, kind) = match &error {
             AdminError::NotFound(_) => (StatusCode::NOT_FOUND, "not_found"),
+            AdminError::Ambiguous(_) => (StatusCode::CONFLICT, "ambiguous"),
             AdminError::Inactive(_) => (StatusCode::CONFLICT, "inactive"),
             AdminError::Conflict { .. } => (StatusCode::CONFLICT, "conflict"),
             AdminError::TooManyKeys => (StatusCode::CONFLICT, "limit_reached"),
@@ -268,7 +269,7 @@ impl From<PathRejection> for ApiError {
             tracing::error!(error = %rejection.body_text(), "admin route is miswired");
             return internal();
         }
-        Self::bad_request("an id in the path is not a valid UUID")
+        Self::bad_request("a membership in the path must be its id (a UUID)")
     }
 }
 

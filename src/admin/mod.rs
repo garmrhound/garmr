@@ -35,6 +35,7 @@ mod audit;
 mod directory;
 mod keys;
 mod limits;
+pub mod lookup;
 mod model;
 pub mod queries;
 pub mod seed;
@@ -128,6 +129,10 @@ impl fmt::Display for EntityKind {
 pub enum AdminError {
     #[error("{0} not found")]
     NotFound(EntityKind),
+    /// A name (a team or developer slug, a key label) more than one row
+    /// shares. The admin API answers 409.
+    #[error("more than one {0} has this name; use its id")]
+    Ambiguous(EntityKind),
     /// The entity, or a parent it needs, is archived, removed or revoked.
     #[error("{0} is archived, removed or revoked")]
     Inactive(EntityKind),
