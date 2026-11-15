@@ -23,6 +23,14 @@ confidence-threshold = 0.8
 [bans]
 multiple-versions = "warn"
 wildcards = "deny"
+# Garmr has one TLS stack: rustls on aws-lc-rs (reqwest and sqlx). A crate that
+# brings OpenSSL or ring in must be a deliberate change to this list.
+deny = [
+    { name = "openssl" },
+    { name = "openssl-sys" },
+    { name = "native-tls" },
+    { name = "ring" },
+]
 
 [sources]
 unknown-registry = "deny"

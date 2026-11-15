@@ -141,7 +141,7 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends musl-tools
           rustup toolchain install "$RUST" --profile minimal --target "$TARGET"
-      # Native on each runner; the C parts (aws-lc, ring) are compiled with
+      # Native on each runner; the C parts (aws-lc) are compiled with
       # musl-gcc, so nothing links glibc.
       - name: Build
         run: env "CC_${TARGET//-/_}=musl-gcc" cargo "+$RUST" build --release --locked --target "$TARGET" --bin garmr
