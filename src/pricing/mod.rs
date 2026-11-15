@@ -142,6 +142,10 @@ pub enum Priced {
     Unpriced(Unpriced),
 }
 
+/// The ledger flag on a settle no price book could price (a forwarded
+/// unlisted model), recorded at $0 until back-priced (milestone 13).
+pub const UNPRICED_FLAG: &str = "unpriced";
+
 /// What a priced amount rests on beyond the response, for the ledger.
 #[must_use]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -156,6 +160,11 @@ pub struct PriceNotes {
     /// The rates applied are $0 because configured (self-hosted) rates say
     /// so: free by policy, not a price that came to nothing.
     pub configured_free: bool,
+    /// Nothing priced it: a model forwarded by `unlisted_models =
+    /// "forward"` that no price book prices, counted at $0 until
+    /// back-priced (milestone 13). Never set by pricing itself, only by
+    /// settlement (`budget::settle`); also the ledger flag of that name.
+    pub unpriced: bool,
 }
 
 impl PriceNotes {
@@ -164,6 +173,7 @@ impl PriceNotes {
         assumed_service_tier: false,
         assumed_model: false,
         configured_free: false,
+        unpriced: false,
     };
 
     /// The ledger flags for these notes. `configured_free` is not a flag:
@@ -172,6 +182,7 @@ impl PriceNotes {
         [
             (self.assumed_service_tier, "assumed_service_tier"),
             (self.assumed_model, "assumed_model"),
+            (self.unpriced, UNPRICED_FLAG),
         ]
         .into_iter()
         .filter_map(|(set, flag)| set.then_some(flag))

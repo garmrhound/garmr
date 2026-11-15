@@ -172,8 +172,7 @@ impl PgBudgetGate {
             return Err(AdmitError::NoPriceBook);
         };
         let costed = request
-            .facts
-            .cost(prices, request.body_len, at, self.default_tool_uses)
+            .cost(prices, self.default_tool_uses)
             .map_err(|unpriced| {
                 tracing::warn!(
                     reason = unpriced.as_str(),
@@ -205,6 +204,7 @@ impl PgBudgetGate {
                 held: charge.micros,
                 held_tokens: charge.tokens,
                 model_listed: costed.model_listed,
+                unpriced: costed.unpriced,
                 prices: Arc::clone(prices),
                 over_limit: false,
                 during_outage: false,

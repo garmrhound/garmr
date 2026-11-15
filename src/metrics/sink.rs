@@ -46,6 +46,9 @@ impl MetricsSink {
         if let Some(settlement) = budget_spend(record) {
             let micros = u64::try_from(settlement.amount.get()).unwrap_or(0);
             self.metrics.spend(series, micros, settlement.tokens);
+            if settlement.notes.unpriced {
+                self.metrics.unpriced(provider);
+            }
         }
     }
 }

@@ -10,6 +10,7 @@
 //! | `unreported_output_tokens` | when not zero | how far `total_tokens` exceeded prompt + completion |
 //! | `configured_free` | when set | `true`: configured (self-hosted) rates of $0, not a price that came to nothing |
 //! | `assumed_model` | when set | `true`: also the ledger flag of that name |
+//! | `unpriced` | when set | `true`: a forwarded model nothing priced, at $0 until back-priced (milestone 13); also the ledger flag of that name. The requested and response models are already columns |
 //!
 //! Anthropic settles write no detail (`NULL`): every Anthropic dimension has
 //! its own column. The schema allows any object up to 4096 bytes
@@ -56,6 +57,9 @@ fn openai_detail(detail: &OpenAiUsage, notes: PriceNotes) -> Map<String, Value> 
     }
     if notes.assumed_model {
         object.insert("assumed_model".into(), true.into());
+    }
+    if notes.unpriced {
+        object.insert("unpriced".into(), true.into());
     }
     object
 }
@@ -146,7 +150,7 @@ mod tests {
     }
 
     #[test]
-    fn unreported_output_configured_free_and_assumed_model_are_written_when_set() {
+    fn unreported_output_configured_free_assumed_model_and_unpriced_are_written_when_set() {
         // Arrange
         let usage = openai(OpenAiUsage {
             unreported_output_tokens: 5,
@@ -157,6 +161,7 @@ mod tests {
             assumed_service_tier: true,
             assumed_model: true,
             configured_free: true,
+            unpriced: true,
         };
 
         // Act
@@ -173,6 +178,7 @@ mod tests {
                 "unreported_output_tokens": 5,
                 "configured_free": true,
                 "assumed_model": true,
+                "unpriced": true,
             })
         );
     }
@@ -191,6 +197,7 @@ mod tests {
             assumed_service_tier: true,
             assumed_model: true,
             configured_free: true,
+            unpriced: true,
         };
 
         // Act

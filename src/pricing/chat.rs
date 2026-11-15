@@ -29,6 +29,9 @@
 //!   is [`Unpriced::UnknownModel`]. With no default it is unknown. When the
 //!   applied rates are $0, the charge is marked
 //!   [`PriceNotes::configured_free`].
+//! - A hosted catalog prices a dated snapshot, `<listed id>-YYYY-MM-DD`
+//!   (a real date), as the listed model, in the estimate, the reservation
+//!   and settlement. Configured prices match exact names only.
 //! - An override's discount applies; an override with rates is left out
 //!   whole, discount included (the rate columns are Anthropic-shaped).
 //! - The reservation uses the model's dearest reachable tier, its
@@ -332,13 +335,21 @@ impl ChatPrices {
     }
 
     /// The listed entry for `model_id` in force on `day`, never the default.
+    /// In a hosted catalog a dated snapshot (`<id>-YYYY-MM-DD`) is its
+    /// listed base model: providers bill snapshots at the base's price.
     fn listed(&self, model_id: &str, day: Date) -> Option<&ChatModel> {
-        self.models
-            .iter()
-            .filter(|model| {
-                model.effective_from <= day && model.ids.iter().any(|id| id == model_id)
-            })
-            .max_by_key(|model| model.effective_from)
+        let exact = |name: &str| {
+            self.models
+                .iter()
+                .filter(|model| {
+                    model.effective_from <= day && model.ids.iter().any(|id| id == name)
+                })
+                .max_by_key(|model| model.effective_from)
+        };
+        exact(model_id).or_else(|| match self.source {
+            PriceSource::Hosted => model_name::dated_base(model_id).and_then(exact),
+            PriceSource::Configured => None,
+        })
     }
 
     /// The model to price a response reporting `response`, for a request
@@ -516,6 +527,7 @@ impl PriceBook {
                 configured_free: prices.source == PriceSource::Configured
                     && rates.input == Micros::ZERO
                     && rates.output == Micros::ZERO,
+                unpriced: false,
             },
         })
     }
@@ -776,3 +788,7 @@ mod view;
 #[cfg(test)]
 #[path = "chat_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "snapshot_tests.rs"]
+mod snapshot_tests;

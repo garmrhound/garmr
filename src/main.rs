@@ -223,6 +223,14 @@ async fn run(config_path: &Path) -> anyhow::Result<()> {
 /// One line per provider (never its URL, which may hold credentials), and a
 /// warning for any that sends in the clear beyond loopback.
 fn log_providers(providers: &Providers) {
+    if let Some(forward) = providers.forward() {
+        tracing::warn!(
+            provider = forward.slug(),
+            "unlisted_models = \"forward\": models no provider lists go to this provider; one \
+             nothing prices counts against token budgets only, never dollar budgets, until \
+             back-priced (see docs/operations.md, \"Models no provider lists\")"
+        );
+    }
     for provider in providers.iter() {
         tracing::info!(
             provider = provider.slug(),

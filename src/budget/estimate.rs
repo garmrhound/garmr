@@ -39,6 +39,10 @@ pub struct Costed {
     /// The requested model is in the catalog. If not, the estimate used the
     /// catalog's largest limits and dearest rates.
     pub model_listed: bool,
+    /// Nothing prices the model, so `amount` is $0: an OpenAI Chat model
+    /// no provider lists, forwarded (`unlisted_models = "forward"`).
+    /// Admission holds its tokens only (`AdmitFacts::cost`).
+    pub unpriced: bool,
 }
 
 /// Sizes a request from its facts and body length.
@@ -95,6 +99,7 @@ pub fn cost(
         estimate,
         amount,
         model_listed,
+        unpriced: false,
     })
 }
 
@@ -153,6 +158,7 @@ pub fn cost_chat(
         estimate,
         amount,
         model_listed,
+        unpriced: false,
     })
 }
 

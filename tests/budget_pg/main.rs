@@ -85,6 +85,7 @@ async fn admit_as(
 ) -> Result<Admission, AdmitError> {
     let facts = RequestFacts::parse(body().as_bytes()).expect("facts");
     gate.admit(AdmitRequest {
+        forwarded: false,
         request_id: id,
         identity: who,
         provider: garmr::provider::ANTHROPIC,
@@ -686,6 +687,7 @@ async fn an_unpriced_model_is_refused_only_under_the_block_policy(pool: PgPool) 
         .expect("facts");
     let admit_unknown = async |who: Identity| {
         gate.admit(AdmitRequest {
+            forwarded: false,
             request_id: &RequestId::generate(),
             identity: &who,
             provider: garmr::provider::ANTHROPIC,
@@ -731,6 +733,7 @@ async fn a_provider_without_a_price_book_is_refused_and_holds_nothing(pool: PgPo
     // Act
     let refused = gate
         .admit(AdmitRequest {
+            forwarded: false,
             request_id: &RequestId::generate(),
             identity: &who,
             provider: "ollama",
@@ -1382,6 +1385,7 @@ async fn an_unpriced_model_refusal_is_counted(pool: PgPool) {
     // Act
     let refused = gate
         .admit(AdmitRequest {
+            forwarded: false,
             request_id: &RequestId::generate(),
             identity: &who,
             provider: garmr::provider::ANTHROPIC,

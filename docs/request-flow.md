@@ -324,11 +324,11 @@ sequenceDiagram
     A->>H: request + identity + request ID
     H->>Rec: start(…), error shape OpenAI
     H->>H: ChatFacts::parse (blocking thread above 1 MiB)<br/>bad field → 400 with its param
-    H->>H: providers.route(OpenAiChat, model.exact)<br/>none (unlisted, Claude, malformed, missing) → 404 model_not_found
+    H->>H: providers.route(OpenAiChat, model.exact)<br/>listed → its provider; unlisted → the forward provider, if any<br/>none (unlisted with no forward, malformed, missing) → 404 model_not_found
     H->>Rec: with_model(label), with_provider(slug)
     H->>H: ChatRewrite::for_provider (a config gap → 500, nothing held)
     H->>G: admit(provider = slug, chat estimate)
-    G-->>H: ticket + view (or 403 insufficient_quota / 503)
+    G-->>H: ticket + view (or 403 insufficient_quota / 503)<br/>forwarded and unpriced: tokens held, $0 (403 model_not_priced under block)
     H->>H: rewrite.apply(body): include_usage on streams,<br/>max_tokens for config-priced providers<br/>failure → 500, record not_sent: the hold is released
     H->>P: POST {base_url}/chat/completions<br/>content-type, accept + the provider's Bearer key (or none)<br/>Content-Length of the rewritten body
     P-->>H: 200 JSON or SSE + x-request-id
@@ -337,6 +337,8 @@ sequenceDiagram
     H-->>C: OpenAI's allowlisted headers + x-garmr-budget-*<br/>(an upstream x-garmr-* is dropped; 401/403 → 502)
     B->>Rec: finish_body(report): usage, the usage chunk passed through
 ```
+
+A model no provider lists is a 404 unless one provider sets `unlisted_models = "forward"`; then it goes there, and if nothing prices it, it is held on tokens only and settles at its real tokens and $0, flagged `unpriced`. The rules, and how they compose with `on_unknown_model`, are in [usage accounting](usage-accounting.md#forwarded-unlisted-models).
 
 ## Status codes at a glance
 

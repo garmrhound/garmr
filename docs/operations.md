@@ -81,7 +81,7 @@ sequenceDiagram
     M->>M: parse args (no args = serve)
     M->>L: log_filter(RUST_LOG) + force usage=info
     M->>C: Config::load(GATEWAY_CONFIG or config/gateway.toml)
-    C->>C: TOML → validate: unknown fields, timeouts,<br/>database settings, no [[keys]] table,<br/>[[providers]] (slugs, models, cleartext, key variables)
+    C->>C: TOML → validate: unknown fields, timeouts,<br/>database settings, no [[keys]] table,<br/>[[providers]] (slugs, models, cleartext, key variables,<br/>at most one unlisted_models = "forward")
     C->>C: the Anthropic key, each provider's api_key_env<br/>and DATABASE_URL from env or *_FILE (trimmed)
     alt invalid config or missing secret
         C-->>M: error → log + exit 1
@@ -193,6 +193,29 @@ Points to know:
 - **Behind a load balancer, the logged peer IP is the balancer's.** `X-Forwarded-For` is deliberately ignored.
 - Garmr has **no rate limiting yet**, and a key passed in the environment is visible through `docker inspect`. The README's "Not there yet" list covers both.
 
+## Models no provider lists
+
+On `/v1/chat/completions`, a model no `[[providers]]` entry lists is a `404 model_not_found` and is never sent: `unlisted_models = "refuse"`, the default. To let one provider take such names (a new OpenAI model before the catalog has it, say), set it on that provider:
+
+```toml
+[[providers]]
+slug = "openai"
+format = "openai_chat"
+base_url = "https://api.openai.com/v1"
+api_key_env = "OPENAI_API_KEY"
+catalog = "openai"
+unlisted_models = "forward"
+```
+
+- At most one provider may forward, and never `anthropic`. A self-hosted provider that forwards needs `default_model`, which then prices and caps what it forwards.
+- Each org still decides: `on_unknown_model = "block"` refuses a forwarded model nothing prices (`403 model_not_priced`, nothing held).
+- Otherwise such a request counts against **token budgets only**. It settles at its real tokens and $0, flagged `unpriced` in the ledger, until milestone 13 back-prices it. Dollar budgets don't see it: give a team a token budget if it may use forwarded models.
+- Find them with `SELECT … FROM ledger_entries WHERE kind = 'settle' AND 'unpriced' = ANY(flags)`, and watch `garmr_unpriced_requests_total{provider}`. Garmr logs a warning at startup while a provider forwards.
+- A dated snapshot of a catalog model (`gpt-6-astra-2026-11-01`) is never unlisted: it is priced as the listed model, forwarding or not.
+- Considered and deferred to milestone 13: refusing forwarded requests from an identity with dollar budgets only. Today such a request is admitted with nothing capping it but token budgets.
+
+The full rules are in [usage accounting](usage-accounting.md#forwarded-unlisted-models).
+
 ## Budget store outages
 
 ADR 0004's `on_store_unavailable` policy decides what happens when Postgres can't be reached. A broken connection (refused, reset, a handshake cut short, the server shutting down) marks the store down. A timeout or an exhausted pool could be either an outage or contention, so that request gets a `503` and the writer probes Postgres on a fresh connection: only a failed probe marks the store down. Any other database error is a `503` for that one request.
@@ -252,6 +275,7 @@ Counters count from the start of the process, and every family is written from t
 | `garmr_requests_total` | counter | `provider`, `team`, `model`, `status`, `developer`* | Authenticated requests that finished (one usage record each). `status` is `none` if no response was sent. Requests with no valid key aren't counted. |
 | `garmr_spend_usd_micros_total` | counter | `provider`, `team`, `model`, `developer`* | Spend counted against budgets, in micro-dollars, as each request finishes. |
 | `garmr_tokens_total` | counter | `provider`, `team`, `model`, `developer`* | Tokens counted against budgets, as above. |
+| `garmr_unpriced_requests_total` | counter | `provider` | Requests settled at $0 flagged `unpriced`: models forwarded by `unlisted_models = "forward"` that nothing prices. They count against token budgets only, until milestone 13 back-prices them ([models no provider lists](#models-no-provider-lists)). |
 | `garmr_admission_refusals_total` | counter | `reason` | Requests turned away before reaching the provider, by reason (below). |
 | `garmr_admission_duration_seconds` | histogram | | Time to admit or refuse a request, the budget check (buckets from 1 ms to 2.5 s). |
 | `garmr_request_duration_seconds` | histogram | | Time from request to the end of the response, streams included (buckets from 0.1 s to 10 min). |
@@ -280,7 +304,7 @@ Refusal reasons, the `reason` label of `garmr_admission_refusals_total`:
 | Reason | Meaning |
 |---|---|
 | `exhausted` | A budget refused the request: any scope, the organisation's included. |
-| `model_not_priced` | The model is not in the price catalog, and `on_unknown_model` is `block`. |
+| `model_not_priced` | The model is not in the price catalog, and `on_unknown_model` is `block`; on `/v1/chat/completions`, a model forwarded by `unlisted_models = "forward"` that nothing prices. |
 | `unpriceable` | The request's cost can't be estimated (a 500). |
 | `backlog` | Settlements are at the high-water mark. |
 | `outage_block` | The store is down and the outage policy is `block`. |
@@ -292,7 +316,7 @@ Refusal reasons, the `reason` label of `garmr_admission_refusals_total`:
 
 Notes on the numbers:
 
-- **Labels.** `provider`, `team` and `model` on requests and spend. `provider` is the configured slug that served the request (`anthropic`, `openai`, `ollama`, …), or `none` for a request never routed (on `/v1/chat/completions`, a model no provider lists). `model` is the one the provider reported (the requested one if it reported none), by its exact name; a model that provider's catalog or configured `models` don't list is `other`. So a model is labelled only under the provider that lists it, and a self-hosted model counts under its own name (before milestone 4, every non-Anthropic model was `other`). The slugs `other` and `none` are refused in config for that reason.
+- **Labels.** `provider`, `team` and `model` on requests and spend. `provider` is the configured slug that served the request (`anthropic`, `openai`, `ollama`, …), or `none` for a request never routed (on `/v1/chat/completions`, a model no provider lists and none forwards). A model forwarded by `unlisted_models = "forward"` is labelled `model="other"` under the forwarding provider, with its real tokens and, if nothing prices it, spend 0. `model` is the one the provider reported (the requested one if it reported none), by its exact name; a model that provider's catalog or configured `models` don't list is `other`. So a model is labelled only under the provider that lists it, and a self-hosted model counts under its own name (before milestone 4, every non-Anthropic model was `other`). The slugs `other` and `none` are refused in config for that reason.
 - **Cardinality.** Each labelled family holds at most 10,000 label sets. Past that, a new set is counted under `other` (for team, model and developer; the provider and status stay, both from a small fixed set). Label values come only from the snapshot, the config and the catalogs.
 - **Series identity changed in milestone 4.** Every request, spend and token series gained `provider`, Anthropic's included (`provider="anthropic"`). Prometheus sees these as new series: counters restart from zero under the new label set at the upgrade, and the old series go stale. Queries that aggregate (`sum by (team)`) are unaffected; a panel, recording rule or alert that matches the exact old label set needs `provider` added, or `sum without (provider)`.
 - **Spend counts when the request finishes.** If a settlement is later lost, its spend stays in `garmr_spend_usd_micros_total` and `garmr_settlements_lost_total` goes up.

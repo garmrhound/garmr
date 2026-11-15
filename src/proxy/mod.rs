@@ -97,7 +97,10 @@ pub async fn messages(
         Err(error) => return recorder.fail(error, None, false),
     };
     let recorder = recorder.with_model(facts.model.clone());
-    let (recorder, view) = match exchange.admit(recorder, facts.into(), body.len()).await {
+    let (recorder, view) = match exchange
+        .admit(recorder, facts.into(), body.len(), false)
+        .await
+    {
         Ok(admitted) => admitted,
         Err(refused) => return *refused,
     };
@@ -153,6 +156,7 @@ impl<'a> Exchange<'a> {
         recorder: UsageRecorder,
         facts: AdmitFacts,
         body_len: usize,
+        forwarded: bool,
     ) -> Result<(UsageRecorder, BudgetView), Box<Response>> {
         AdmissionTask {
             gate: Arc::clone(&self.state.budget),
@@ -163,6 +167,7 @@ impl<'a> Exchange<'a> {
             facts,
             body_len,
             started_at: self.started_at,
+            forwarded,
             shape: self.shape,
         }
         .run(recorder)
@@ -349,6 +354,8 @@ struct AdmissionTask {
     facts: AdmitFacts,
     body_len: usize,
     started_at: UtcDateTime,
+    /// Routed only because its provider forwards unlisted models.
+    forwarded: bool,
     shape: ErrorShape,
 }
 
@@ -371,6 +378,7 @@ impl AdmissionTask {
                 let admitted = self
                     .gate
                     .admit(AdmitRequest {
+                        forwarded: self.forwarded,
                         request_id: &self.request_id,
                         identity: &self.identity,
                         provider: &self.provider,

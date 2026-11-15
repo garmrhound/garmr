@@ -70,6 +70,7 @@ async fn admit_chat(gate: &PgBudgetGate, who: &Identity, id: &RequestId, model: 
     let body = format!(r#"{{"model":"{model}","max_tokens":100,"messages":[]}}"#);
     let facts = ChatFacts::parse(body.as_bytes()).expect("facts");
     gate.admit(AdmitRequest {
+        forwarded: false,
         request_id: id,
         identity: who,
         provider: OLLAMA,

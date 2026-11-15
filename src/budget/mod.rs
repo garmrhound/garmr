@@ -51,6 +51,43 @@ pub struct AdmitRequest<'a> {
     /// When the request started: it is priced, and its spend counted, as of
     /// this moment, even if it ends in a later period.
     pub started_at: UtcDateTime,
+    /// No provider lists the model: routing sent it to the provider with
+    /// `unlisted_models = "forward"` ([`crate::provider::Routed`]). Only
+    /// such a request can be admitted unpriced ([`AdmitRequest::cost`]).
+    pub forwarded: bool,
+}
+
+impl AdmitRequest<'_> {
+    /// Sizes and prices the request with `prices` ([`AdmitFacts::cost`]).
+    ///
+    /// A forwarded request for a model the book can't price is
+    /// [`estimate::Costed::unpriced`]: the token estimate stands (the
+    /// catalog's largest limits when uncapped), the amount is $0, so it is
+    /// held against token budgets only. The org's `on_unknown_model =
+    /// "block"` still refuses it, as `!model_listed`. Any other unlisted
+    /// model (an unknown Claude model, or a listed one not yet in force)
+    /// keeps its reservation at the dearest rates.
+    ///
+    /// # Errors
+    /// As [`AdmitFacts::cost`].
+    pub fn cost(
+        &self,
+        prices: &PriceBook,
+        default_tool_uses: u64,
+    ) -> Result<estimate::Costed, Unpriced> {
+        let costed = self
+            .facts
+            .cost(prices, self.body_len, self.started_at, default_tool_uses)?;
+        Ok(if self.forwarded && !costed.model_listed {
+            estimate::Costed {
+                amount: Micros::ZERO,
+                unpriced: true,
+                ..costed
+            }
+        } else {
+            costed
+        })
+    }
 }
 
 /// A request's facts, in the wire format it arrived in. Admission sizes
@@ -127,6 +164,11 @@ pub struct Admission {
     pub held_tokens: u64,
     /// The requested model is in the price catalog.
     pub model_listed: bool,
+    /// Nothing prices the model (a forwarded unlisted OpenAI Chat model):
+    /// $0 estimated and held, its tokens held. It settles at its real
+    /// tokens and $0, flagged `unpriced`, unless the response names a model
+    /// the book prices (`budget::settle`).
+    pub unpriced: bool,
     /// Admitted past a limit under the `alert` policy; the ledger flags it
     /// `over_limit`.
     pub over_limit: bool,
@@ -162,6 +204,7 @@ impl std::fmt::Debug for Admission {
             .field("held", &self.held)
             .field("held_tokens", &self.held_tokens)
             .field("model_listed", &self.model_listed)
+            .field("unpriced", &self.unpriced)
             .field("over_limit", &self.over_limit)
             .field("during_outage", &self.during_outage)
             .field("view", &self.view)
@@ -179,6 +222,7 @@ impl PartialEq for Admission {
             && self.held == other.held
             && self.held_tokens == other.held_tokens
             && self.model_listed == other.model_listed
+            && self.unpriced == other.unpriced
             && self.over_limit == other.over_limit
             && self.during_outage == other.during_outage
             && self.view == other.view
@@ -318,13 +362,7 @@ impl BudgetGate for AllowAll {
             return Box::pin(std::future::ready(Err(AdmitError::NoPriceBook)));
         }
         let admitted = request
-            .facts
-            .cost(
-                &self.prices,
-                request.body_len,
-                request.started_at,
-                self.default_tool_uses,
-            )
+            .cost(&self.prices, self.default_tool_uses)
             .map(|costed| Admission {
                 enforcement: Enforcement::Loose,
                 started_at: request.started_at,
@@ -333,6 +371,7 @@ impl BudgetGate for AllowAll {
                 held: Micros::ZERO,
                 held_tokens: 0,
                 model_listed: costed.model_listed,
+                unpriced: costed.unpriced,
                 over_limit: false,
                 during_outage: false,
                 view: BudgetView::default(),
@@ -391,6 +430,7 @@ pub(crate) mod test_support {
             held: Micros::new(500_000),
             held_tokens: 164,
             model_listed: true,
+            unpriced: false,
             over_limit: false,
             during_outage: false,
             view: BudgetView::default(),
@@ -461,6 +501,7 @@ mod tests {
         // Act
         let admission = gate
             .admit(AdmitRequest {
+                forwarded: false,
                 request_id: &request_id,
                 identity: &identity,
                 provider: crate::provider::ANTHROPIC,
@@ -496,6 +537,7 @@ mod tests {
         // Act
         let refused = gate
             .admit(AdmitRequest {
+                forwarded: false,
                 request_id: &request_id,
                 identity: &identity,
                 provider: "ollama",
@@ -511,5 +553,124 @@ mod tests {
             GatewayError::from(AdmitError::NoPriceBook),
             GatewayError::ModelNotPriced
         ));
+    }
+
+    fn openai_book() -> PriceBook {
+        PriceBook::new(
+            Arc::new(Catalog::built_in_named("openai").expect("catalog")),
+            Vec::new(),
+        )
+    }
+
+    fn chat(body: &str) -> AdmitFacts {
+        AdmitFacts::Chat(ChatFacts::parse(body.as_bytes()).expect("facts"))
+    }
+
+    const CHAT_AT: UtcDateTime = utc_datetime!(2026-11-15 12:00);
+
+    /// `facts` costed by `prices` at `at`, `forwarded` or not.
+    fn costed(
+        prices: &PriceBook,
+        facts: &AdmitFacts,
+        body_len: usize,
+        at: UtcDateTime,
+        forwarded: bool,
+    ) -> estimate::Costed {
+        let (request_id, identity) = (RequestId::generate(), alice());
+        AdmitRequest {
+            request_id: &request_id,
+            identity: &identity,
+            provider: "openai",
+            facts,
+            body_len,
+            started_at: at,
+            forwarded,
+        }
+        .cost(prices, 0)
+        .expect("costed")
+    }
+
+    #[test]
+    fn a_forwarded_model_nothing_prices_costs_nothing_but_keeps_its_token_estimate() {
+        // Arrange: a forwarded name the OpenAI catalog doesn't list, no cap.
+        let prices = openai_book();
+        let facts = chat(r#"{"model":"gpt-5.4-nano","n":2}"#);
+        let largest = prices.limits(None, CHAT_AT);
+
+        // Act
+        let costed = costed(&prices, &facts, 3_000, CHAT_AT, true);
+
+        // Assert: bytes ÷ 3 in, the catalog's largest output per choice.
+        assert!(costed.unpriced);
+        assert!(!costed.model_listed);
+        assert_eq!(costed.amount, Micros::ZERO);
+        assert_eq!(costed.estimate.input_tokens, 1_000);
+        assert_eq!(costed.estimate.output_tokens, 2 * largest.max_output);
+    }
+
+    #[test]
+    fn a_capped_forwarded_model_nothing_prices_holds_its_cap() {
+        // Arrange
+        let prices = openai_book();
+        let facts = chat(r#"{"model":"gpt-5.4-nano","max_completion_tokens":16}"#);
+
+        // Act
+        let costed = costed(&prices, &facts, 300, CHAT_AT, true);
+
+        // Assert
+        assert!(costed.unpriced);
+        assert_eq!(costed.estimate.output_tokens, 16);
+        assert_eq!(costed.estimate.input_tokens, 100);
+    }
+
+    #[test]
+    fn a_listed_chat_model_is_priced_as_before_forwarded_or_not() {
+        // Arrange
+        let prices = openai_book();
+        let facts = chat(r#"{"model":"gpt-6-luna","max_tokens":16}"#);
+
+        for forwarded in [false, true] {
+            // Act
+            let costed = costed(&prices, &facts, 300, CHAT_AT, forwarded);
+
+            // Assert
+            assert!(!costed.unpriced);
+            assert!(costed.model_listed);
+            assert!(costed.amount > Micros::ZERO);
+        }
+    }
+
+    #[test]
+    fn a_listed_model_not_yet_in_force_on_a_refusing_provider_is_never_held_at_nothing() {
+        // Arrange: Luna's catalog entry starts after this request; routed
+        // by its listed name, so not forwarded.
+        let prices = openai_book();
+        let facts = chat(r#"{"model":"gpt-6-luna","max_tokens":16}"#);
+        let before = utc_datetime!(2026-01-01 12:00);
+
+        // Act
+        let costed = costed(&prices, &facts, 300, before, false);
+
+        // Assert: the dearest-rate reservation, as for any unlisted model.
+        assert!(!costed.model_listed);
+        assert!(!costed.unpriced);
+        assert!(costed.amount > Micros::ZERO);
+    }
+
+    #[test]
+    fn an_unknown_claude_model_is_still_reserved_at_the_dearest_rates() {
+        // Arrange
+        let facts: AdmitFacts =
+            RequestFacts::parse(br#"{"model":"claude-unknown","max_tokens":16}"#)
+                .expect("facts")
+                .into();
+
+        // Act
+        let costed = facts.cost(&prices(), 300, CHAT_AT, 0).expect("costed");
+
+        // Assert: never $0 on /v1/messages.
+        assert!(!costed.unpriced);
+        assert!(!costed.model_listed);
+        assert!(costed.amount > Micros::ZERO);
     }
 }

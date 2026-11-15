@@ -4,7 +4,10 @@
 //! or the defaults) and takes every Anthropic Messages request, whatever the
 //! model, as it always has: an unknown model follows `on_unknown_model`.
 //! OpenAI Chat requests route by exact model name to the one provider that
-//! lists it, in its config or its catalog; there is no fallback.
+//! lists it, in its config or its catalog. A valid name no provider lists
+//! goes to the one provider with `unlisted_models = "forward"`, if any, and
+//! is a 404 otherwise: there is no other fallback. A Claude-looking name is
+//! just another unlisted name here (`/v1/messages` serves Claude).
 //!
 //! Each provider's prices are built here, once: a built-in catalog (under
 //! the provider's own slug), or its configured models and `default_model`.
@@ -16,10 +19,12 @@ use std::{
 };
 
 use super::{
-    ANTHROPIC, Quirks, Upstream, UpstreamInitError, WireFormat, upstream::is_cleartext_remote,
+    ANTHROPIC, Quirks, UnlistedModels, Upstream, UpstreamInitError, WireFormat,
+    upstream::is_cleartext_remote,
 };
 use crate::{
     config::{ModelConfig, ProviderConfig, UpstreamConfig},
+    model_name,
     pricing::{Catalog, CatalogError, Catalogs, ConfiguredPrice},
 };
 
@@ -36,6 +41,8 @@ pub struct Provider {
     default_model: Option<ModelConfig>,
     /// Its base prices: the catalog, or the configured rates.
     prices: Option<Arc<Catalog>>,
+    /// Whether models no provider lists are sent here.
+    unlisted_models: UnlistedModels,
     upstream: Upstream,
 }
 
@@ -54,6 +61,7 @@ impl Provider {
             models: BTreeMap::new(),
             default_model: None,
             prices: Some(Arc::new(prices)),
+            unlisted_models: UnlistedModels::Refuse,
             upstream,
         })
     }
@@ -79,6 +87,7 @@ impl Provider {
             models: config.models.clone(),
             default_model: config.default_model,
             prices: prices_of(config, upstream.format())?.map(Arc::new),
+            unlisted_models: config.unlisted_models,
             upstream,
         })
     }
@@ -101,6 +110,12 @@ impl Provider {
     #[must_use]
     pub fn catalog(&self) -> Option<&str> {
         self.catalog.as_deref()
+    }
+
+    /// Whether models no provider lists are sent here.
+    #[must_use]
+    pub fn unlisted_models(&self) -> UnlistedModels {
+        self.unlisted_models
     }
 
     /// A model listed for this provider in the config.
@@ -227,12 +242,23 @@ fn prices_of(
     .map_err(prices_error)
 }
 
+/// Where an OpenAI Chat request goes.
+#[derive(Clone, Copy)]
+pub struct Routed<'a> {
+    pub provider: &'a Provider,
+    /// No provider lists the model: it reached `provider` only because
+    /// that provider forwards unlisted models.
+    pub forwarded: bool,
+}
+
 /// Every provider the gateway can send to.
 pub struct Providers {
     anthropic: Provider,
     others: Vec<Provider>,
     /// OpenAI Chat model name → index in `others`.
     openai_chat: HashMap<String, usize>,
+    /// The index in `others` of the provider that takes unlisted models.
+    forward: Option<usize>,
 }
 
 impl Providers {
@@ -245,6 +271,7 @@ impl Providers {
             anthropic: anthropic_provider(upstream)?,
             others: Vec::new(),
             openai_chat: HashMap::new(),
+            forward: None,
         })
     }
 
@@ -260,7 +287,9 @@ impl Providers {
     /// A provider's client or prices can't be built, Anthropic's upstream
     /// isn't in its format, or the others break a rule the config checks
     /// first: a bad or repeated slug, a second Anthropic Messages provider,
-    /// or an OpenAI Chat model (configured or in a catalog) listed twice.
+    /// an OpenAI Chat model (configured or in a catalog) listed twice, or a
+    /// second provider forwarding unlisted models, or one that would forward
+    /// them with no price or cap for them.
     pub fn from_config(
         anthropic: &UpstreamConfig,
         others: &[ProviderConfig],
@@ -275,10 +304,12 @@ impl Providers {
             .map(Provider::new)
             .collect::<Result<Vec<_>, _>>()?;
         let openai_chat = openai_chat_routes(&others)?;
+        let forward = forward_route(&others)?;
         Ok(Self {
             anthropic,
             others,
             openai_chat,
+            forward,
         })
     }
 
@@ -293,18 +324,56 @@ impl Providers {
         self.iter().find(|provider| provider.slug == slug)
     }
 
-    /// The provider for a request in `format` naming `model`: Anthropic for
-    /// every Anthropic Messages request; for OpenAI Chat, the provider that
-    /// lists exactly `model`, or none.
+    /// The provider for a request in `format` naming `model` (the exact
+    /// name sent): Anthropic for every Anthropic Messages request; for
+    /// OpenAI Chat, the provider that lists exactly `model`, else the one
+    /// forwarding unlisted models (only for a name that is a valid model
+    /// label, so nothing a provider couldn't list is sent), else none.
     #[must_use]
     pub fn route(&self, format: WireFormat, model: &str) -> Option<&Provider> {
         match format {
             WireFormat::AnthropicMessages => Some(&self.anthropic),
-            WireFormat::OpenAiChat => self
-                .openai_chat
-                .get(model)
-                .and_then(|&index| self.others.get(index)),
+            WireFormat::OpenAiChat => self.route_chat(model).map(|routed| routed.provider),
         }
+    }
+
+    /// The provider for an OpenAI Chat request naming `model`, and whether
+    /// it was forwarded. A listed name, or a dated snapshot
+    /// (`<id>-YYYY-MM-DD`) of a model a catalog-priced provider lists, goes
+    /// to that provider and is not forwarded. Any other valid name goes to
+    /// the provider forwarding unlisted models, marked forwarded.
+    #[must_use]
+    pub fn route_chat(&self, model: &str) -> Option<Routed<'_>> {
+        let listed = |index: usize| {
+            self.others.get(index).map(|provider| Routed {
+                provider,
+                forwarded: false,
+            })
+        };
+        if let Some(&index) = self.openai_chat.get(model) {
+            return listed(index);
+        }
+        let snapshot = model_name::dated_base(model)
+            .and_then(|base| self.openai_chat.get(base))
+            .filter(|&&index| {
+                self.others
+                    .get(index)
+                    .is_some_and(|p| !p.is_config_priced())
+            });
+        if let Some(&index) = snapshot {
+            return listed(index);
+        }
+        let index = self.forward.filter(|_| is_exact_name(model))?;
+        self.others.get(index).map(|provider| Routed {
+            provider,
+            forwarded: true,
+        })
+    }
+
+    /// The provider that takes OpenAI Chat models no provider lists.
+    #[must_use]
+    pub fn forward(&self) -> Option<&Provider> {
+        self.forward.and_then(|index| self.others.get(index))
     }
 
     /// Anthropic first, then the others in config order.
@@ -324,6 +393,38 @@ fn anthropic_provider(upstream: Upstream) -> Result<Provider, ProvidersError> {
             problem: "the anthropic provider's format must be anthropic_messages",
         })
     }
+}
+
+/// Whether `model` is a name a provider could list: a model label as sent
+/// (never cut), and not `invalid`. The same rule as
+/// `RequestedModel::exact` and the configured model names.
+fn is_exact_name(model: &str) -> bool {
+    model != model_name::INVALID_MODEL_LABEL && model_name::exact_label(model) == model
+}
+
+/// The one provider forwarding unlisted models, if any. Refuses a second,
+/// and one priced in its config with no `default_model` (nothing to price
+/// or cap a forwarded model with). The config refuses both first.
+fn forward_route(others: &[Provider]) -> Result<Option<usize>, ProvidersError> {
+    let mut forward = None;
+    for (index, provider) in others.iter().enumerate() {
+        if provider.unlisted_models != UnlistedModels::Forward {
+            continue;
+        }
+        let problem = if forward.is_some() {
+            "only one provider may forward unlisted models"
+        } else if provider.is_config_priced() && provider.default_model.is_none() {
+            "forwarding unlisted models needs a catalog or a default_model"
+        } else {
+            forward = Some(index);
+            continue;
+        };
+        return Err(ProvidersError::Invalid {
+            slug: provider.slug.clone(),
+            problem,
+        });
+    }
+    Ok(forward)
 }
 
 /// Each OpenAI Chat model's provider, refusing a bad or repeated slug, a
@@ -680,3 +781,7 @@ mod tests {
         }
     }
 }
+
+#[cfg(test)]
+#[path = "forward_tests.rs"]
+mod forward_tests;

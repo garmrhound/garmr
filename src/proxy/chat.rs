@@ -21,7 +21,7 @@ use crate::{
     error::{ErrorShape, GatewayError},
     identity::Identity,
     provider::{
-        Provider, Providers, WireFormat,
+        Provider, Providers, Routed,
         openai::{ChatFacts, ChatRewrite, RequestedModel, RewriteError},
     },
     record::UsageRecorder,
@@ -34,6 +34,10 @@ use crate::{
 /// The facts are read first (a bad body is a 400 naming its field), then
 /// the model is routed by its exact name (no provider, 404
 /// `model_not_found`), then the request is admitted, rewritten and sent.
+/// A name no provider lists reaches the provider with `unlisted_models =
+/// "forward"`, if there is one; admission decides what that costs
+/// (`budget::AdmitRequest::cost`, told it was forwarded). A dated
+/// snapshot of a catalog model routes as that model.
 /// One usage record, whatever happens, as on `/v1/messages`.
 pub async fn chat_completions(
     State(state): State<AppState>,
@@ -59,7 +63,11 @@ pub async fn chat_completions(
         Err(error) => return recorder.fail(error, None, false),
     };
     let recorder = recorder.with_model(facts.model().map(|model| model.label().to_owned()));
-    let Some(provider) = route(&state.providers, &facts) else {
+    let Some(Routed {
+        provider,
+        forwarded,
+    }) = route(&state.providers, &facts)
+    else {
         tracing::info!(
             model = facts.model().map(RequestedModel::label),
             "no OpenAI Chat provider serves the requested model"
@@ -78,7 +86,10 @@ pub async fn chat_completions(
         (request_id, identity, started_at),
         ErrorShape::OpenAi,
     );
-    let (recorder, view) = match exchange.admit(recorder, facts.into(), body.len()).await {
+    let (recorder, view) = match exchange
+        .admit(recorder, facts.into(), body.len(), forwarded)
+        .await
+    {
         Ok(admitted) => admitted,
         Err(refused) => return *refused,
     };
@@ -95,11 +106,13 @@ pub async fn chat_completions(
 }
 
 /// The provider for the exact model name sent, never its label: a cut or
-/// malformed name has no exact form and routes nowhere. No fallback, and
-/// no provider for a name only a `default_model` would price.
-fn route<'p>(providers: &'p Providers, facts: &ChatFacts) -> Option<&'p Provider> {
+/// malformed name has no exact form and routes nowhere. A listed name goes
+/// to its provider; any other goes to the provider forwarding unlisted
+/// models, or nowhere. A `default_model` alone routes nothing; it prices
+/// what its own provider forwards.
+fn route<'p>(providers: &'p Providers, facts: &ChatFacts) -> Option<Routed<'p>> {
     let model = facts.model()?.exact()?;
-    providers.route(WireFormat::OpenAiChat, model)
+    providers.route_chat(model)
 }
 
 /// The body rewrite for one request, run after admission.
@@ -213,7 +226,7 @@ max_output_tokens = 100
 
         // Act + Assert
         assert_eq!(
-            route(&providers, &listed).map(Provider::slug),
+            route(&providers, &listed).map(|routed| routed.provider.slug()),
             Some("ollama")
         );
         for unrouted in [long, claude, missing, invalid] {

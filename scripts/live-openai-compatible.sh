@@ -6,6 +6,7 @@
 #   scripts/live-openai-compatible.sh
 #   OLLAMA_MODEL=qwen3-coder:latest scripts/live-openai-compatible.sh
 #   OPENAI_API_KEY=sk-... scripts/live-openai-compatible.sh   # also OpenAI: a few tokens
+#   OPENAI_UNLISTED_MODEL=gpt-5.4-mini OPENAI_API_KEY=sk-... scripts/live-openai-compatible.sh
 #
 # Starts the compose Postgres, builds the gateway and runs it on spare ports
 # (18080 gateway, 18081 admin, 19464 metrics) with a config written for this
@@ -30,9 +31,12 @@
 #      of Ollama's own text;
 # then, with OPENAI_API_KEY set only, one plain and one streamed request to
 # OpenAI (${OPENAI_MODEL:-gpt-6-luna}, the cheapest model in
-# catalog/openai.toml), checking they are metered and priced above $0. Last,
-# it revokes the key, checks no key or token reached the gateway's log, and
-# stops the gateway.
+# catalog/openai.toml), checking they are metered and priced above $0; then
+# it restarts the gateway with unlisted_models = "forward" on openai and sends
+# one request to ${OPENAI_UNLISTED_MODEL:-gpt-5.4-nano}, which the catalog
+# doesn't list, checking a 200 and a settle row with the real tokens, $0 and
+# the unpriced flag. Last, it revokes the key, checks no key or token reached
+# the gateway's log, and stops the gateway.
 #
 # The org stays in the compose database (orgs are archived, never deleted);
 # `docker compose down -v` resets it. Postgres keeps running.
@@ -45,6 +49,7 @@ done
 MODEL="${OLLAMA_MODEL:-llama3.1:latest}"
 MISSING_MODEL="garmr-live-not-installed:latest"
 OPENAI_MODEL="${OPENAI_MODEL:-gpt-6-luna}"
+OPENAI_UNLISTED_MODEL="${OPENAI_UNLISTED_MODEL:-gpt-5.4-nano}"
 OLLAMA="${OLLAMA_URL:-http://127.0.0.1:11434}"
 DATABASE_URL="${DATABASE_URL:-postgres://garmr:garmr-dev-only@127.0.0.1:5432/garmr}"
 GATEWAY_PORT=18080
@@ -61,6 +66,8 @@ RUN="live-$(date +%s)"
 MODEL_NAME_RE='^[A-Za-z0-9._:@/-]{1,128}$'
 [[ "$MODEL" =~ $MODEL_NAME_RE ]] || { echo "FAIL: OLLAMA_MODEL is not a plain model name" >&2; exit 1; }
 [[ "$OPENAI_MODEL" =~ $MODEL_NAME_RE ]] || { echo "FAIL: OPENAI_MODEL is not a plain model name" >&2; exit 1; }
+[[ "$OPENAI_UNLISTED_MODEL" =~ $MODEL_NAME_RE ]] \
+  || { echo "FAIL: OPENAI_UNLISTED_MODEL is not a plain model name" >&2; exit 1; }
 [[ "$OLLAMA" =~ ^http://(127\.0\.0\.1|localhost):[0-9]+$ ]] \
   || { echo "FAIL: OLLAMA_URL must be http://127.0.0.1:<port>" >&2; exit 1; }
 
@@ -161,19 +168,39 @@ catalog = "openai"
 EOF
 fi
 
+listening() { # how many times the gateway has said it is listening
+  local n
+  n="$(grep -c '"gateway listening"' "$work/gateway.log" 2>/dev/null)" || true
+  printf '%s' "${n:-0}"
+}
+
+start_gateway() { # on $work/gateway.toml, appending to $work/gateway.log
+  local before
+  before="$(listening)"
+  # The Anthropic key is required by the config but never used: no request
+  # here goes to /v1/messages.
+  GATEWAY_CONFIG="$work/gateway.toml" ANTHROPIC_API_KEY=sk-ant-unused-live-check \
+    GARMR_ADMIN_TOKEN_FILE="$work/admin-token" DATABASE_URL="$DATABASE_URL" \
+    ./target/debug/garmr >>"$work/gateway.log" 2>&1 &
+  gateway_pid=$!
+  for _ in $(seq 100); do
+    [[ "$(listening)" -gt "$before" ]] && return 0
+    kill -0 "$gateway_pid" 2>/dev/null || fail "the gateway exited at startup"
+    sleep 0.1
+  done
+  fail "the gateway did not start within 10 s"
+}
+
+stop_gateway() { # SIGTERM; the gateway must exit 0
+  local status=0
+  kill -TERM "$gateway_pid"
+  wait "$gateway_pid" || status=$?
+  gateway_pid=""
+  [[ "$status" == 0 ]] || fail "the gateway exited $status on SIGTERM"
+}
+
 echo "== starting the gateway"
-# The Anthropic key is required by the config but never used: no request
-# here goes to /v1/messages.
-GATEWAY_CONFIG="$work/gateway.toml" ANTHROPIC_API_KEY=sk-ant-unused-live-check \
-  GARMR_ADMIN_TOKEN_FILE="$work/admin-token" DATABASE_URL="$DATABASE_URL" \
-  ./target/debug/garmr >"$work/gateway.log" 2>&1 &
-gateway_pid=$!
-for _ in $(seq 100); do
-  grep -q '"gateway listening"' "$work/gateway.log" && break
-  kill -0 "$gateway_pid" 2>/dev/null || fail "the gateway exited at startup"
-  sleep 0.1
-done
-grep -q '"gateway listening"' "$work/gateway.log" || fail "the gateway did not start within 10 s"
+start_gateway
 
 admin() { # $1 = method, $2 = path, $3 = JSON body (optional); prints the body
   local out code body=()
@@ -380,6 +407,31 @@ if [[ -n "${OPENAI_API_KEY:-}" ]]; then
   done <<<"$rows"
   cost="$(awk -F'|' '{ s += $2 } END { printf "%d", s }' <<<"$rows")"
   echo "ok: 2 settle rows, provider openai, metered; cost $cost micro-USD (\$$(awk -v m="$cost" 'BEGIN { printf "%.6f", m / 1000000 }'))"
+
+  echo "== OpenAI: unlisted_models = \"forward\", $OPENAI_UNLISTED_MODEL (costs a few tokens)"
+  # The openai table is the file's last, so the line joins it. Restarted
+  # only now, so the 404 checks above never reached OpenAI.
+  stop_gateway
+  printf 'unlisted_models = "forward"\n' >>"$work/gateway.toml"
+  start_gateway
+  for _ in $(seq 30); do [[ "$(probe)" == 400 ]] && break; sleep 0.1; done
+  [[ "$(probe)" == 400 ]] || fail "the key was not live within 3 s of the restart"
+  request="{\"model\":\"$OPENAI_UNLISTED_MODEL\",\"max_completion_tokens\":16,\"messages\":$(messages 'Say hi.')}"
+  code="$(chat unlisted "$request")"
+  expect_status unlisted "$code" 200
+  tokens_unlisted="$(jq -e '.usage.total_tokens' "$work/unlisted.body")" || fail "unlisted: no usage"
+  id_unlisted="$(header unlisted x-garmr-request-id)"
+  [[ "$id_unlisted" =~ ^[A-Za-z0-9_-]+$ ]] || fail "unlisted: no x-garmr-request-id"
+  unlisted_row() {
+    psql_q "SELECT amount_micros, tokens, outcome, 'unpriced' = ANY(flags),
+                   coalesce(usage_detail->>'unpriced', '-'), requested_model
+            FROM ledger_entries WHERE request_id = '$id_unlisted' AND kind = 'settle'"
+  }
+  for _ in $(seq 50); do [[ -n "$(unlisted_row)" ]] && break; sleep 0.1; done
+  row="$(unlisted_row)"
+  [[ "$row" == "0|$tokens_unlisted|completed|t|true|$OPENAI_UNLISTED_MODEL" ]] \
+    || fail "unlisted settle row: expected \$0, $tokens_unlisted tokens, completed, unpriced: $row"
+  echo "ok: forwarded, 200; settle row: $tokens_unlisted real tokens, \$0, completed, flagged unpriced"
 fi
 
 echo "== revoked key"
@@ -396,9 +448,5 @@ if [[ -n "${OPENAI_API_KEY:-}" ]]; then printf '%s\n' "$OPENAI_API_KEY" >>"$work
 if grep -qF -f "$work/secrets" "$work/gateway.log"; then
   fail "a key or token appeared in the gateway log"
 fi
-kill -TERM "$gateway_pid"
-status=0
-wait "$gateway_pid" || status=$?
-gateway_pid=""
-[[ "$status" == 0 ]] || fail "the gateway exited $status on SIGTERM"
+stop_gateway
 echo "PASS in ${SECONDS}s: no keys or tokens in the log; the gateway stopped cleanly"

@@ -37,6 +37,35 @@ pub fn exact_label(raw: &str) -> String {
     label(raw)
 }
 
+/// The length of a snapshot's date suffix, `-YYYY-MM-DD`.
+const DATE_SUFFIX_LEN: usize = 11;
+
+/// The base of a dated snapshot name, `<base>-YYYY-MM-DD` with a real
+/// calendar date (`gpt-6-astra-2026-11-01` is `gpt-6-astra`), or `None`.
+/// Hosted catalogs list base models; providers also serve their dated
+/// snapshots, at the base model's price.
+#[must_use]
+pub fn dated_base(name: &str) -> Option<&str> {
+    let split = name.len().checked_sub(DATE_SUFFIX_LEN)?;
+    let (base, suffix) = (name.get(..split)?, name.get(split..)?);
+    let date = suffix.strip_prefix('-')?;
+    let bytes = date.as_bytes();
+    let digits = |range: std::ops::Range<usize>| {
+        bytes[range.clone()]
+            .iter()
+            .all(u8::is_ascii_digit)
+            .then(|| date[range].parse::<u16>().ok())
+            .flatten()
+    };
+    if base.is_empty() || bytes[4] != b'-' || bytes[7] != b'-' {
+        return None;
+    }
+    let (year, month, day) = (digits(0..4)?, digits(5..7)?, digits(8..10)?);
+    let month = time::Month::try_from(u8::try_from(month).ok()?).ok()?;
+    time::Date::from_calendar_date(i32::from(year), month, u8::try_from(day).ok()?).ok()?;
+    Some(base)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -59,5 +88,26 @@ mod tests {
         );
         assert_eq!(exact_label("two words"), INVALID_MODEL_LABEL);
         assert_eq!(exact_label(""), INVALID_MODEL_LABEL);
+    }
+
+    #[test]
+    fn a_dated_snapshot_name_resolves_to_its_base() {
+        // Act + Assert
+        assert_eq!(dated_base("gpt-6-astra-2026-11-01"), Some("gpt-6-astra"));
+        assert_eq!(dated_base("gpt-6-luna-2024-02-29"), Some("gpt-6-luna"));
+        for name in [
+            "gpt-6-astra",
+            "gpt-6-astra-pro",
+            "gpt-6-astra-2026-13-01",
+            "gpt-6-astra-2026-02-30",
+            "gpt-6-astra-2026-1-01",
+            "gpt-6-astra-20261101",
+            "gpt-6-astra_2026-11-01",
+            "gpt-6-astra-+026-11-01",
+            "-2026-11-01",
+            "2026-11-01",
+        ] {
+            assert_eq!(dated_base(name), None, "{name}");
+        }
     }
 }

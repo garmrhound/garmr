@@ -219,6 +219,8 @@ pub struct Metrics {
     requests: Mutex<BTreeMap<RequestKey, u64>>,
     spend_micros: Mutex<BTreeMap<SpendKey, u64>>,
     tokens: Mutex<BTreeMap<SpendKey, u64>>,
+    /// Requests settled at $0 flagged `unpriced`, by provider label.
+    unpriced: Mutex<BTreeMap<String, u64>>,
     refusals: [AtomicU64; Refusal::ALL.len()],
     events: [AtomicU64; Event::ALL.len()],
     admission: Histogram,
@@ -247,6 +249,7 @@ impl Metrics {
             requests: Mutex::default(),
             spend_micros: Mutex::default(),
             tokens: Mutex::default(),
+            unpriced: Mutex::default(),
             refusals: Default::default(),
             events: Default::default(),
             admission: Histogram::new(ADMISSION_BOUNDS),
@@ -297,6 +300,18 @@ impl Metrics {
         }
     }
 
+    /// A request settled at $0 flagged `unpriced` (a forwarded model
+    /// nothing prices), under `provider`, an already bounded label.
+    pub fn unpriced(&self, provider: &str) {
+        add(
+            &self.unpriced,
+            provider.to_owned(),
+            |_| OTHER.to_owned(),
+            1,
+            self.max_series,
+        );
+    }
+
     pub fn refused(&self, reason: Refusal) {
         self.refusals[reason.index()].fetch_add(1, Ordering::Relaxed);
     }
@@ -328,6 +343,16 @@ impl Metrics {
             }),
         );
         self.write_spend(out);
+        let unpriced = lock(&self.unpriced).clone();
+        out.family(
+            "garmr_unpriced_requests_total",
+            Kind::Counter,
+            "Requests no price book priced (forwarded unlisted models), settled at $0 and \
+             flagged unpriced, by provider: they count against token budgets only.",
+            unpriced.iter().map(|(provider, count)| {
+                (vec![("provider", provider.as_str())], Value::Int(*count))
+            }),
+        );
         out.family(
             "garmr_admission_refusals_total",
             Kind::Counter,

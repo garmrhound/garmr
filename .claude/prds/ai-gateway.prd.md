@@ -84,6 +84,7 @@ Decided 2026-11-06 from the 2a Task 13 measurements (`docs/operations.md#capacit
 - The pricing API publishes catalogs. It never computes costs per request, so pricing adds no latency and has no outage mode.
 - An organisation can override prices with its own negotiated rates.
 - The model priced is the one the provider reports in its response. An unknown model or pricing dimension is never charged $0. Only an operator can make a model free, by configuring an explicit $0 rate for a self-hosted model; token budgets still apply to it.
+- A model no provider lists is refused unless the operator sets `unlisted_models = "forward"` on one OpenAI-compatible provider (decided 2026-11-15). A forwarded model that nothing prices is held against token budgets only and recorded at $0, flagged `unpriced`, until back-priced (milestone 13); an org's `on_unknown_model = "block"` still refuses it.
 
 ### Visibility
 - Every response tells the caller how much of their budget is left, through response headers.
@@ -150,6 +151,7 @@ Re-prioritised and confirmed 2026-11-06. Order: budgets stay trustworthy first, 
 | 10 | Routing, fallback and cheaper-model action [was 5 and 6] | Fallback to another provider only before the first byte of a response. An org may map a model to a cheaper alias; the alias must be priced and must cost no more than the original. Approval and top-up workflows stay parked. | pending | — |
 | 11 | Deployment and scale-out [was 4] | Gateway and admin as separate binaries and images, with separate Postgres roles. `PORT` support and readiness after the snapshot loads. Cloud Run guide. Multiple instances with shared rate limits and outage counters (leases). | pending | — |
 | 12 | Control-plane UI [was 2c] | Server-rendered web UI inside the admin service: organisations, teams, developers, keys, budgets, price overrides, policies, reconciliation, and the audit log. | pending | — |
+| 13 | Back-pricing unpriced usage | When prices for a previously unpriced model become available (a catalog update or a price override), re-price the ledger's settle entries flagged `unpriced` (forwarded models recorded at $0, milestone 4), move the dollar spend counters by the difference, write one audited adjustment entry per request (append-only, never editing the settle entry), and report what changed. | pending | — |
 | Parked | SSO and roles for humans [was 2b, 7]; `garmr admin` CLI; MCP server; developer-side identity (OIDC) | Not on the path to multi-provider budgets. Revisit when there are real users who need them. API keys are the security model until then. | parked | — |
 
 ## Open Questions

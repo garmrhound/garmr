@@ -112,6 +112,7 @@ impl Rig {
         let facts = RequestFacts::parse(BODY.as_bytes()).expect("facts");
         self.gate
             .admit(AdmitRequest {
+                forwarded: false,
                 request_id: id,
                 identity: who,
                 provider: garmr::provider::ANTHROPIC,

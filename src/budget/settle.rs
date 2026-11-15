@@ -9,6 +9,14 @@
 //! | 2xx, body complete, usage known and certain, model and every price dimension known | the priced actual; above the estimate it is flagged `exceeded_estimate` |
 //! | Anything else (cut short, errored mid-stream, client gone, usage missing or uncertain, unpriced) | the larger of the estimate and the priced known part, flagged |
 //!
+//! **Unpriced tickets** ([`Admission::unpriced`]: a forwarded model nothing
+//! prices) are the one deliberate exception to "never $0". Their estimate
+//! is $0 and its tokens; complete and certain, they count the real tokens
+//! at $0 (`completed`); otherwise the larger of the estimate's tokens and
+//! the known ones, at $0. Either way they are flagged `unpriced` (and
+//! `usage_detail` says so), for back-pricing (milestone 13). If the
+//! response names a model the book prices, it is priced as usual.
+//!
 //! The provider's docs don't say whether an error status is billed, so
 //! those entries are flagged for reconciliation (milestone 3) to check.
 //! The estimate stands in for a strict hold and a loose ticket alike.
@@ -16,7 +24,7 @@
 use super::Admission;
 use crate::{
     money::Micros,
-    pricing::{PriceNotes, Priced},
+    pricing::{PriceNotes, Priced, UNPRICED_FLAG, Unpriced},
     record::UsageRecord,
     usage::{StreamOutcome, Usage},
 };
@@ -106,6 +114,12 @@ pub fn budget_spend(record: &UsageRecord) -> Option<Settlement> {
         && record.body_end == Some(crate::record::BodyEnd::Complete)
         && !unsure;
     if complete
+        && admission.unpriced
+        && let Some((usage, Priced::Unpriced(why))) = priced
+    {
+        return Some(unpriced(usage, why, flags));
+    }
+    if complete
         && let Some((
             usage,
             Priced::Cost {
@@ -116,23 +130,49 @@ pub fn budget_spend(record: &UsageRecord) -> Option<Settlement> {
         )) = priced
     {
         flags.extend(notes.flags());
-        if amount > admission.estimated_cost {
+        // An unpriced ticket's $0 is no estimate: passing it isn't news.
+        if amount > admission.estimated_cost && !admission.unpriced {
             flags.push("exceeded_estimate");
         }
-        return Some(Settlement {
-            amount,
-            tokens: usage.total_tokens(),
-            outcome: SettleOutcome::Completed,
-            flags,
-            override_version,
-            notes,
-        });
+        return Some(flag_unpriced(
+            admission,
+            Settlement {
+                amount,
+                tokens: usage.total_tokens(),
+                outcome: SettleOutcome::Completed,
+                flags,
+                override_version,
+                notes,
+            },
+        ));
     }
     flags.extend(incomplete_reasons(
         record,
         priced.as_ref().map(|(_, price)| *price),
     ));
     Some(fallback(admission, priced, flags))
+}
+
+/// A complete, certain response that nothing priced, on an unpriced
+/// ticket: its real tokens at $0, flagged `unpriced` (and why, unless it
+/// is the unlisted model itself).
+fn unpriced(usage: &Usage, why: Unpriced, mut flags: Vec<&'static str>) -> Settlement {
+    let notes = PriceNotes {
+        unpriced: true,
+        ..PriceNotes::NONE
+    };
+    flags.extend(notes.flags());
+    if why != Unpriced::UnknownModel {
+        flags.push(why.as_str());
+    }
+    Settlement {
+        amount: Micros::ZERO,
+        tokens: usage.total_tokens(),
+        outcome: SettleOutcome::Completed,
+        flags,
+        override_version: None,
+        notes,
+    }
 }
 
 /// Why a request couldn't be counted at its priced actual.
@@ -189,13 +229,39 @@ fn fallback(
         flags.push("counted_estimate");
         (admission.estimated_cost, None)
     };
+    flag_unpriced(
+        admission,
+        Settlement {
+            amount,
+            tokens: estimate_tokens.max(known_tokens),
+            outcome: SettleOutcome::Incomplete,
+            flags,
+            override_version,
+            notes,
+        },
+    )
+}
+
+/// On an unpriced ticket, every $0 settlement that counts tokens is
+/// flagged `unpriced` (and noted for `usage_detail`), whichever path
+/// produced it, so back-pricing (milestone 13) finds all of them.
+fn flag_unpriced(admission: &Admission, settlement: Settlement) -> Settlement {
+    if !admission.unpriced
+        || settlement.amount != Micros::ZERO
+        || settlement.tokens == 0
+        || settlement.notes.unpriced
+    {
+        return settlement;
+    }
+    let mut flags = settlement.flags;
+    flags.push(UNPRICED_FLAG);
     Settlement {
-        amount,
-        tokens: estimate_tokens.max(known_tokens),
-        outcome: SettleOutcome::Incomplete,
         flags,
-        override_version,
-        notes,
+        notes: PriceNotes {
+            unpriced: true,
+            ..settlement.notes
+        },
+        ..settlement
     }
 }
 
@@ -637,3 +703,7 @@ mod tests {
         assert!(not_sent.flags.contains(&"during_outage"));
     }
 }
+
+#[cfg(test)]
+#[path = "settle_unpriced_tests.rs"]
+mod unpriced_tests;

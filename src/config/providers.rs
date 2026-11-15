@@ -24,8 +24,8 @@ use crate::{
     money::Micros,
     pricing::{BUILT_IN_CATALOGS, Catalog},
     provider::{
-        self, ANTHROPIC, Quirks, StreamUsage, UpstreamAuth, WireFormat, has_query_or_fragment,
-        is_cleartext_remote,
+        self, ANTHROPIC, Quirks, StreamUsage, UnlistedModels, UpstreamAuth, WireFormat,
+        has_query_or_fragment, is_cleartext_remote,
     },
 };
 
@@ -62,6 +62,9 @@ pub struct ProviderConfig {
     pub models: BTreeMap<String, ModelConfig>,
     /// The rates and limits of every model `models` doesn't list.
     pub default_model: Option<ModelConfig>,
+    /// Whether a model no provider lists is sent here (`forward`, at most
+    /// one provider) or refused (`refuse`, the default).
+    pub unlisted_models: UnlistedModels,
 }
 
 /// A model listed under `[providers.models."<name>"]`. Rates may be an
@@ -93,6 +96,7 @@ pub(super) struct FileProvider {
     #[serde(default)]
     models: BTreeMap<String, FileModel>,
     default_model: Option<FileModel>,
+    unlisted_models: Option<UnlistedModels>,
 }
 
 #[derive(Deserialize, PartialEq, Eq)]
@@ -126,6 +130,7 @@ pub(super) fn validate(
     let mut owners = HashMap::new();
     let mut key_owners = HashMap::new();
     let mut anthropic = None;
+    let mut forwarder: Option<String> = None;
     let mut others = Vec::new();
     for (index, raw) in entries.into_iter().enumerate() {
         let entry = entry_name(index, &raw.slug)?;
@@ -148,6 +153,7 @@ pub(super) fn validate(
                 .map(String::as_str)
                 .chain(catalog_ids.iter().map(String::as_str));
             claim_models(&entry, &provider, ids, &mut owners)?;
+            claim_forward(&entry, &provider, &mut forwarder)?;
             others.push(provider);
         } else if upstream.is_some() {
             return Err(invalid(
@@ -166,6 +172,40 @@ pub(super) fn validate(
         )?,
     };
     Ok((anthropic, others))
+}
+
+/// Records the one provider that forwards unlisted models, refusing a
+/// second: an unlisted name must have one destination. A provider priced in
+/// its config needs a `default_model` to forward: without one Garmr could
+/// neither price an unlisted model nor cap its output (the body rewrite
+/// clamps to the configured maximum), so it refuses at load rather than
+/// fail every forwarded request.
+fn claim_forward(
+    entry: &str,
+    provider: &ProviderConfig,
+    forwarder: &mut Option<String>,
+) -> Result<(), ConfigError> {
+    if provider.unlisted_models != UnlistedModels::Forward {
+        return Ok(());
+    }
+    if let Some(owner) = forwarder {
+        return Err(invalid(
+            entry,
+            format!(
+                "unlisted_models = \"forward\" is already set on {owner}; only one provider \
+                 may take unlisted models"
+            ),
+        ));
+    }
+    if provider.catalog.is_none() && provider.default_model.is_none() {
+        return Err(invalid(
+            entry,
+            "unlisted_models = \"forward\" on a provider priced in its config needs a \
+             default_model, to price and cap the models it forwards",
+        ));
+    }
+    *forwarder = Some(entry.to_owned());
+    Ok(())
 }
 
 /// `providers[<index>] (<slug>)`, once the slug is known to be safe to show.
@@ -204,6 +244,12 @@ fn validate_anthropic(
     }
     if !raw.models.is_empty() || raw.default_model.is_some() {
         return fail("the anthropic provider's models and prices come from its catalog");
+    }
+    if raw.unlisted_models.is_some() {
+        return fail(
+            "unlisted_models is for openai_chat providers; an unknown Claude model follows the \
+             org's on_unknown_model",
+        );
     }
     check_catalog(entry, raw.format, raw.catalog.as_deref())?;
     let key_env = raw.api_key_env.as_deref().unwrap_or(ANTHROPIC_API_KEY_ENV);
@@ -270,6 +316,7 @@ fn validate_other(
         catalog,
         models,
         default_model,
+        unlisted_models: raw.unlisted_models.unwrap_or_default(),
     })
 }
 
@@ -473,3 +520,7 @@ fn model_config(model_entry: &str, raw: &FileModel) -> Result<ModelConfig, Confi
 #[cfg(test)]
 #[path = "providers_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "unlisted_tests.rs"]
+mod unlisted_tests;

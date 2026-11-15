@@ -19,14 +19,22 @@ listen_addr = "127.0.0.1:8080"
 # Other providers, besides Anthropic (whose models and prices come from the
 # built-in catalog). A [[providers]] entry with slug = "anthropic" may
 # replace [upstream] above, but not join it. Each model name belongs to one
-# provider. Requests to these providers aren't served yet: the
-# /v1/chat/completions route comes later in milestone 4.
+# provider. OpenAI Chat providers serve POST /v1/chat/completions, routed by
+# the exact model name.
 # OpenAI itself takes its models and prices from the built-in catalog:
 #   slug = "openai", format = "openai_chat",
 #   base_url = "https://api.openai.com/v1", api_key_env = "OPENAI_API_KEY",
 #   catalog = "openai" (and no models or default_model).
 # A self-hosted provider prices the models it lists, and default_model (if
 # set) every other model; a model it doesn't price is unknown.
+# A model no provider lists is a 404 (unlisted_models = "refuse", the
+# default). At most one openai_chat provider may set unlisted_models =
+# "forward" to take them instead (never the anthropic entry). The org's
+# on_unknown_model = "block" still refuses a forwarded model nothing
+# prices; otherwise it is held against token budgets only and recorded at
+# $0, flagged unpriced, until back-priced (milestone 13). A self-hosted
+# provider that forwards needs default_model, which then prices and caps
+# what it forwards.
 # [[providers]]
 # slug = "ollama"
 # format = "openai_chat"                    # or "anthropic_messages" (anthropic only)
@@ -34,6 +42,7 @@ listen_addr = "127.0.0.1:8080"
 # api_key_env = "OLLAMA_API_KEY"            # optional: sent as a Bearer token; *_FILE works too
 # quirks = ["ollama"]                       # marks Ollama; every provider priced here gets max_tokens
 # stream_usage = "inject"                   # default for openai_chat; "always_sent" if it reports unasked
+# unlisted_models = "refuse"                # default; "forward" sends models no provider lists here
 # default_model = { input_usd_per_mtok = "0", output_usd_per_mtok = "0", context_window = 8192, max_output_tokens = 2048 }
 # [providers.models."llama3.1:latest"]
 # input_usd_per_mtok = "0"                  # exact decimal strings; "0" means free by policy

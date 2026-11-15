@@ -9,6 +9,7 @@
 mod fixtures;
 
 mod detail;
+mod unpriced;
 
 use std::{sync::Arc, time::Duration};
 
@@ -87,6 +88,7 @@ async fn admit_at(
 ) -> Result<Admission, AdmitError> {
     let facts = RequestFacts::parse(BODY.as_bytes()).expect("facts");
     gate.admit(AdmitRequest {
+        forwarded: false,
         request_id: id,
         identity: who,
         provider: garmr::provider::ANTHROPIC,

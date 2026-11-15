@@ -17,7 +17,7 @@ mod upstream;
 
 use serde::Deserialize;
 
-pub use registry::{Provider, Providers, ProvidersError};
+pub use registry::{Provider, Providers, ProvidersError, Routed};
 pub(crate) use upstream::has_query_or_fragment;
 pub use upstream::{Upstream, UpstreamInitError, is_cleartext_remote};
 
@@ -120,6 +120,22 @@ impl Quirks {
             ollama_max_tokens: false,
         }
     }
+}
+
+/// What an OpenAI Chat provider does with a model no provider lists
+/// (`unlisted_models`). The operator's switch; an org's
+/// `on_unknown_model = "block"` still refuses what Garmr can't price
+/// (`budget::AdmitRequest::cost`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum UnlistedModels {
+    /// 404 `model_not_found`: only listed models are sent (the default).
+    #[default]
+    Refuse,
+    /// Send it to this provider, the only one that may say so. With no
+    /// price for it, it is admitted on token budgets alone and recorded at
+    /// $0, flagged `unpriced`, until back-priced (milestone 13).
+    Forward,
 }
 
 /// How Garmr authenticates to a provider, with the operator's key.

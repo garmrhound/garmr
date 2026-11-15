@@ -123,13 +123,7 @@ impl FakeGate {
             return Err(AdmitError::NoPriceBook);
         }
         let costed = request
-            .facts
-            .cost(
-                &self.prices,
-                request.body_len,
-                request.started_at,
-                DEFAULT_SERVER_TOOL_USES,
-            )
+            .cost(&self.prices, DEFAULT_SERVER_TOOL_USES)
             .map_err(|_| AdmitError::Unpriceable)?;
         let exhausted = AdmitError::Exhausted {
             scope: BudgetScope::Developer,
@@ -166,6 +160,7 @@ impl FakeGate {
             held,
             held_tokens,
             model_listed: costed.model_listed,
+            unpriced: costed.unpriced,
             over_limit: false,
             during_outage: false,
             view,
