@@ -165,6 +165,23 @@ async fn count(pool: &PgPool, sql: &'static str) -> i64 {
         .expect("count")
 }
 
+/// How long before the test the policies and budgets it writes start.
+///
+/// Left to default, a version starts at Postgres's `clock_timestamp()`, but
+/// the tests admit at the host's clock. The compose Postgres runs in a VM
+/// whose clock drifts from the host's; once it leads by more than the few
+/// tens of milliseconds between writing a version and admitting, the version
+/// starts after the instant the test admits at and is not yet in force (the
+/// loose tests then see `Strict`). An explicit start from the host's clock,
+/// well in the past, takes the database clock out of the tests.
+const IN_FORCE_FOR: TimeDuration = TimeDuration::hours(1);
+
+/// The start for a test's policy or budget: [`IN_FORCE_FOR`] ago, by the
+/// host's clock, the one the test admits at.
+fn already_in_force() -> Option<OffsetDateTime> {
+    Some(OffsetDateTime::now_utc() - IN_FORCE_FOR)
+}
+
 async fn budget(pool: &PgPool, org: Uuid, micros: i64) {
     let mut conn = conn(pool).await;
     let limit = BudgetLimit::new(Some(Micros::new(micros)), None).expect("limit");
@@ -173,7 +190,7 @@ async fn budget(pool: &PgPool, org: Uuid, micros: i64) {
         target: BudgetTarget::Org,
         period: Period::Daily,
         limit,
-        effective_from: None,
+        effective_from: already_in_force(),
     };
     admin::create_budget(&mut conn, &ctx(), new)
         .await
@@ -189,7 +206,7 @@ async fn loose(pool: &PgPool, org: Uuid) {
         on_budget_exhausted: None,
         on_unknown_model: None,
         enforcement: Some(Enforcement::Loose),
-        effective_from: None,
+        effective_from: already_in_force(),
     };
     admin::set_policy(&mut conn, &ctx(), new)
         .await
