@@ -5,13 +5,24 @@
 //! Rule: every message here is sent to the client, so variants carry only
 //! static text. Log the real cause (upstream errors, parse errors, URLs) with
 //! `tracing` at the call site, then return a variant from this enum.
+//!
+//! Every error body, in both shapes, carries a `garmr` object inside
+//! `error`: `{"reason", "request_id", "resets_at"?}` ([`ReasonCode`], the
+//! gateway request ID, and for a budget refusal when the budget resets), and
+//! every error response the [`REASON_HEADER`] header. Nothing in it comes
+//! from the request.
+
+mod reason;
 
 use axum::{
     Json,
     http::{HeaderName, HeaderValue, StatusCode},
     response::{IntoResponse, Response},
 };
-use serde_json::json;
+use serde_json::{Map, Value, json};
+use time::{UtcDateTime, format_description::well_known::Rfc3339};
+
+pub use reason::{REASON_HEADER, ReasonCode};
 
 #[derive(Debug, thiserror::Error)]
 pub enum GatewayError {
@@ -48,8 +59,13 @@ pub enum GatewayError {
     AuthUnavailable,
     /// A budget refused the request. The message is one of a fixed set
     /// (`budget::exhausted_message`). 403, so SDKs don't retry it.
-    #[error("{0}")]
-    BudgetExhausted(&'static str),
+    /// `resets_at` is the start of the refusing budget's next period, when
+    /// known (`AdmitError::into_gateway_error`).
+    #[error("{message}")]
+    BudgetExhausted {
+        message: &'static str,
+        resets_at: Option<UtcDateTime>,
+    },
     #[error("budget service is temporarily unavailable")]
     BudgetUnavailable,
     /// Too many large bodies are being read at once
@@ -58,6 +74,10 @@ pub enum GatewayError {
     Busy,
     #[error("model is not in the gateway price catalog")]
     ModelNotPriced,
+    /// The request's provider has no prices at all (`AdmitError::NoPriceBook`).
+    /// Rendered as [`Self::ModelNotPriced`]; only the reason code differs.
+    #[error("model is not in the gateway price catalog")]
+    ProviderNotPriced,
     /// The estimate's cost can't be computed (only absurd catalogs get
     /// here). The same request fails the same way, so it isn't retried.
     #[error("the request's cost cannot be estimated")]
@@ -96,7 +116,9 @@ impl GatewayError {
             Self::AuthUnavailable | Self::BudgetUnavailable | Self::Busy => {
                 StatusCode::SERVICE_UNAVAILABLE
             }
-            Self::BudgetExhausted(_) | Self::ModelNotPriced => StatusCode::FORBIDDEN,
+            Self::BudgetExhausted { .. } | Self::ModelNotPriced | Self::ProviderNotPriced => {
+                StatusCode::FORBIDDEN
+            }
             Self::Unpriceable | Self::Internal => StatusCode::INTERNAL_SERVER_ERROR,
         }
     }
@@ -106,9 +128,10 @@ impl GatewayError {
     /// their own defaults.
     pub(crate) fn retry_headers(&self) -> &'static [(&'static str, &'static str)] {
         match self {
-            Self::BudgetExhausted(_) | Self::ModelNotPriced | Self::Unpriceable => {
-                &[(SHOULD_RETRY, "false")]
-            }
+            Self::BudgetExhausted { .. }
+            | Self::ModelNotPriced
+            | Self::ProviderNotPriced
+            | Self::Unpriceable => &[(SHOULD_RETRY, "false")],
             Self::AuthUnavailable | Self::BudgetUnavailable | Self::Busy => {
                 &[(SHOULD_RETRY, "true"), (RETRY_AFTER, RETRY_AFTER_SECS)]
             }
@@ -125,13 +148,53 @@ impl GatewayError {
         }
     }
 
+    /// The stable reason code clients branch on.
+    #[must_use]
+    pub fn reason(&self) -> ReasonCode {
+        match self {
+            Self::MissingKey => ReasonCode::MissingApiKey,
+            Self::InvalidKey => ReasonCode::InvalidApiKey,
+            Self::NotFound => ReasonCode::UnknownRoute,
+            Self::BadRequest(_) => ReasonCode::InvalidRequest,
+            Self::InvalidField { .. } => ReasonCode::InvalidField,
+            Self::ModelNotFound => ReasonCode::ModelNotFound,
+            Self::PayloadTooLarge => ReasonCode::RequestTooLarge,
+            Self::UpstreamUnavailable => ReasonCode::UpstreamUnavailable,
+            Self::UpstreamTimeout => ReasonCode::UpstreamTimeout,
+            Self::AuthUnavailable => ReasonCode::AuthUnavailable,
+            Self::BudgetExhausted { .. } => ReasonCode::BudgetExhausted,
+            Self::BudgetUnavailable => ReasonCode::BudgetUnavailable,
+            Self::Busy => ReasonCode::GatewayBusy,
+            Self::ModelNotPriced => ReasonCode::ModelNotPriced,
+            Self::ProviderNotPriced => ReasonCode::ProviderNotPriced,
+            Self::Unpriceable => ReasonCode::CostNotEstimable,
+            Self::Internal => ReasonCode::InternalError,
+        }
+    }
+
+    /// When the budget that refused resets: a budget refusal's only.
+    #[must_use]
+    pub fn resets_at(&self) -> Option<UtcDateTime> {
+        match self {
+            Self::BudgetExhausted { resets_at, .. } => *resets_at,
+            _ => None,
+        }
+    }
+
+    /// The `garmr` object of this error's body.
+    pub(crate) fn garmr_object(&self) -> Value {
+        garmr_object(self.reason(), self.resets_at())
+    }
+
     /// Anthropic's `error.type` value for this error.
     fn error_type(&self) -> &'static str {
         match self {
             Self::MissingKey | Self::InvalidKey => "authentication_error",
             Self::BadRequest(_) | Self::InvalidField { .. } => "invalid_request_error",
             Self::NotFound | Self::ModelNotFound => "not_found_error",
-            Self::BudgetExhausted(_) | Self::ModelNotPriced => "permission_error",
+            Self::BudgetExhausted { .. } | Self::ModelNotPriced | Self::ProviderNotPriced => {
+                "permission_error"
+            }
             Self::PayloadTooLarge => "request_too_large",
             Self::UpstreamUnavailable
             | Self::UpstreamTimeout
@@ -151,19 +214,49 @@ impl GatewayError {
         let body = match shape {
             ErrorShape::Anthropic => json!({
                 "type": "error",
-                "error": { "type": self.error_type(), "message": self.to_string() },
+                "error": {
+                    "type": self.error_type(),
+                    "message": self.to_string(),
+                    "garmr": self.garmr_object(),
+                },
             }),
             ErrorShape::OpenAi => crate::provider::openai::error::body(&self),
         };
         let mut response = (self.status(), Json(body)).into_response();
+        let headers = response.headers_mut();
         for &(name, value) in self.retry_headers() {
-            response.headers_mut().insert(
+            headers.insert(
                 HeaderName::from_static(name),
                 HeaderValue::from_static(value),
             );
         }
+        headers.insert(REASON_HEADER, reason_header(self.reason()));
         response
     }
+}
+
+/// The `garmr` object of an error body: `reason`, the request ID of the
+/// request being answered (`null` outside one), and `resets_at` (RFC 3339,
+/// UTC) when given and representable.
+pub(crate) fn garmr_object(reason: ReasonCode, resets_at: Option<UtcDateTime>) -> Value {
+    let request_id = crate::request_id::current().map(|id| Value::from(id.as_str()));
+    let resets_at = resets_at.and_then(|at| at.format(&Rfc3339).ok());
+    let fields = [
+        ("reason", Some(Value::from(reason.as_str()))),
+        ("request_id", Some(request_id.unwrap_or(Value::Null))),
+        ("resets_at", resets_at.map(Value::from)),
+    ];
+    Value::Object(
+        fields
+            .into_iter()
+            .filter_map(|(name, value)| Some((name.to_owned(), value?)))
+            .collect::<Map<_, _>>(),
+    )
+}
+
+/// The [`REASON_HEADER`] value for `reason`.
+pub(crate) fn reason_header(reason: ReasonCode) -> HeaderValue {
+    HeaderValue::from_static(reason.as_str())
 }
 
 /// Anthropic's shape: the default for every route but `/v1/chat/completions`.
@@ -193,29 +286,44 @@ mod tests {
         assert_eq!(body["error"]["type"], "authentication_error");
     }
 
+    /// A budget refusal with no reset time, as the tests build it.
+    fn exhausted(message: &'static str) -> GatewayError {
+        GatewayError::BudgetExhausted {
+            message,
+            resets_at: None,
+        }
+    }
+
     #[tokio::test]
-    async fn anthropic_s_shape_is_unchanged_byte_for_byte() {
+    async fn anthropic_s_shape_is_its_two_fields_plus_the_garmr_object_byte_for_byte() {
         // Arrange: each case builds its error afresh (it isn't `Clone`).
         type MakeError = fn() -> GatewayError;
-        let cases: [(MakeError, &str); 4] = [
+        let cases: [(MakeError, &str); 5] = [
             (
                 || GatewayError::InvalidKey,
-                r#"{"error":{"message":"invalid API key","type":"authentication_error"},"type":"error"}"#,
+                r#"{"error":{"garmr":{"reason":"invalid_api_key","request_id":null},"message":"invalid API key","type":"authentication_error"},"type":"error"}"#,
             ),
             (
                 || GatewayError::BadRequest("x"),
-                r#"{"error":{"message":"invalid request: x","type":"invalid_request_error"},"type":"error"}"#,
+                r#"{"error":{"garmr":{"reason":"invalid_request","request_id":null},"message":"invalid request: x","type":"invalid_request_error"},"type":"error"}"#,
             ),
             (
                 || GatewayError::InvalidField {
                     message: "n must be an integer from 1 to 128",
                     param: "n",
                 },
-                r#"{"error":{"message":"invalid request: n must be an integer from 1 to 128","type":"invalid_request_error"},"type":"error"}"#,
+                r#"{"error":{"garmr":{"reason":"invalid_field","request_id":null},"message":"invalid request: n must be an integer from 1 to 128","type":"invalid_request_error"},"type":"error"}"#,
             ),
             (
-                || GatewayError::BudgetExhausted("daily budget exhausted for this team"),
-                r#"{"error":{"message":"daily budget exhausted for this team","type":"permission_error"},"type":"error"}"#,
+                || exhausted("daily budget exhausted for this team"),
+                r#"{"error":{"garmr":{"reason":"budget_exhausted","request_id":null},"message":"daily budget exhausted for this team","type":"permission_error"},"type":"error"}"#,
+            ),
+            (
+                || GatewayError::BudgetExhausted {
+                    message: "daily budget exhausted for this team",
+                    resets_at: Some(time::macros::utc_datetime!(2026-11-16 00:00)),
+                },
+                r#"{"error":{"garmr":{"reason":"budget_exhausted","request_id":null,"resets_at":"2026-11-16T00:00:00Z"},"message":"daily budget exhausted for this team","type":"permission_error"},"type":"error"}"#,
             ),
         ];
 
@@ -232,12 +340,109 @@ mod tests {
             assert_eq!(explicit, default);
             assert_eq!(std::str::from_utf8(&default).unwrap(), expected);
         }
-        let refused = GatewayError::BudgetExhausted("x").into_response_as(ErrorShape::Anthropic);
+        let refused = exhausted("x").into_response_as(ErrorShape::Anthropic);
         assert_eq!(
             refused.headers()["x-should-retry"],
             "false",
             "retry headers kept"
         );
+    }
+
+    /// One of every variant.
+    fn every_error() -> Vec<GatewayError> {
+        vec![
+            GatewayError::MissingKey,
+            GatewayError::NotFound,
+            GatewayError::InvalidKey,
+            GatewayError::BadRequest("x"),
+            GatewayError::InvalidField {
+                message: "x",
+                param: "n",
+            },
+            GatewayError::ModelNotFound,
+            GatewayError::PayloadTooLarge,
+            GatewayError::UpstreamUnavailable,
+            GatewayError::UpstreamTimeout,
+            GatewayError::AuthUnavailable,
+            exhausted("x"),
+            GatewayError::BudgetUnavailable,
+            GatewayError::Busy,
+            GatewayError::ModelNotPriced,
+            GatewayError::ProviderNotPriced,
+            GatewayError::Unpriceable,
+            GatewayError::Internal,
+        ]
+    }
+
+    #[tokio::test]
+    async fn every_error_names_its_reason_in_the_header_and_both_bodies() {
+        for shape in [ErrorShape::Anthropic, ErrorShape::OpenAi] {
+            for error in every_error() {
+                // Arrange
+                let reason = error.reason().as_str();
+
+                // Act
+                let response = error.into_response_as(shape);
+
+                // Assert
+                assert_eq!(response.headers()[REASON_HEADER], reason, "{shape:?}");
+                let body = body_json(response).await;
+                assert_eq!(body["error"]["garmr"]["reason"], reason, "{shape:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn every_reason_but_the_replaced_upstream_error_belongs_to_one_variant() {
+        // Act
+        let reasons: Vec<_> = every_error().iter().map(GatewayError::reason).collect();
+
+        // Assert
+        for code in ReasonCode::ALL {
+            let expected = usize::from(code != ReasonCode::UpstreamError);
+            let count = reasons.iter().filter(|&&reason| reason == code).count();
+            assert_eq!(count, expected, "{code}");
+        }
+    }
+
+    #[tokio::test]
+    async fn the_request_id_is_the_one_being_answered() {
+        // Arrange
+        let id = crate::request_id::RequestId::generate();
+
+        // Act
+        let response =
+            crate::request_id::scope(id.clone(), async { GatewayError::Busy.into_response() })
+                .await;
+
+        // Assert
+        assert_eq!(
+            body_json(response).await["error"]["garmr"]["request_id"],
+            id.as_str()
+        );
+    }
+
+    #[tokio::test]
+    async fn only_a_budget_refusal_with_a_known_reset_says_when_it_resets() {
+        // Arrange
+        let reset = time::macros::utc_datetime!(2026-12-01 00:00);
+        let refused = GatewayError::BudgetExhausted {
+            message: "monthly budget exhausted for this team",
+            resets_at: Some(reset),
+        };
+
+        // Act
+        let refused = body_json(refused.into_response_as(ErrorShape::OpenAi)).await;
+        let unknown = body_json(exhausted("x").into_response()).await;
+        let other = body_json(GatewayError::Internal.into_response()).await;
+
+        // Assert
+        assert_eq!(
+            refused["error"]["garmr"]["resets_at"],
+            "2026-12-01T00:00:00Z"
+        );
+        assert!(unknown["error"]["garmr"].get("resets_at").is_none());
+        assert!(other["error"]["garmr"].get("resets_at").is_none());
     }
 
     #[tokio::test]
@@ -271,7 +476,7 @@ mod tests {
         // Arrange
         let cases = [
             (
-                GatewayError::BudgetExhausted("daily budget exhausted for this team"),
+                exhausted("daily budget exhausted for this team"),
                 StatusCode::FORBIDDEN,
                 "permission_error",
                 "daily budget exhausted for this team",
@@ -305,8 +510,9 @@ mod tests {
     #[test]
     fn refusals_that_will_fail_again_say_not_to_retry() {
         for error in [
-            GatewayError::BudgetExhausted("daily budget exhausted for this team"),
+            exhausted("daily budget exhausted for this team"),
             GatewayError::ModelNotPriced,
+            GatewayError::ProviderNotPriced,
             GatewayError::Unpriceable,
         ] {
             // Act

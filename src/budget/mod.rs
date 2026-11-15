@@ -276,14 +276,35 @@ pub enum AdmitError {
     Unpriceable,
 }
 
+impl AdmitError {
+    /// The client's error for this refusal of a request that started at
+    /// `started_at`: as [`From`], plus, for an exhausted budget, when its
+    /// period resets (the next start after `started_at`, since a request is
+    /// charged to the periods it started in).
+    #[must_use]
+    pub fn into_gateway_error(self, started_at: UtcDateTime) -> GatewayError {
+        match self {
+            Self::Exhausted { scope, period } => GatewayError::BudgetExhausted {
+                message: exhausted_message(scope, period),
+                resets_at: period.next_start(started_at),
+            },
+            other => other.into(),
+        }
+    }
+}
+
+/// Without the request's start time, so an exhausted budget has no
+/// `resets_at`; the proxy uses [`AdmitError::into_gateway_error`].
 impl From<AdmitError> for GatewayError {
     fn from(error: AdmitError) -> Self {
         match error {
-            AdmitError::Exhausted { scope, period } => {
-                Self::BudgetExhausted(exhausted_message(scope, period))
-            }
+            AdmitError::Exhausted { scope, period } => Self::BudgetExhausted {
+                message: exhausted_message(scope, period),
+                resets_at: None,
+            },
             AdmitError::StoreUnavailable => Self::BudgetUnavailable,
-            AdmitError::ModelNotPriced | AdmitError::NoPriceBook => Self::ModelNotPriced,
+            AdmitError::ModelNotPriced => Self::ModelNotPriced,
+            AdmitError::NoPriceBook => Self::ProviderNotPriced,
             AdmitError::Unpriceable => Self::Unpriceable,
         }
     }
@@ -550,10 +571,61 @@ mod tests {
 
         // Assert: never admitted at $0, and told apart from an unpriced model.
         assert_eq!(refused, Err(AdmitError::NoPriceBook));
-        assert!(matches!(
-            GatewayError::from(AdmitError::NoPriceBook),
-            GatewayError::ModelNotPriced
-        ));
+        let client = GatewayError::from(AdmitError::NoPriceBook);
+        assert!(matches!(client, GatewayError::ProviderNotPriced));
+        assert_eq!(
+            client.to_string(),
+            GatewayError::ModelNotPriced.to_string(),
+            "the client sees a model not priced, with its own reason code"
+        );
+    }
+
+    #[test]
+    fn an_exhausted_budget_says_when_its_period_resets() {
+        // Arrange: Sunday 15 November 2026, mid-afternoon.
+        let started_at = utc_datetime!(2026-11-15 15:30);
+        let cases = [
+            (Period::Daily, utc_datetime!(2026-11-16 00:00)),
+            (Period::Weekly, utc_datetime!(2026-11-16 00:00)),
+            (Period::Monthly, utc_datetime!(2026-12-01 00:00)),
+        ];
+
+        for (period, expected) in cases {
+            // Act
+            let error = AdmitError::Exhausted {
+                scope: BudgetScope::Team,
+                period,
+            }
+            .into_gateway_error(started_at);
+
+            // Assert
+            assert_eq!(error.resets_at(), Some(expected), "{period:?}");
+            assert_eq!(
+                error.to_string(),
+                exhausted_message(BudgetScope::Team, period)
+            );
+        }
+    }
+
+    #[test]
+    fn other_refusals_convert_as_they_always_have() {
+        // Arrange
+        let at = utc_datetime!(2026-11-15 15:30);
+
+        for error in [
+            AdmitError::StoreUnavailable,
+            AdmitError::ModelNotPriced,
+            AdmitError::NoPriceBook,
+            AdmitError::Unpriceable,
+        ] {
+            // Act
+            let at_time = error.into_gateway_error(at);
+            let plain = GatewayError::from(error);
+
+            // Assert
+            assert_eq!(at_time.reason(), plain.reason(), "{error:?}");
+            assert_eq!(at_time.resets_at(), None, "{error:?}");
+        }
     }
 
     fn openai_book() -> PriceBook {

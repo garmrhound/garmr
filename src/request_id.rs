@@ -32,15 +32,34 @@ impl RequestId {
     }
 }
 
+tokio::task_local! {
+    /// The ID of the request the current task is answering.
+    static CURRENT: RequestId;
+}
+
+/// The ID of the request being answered, if the caller runs inside
+/// [`assign_request_id`] or [`scope`]: what an error body names.
+#[must_use]
+pub fn current() -> Option<RequestId> {
+    CURRENT.try_with(Clone::clone).ok()
+}
+
+/// Runs `future` as part of request `id`, so [`current`] returns it. A task
+/// spawned for a request (which doesn't inherit the scope) uses this.
+pub async fn scope<F: Future>(id: RequestId, future: F) -> F::Output {
+    CURRENT.scope(id, future).await
+}
+
 /// Outermost middleware: assigns the ID, puts it in the request
-/// extensions and a tracing span (so every log line carries it), and returns
-/// it in [`REQUEST_ID_HEADER`].
+/// extensions, a tracing span (so every log line carries it) and the
+/// task-local [`current`] (so error bodies carry it), and returns it in
+/// [`REQUEST_ID_HEADER`].
 pub async fn assign_request_id(mut request: Request, next: Next) -> Response {
     let request_id = RequestId::generate();
     request.extensions_mut().insert(request_id.clone());
     let span = tracing::info_span!("request", request_id = request_id.as_str());
 
-    let mut response = next.run(request).instrument(span).await;
+    let mut response = scope(request_id.clone(), next.run(request).instrument(span)).await;
     if let Ok(value) = HeaderValue::from_str(request_id.as_str()) {
         response.headers_mut().insert(REQUEST_ID_HEADER, value);
     }
@@ -59,5 +78,18 @@ mod tests {
         assert!(first.as_str().starts_with("req_garmr_"));
         assert_eq!(first.as_str().len(), "req_garmr_".len() + 32);
         assert_ne!(first, second);
+    }
+
+    #[tokio::test]
+    async fn the_current_id_is_the_scope_s_and_none_outside_one() {
+        // Arrange
+        let id = RequestId::generate();
+
+        // Act
+        let inside = scope(id.clone(), async { current() }).await;
+
+        // Assert
+        assert_eq!(inside, Some(id));
+        assert_eq!(current(), None);
     }
 }
