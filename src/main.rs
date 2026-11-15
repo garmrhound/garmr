@@ -1,3 +1,5 @@
+#![forbid(unsafe_code)]
+
 use std::{
     ffi::OsString, io::Write, net::SocketAddr, path::Path, process::ExitCode, sync::Arc,
     time::Duration,

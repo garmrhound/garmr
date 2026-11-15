@@ -1,5 +1,7 @@
 //! Garmr: a lean LLM gateway with per-developer and per-team budgets.
 
+#![forbid(unsafe_code)]
+
 pub mod admin;
 pub mod admin_api;
 pub mod auth;
