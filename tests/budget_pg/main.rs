@@ -24,7 +24,7 @@ use garmr::{
     policy::{BudgetExhausted, Enforcement, StoreUnavailable, UnknownModel},
     pricing::PriceBook,
     request_id::RequestId,
-    store::{Outage, PgBudgetGate, PgStore},
+    store::{Outage, PgBudgetGate, PgStore, memory_store},
 };
 use sqlx::{PgConnection, PgPool, postgres::PgPoolOptions};
 use time::{OffsetDateTime, UtcDateTime};
@@ -1402,4 +1402,137 @@ async fn an_unpriced_model_refusal_is_counted(pool: PgPool) {
         text.contains("garmr_admission_refusals_total{reason=\"model_not_priced\"} 1\n"),
         "{text}"
     );
+}
+
+// ---- The same cases against memory admission (ephemeral mode) ----
+
+/// What one admission decided, comparable across gates: everything but
+/// the price book and the clock.
+fn decided(result: Result<Admission, AdmitError>) -> Result<String, AdmitError> {
+    result.map(|admission| {
+        format!(
+            "{:?} held={} tokens={} listed={} over={} outage={} view={:?}",
+            admission.enforcement,
+            admission.held,
+            admission.held_tokens,
+            admission.model_listed,
+            admission.over_limit,
+            admission.during_outage,
+            admission.view,
+        )
+    })
+}
+
+/// `who`'s next `times` admissions through `gate`.
+async fn admit_times(
+    gate: &dyn BudgetGate,
+    who: &Identity,
+    times: usize,
+) -> Vec<Result<String, AdmitError>> {
+    let facts = AdmitFacts::from(RequestFacts::parse(body().as_bytes()).expect("facts"));
+    let mut outcomes = Vec::new();
+    for _ in 0..times {
+        let id = RequestId::generate();
+        let result = gate
+            .admit(AdmitRequest {
+                forwarded: false,
+                request_id: &id,
+                identity: who,
+                provider: garmr::provider::ANTHROPIC,
+                facts: &facts,
+                body_len: body().len(),
+                started_at: UtcDateTime::now(),
+            })
+            .await;
+        outcomes.push(decided(result));
+    }
+    outcomes
+}
+
+/// Gives tenant `t` the budgets and policies of `case`.
+async fn arrange_case(conn: &mut PgConnection, t: Tenant, case: &str) {
+    let (cost, tokens) = cost();
+    let developer = BudgetTarget::Developer(t.membership);
+    match case {
+        "developer-dollars" => {
+            budget(
+                conn,
+                t.org,
+                developer,
+                Period::Daily,
+                Some(cost * 5 / 2),
+                None,
+            )
+            .await;
+        }
+        "team-tokens" => {
+            let team = BudgetTarget::Team(t.team);
+            budget(conn, t.org, team, Period::Weekly, None, Some(tokens * 2)).await;
+        }
+        "org-alert" => {
+            budget(
+                conn,
+                t.org,
+                BudgetTarget::Org,
+                Period::Daily,
+                Some(cost - 1),
+                None,
+            )
+            .await;
+            let alert = Some(BudgetExhausted::Alert);
+            policy(conn, t.org, None, None, alert, None).await;
+        }
+        "loose-team" => {
+            // A team can only tighten, so the org sets loose.
+            let default = BudgetTarget::TeamDefaultDeveloper(t.team);
+            budget(conn, t.org, default, Period::Daily, Some(1), None).await;
+            let loose = Some(Enforcement::Loose);
+            policy(conn, t.org, None, loose, None, None).await;
+        }
+        "zero" => {
+            budget(conn, t.org, BudgetTarget::Org, Period::Daily, Some(0), None).await;
+        }
+        _ => {
+            budget(conn, t.org, developer, Period::Monthly, Some(cost), None).await;
+        }
+    }
+}
+
+#[sqlx::test]
+async fn memory_admission_decides_every_budget_case_as_postgres_does(pool: PgPool) {
+    // Arrange: one tenant per case, all in one snapshot.
+    let mut conn = conn(&pool).await;
+    let cases = [
+        "developer-dollars",
+        "team-tokens",
+        "org-alert",
+        "loose-team",
+        "zero",
+        "monthly",
+    ];
+    for case in cases {
+        let t = tenant(&mut conn, case, &format!("sk-garmr-{case}")).await;
+        arrange_case(&mut conn, t, case).await;
+    }
+    let postgres = gate(&pool).await;
+    let snapshot = PgStore::from_pool(pool.clone())
+        .load_snapshot(&catalog())
+        .await
+        .expect("snapshot");
+    let (memory, _sink) = memory_store(Arc::new(ControlCache::new(snapshot)), 10);
+
+    for case in cases {
+        let who = identity(&pool, &format!("sk-garmr-{case}")).await;
+
+        // Act
+        let by_postgres = admit_times(&postgres, &who, 3).await;
+        let by_memory = admit_times(&memory, &who, 3).await;
+
+        // Assert
+        assert_eq!(by_memory, by_postgres, "{case}");
+        assert!(
+            by_postgres.iter().any(Result::is_ok) || case == "zero",
+            "{case}: {by_postgres:?}"
+        );
+    }
 }

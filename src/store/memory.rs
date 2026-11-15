@@ -1,0 +1,196 @@
+//! Ephemeral mode's budget store: the spend counters live in memory only,
+//! and are lost on restart.
+//!
+//! [`MemoryBudgetGate`] admits exactly as [`super::PgBudgetGate`] does,
+//! from the same plan ([`super::gate::plan`]: the limits and policies in
+//! force, the estimate, what to hold) and the same rule ([`Check`]), only
+//! against [`SpendCounters`] instead of Postgres's counters. Strict (the
+//! default) holds the estimate at admission; loose holds nothing and
+//! refuses only a budget already used up. There is no store to lose, so
+//! `on_store_unavailable` never applies.
+//!
+//! [`MemorySink`] is ephemeral mode's `UsageSink`: it logs each record, as
+//! every sink does, and settles it into the same counters by
+//! `final − held` (strict) or `final` (loose), as the ledger writer moves
+//! Postgres's. One instance owns the counters, so they are exact.
+
+use std::{
+    panic::{AssertUnwindSafe, catch_unwind},
+    sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError},
+};
+
+use futures_util::future::BoxFuture;
+use time::UtcDateTime;
+
+use super::{
+    check::{Charge, Judged},
+    gate::{Planned, check_for, plan, refusal_reason},
+    ledger::Pending,
+    spend::SpendCounters,
+};
+use crate::{
+    budget::{Admission, AdmitError, AdmitRequest, BudgetGate, BudgetView, settle::budget_spend},
+    control::ControlCache,
+    identity::Identity,
+    metrics::{Metrics, Refusal},
+    policy::Enforcement,
+    record::{LogUsageSink, UsageRecord, UsageSink},
+};
+
+/// The counters a [`MemoryBudgetGate`] and its [`MemorySink`] share.
+type Shared = Arc<Mutex<SpendCounters>>;
+
+/// A gate and the sink that settles its requests, over one set of
+/// counters that start at zero.
+#[must_use]
+pub fn memory_store(
+    cache: Arc<ControlCache>,
+    default_tool_uses: u64,
+) -> (MemoryBudgetGate, MemorySink) {
+    let spend: Shared = Arc::default();
+    (
+        MemoryBudgetGate {
+            cache,
+            default_tool_uses,
+            spend: Arc::clone(&spend),
+            metrics: OnceLock::new(),
+        },
+        MemorySink { spend },
+    )
+}
+
+/// Admits requests against the budgets in the control snapshot, with the
+/// spend kept in memory.
+pub struct MemoryBudgetGate {
+    cache: Arc<ControlCache>,
+    default_tool_uses: u64,
+    spend: Shared,
+    /// Where refusals are counted, once `main` attaches it.
+    metrics: OnceLock<Arc<Metrics>>,
+}
+
+impl MemoryBudgetGate {
+    /// Counts refusals in `metrics` from now on. Called once.
+    pub fn attach_metrics(&self, metrics: Arc<Metrics>) {
+        if self.metrics.set(metrics).is_err() {
+            tracing::error!("metrics were attached to the memory gate twice; keeping the first");
+        }
+    }
+
+    fn refused(&self, reason: Refusal) {
+        if let Some(metrics) = self.metrics.get() {
+            metrics.refused(reason);
+        }
+    }
+
+    fn decide(&self, request: &AdmitRequest<'_>) -> Result<Admission, AdmitError> {
+        let Planned {
+            check,
+            admission,
+            charge,
+            on_outage: _,
+        } = plan(&self.cache, self.default_tool_uses, request, |reason| {
+            self.refused(reason);
+        })?;
+        // Judged and held under one lock, so requests sharing a counter
+        // see each other's holds.
+        let mut spend = lock(&self.spend);
+        let Judged { over_limit, view } =
+            check.assess(admission.enforcement, charge, &spend.spent(&check.counters))?;
+        if admission.enforcement == Enforcement::Strict {
+            spend.add(&check.counters, charge.micros.get(), charge.tokens_stored());
+        }
+        drop(spend);
+        Ok(Admission {
+            over_limit,
+            view,
+            ..admission
+        })
+    }
+
+    /// What `identity` has left of its own and team budgets at `at`, as
+    /// admission would judge it. Holds nothing.
+    fn read_remaining(
+        &self,
+        identity: &Identity,
+        at: UtcDateTime,
+    ) -> Result<BudgetView, AdmitError> {
+        let Some(rules) = self.cache.snapshot().rules(identity.org_id).cloned() else {
+            tracing::error!("the key's org is missing from the control snapshot");
+            return Err(AdmitError::StoreUnavailable);
+        };
+        let check = check_for(&rules, identity, at);
+        let spent = lock(&self.spend).spent(&check.counters);
+        Ok(check.view(Enforcement::Loose, Charge::NOTHING, &spent))
+    }
+}
+
+impl BudgetGate for MemoryBudgetGate {
+    fn admit<'a>(
+        &'a self,
+        request: AdmitRequest<'a>,
+    ) -> BoxFuture<'a, Result<Admission, AdmitError>> {
+        let decided = self.decide(&request);
+        if let Err(error) = &decided
+            && let Some(reason) = refusal_reason(*error)
+        {
+            self.refused(reason);
+        }
+        Box::pin(std::future::ready(decided))
+    }
+
+    fn remaining<'a>(
+        &'a self,
+        identity: &'a Identity,
+        at: UtcDateTime,
+    ) -> BoxFuture<'a, Result<BudgetView, AdmitError>> {
+        Box::pin(std::future::ready(self.read_remaining(identity, at)))
+    }
+}
+
+/// Ephemeral mode's usage sink: logs every record, then settles its
+/// request into the memory counters. Never blocks or panics: it runs in
+/// `Drop` and stream polls.
+pub struct MemorySink {
+    spend: Shared,
+}
+
+impl UsageSink for MemorySink {
+    fn record(&self, record: UsageRecord) {
+        if catch_unwind(AssertUnwindSafe(|| LogUsageSink.record(record.clone()))).is_err() {
+            tracing::error!(
+                request_id = record.request_id.as_str(),
+                "logging a usage record panicked"
+            );
+        }
+        let request_id = record.request_id.clone();
+        let settled = catch_unwind(AssertUnwindSafe(|| {
+            let admission = record.admission.clone()?;
+            let settlement = budget_spend(&record)?;
+            let pending = Pending {
+                record,
+                admission,
+                settlement,
+            };
+            let (micros, tokens) = pending.delta();
+            lock(&self.spend).add(&pending.counters(), micros, tokens);
+            Some(())
+        }));
+        if settled.is_err() {
+            tracing::error!(
+                request_id = request_id.as_str(),
+                "settling a request panicked; its strict hold stays at the estimate"
+            );
+        }
+    }
+}
+
+/// A poisoned lock still holds whole counters: every change is one
+/// addition per counter.
+fn lock(spend: &Mutex<SpendCounters>) -> MutexGuard<'_, SpendCounters> {
+    spend.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+#[cfg(test)]
+#[path = "memory_tests.rs"]
+mod tests;

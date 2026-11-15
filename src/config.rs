@@ -673,6 +673,21 @@ fn validate_metrics(
 }
 
 /// Like [`secret`], but `None` when neither `name` nor `<name>_FILE` is set.
+/// The secret in `name` or the file `<name>_FILE` names, if either is set,
+/// with the rules every Garmr secret follows (never both, trimmed, never
+/// empty). For secrets read outside [`Config`], such as the ephemeral dev
+/// key.
+///
+/// # Errors
+/// Both are set, the value is empty, or the file can't be read. The
+/// message never holds the value.
+pub fn read_optional_secret(
+    env: &impl Fn(&str) -> Option<String>,
+    name: &str,
+) -> Result<Option<Secret>, ConfigError> {
+    optional_secret(env, name)
+}
+
 fn optional_secret(
     env: &impl Fn(&str) -> Option<String>,
     name: &str,

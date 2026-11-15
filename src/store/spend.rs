@@ -1,0 +1,125 @@
+//! Spend counters kept in memory: the outage path's copy of Postgres's
+//! counters (`outage`), and the only counters in ephemeral mode
+//! (`memory`). One type, so both judge by the same numbers the same way
+//! (`check`).
+
+use std::collections::HashMap;
+
+use time::UtcDateTime;
+
+use super::counters::{CounterKey, Counters, Spent, SpentBy};
+use crate::period::PeriodStarts;
+
+/// How many counter changes between sweeps of past periods' counters.
+const PRUNE_EVERY: u32 = 4096;
+
+/// Spend by counter, in memory. A counter never seen has spent nothing.
+#[derive(Debug, Default)]
+pub(super) struct SpendCounters {
+    spent: HashMap<CounterKey, Spent>,
+    changes: u32,
+}
+
+impl SpendCounters {
+    /// The nine counters' spend; a counter never seen has spent nothing.
+    pub(super) fn spent(&self, counters: &Counters) -> SpentBy {
+        counters
+            .entries()
+            .iter()
+            .map(|&(subject, period, start)| {
+                let spent = self
+                    .spent
+                    .get(&(subject, period, start))
+                    .copied()
+                    .unwrap_or_default();
+                ((subject, period), spent)
+            })
+            .collect()
+    }
+
+    /// Moves all nine by `micros` and `tokens`, never below zero, as the
+    /// database does.
+    pub(super) fn add(&mut self, counters: &Counters, micros: i64, tokens: i64) {
+        for key in counters.entries() {
+            let spent = self.spent.entry(*key).or_default();
+            *spent = Spent {
+                micros: spent.micros.saturating_add(micros).max(0),
+                tokens: spent.tokens.saturating_add(tokens).max(0),
+            };
+        }
+        self.changes += 1;
+        if self.changes >= PRUNE_EVERY {
+            self.prune(PeriodStarts::at(UtcDateTime::now()));
+        }
+    }
+
+    /// Sets counters' spend outright (startup only).
+    pub(super) fn extend(&mut self, spent: impl IntoIterator<Item = (CounterKey, Spent)>) {
+        self.spent.extend(spent);
+    }
+
+    /// Forgets counters of periods that have ended; no request checks them.
+    fn prune(&mut self, current: PeriodStarts) {
+        self.spent
+            .retain(|&(_, period, start), _| start >= current.get(period));
+        self.changes = 0;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use time::{Date, macros::utc_datetime};
+    use uuid::Uuid;
+
+    use super::*;
+    use crate::{identity::test_support::alice, period::Period};
+
+    const AT: UtcDateTime = utc_datetime!(2026-11-06 12:00);
+
+    fn counters() -> Counters {
+        Counters::of(&alice(), PeriodStarts::at(AT))
+    }
+
+    #[test]
+    fn spend_is_added_to_all_nine_counters_and_never_goes_below_zero() {
+        // Arrange
+        let mut spend = SpendCounters::default();
+
+        // Act
+        spend.add(&counters(), 700, 7);
+        let after_add = spend.spent(&counters());
+        spend.add(&counters(), -900, -9);
+        let after_refund = spend.spent(&counters());
+
+        // Assert
+        let who = alice();
+        for subject in [who.org_id, who.team_id, who.membership_id] {
+            for period in Period::ALL {
+                let added = after_add.of(subject, period);
+                assert_eq!((added.micros, added.tokens), (700, 7));
+                let refunded = after_refund.of(subject, period);
+                assert_eq!((refunded.micros, refunded.tokens), (0, 0));
+            }
+        }
+    }
+
+    #[test]
+    fn past_periods_are_swept_from_memory() {
+        // Arrange: spend on a day long gone.
+        let mut spend = SpendCounters::default();
+        let old: Date = time::macros::date!(2026 - 01 - 01);
+        spend.extend([(
+            (Uuid::from_u128(1), Period::Daily, old),
+            Spent {
+                micros: 5,
+                tokens: 0,
+            },
+        )]);
+
+        // Act
+        spend.prune(PeriodStarts::at(AT));
+
+        // Assert
+        assert!(spend.spent.is_empty());
+    }
+}

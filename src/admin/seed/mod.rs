@@ -12,6 +12,7 @@
 //! - **Keys by hash only.** A seed never holds a key; error messages never
 //!   repeat a hash or any other value from the file.
 
+mod memory;
 mod raw;
 mod validate;
 

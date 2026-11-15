@@ -5,6 +5,8 @@
 //! `store::refresh` swaps in a whole new [`ControlSnapshot`] when the control
 //! plane changes (`NOTIFY garmr_control`), after a reconnect, and on a timer.
 
+pub mod dev;
+
 use std::{
     collections::HashMap,
     sync::{Arc, OnceLock, PoisonError, RwLock},
@@ -88,6 +90,12 @@ impl ControlSnapshot {
     #[must_use]
     pub fn key_count(&self) -> usize {
         self.keys.len()
+    }
+
+    /// How many orgs have rules (every live org does).
+    #[must_use]
+    pub fn org_count(&self) -> usize {
+        self.rules.len()
     }
 
     /// The identity behind a key hash, if the key is known and not expired

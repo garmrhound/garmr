@@ -26,11 +26,21 @@ Environment:
   PORT               Listen port, replacing only the address's port
   ANTHROPIC_API_KEY  The Anthropic API key; configures the anthropic provider
   OPENAI_API_KEY     With no config file, configures the openai provider
-  DATABASE_URL       Postgres for keys, budgets and spend (required to serve)
+  DATABASE_URL       Postgres for keys, budgets and spend (durable mode). Unset:
+                     ephemeral mode, everything in memory and lost on restart
   GARMR_ADMIN_TOKEN  Bearer token for the admin API (required when [admin] is set)
   RUST_LOG           Log filter (default: info); usage records are always logged
 
-Each secret may instead be read from the file that <NAME>_FILE names.
+Ephemeral mode (no DATABASE_URL):
+  GARMR_ALLOW_EPHEMERAL  1 to run a config file, or a seed file, without a database
+  GARMR_DEV_KEY          Pins the dev key (a key from `garmr keygen`); unset, one
+                         is generated and printed once to stderr
+  GARMR_DEV_DAILY_USD    The dev key's daily cap in dollars (default: 5)
+  GARMR_SEED_FILE        A seed file to load into memory instead of the dev key
+                         (needs GARMR_ALLOW_EPHEMERAL=1)
+
+Each secret (and GARMR_DEV_KEY) may instead be read from the file that
+<NAME>_FILE names.
 ";
 
 /// Parses the arguments after the program name.
@@ -88,5 +98,19 @@ mod tests {
         ] {
             assert!(USAGE.contains(word), "usage should mention {word}");
         }
+    }
+
+    #[test]
+    fn usage_lists_the_ephemeral_settings_and_no_longer_requires_a_database() {
+        for word in [
+            "GARMR_DEV_KEY",
+            "GARMR_DEV_DAILY_USD",
+            "GARMR_SEED_FILE",
+            "GARMR_ALLOW_EPHEMERAL",
+            "ephemeral",
+        ] {
+            assert!(USAGE.contains(word), "usage should mention {word}");
+        }
+        assert!(!USAGE.contains("required to serve"), "{USAGE}");
     }
 }
