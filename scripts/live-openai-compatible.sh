@@ -1,7 +1,9 @@
 #!/usr/bin/env bash
 # Manual live check of POST /v1/chat/completions against a local Ollama or
-# vLLM (PROVIDER=ollama, the default, or vllm; all runs both in turn), or
-# OpenRouter's hosted free models (PROVIDER=openrouter).
+# vLLM (PROVIDER=ollama, the default, or vllm; all runs both in turn),
+# OpenRouter's hosted free models (PROVIDER=openrouter), or Vertex AI's
+# OpenAI-compatible endpoint (PROVIDER=vertex: gpt-oss-120b by default, a
+# few real tokens, well under a cent; priced at $0 here like the others).
 # Free: the models are priced at $0 in the config this script writes, and
 # OpenRouter's ":free" models cost nothing within its free limits (20
 # requests a minute, 50 a day without bought credits); this run sends 4.
@@ -14,6 +16,12 @@
 #   PROVIDER=all scripts/live-openai-compatible.sh    # Ollama, then vLLM
 #   OPENROUTER_API_KEY=... PROVIDER=openrouter scripts/live-openai-compatible.sh
 #     # OPENROUTER_MODEL (a ":free" model), OPENROUTER_URL
+#   VERTEX_PROJECT=... GOOGLE_APPLICATION_CREDENTIALS=~/.config/garmr/sa-key.json \
+#     PROVIDER=vertex scripts/live-openai-compatible.sh
+#     # VERTEX_MODEL (default openai/gpt-oss-120b-maas; google/gemini-2.5-flash
+#     # works, but its usage is unstable, so the token totals can miss),
+#     # VERTEX_CONTEXT_WINDOW, VERTEX_TOKEN; the token is minted by
+#     # scripts/live-vertex.py --token-file (needs python3 and gcloud)
 #   OPENAI_API_KEY=sk-... scripts/live-openai-compatible.sh   # also OpenAI: a few tokens
 #   OPENAI_UNLISTED_MODEL=gpt-5.4-mini OPENAI_API_KEY=sk-... scripts/live-openai-compatible.sh
 #
@@ -45,7 +53,7 @@
 #   8. a configured model the server doesn't have: 404 upstream_error (any
 #      4xx from OpenRouter), with none of the server's own text (vLLM's lists
 #      the models it serves);
-# OpenRouter: a 429 stops the run ("rate limited by OpenRouter's free tier"),
+# OpenRouter and Vertex AI (hosted): a 429 stops the run ("rate limited by OpenRouter's free tier"),
 # with no retry; a 5xx is reported as OpenRouter or its free model being
 # unavailable, not as a Garmr failure. Its usage chunk carries a choice
 # (OpenRouter keeps "choices" non-empty), and it doesn't support n.
@@ -68,7 +76,7 @@ for tool in docker cargo curl jq openssl; do
 done
 PROVIDER="${PROVIDER:-ollama}"
 case "$PROVIDER" in
-  ollama | vllm | openrouter) ;;
+  ollama | vllm | openrouter | vertex) ;;
   all)
     # One run per provider, each with its own org and gateway. vLLM first:
     # Ollama keeps a model in GPU memory for minutes after use, and on a Mac
@@ -78,10 +86,14 @@ case "$PROVIDER" in
     echo
     exec env PROVIDER=ollama "$0"
     ;;
-  *) echo "FAIL: PROVIDER must be ollama, vllm, openrouter or all" >&2; exit 1 ;;
+  *) echo "FAIL: PROVIDER must be ollama, vllm, openrouter, vertex or all" >&2; exit 1 ;;
 esac
+# A hosted provider counts tokens its own way: the checks accept at most the cap.
+HOSTED=""
+[[ "$PROVIDER" == openrouter || "$PROVIDER" == vertex ]] && HOSTED=1
 MISSING_MODEL="garmr-live-not-installed:latest"
 [[ "$PROVIDER" == openrouter ]] && MISSING_MODEL="openai/garmr-does-not-exist"
+[[ "$PROVIDER" == vertex ]] && MISSING_MODEL="google/garmr-does-not-exist"
 OPENAI_MODEL="${OPENAI_MODEL:-gpt-6-luna}"
 OPENAI_UNLISTED_MODEL="${OPENAI_UNLISTED_MODEL:-gpt-5.4-nano}"
 OLLAMA="${OLLAMA_URL:-http://127.0.0.1:11434}"
@@ -123,6 +135,18 @@ elif [[ "$PROVIDER" == openrouter ]]; then
   [[ "$OPENROUTER" =~ ^https://[A-Za-z0-9.-]+(/[A-Za-z0-9._-]+)*$ ]] \
     || { echo "FAIL: OPENROUTER_URL must be https://<host>[/<path>], with no trailing slash" >&2; exit 1; }
   CHAT_MAX_TIME=300
+elif [[ "$PROVIDER" == vertex ]]; then
+  : "${VERTEX_PROJECT:?PROVIDER=vertex needs VERTEX_PROJECT, the Google Cloud project ID}"
+  [[ "$VERTEX_PROJECT" =~ ^[a-z][a-z0-9-]{4,28}[a-z0-9]$ ]] \
+    || { echo "FAIL: VERTEX_PROJECT is not a Google Cloud project ID" >&2; exit 1; }
+  [[ -n "${VERTEX_TOKEN:-}${GOOGLE_APPLICATION_CREDENTIALS:-}" ]] || {
+    echo "FAIL: PROVIDER=vertex needs GOOGLE_APPLICATION_CREDENTIALS (a service-account key file) or VERTEX_TOKEN" >&2
+    exit 1
+  }
+  command -v python3 >/dev/null || { echo "FAIL: python3 is needed" >&2; exit 1; }
+  MODEL="${VERTEX_MODEL:-openai/gpt-oss-120b-maas}"
+  [[ "$MODEL" =~ $MODEL_NAME_RE ]] || { echo "FAIL: VERTEX_MODEL is not a plain model name" >&2; exit 1; }
+  CHAT_MAX_TIME=300
 else
   # Known after the preflight: VLLM_MODEL, else the first model vLLM serves.
   MODEL=""
@@ -155,7 +179,11 @@ fail() {
 if [[ -n "${OPENAI_API_KEY:-}" ]]; then
   echo "== OPENAI_API_KEY is set: the OpenAI pass WILL run ($OPENAI_MODEL, a few tokens)"
 else
-  echo "== OPENAI_API_KEY is not set: $PROVIDER only, no paid API is called"
+  if [[ "$PROVIDER" == vertex ]]; then
+    echo "== OPENAI_API_KEY is not set: Vertex AI only (a few real tokens, well under a cent)"
+  else
+    echo "== OPENAI_API_KEY is not set: $PROVIDER only, no paid API is called"
+  fi
 fi
 
 # Never send requests to some other process that owns the ports. curl exits
@@ -241,6 +269,22 @@ read_timeout_secs = 300'
   echo "ok: $MODEL is free on $(jq '.data.endpoints | length' <<<"$endpoints") endpoint(s), context $CONTEXT_WINDOW"
 }
 
+preflight_vertex() {
+  echo "== minting a Vertex AI token (no model is called yet)"
+  python3 -I scripts/live-vertex.py --token-file "$work/vertex-token" || fail "no Vertex AI token"
+  VERTEX_ACCESS_TOKEN="$(cat "$work/vertex-token")"
+  export VERTEX_ACCESS_TOKEN
+  # Only sizes estimates for external input, which these requests don't have.
+  CONTEXT_WINDOW="${VERTEX_CONTEXT_WINDOW:-131072}"
+  [[ "$CONTEXT_WINDOW" =~ ^[0-9]+$ ]] || fail "VERTEX_CONTEXT_WINDOW is not a number"
+  SLUG=vertex-global
+  BASE_URL="https://aiplatform.googleapis.com/v1/projects/$VERTEX_PROJECT/locations/global/endpoints/openapi"
+  PROVIDER_LINES='api_key_env = "VERTEX_ACCESS_TOKEN"
+connect_timeout_secs = 20
+read_timeout_secs = 300'
+  echo "ok: a token for project $VERTEX_PROJECT, model $MODEL"
+}
+
 EXTRA_MODEL=""
 "preflight_$PROVIDER"
 
@@ -307,6 +351,19 @@ catalog = "openai"
 EOF
 fi
 
+startup_failed() { # $1 = what happened: the log's last lines say why (no keys in it)
+  if [[ -s "$work/gateway.log" ]]; then
+    echo "-- the gateway log's last lines:" >&2
+    tail -n 15 "$work/gateway.log" | cut -c1-400 >&2
+  else
+    # Nothing logged at all: the binary hadn't started running. On macOS,
+    # Gatekeeper (syspolicyd) checks each new binary before its first launch,
+    # which can take a minute while many are being built.
+    echo "-- the gateway logged nothing: it never started running (on macOS, Gatekeeper may still be checking the new binary; retry)" >&2
+  fi
+  fail "$1"
+}
+
 listening() { # how many times the gateway has said it is listening
   local n
   n="$(grep -c '"gateway listening"' "$work/gateway.log" 2>/dev/null)" || true
@@ -318,16 +375,20 @@ start_gateway() { # on $work/gateway.toml, appending to $work/gateway.log
   before="$(listening)"
   # The Anthropic key is required by the config but never used: no request
   # here goes to /v1/messages.
-  GARMR_CONFIG="$work/gateway.toml" ANTHROPIC_API_KEY=sk-ant-unused-live-check \
+  # The gateway gets only its own secrets: not the key file or a raw token.
+  env -u VERTEX_TOKEN -u GOOGLE_APPLICATION_CREDENTIALS \
+    GARMR_CONFIG="$work/gateway.toml" ANTHROPIC_API_KEY=sk-ant-unused-live-check \
     GARMR_ADMIN_TOKEN_FILE="$work/admin-token" DATABASE_URL="$DATABASE_URL" \
     ./target/debug/garmr >>"$work/gateway.log" 2>&1 &
   gateway_pid=$!
-  for _ in $(seq 100); do
+  # Up to 60 s: it listens within a second, but on macOS a busy Gatekeeper
+  # (syspolicyd) can hold a launch back for tens of seconds.
+  for _ in $(seq 600); do
     [[ "$(listening)" -gt "$before" ]] && return 0
-    kill -0 "$gateway_pid" 2>/dev/null || fail "the gateway exited at startup"
+    kill -0 "$gateway_pid" 2>/dev/null || startup_failed "the gateway exited at startup"
     sleep 0.1
   done
-  fail "the gateway did not start within 10 s"
+  startup_failed "the gateway did not start within 60 s"
 }
 
 stop_gateway() { # SIGTERM; the gateway must exit 0
@@ -404,8 +465,15 @@ header() { # $1 = name, $2 = header: prints its value, or nothing
   grep -i "^$2:" "$work/$1.headers" | head -n1 | cut -d: -f2- | tr -d '\r' | sed 's/^ *//'
 }
 
-openrouter_trouble() { # $1 = name, $2 = status: stops the run if OpenRouter is why
-  [[ "$PROVIDER" == openrouter ]] || return 0
+hosted_trouble() { # $1 = name, $2 = status: stops the run if the hosted provider is why
+  [[ -n "$HOSTED" ]] || return 0
+  if [[ "$PROVIDER" == vertex ]]; then
+    case "$2" in
+      429) echo "rate limited or out of quota on Vertex AI; retry later ($1)" >&2; exit 1 ;;
+      5??) fail "$1: Vertex AI or $MODEL is unavailable right now (HTTP $2): an upstream availability issue, not a Garmr failure; retry later" ;;
+    esac
+    return 0
+  fi
   case "$2" in
     429) echo "rate limited by OpenRouter's free tier; retry later ($1)" >&2; exit 1 ;;
     402) fail "$1: OpenRouter refused for credit (402): a negative balance blocks free models too" ;;
@@ -415,7 +483,7 @@ openrouter_trouble() { # $1 = name, $2 = status: stops the run if OpenRouter is 
 
 expect_status() { # $1 = name, $2 = status seen, $3 = status expected
   [[ "$2" == "$3" ]] && return 0
-  openrouter_trouble "$1" "$2"
+  hosted_trouble "$1" "$2"
   fail "$1 returned $2, expected $3: $(head -c 400 "$work/$1.body")"
 }
 
@@ -427,7 +495,7 @@ echo "== 1. max_completion_tokens: 5"
 request="{\"model\":\"$MODEL\",\"max_completion_tokens\":5,\"messages\":$(messages 'Count from 1 to 50.')}"
 code="$(chat capped "$request")"
 expect_status capped "$code" 200
-if [[ "$PROVIDER" == openrouter ]]; then
+if [[ -n "$HOSTED" ]]; then
   # A hosted model's count is its provider's: at most the cap.
   capped_check='.usage.completion_tokens > 0 and .usage.completion_tokens <= 5'
 else
@@ -452,10 +520,15 @@ grep '^data: ' "$work/stream.body" | sed 's/^data: //' | tr -d '\r' >"$work/stre
 [[ "$(tail -n1 "$work/stream.data")" == "[DONE]" ]] || fail "the stream did not end with [DONE]"
 # OpenRouter keeps a choice in its usage chunk; OpenAI's shape has none.
 usage_chunk='.choices == [] and .usage != null'
-[[ "$PROVIDER" == openrouter ]] && usage_chunk='.usage != null'
+[[ -n "$HOSTED" ]] && usage_chunk='.usage != null'
+# Vertex AI puts a usage object on every chunk, holding only
+# extra_properties.google.traffic_type until the last one has the counts
+# (Garmr flags the stream usage_uncertain: a milestone 8 quirk).
+[[ "$PROVIDER" == vertex ]] && usage_chunk='.usage.total_tokens != null'
 sed '$d' "$work/stream.data" | jq -s -e "[.[] | select($usage_chunk)] | length == 1" \
-  >/dev/null || fail "the stream has no single usage chunk ($usage_chunk)"
-tokens_stream="$(sed '$d' "$work/stream.data" | jq -s '[.[] | select(.usage != null)][0].usage.total_tokens')"
+  >/dev/null || fail "the stream has no single usage chunk ($usage_chunk): $(sed '$d' "$work/stream.data" \
+    | jq -c 'select(.usage != null) | {choices: (.choices | length), usage}' 2>&1 | head -n 5)"
+tokens_stream="$(sed '$d' "$work/stream.data" | jq -s '[.[] | select(.usage.total_tokens != null)][0].usage.total_tokens')"
 metered+=("$id_stream:$tokens_stream")
 echo "ok: usage chunk ($tokens_stream tokens) then [DONE], $(wc -l <"$work/stream.data" | tr -d ' ') data lines"
 
@@ -471,7 +544,7 @@ expect_status uncapped "$code" 200
 uncapped_check='.usage.completion_tokens == $max'
 # A hosted model's count is its provider's: at most the cap. Unasked, a
 # reasoning model writing 1,000 numbers runs far past it.
-[[ "$PROVIDER" == openrouter ]] && uncapped_check='.usage.completion_tokens > 0 and .usage.completion_tokens <= $max'
+[[ -n "$HOSTED" ]] && uncapped_check='.usage.completion_tokens > 0 and .usage.completion_tokens <= $max'
 jq -e --argjson max "$MAX_OUTPUT" "$uncapped_check" "$work/uncapped.body" >/dev/null \
   || fail "uncapped request: $(jq -c .usage "$work/uncapped.body"), expected $MAX_OUTPUT completion tokens${EXTRA_MODEL:+ at most}"
 if [[ "$PROVIDER" == vllm ]]; then
@@ -534,10 +607,15 @@ settles() { # $1 = provider: the settle rows of this membership for it
 rows="$(settles "$SLUG")"
 [[ "$(grep -c . <<<"$rows")" == "$count" ]] || fail "expected $count $SLUG settle rows, found: $rows"
 for pair in "${metered[@]}"; do
-  grep -qx "${pair%%:*}|0|${pair#*:}|completed|true" <<<"$rows" \
-    || fail "no settle row ${pair%%:*} with \$0, ${pair#*:} tokens, completed, configured_free: $rows"
+  outcome=completed
+  # Vertex AI's stream usage (counts only in the last of many usage
+  # objects) is flagged uncertain, so the stream settles as incomplete,
+  # at the right tokens, until milestone 8's Vertex quirk.
+  [[ "$PROVIDER" == vertex && "${pair%%:*}" == "$id_stream" ]] && outcome=incomplete
+  grep -qx "${pair%%:*}|0|${pair#*:}|$outcome|true" <<<"$rows" \
+    || fail "no settle row ${pair%%:*} with \$0, ${pair#*:} tokens, $outcome, configured_free: $rows"
 done
-echo "ok: $count settle rows, provider $SLUG, \$0, completed, configured_free, tokens as reported"
+echo "ok: $count settle rows, provider $SLUG, \$0, completed (Vertex's stream: incomplete), configured_free, tokens as reported"
 
 echo "== 6. metrics"
 scrape="$(curl -sS --noproxy '*' "$METRICS")"
@@ -586,9 +664,9 @@ echo "ok: bad key: 401 invalid_api_key"
 echo "== 8. a model $PROVIDER doesn't have"
 request="{\"model\":\"$MISSING_MODEL\",\"messages\":$(messages hi)}"
 code="$(chat missing "$request")"
-if [[ "$PROVIDER" == openrouter ]]; then
-  # OpenRouter's status for a model it doesn't know is its own (a 4xx).
-  [[ "$code" == 4?? && "$code" != 429 ]] || openrouter_trouble missing "$code"
+if [[ -n "$HOSTED" ]]; then
+  # A hosted provider's status for a model it doesn't know is its own (a 4xx).
+  [[ "$code" == 4?? && "$code" != 429 ]] || hosted_trouble missing "$code"
   [[ "$code" == 4?? ]] || fail "missing model returned $code, expected a 4xx: $(head -c 400 "$work/missing.body")"
 else
   expect_status missing "$code" 404
@@ -597,7 +675,7 @@ jq -e '.error.type == "upstream_error"' "$work/missing.body" >/dev/null \
   || fail "missing model: $(cat "$work/missing.body")"
 # Ollama says "not found"; vLLM says "does not exist. Valid aliases: <the
 # models it serves>". None of it may reach the client.
-for text in 'not found' 'NotFoundError' 'does not exist' 'Valid aliases' 'not a valid' 'OpenRouter' \
+for text in 'not found' 'NotFoundError' 'does not exist' 'Valid aliases' 'not a valid' 'OpenRouter' 'Vertex' 'googleapis' \
   'garmr-does-not-exist' "$MODEL"; do
   if grep -qiF -- "$text" "$work/missing.body"; then
     fail "$PROVIDER's own error text reached the client: $(cat "$work/missing.body")"
@@ -666,6 +744,7 @@ echo "== gateway log"
 if [[ -n "${OPENAI_API_KEY:-}" ]]; then printf '%s\n' "$OPENAI_API_KEY" >>"$work/secrets"; fi
 if [[ -n "${VLLM_API_KEY:-}" ]]; then printf '%s\n' "$VLLM_API_KEY" >>"$work/secrets"; fi
 if [[ "$PROVIDER" == openrouter ]]; then printf '%s\n' "$OPENROUTER_API_KEY" >>"$work/secrets"; fi
+if [[ "$PROVIDER" == vertex ]]; then { cat "$work/vertex-token"; echo; } >>"$work/secrets"; fi
 if grep -qF -f "$work/secrets" "$work/gateway.log"; then
   fail "a key or token appeared in the gateway log"
 fi

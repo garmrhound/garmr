@@ -1,8 +1,20 @@
 #!/usr/bin/env bash
-# Manual smoke test of the compose stack against the real Anthropic API
-# (costs a few tokens). Needs docker, curl, jq and openssl.
+# Manual smoke test of the compose stack against a real provider (costs a
+# few tokens, under a cent). Needs docker, curl, jq and openssl.
 #
-#   ANTHROPIC_API_KEY=sk-ant-... scripts/smoke-test.sh
+# Vertex AI, the default: Gemini 2.5 Flash through Vertex's OpenAI-compatible
+# endpoint, on POST /v1/chat/completions. Also needs python3 and gcloud: the
+# key is a token minted from the service-account key file by
+# scripts/live-vertex.py --token-file (an hour long, in a throwaway gcloud
+# profile; your own gcloud login is never touched), or VERTEX_TOKEN.
+#
+#   VERTEX_PROJECT=my-project GOOGLE_APPLICATION_CREDENTIALS=~/.config/garmr/sa-key.json \
+#     scripts/smoke-test.sh
+#
+# Anthropic: Claude on POST /v1/messages, with your Anthropic key. Until
+# milestone 8 (Claude through Vertex), this is /v1/messages' only live check.
+#
+#   SMOKE_PROVIDER=anthropic ANTHROPIC_API_KEY=sk-ant-... scripts/smoke-test.sh
 #
 # Builds the image and starts the compose gateway afresh, with a throwaway
 # admin token made for this run. Then, through the admin API, it creates an
@@ -20,11 +32,35 @@
 set -euo pipefail
 umask 077
 
-: "${ANTHROPIC_API_KEY:?set ANTHROPIC_API_KEY to a real Anthropic key}"
-for tool in docker curl jq openssl; do
+SMOKE_PROVIDER="${SMOKE_PROVIDER:-vertex}"
+tools=(docker curl jq openssl)
+case "$SMOKE_PROVIDER" in
+  vertex)
+    : "${VERTEX_PROJECT:?set VERTEX_PROJECT to the Google Cloud project ID (or SMOKE_PROVIDER=anthropic)}"
+    # Google's project ID rule; the ID goes into a URL in the config.
+    [[ "$VERTEX_PROJECT" =~ ^[a-z][a-z0-9-]{4,28}[a-z0-9]$ ]] \
+      || { echo "FAIL: VERTEX_PROJECT is not a Google Cloud project ID" >&2; exit 1; }
+    [[ -n "${VERTEX_TOKEN:-}${GOOGLE_APPLICATION_CREDENTIALS:-}" ]] || {
+      echo "FAIL: set GOOGLE_APPLICATION_CREDENTIALS to a service-account key file (or VERTEX_TOKEN)" >&2
+      exit 1
+    }
+    tools+=(python3)
+    # Priced in the config written below, from Vertex's pricing page.
+    MODEL="google/gemini-2.5-flash"
+    [[ "${SMOKE_MODEL:-$MODEL}" == "$MODEL" ]] \
+      || { echo "FAIL: on Vertex the smoke test runs $MODEL only" >&2; exit 1; }
+    ROUTE="/v1/chat/completions"
+    ;;
+  anthropic)
+    : "${ANTHROPIC_API_KEY:?set ANTHROPIC_API_KEY to a real Anthropic key}"
+    MODEL="${SMOKE_MODEL:-claude-haiku-5-5}"
+    ROUTE="/v1/messages"
+    ;;
+  *) echo "FAIL: SMOKE_PROVIDER must be vertex or anthropic" >&2; exit 1 ;;
+esac
+for tool in "${tools[@]}"; do
   command -v "$tool" >/dev/null || { echo "FAIL: $tool is needed" >&2; exit 1; }
 done
-MODEL="${SMOKE_MODEL:-claude-haiku-5-5}"
 GATEWAY="http://127.0.0.1:8080"
 ADMIN="http://127.0.0.1:8081/admin/v1"
 METRICS="http://127.0.0.1:9464/metrics"
@@ -36,20 +72,74 @@ trap 'rm -r -- "$work"' EXIT
 
 # A token for this run only, kept out of argv: curl reads headers from files.
 GARMR_ADMIN_TOKEN="$(openssl rand -hex 32)"
-export ANTHROPIC_API_KEY GARMR_ADMIN_TOKEN
+export GARMR_ADMIN_TOKEN
 printf 'authorization: Bearer %s\n' "$GARMR_ADMIN_TOKEN" >"$work/admin-header"
+# The provider's key lands in $work/provider-secret, for the log check at the end.
+
+compose=(docker compose)
+if [[ "$SMOKE_PROVIDER" == vertex ]]; then
+  echo "== minting a Vertex AI token"
+  python3 -I scripts/live-vertex.py --token-file "$work/provider-secret" \
+    || { echo "FAIL: no Vertex AI token" >&2; exit 1; }
+  VERTEX_ACCESS_TOKEN="$(cat "$work/provider-secret")"
+  export VERTEX_ACCESS_TOKEN
+  # The compose config plus Vertex as an OpenAI Chat provider, priced here
+  # (Garmr has no Vertex catalog until milestone 8): Gemini 2.5 Flash on
+  # demand, standard tier, from https://cloud.google.com/vertex-ai/generative-ai/pricing
+  # (reasoning is output); the limits from its model page (2026-11-15).
+  { cat config/gateway.compose.toml; cat <<EOF
+
+[[providers]]
+slug = "vertex-global"
+format = "openai_chat"
+base_url = "https://aiplatform.googleapis.com/v1/projects/$VERTEX_PROJECT/locations/global/endpoints/openapi"
+api_key_env = "VERTEX_ACCESS_TOKEN"
+read_timeout_secs = 120
+
+[providers.models."$MODEL"]
+input_usd_per_mtok = "0.30"
+output_usd_per_mtok = "2.50"
+context_window = 1048576
+max_output_tokens = 65536
+EOF
+  } >"$work/gateway.toml"
+  # Read by the image's non-root user; it holds no secret.
+  chmod 644 "$work/gateway.toml"
+  # The compose file as it is, with that config mounted over the usual one
+  # and the token passed through (no ANTHROPIC_API_KEY: no Anthropic provider).
+  # The path reaches compose as a variable, never written into the YAML.
+  SMOKE_CONFIG="$work/gateway.toml"
+  export SMOKE_CONFIG
+  cat >"$work/compose.vertex.yaml" <<'EOF'
+services:
+  garmr:
+    environment:
+      - GARMR_CONFIG=/etc/garmr/gateway.toml
+      - VERTEX_ACCESS_TOKEN
+    volumes:
+      - type: bind
+        source: ${SMOKE_CONFIG}
+        target: /etc/garmr/gateway.toml
+        read_only: true
+EOF
+  compose=(docker compose -f compose.yaml -f "$work/compose.vertex.yaml")
+  unset ANTHROPIC_API_KEY
+else
+  export ANTHROPIC_API_KEY
+  printf '%s\n' "$ANTHROPIC_API_KEY" >"$work/provider-secret"
+fi
 
 fail() {
   echo "FAIL: $*" >&2
   # The gateway's warnings and errors say why (they never contain keys).
   echo "-- gateway warnings and errors:" >&2
-  docker compose logs --no-log-prefix garmr 2>/dev/null \
+  "${compose[@]}" logs --no-log-prefix garmr 2>/dev/null \
     | grep -E '"level":"(WARN|ERROR)"' >&2 || true
   exit 1
 }
 
 # Never send requests to some other process that owns the ports.
-if ! docker compose ps --status running --services 2>/dev/null | grep -qx garmr; then
+if ! "${compose[@]}" ps --status running --services 2>/dev/null | grep -qx garmr; then
   for port in 8080 8081 9464; do
     if curl -s --noproxy '*' -o /dev/null "http://127.0.0.1:$port/"; then
       echo "FAIL: something other than the compose gateway is on port $port" >&2
@@ -59,7 +149,7 @@ if ! docker compose ps --status running --services 2>/dev/null | grep -qx garmr;
 fi
 
 echo "== starting the compose stack"
-docker compose up -d --build --force-recreate --wait garmr >/dev/null 2>&1 \
+"${compose[@]}" up -d --build --force-recreate --wait garmr >/dev/null 2>&1 \
   || fail "docker compose up failed"
 for _ in $(seq 50); do
   curl -sf --noproxy '*' "$GATEWAY/healthz" >/dev/null && break
@@ -94,7 +184,12 @@ dev="$(uuid developer "$(admin POST "/orgs/$org/developers" '{"slug":"smoke","di
 membership="$(uuid membership "$(admin POST "/teams/$team/memberships" "{\"developer_id\":\"$dev\"}" | jq -r .id)")"
 admin POST "/memberships/$membership/keys" '{"label":"smoke-test"}' >"$work/key.json"
 key_id="$(uuid key "$(jq -r .key.id "$work/key.json")")"
-printf 'x-api-key: %s\n' "$(jq -r .secret "$work/key.json")" >"$work/key-header"
+# Each route's own header: OpenAI clients send a Bearer token.
+if [[ "$ROUTE" == /v1/messages ]]; then
+  printf 'x-api-key: %s\n' "$(jq -r .secret "$work/key.json")" >"$work/key-header"
+else
+  printf 'authorization: Bearer %s\n' "$(jq -r .secret "$work/key.json")" >"$work/key-header"
+fi
 admin POST "/orgs/$org/budgets" \
   "{\"scope\":\"developer\",\"membership_id\":\"$membership\",\"period\":\"daily\",\"limit_usd\":\"1.00\"}" \
   >/dev/null
@@ -103,15 +198,17 @@ echo "ok: key $key_id, \$1.00 daily budget"
 # A new key reaches the gateway by change notice. Probe with a body that is
 # not JSON: 401 while the key is unknown, 400 once it is live. Never sent on.
 probe() {
-  curl -s --noproxy '*' -o /dev/null -w '%{http_code}' "$GATEWAY/v1/messages" \
+  curl -s --noproxy '*' -o /dev/null -w '%{http_code}' "$GATEWAY$ROUTE" \
     -H @"$work/key-header" -H 'content-type: application/json' -d 'x'
 }
 for _ in $(seq 30); do [[ "$(probe)" == 400 ]] && break; sleep 0.1; done
 [[ "$(probe)" == 400 ]] || fail "the new key was not live within 3 s"
 
 request() { # $1 = "true" or "false" for stream; headers land in $work/headers-$1
-  curl -sS --noproxy '*' -w '\n%{http_code}' -D "$work/headers-$1" "$GATEWAY/v1/messages" \
-    -H @"$work/key-header" -H "anthropic-version: 2023-06-01" \
+  local version=()
+  [[ "$ROUTE" == /v1/messages ]] && version=(-H "anthropic-version: 2023-06-01")
+  curl -sS --noproxy '*' --max-time 120 -w '\n%{http_code}' -D "$work/headers-$1" "$GATEWAY$ROUTE" \
+    -H @"$work/key-header" ${version[@]+"${version[@]}"} \
     -H "content-type: application/json" \
     -d "{\"model\":\"$MODEL\",\"max_tokens\":16,\"stream\":$1,\"messages\":[{\"role\":\"user\",\"content\":\"Say hi\"}]}"
 }
@@ -123,8 +220,15 @@ out="$(request false)"; echo "$out"
 echo "== streaming"
 out="$(request true)"
 [[ "$(tail -n1 <<<"$out")" == 200 ]] || { echo "$out"; fail "streaming request did not return 200"; }
-grep -q 'message_stop' <<<"$out" || fail "stream did not finish with message_stop"
-echo "stream ok ($(grep -c '^event:' <<<"$out") events)"
+if [[ "$ROUTE" == /v1/messages ]]; then
+  grep -q 'message_stop' <<<"$out" || fail "stream did not finish with message_stop"
+  echo "stream ok ($(grep -c '^event:' <<<"$out") events)"
+else
+  grep -q '^data: \[DONE\]' <<<"$out" || fail "stream did not finish with [DONE]"
+  grep '^data: {' <<<"$out" | sed 's/^data: //' | jq -s -e 'any(.[]; .usage != null)' >/dev/null \
+    || fail "stream had no usage chunk (Garmr asks for one)"
+  echo "stream ok ($(grep -c '^data:' <<<"$out") data lines, with usage)"
+fi
 
 echo "== remaining-budget headers"
 for kind in false true; do
@@ -135,7 +239,7 @@ echo "ok: $(grep -i '^x-garmr-budget-remaining-usd:' "$work/headers-false" | tr 
 
 echo "== ledger and spend"
 ledger() {
-  docker compose exec -T postgres psql -U garmr -d garmr -qtAc \
+  "${compose[@]}" exec -T postgres psql -U garmr -d garmr -qtAc \
     "SELECT kind || '=' || count(*) FROM ledger_entries WHERE key_id = '$key_id'
      GROUP BY kind ORDER BY kind" | tr '\n' ' '
 }
@@ -166,35 +270,37 @@ grep -q '^garmr_store_health 0$' <<<"$scrape" || fail "the scrape does not show 
 echo "ok: $(grep -c '^# TYPE' <<<"$scrape") metric families"
 
 echo "== bad key"
-code="$(curl -s --noproxy '*' -o /dev/null -w '%{http_code}' "$GATEWAY/v1/messages" -H 'x-api-key: sk-garmr-nope' -d '{}')"
+bad_key='x-api-key: sk-garmr-nope'
+[[ "$ROUTE" == /v1/messages ]] || bad_key='authorization: Bearer sk-garmr-nope'
+code="$(curl -s --noproxy '*' -o /dev/null -w '%{http_code}' "$GATEWAY$ROUTE" -H "$bad_key" -d '{}')"
 [[ "$code" == 401 ]] || fail "bad key returned $code, expected 401"
 echo "401 ok"
 
 echo "== revoked key"
 admin POST "/keys/$key_id/revoke" >/dev/null
-# Checked once, after a second: an earlier try could still reach Anthropic.
+# Checked once, after a second: an earlier try could still reach the provider.
 sleep 1
 code="$(probe)"
 [[ "$code" == 401 ]] || fail "a revoked key returned $code a second later, expected 401"
 echo "401 ok"
 
 echo "== graceful shutdown"
-docker compose stop garmr >/dev/null 2>&1
-exit_code="$(docker inspect --format '{{.State.ExitCode}}' "$(docker compose ps -aq garmr)")"
+"${compose[@]}" stop garmr >/dev/null 2>&1
+exit_code="$(docker inspect --format '{{.State.ExitCode}}' "$("${compose[@]}" ps -aq garmr)")"
 [[ "$exit_code" == 0 ]] || fail "gateway exited $exit_code on SIGTERM"
 echo "stopped cleanly"
 
 echo "== usage records"
-docker compose logs --no-log-prefix garmr >"$work/gateway.log" 2>&1
-# The two requests that reached Anthropic. The probes (400) are recorded
+"${compose[@]}" logs --no-log-prefix garmr >"$work/gateway.log" 2>&1
+# The two requests that reached the provider. The probes (400) are recorded
 # too; the bad and revoked keys (401) only get warn lines.
 answered="$(grep '"target":"usage' "$work/gateway.log" | grep -c '"status":200' || true)"
 [[ "$answered" == 2 ]] || fail "expected 2 usage records with status 200, found $answered"
 echo "ok: 2 usage records"
 
 # The secrets go to grep in a file, not its arguments (visible in `ps`).
-printf '%s\n' "$ANTHROPIC_API_KEY" "$(jq -r .secret "$work/key.json")" \
-  "$GARMR_ADMIN_TOKEN" >"$work/secrets"
+{ cat "$work/provider-secret"; echo; jq -r .secret "$work/key.json"; echo "$GARMR_ADMIN_TOKEN"; } \
+  | grep . >"$work/secrets"
 if grep -qF -f "$work/secrets" "$work/gateway.log"; then
   fail "a key or token appeared in the gateway log"
 fi

@@ -13,8 +13,8 @@ cargo llvm-cov --ignore-filename-regex 'src/main\.rs' --fail-under-lines 80
 cargo deny check
 # CI (.github/workflows/ci.yml) runs fmt, clippy, test, llvm-cov, deny, the MSRV check (cargo +<rust-version> check --all-targets --locked) and check-diagrams.sh on every PR; release.yml runs on v* tags
 scripts/check-dco.sh main HEAD                # every commit on the branch signed off (DCO); scripts/check-dco-test.sh tests it
-ANTHROPIC_API_KEY=... scripts/smoke-test.sh   # manual, real API, costs tokens; runs the compose stack
-scripts/live-openai-compatible.sh             # manual, needs a local Ollama (PROVIDER=vllm: a local vLLM; all: both; openrouter: OpenRouter's :free models, needs OPENROUTER_API_KEY, free within its free limits); free unless OPENAI_API_KEY is set (then a few OpenAI tokens)
+VERTEX_PROJECT=... GOOGLE_APPLICATION_CREDENTIALS=... scripts/smoke-test.sh   # manual, real API, under a cent; the compose stack against Vertex AI's Gemini 2.5 Flash on /v1/chat/completions (the default live provider); SMOKE_PROVIDER=anthropic ANTHROPIC_API_KEY=... for Claude on /v1/messages (its only live check until milestone 8)
+scripts/live-openai-compatible.sh             # manual, needs a local Ollama (PROVIDER=vllm: a local vLLM; all: both; openrouter: OpenRouter's :free models, needs OPENROUTER_API_KEY, free within its free limits; vertex: Vertex AI's gpt-oss-120b, needs VERTEX_PROJECT and GOOGLE_APPLICATION_CREDENTIALS, well under a cent); free unless OPENAI_API_KEY is set (then a few OpenAI tokens)
 VERTEX_PROJECT=... GOOGLE_APPLICATION_CREDENTIALS=... python3 -I scripts/live-vertex.py   # manual, real Vertex AI calls (Gemini, gpt-oss, Claude), about a cent; milestone 8 evidence
 scripts/check-diagrams.sh                     # renders every Mermaid diagram in docs/ (needs Node; first run downloads Chromium)
 scripts/bench/run.sh                          # gateway overhead vs the PRD targets, durable mode, strict and loose (needs python3, psql; no real API; docs/benchmarks.md)

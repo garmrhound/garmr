@@ -18,6 +18,12 @@ never touched. The service account needs roles/aiplatform.user.
 
 Gemini and gpt-oss go through Vertex's OpenAI-compatible endpoint, Claude
 through rawPredict and streamRawPredict.
+
+    python3 -I scripts/live-vertex.py --token-file PATH
+
+only writes a token to PATH (mode 600, never printed) and calls no model:
+the smoke test and live-openai-compatible.sh use it to give the gateway
+its Vertex key.
 """
 import json
 import os
@@ -61,8 +67,10 @@ def mint_token():
     profile = tempfile.mkdtemp(prefix="live-vertex-gcloud-")
     # gcloud's background update check and usage reporting can recreate the
     # profile after it is deleted, so both are off for this one.
+    # No CLOUDSDK_* setting of the caller's (an account, a project) may
+    # change which credentials gcloud uses here.
     env = {
-        **os.environ,
+        **{name: value for name, value in os.environ.items() if not name.startswith("CLOUDSDK_")},
         "CLOUDSDK_CONFIG": profile,
         "CLOUDSDK_COMPONENT_MANAGER_DISABLE_UPDATE_CHECK": "true",
         "CLOUDSDK_CORE_DISABLE_USAGE_REPORTING": "true",
@@ -164,7 +172,25 @@ def probe(project, kind, model, location, token):
     ]
 
 
+def write_token(path):
+    """Writes a token to a new file only the owner can read, and nothing else."""
+    token = os.environ.get("VERTEX_TOKEN") or mint_token()
+    if not token:
+        fail("no token was produced")
+    try:
+        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    except OSError as err:
+        fail(f"cannot create the token file {path}: {err.strerror}")
+    with os.fdopen(fd, "w") as out:
+        out.write(token)
+    return 0
+
+
 def main(args):
+    if args[:1] == ["--token-file"]:
+        if len(args) != 2:
+            fail("usage: live-vertex.py --token-file PATH")
+        return write_token(args[1])
     project = os.environ.get("VERTEX_PROJECT")
     if not project:
         fail("set VERTEX_PROJECT to the Google Cloud project ID")

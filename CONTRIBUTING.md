@@ -80,8 +80,8 @@ docker build -t garmr .                       # the container image
 
 Two scripts talk to real providers. They are never part of the test suite, and you don't need to run them to contribute. The maintainer runs them before a release.
 
-- `ANTHROPIC_API_KEY=... scripts/smoke-test.sh` calls the real Anthropic API and costs tokens. It runs the compose stack.
-- `scripts/live-openai-compatible.sh` needs a local Ollama (`PROVIDER=vllm` for a local vLLM, `all` for both, `openrouter` for OpenRouter's free models with `OPENROUTER_API_KEY`). It is free, unless `OPENAI_API_KEY` is set, which spends a few OpenAI tokens.
+- `VERTEX_PROJECT=... GOOGLE_APPLICATION_CREDENTIALS=... scripts/smoke-test.sh` runs the compose stack against Gemini on Google Vertex AI, and costs a few tokens. `SMOKE_PROVIDER=anthropic ANTHROPIC_API_KEY=...` runs it against the Anthropic API instead (the only live check of `/v1/messages` until milestone 8).
+- `scripts/live-openai-compatible.sh` needs a local Ollama (`PROVIDER=vllm` for a local vLLM, `all` for both, `openrouter` for OpenRouter's free models with `OPENROUTER_API_KEY`, `vertex` for Vertex AI's gpt-oss with `VERTEX_PROJECT` and `GOOGLE_APPLICATION_CREDENTIALS`). It is free, unless `OPENAI_API_KEY` is set, which spends a few OpenAI tokens, or `PROVIDER=vertex`, which spends a few Vertex tokens.
 
 Never paste a real key into an issue, a pull request, a test or a log.
 
