@@ -396,6 +396,58 @@ mod tests {
         assert!(summary.usage_uncertain);
     }
 
+    /// `COMPLETE` with the text of its `content_block_start` grown to
+    /// `bytes`, as a block carrying a large tool result or citation would be.
+    fn complete_with_content_block_start_of(bytes: usize) -> String {
+        let stream = COMPLETE.replace(
+            r#""text":""}}"#,
+            &format!(r#""text":"{}"}}"#, "x".repeat(bytes)),
+        );
+        assert!(stream.len() > bytes, "the block was grown");
+        stream
+    }
+
+    #[test]
+    fn oversized_ignored_event_does_not_make_usage_uncertain() {
+        // Arrange: message_start, a 200 KiB content_block_start, message_delta, message_stop.
+        let stream = complete_with_content_block_start_of(200 * 1024);
+        let bytes = stream.as_bytes();
+
+        // Act: whole, split mid-line, and in small chunks.
+        let summaries = [
+            summarize(&[bytes]),
+            summarize(&[&bytes[..bytes.len() / 2], &bytes[bytes.len() / 2..]]),
+            summarize(&bytes.chunks(1024).collect::<Vec<_>>()),
+        ];
+
+        // Assert
+        for summary in summaries {
+            assert_eq!(summary.usage, Some(COMPLETE_USAGE));
+            assert_eq!(summary.outcome, StreamOutcome::Completed);
+            assert_eq!(summary.response_model.as_deref(), Some("claude-sonnet-5-5"));
+            assert!(!summary.usage_uncertain);
+        }
+    }
+
+    #[test]
+    fn oversized_line_in_a_relevant_event_is_still_flagged() {
+        // Arrange: a message_delta, which carries usage, grown past the cap.
+        let stream = COMPLETE.replace(
+            r#""stop_sequence":null},"usage""#,
+            &format!(
+                r#""stop_sequence":null,"pad":"{}"}},"usage""#,
+                "x".repeat(MAX_EVENT_BYTES)
+            ),
+        );
+        assert!(stream.len() > MAX_EVENT_BYTES, "the event was grown");
+
+        // Act
+        let summary = summarize_str(&stream);
+
+        // Assert: the final counts were in the dropped event.
+        assert!(summary.usage_uncertain);
+    }
+
     #[test]
     fn malformed_event_json_is_ignored_and_flagged() {
         let summary = summarize_str(&format!("data: {{not json\n\n{COMPLETE}"));

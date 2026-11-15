@@ -8,7 +8,8 @@
 //! - A line or event over [`MAX_EVENT_BYTES`] is dropped and reported as
 //!   [`Frame::Skipped`], so a hostile stream can't grow memory.
 //! - An event named (`event: <name>`) as irrelevant by the parser's filter
-//!   is dropped quietly, without being copied.
+//!   is dropped quietly, without being copied; so is an oversized line inside
+//!   it, once the name has been read.
 
 /// Longest line or event kept in memory; longer ones are skipped and
 /// reported. Usage events are a few hundred bytes, so this is generous.
@@ -113,7 +114,15 @@ impl SseFramer {
 
     fn finish_line(&mut self, on_frame: &mut impl FnMut(Frame<'_>)) {
         if std::mem::take(&mut self.skipping_line) {
-            self.skip_event();
+            // The dropped line may have held something that mattered, unless
+            // its event is already named irrelevant: then nothing is missing.
+            // Order matters. A line that grew past the cap before the `event:`
+            // line named its event was reported (`skip_event` ran, and
+            // `dispatch_event` reports a skipped event first): the name came
+            // too late to know the line didn't matter.
+            if !self.ignoring_event {
+                self.skip_event();
+            }
             return;
         }
         // Take the buffer to read it while updating `self`, then hand it back
@@ -260,6 +269,134 @@ mod tests {
 
             // Assert
             assert_eq!(got, vec![None, Some(b"ok".to_vec())]);
+        }
+    }
+
+    /// `stream` as one chunk, then in chunks of each of several sizes, so the
+    /// oversized line is also seen split across many chunks.
+    fn frames_under_each_chunking(
+        relevant: Option<&'static [&'static [u8]]>,
+        stream: &str,
+    ) -> Vec<Vec<Option<Vec<u8>>>> {
+        let bytes = stream.as_bytes();
+        [bytes.len(), 1024, 7, 1]
+            .into_iter()
+            .map(|size| frames(relevant, &bytes.chunks(size).collect::<Vec<_>>()))
+            .collect()
+    }
+
+    const KEEP: &[&[u8]] = &[b"keep"];
+
+    #[test]
+    fn an_oversized_line_in_an_event_named_as_irrelevant_is_dropped_quietly() {
+        // Arrange: the name comes first, so the framer knows to ignore the event.
+        let big = "x".repeat(MAX_EVENT_BYTES * 3);
+        let stream = format!("event: drop\ndata: {big}\n\nevent: keep\ndata: 2\n\n");
+
+        // Act
+        let got = frames_under_each_chunking(Some(KEEP), &stream);
+
+        // Assert: nothing is reported for it, and the next event arrives.
+        for frames in got {
+            assert_eq!(frames, vec![Some(b"2".to_vec())]);
+        }
+    }
+
+    #[test]
+    fn an_oversized_comment_line_in_an_ignored_event_is_dropped_quietly() {
+        // Arrange
+        let big = "x".repeat(MAX_EVENT_BYTES * 2);
+        let stream = format!("event: drop\n: {big}\ndata: 1\n\nevent: keep\ndata: 2\n\n");
+
+        // Act
+        let got = frames_under_each_chunking(Some(KEEP), &stream);
+
+        // Assert
+        for frames in got {
+            assert_eq!(frames, vec![Some(b"2".to_vec())]);
+        }
+    }
+
+    #[test]
+    fn an_oversized_line_in_an_unnamed_or_relevant_event_is_still_reported_once() {
+        // Arrange
+        let big = "x".repeat(MAX_EVENT_BYTES * 3);
+        let streams = [
+            format!("data: {big}\n\ndata: 2\n\n"),
+            format!("event: keep\ndata: {big}\n\nevent: keep\ndata: 2\n\n"),
+        ];
+
+        for stream in streams {
+            // Act
+            let got = frames_under_each_chunking(Some(KEEP), &stream);
+
+            // Assert
+            for frames in got {
+                assert_eq!(frames, vec![None, Some(b"2".to_vec())]);
+            }
+        }
+    }
+
+    #[test]
+    fn an_oversized_line_before_the_event_is_named_irrelevant_is_still_reported() {
+        // Arrange: the line was dropped before the name could say it didn't matter,
+        // so something may be missing and the event is reported as it always was.
+        let big = "x".repeat(MAX_EVENT_BYTES * 3);
+        let stream = format!("data: {big}\nevent: drop\n\nevent: keep\ndata: 2\n\n");
+
+        // Act
+        let got = frames_under_each_chunking(Some(KEEP), &stream);
+
+        // Assert
+        for frames in got {
+            assert_eq!(frames, vec![None, Some(b"2".to_vec())]);
+        }
+    }
+
+    #[test]
+    fn a_framer_that_keeps_every_event_reports_an_oversized_line_in_a_named_one() {
+        // Arrange: with no filter, no event is ever ignored (OpenAI Chat's parser).
+        let big = "x".repeat(MAX_EVENT_BYTES * 3);
+        let stream = format!("event: drop\ndata: {big}\n\nevent: keep\ndata: 2\n\n");
+
+        // Act
+        let got = frames_under_each_chunking(None, &stream);
+
+        // Assert
+        for frames in got {
+            assert_eq!(frames, vec![None, Some(b"2".to_vec())]);
+        }
+    }
+
+    #[test]
+    fn an_ignored_event_does_not_hide_the_next_events_oversized_line() {
+        // Arrange: the ignoring ends with the event, so the next one is judged on its own.
+        let big = "x".repeat(MAX_EVENT_BYTES * 2);
+        let stream = format!(
+            "event: drop\ndata: {big}\n\nevent: keep\ndata: {big}\n\nevent: keep\ndata: 3\n\n"
+        );
+
+        // Act
+        let got = frames_under_each_chunking(Some(KEEP), &stream);
+
+        // Assert
+        for frames in got {
+            assert_eq!(frames, vec![None, Some(b"3".to_vec())]);
+        }
+    }
+
+    #[test]
+    fn an_unterminated_oversized_line_in_an_ignored_event_is_dropped_quietly_at_the_end() {
+        // Arrange: upstream closes in the middle of the big line.
+        let big = "x".repeat(MAX_EVENT_BYTES * 2);
+        let stream = format!("event: keep\ndata: 1\n\nevent: drop\ndata: {big}");
+
+        // Act
+        let got = frames_under_each_chunking(Some(KEEP), &stream);
+
+        // Assert
+        for frames in got {
+            assert_eq!(frames, vec![Some(b"1".to_vec())]);
         }
     }
 }
