@@ -20,7 +20,7 @@ flowchart LR
 
     Anthropic["Anthropic API<br/>api.anthropic.com"]
     Providers["OpenAI-compatible providers<br/>OpenAI (hosted), vLLM, Ollama<br/>(openai_chat, [[providers]])"]
-    PG[("Postgres<br/>keys, org/team/developer,<br/>audit log")]
+    PG[("Postgres<br/>keys, org/team/member,<br/>audit log")]
     Prom["Prometheus<br/>(scrapes /metrics)"]
 
     subgraph Operator["Operator"]
@@ -54,7 +54,7 @@ What crosses each boundary:
 | Garmr → an OpenAI-compatible provider | The body unchanged, except two fields Garmr sets: `stream_options.include_usage` on streams, and, for a self-hosted provider, `max_tokens` (`max_completion_tokens` removed). Headers from an allowlist (`content-type`, `accept`), plus `Authorization: Bearer` with that provider's key, if it has one. The client's `OpenAI-Organization` and `OpenAI-Project` headers are never forwarded. Redirects are never followed. |
 | Anthropic → client | Status and body unchanged, except that 401, 403 and 3xx become 502. Headers from an allowlist only: `content-type`, `content-encoding`, `retry-after`, `request-id`, `x-should-retry`, `anthropic-ratelimit-*`. Garmr then adds its own `x-garmr-budget-*` headers, which upstream can't set and which never describe the org's budget. Garmr's own errors add `x-should-retry` and `retry-after` where they apply. |
 | Provider → client (`/v1/chat/completions`) | As above, with OpenAI's allowlist (`content-type`, `content-encoding`, `retry-after`, `x-request-id`, `x-should-retry`, up to 16 `x-ratelimit-*`). A hosted provider's error body passes through; a self-hosted one's is replaced by a static body and only its status, `retry-after`, `x-ratelimit-*` and `x-request-id` come back. Errors are in OpenAI's shape. |
-| Prometheus → metrics listener | `GET /metrics` only, on its own port (`[metrics] listen_addr`), or on the gateway's with `server.single_port`. Optional bearer token (`GARMR_METRICS_TOKEN`). Counters and gauges from memory; never Postgres. Team and model labels only, developer only if enabled. |
+| Prometheus → metrics listener | `GET /metrics` only, on its own port (`[metrics] listen_addr`), or on the gateway's with `server.single_port`. Optional bearer token (`GARMR_METRICS_TOKEN`). Counters and gauges from memory; never Postgres. Team and model labels only, member only if enabled. |
 | Operator → admin API | Only on the admin listener, only with the admin token or an active admin key (looked up by SHA-256 in Postgres on each request). JSON bodies up to 64 KiB, unknown fields refused. Responses never include a key hash; a new key's secret only in its create response. |
 | Garmr ↔ Postgres | Reads the key snapshot (hashes, ids, slugs) and listens on `garmr_control`. Applies migrations and the seed file at startup. Never touched by a request: authentication reads memory only. |
 | Garmr → logs | One usage record per authenticated request, plus operational events. Never prompts, responses, keys or the database URL. |
@@ -121,7 +121,8 @@ The dotted edges are the deliberate cycles. `error` renders OpenAI's body throug
 
 | Module | Responsibility |
 |---|---|
-| `config` | Parses the TOML file and secrets (from the environment, or files named by `*_FILE`) into a validated `Config`, including `[[providers]]` (`config/providers.rs`): `Config.upstream` is the `anthropic` provider (from `[upstream]` or its own entry, never both), `Config.providers` the rest. Unknown fields, out-of-range settings and an old `[[keys]]` table are errors. Errors never echo URLs, secrets or text from the file. |
+| `config` | Parses the TOML file and secrets (from the environment, or files named by `*_FILE`) into a validated `Config`, including `[[providers]]` (`config/providers.rs`): `Config.upstream` is the `anthropic` provider (from its own `[[providers]]` entry or the deprecated `[upstream]` table, never both), `Config.providers` the rest. Unknown fields, out-of-range settings and an old `[[keys]]` table are errors. Errors never echo URLs, secrets or text from the file. |
+| `alias` | Names renamed in the vocabulary freeze, read in their old spelling until Garmr 1.0: `Rename` (old, new and the refusal when a document uses both), `Spellings` (which spelling one document used) and `Deprecation` (the notice). The config, the seed file and the admin API each declare both spellings and resolve them through it, so output never uses an old name. See [deprecations](deprecations.md). |
 | `identity` | `Identity` (the key, its membership, and the org, team and developer, each by id and slug) and the `KeyStore` trait. |
 | `control` | `ControlSnapshot`: every usable key, indexed by SHA-256, with its expiry checked on each lookup. `ControlCache` holds the current snapshot, swaps in a new one whole, and is the gateway's `KeyStore`. `control::dev`: ephemeral mode's dev identity and its snapshot (the dev key, pinned or generated, and a strict daily cap). |
 | `store` | `PgStore`: pool, migrations, `load_snapshot` (keys and each org's budgets, policies and every provider's price overrides, built into a price book per provider that has a catalog), the `Refresher` that keeps the cache current, and `PgBudgetGate`, which checks the spend counters (strict: reserve in one transaction; loose: one read). In ephemeral mode, `MemoryBudgetGate` and `MemorySink` (`store/memory.rs`) admit and settle against `SpendCounters` (`store/spend.rs`), the same in-memory counters the outage path keeps, with the same plan and `check` rule as `PgBudgetGate`. |
@@ -192,6 +193,8 @@ flowchart TB
 ```
 
 ## Core types
+
+The types keep the code's own names: `Identity` calls a member `developer`, as the schema's `developers` table does (the [glossary](glossary.md) has the public words).
 
 ```mermaid
 classDiagram

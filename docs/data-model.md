@@ -4,6 +4,8 @@ Garmr keeps its control plane (who may call, and what they may spend) and its sp
 
 ## Tables
 
+These are the schema's own names: a member is a row of `developers`, and [the public names](#schema-names-and-public-names) are mapped below.
+
 ```mermaid
 erDiagram
     orgs ||--o{ teams : has
@@ -109,13 +111,33 @@ erDiagram
 
 `admin_keys` stand apart: they are credentials for the admin API, not part of any org, and the gateway never reads them.
 
-- **The team charged is the key's team.** A key belongs to a membership (one developer in one team), so a developer in two teams has a key per team and a developer budget per team.
+- **The team charged is the key's team.** A key belongs to a membership (one member in one team), so a member in two teams has a key per team and a member budget per team.
 - **Every link carries the org.** Foreign keys such as `memberships (org_id, team_id) → teams (org_id, id)` make a cross-org link impossible: a membership, budget, policy or ledger entry always points at rows of a single org.
 - **Limits are separate from spend.** `budgets` hold limits; `spend_counters` hold what was spent, keyed by subject and period, never by budget version. A new limit never resets spend.
 - **Versions, not edits.** A budget, policy or price override is changed by inserting a row with a later `effective_from`. The one in force at an instant is the latest at or before it.
 - **Money** is integer micro-USD (`Micros`), rates are micro-USD per million tokens, and discounts are parts per million.
 - **Keyed by provider as well as model.** More providers come later (Bedrock, Vertex AI, open models), and the same model has different IDs and prices on each. A price override names its provider, and every ledger entry names the provider that served it. The common usage columns fit every provider; anything provider-specific beyond them goes in a settle's `usage_detail` (a small JSON object), not in new columns. OpenAI Chat settles write their reasoning and audio counts, the reported tier and the pricing notes there (the keys are in [usage accounting](usage-accounting.md#what-a-settle-entry-records-beyond-the-counts)); Anthropic settles leave it `NULL`. The constraint checks only the shape (an object under 4 KiB), so a new key needs no migration.
 - **Garmr enforces budgets; providers bill.** Amounts here are what Garmr counts against budgets.
+
+## Schema names and public names
+
+The schema keeps the names it was created with: migrations are append-only, so a name is never changed. The config, the admin API, the logs and these docs use the words of the vocabulary freeze (milestone 4b; see the [glossary](glossary.md)). The admin service maps between them at the edge: it writes the schema's words, the API shows the public ones, and `GET /admin/v1/audit` translates stored audit rows when it reads them, whatever their age. A member is a row of `developers`.
+
+| Schema (stored) | Public name | Notes |
+|---|---|---|
+| table `developers` | member | the ERD above shows the table |
+| `memberships.developer_id` | `member_id` | in the admin API's bodies and responses |
+| `budgets.scope` value `developer` | scope `member` | `budgets_scope_known` |
+| `budgets.scope` value `team_default_developer` | scope `team_default_member` | `budgets_scope_known` |
+| column `policies.on_unknown_model` | `on_unpriced_model` | `policies_on_unknown_model_known` |
+| `policies.on_unknown_model` value `charge_reservation` | `hold_estimate` | the value `block` keeps its name |
+| `admin_audit.entity_kind` value `developer` | `member` | shown translated |
+| `admin_audit.action` values `developer.create`, `developer.update` | `member.create`, `member.update` | shown translated |
+| keys and values inside `admin_audit` documents: `developer_id`, `on_unknown_model`, `charge_reservation`, a budget's `scope` | the public names above | shown translated |
+| constraints `developers_slug_unique`, `developers_email_format`, `developers_org_fk`, `memberships_developer_fk` | not renamed | named in the admin API's `409` and `422` text, the one place a schema word reaches a response |
+| `ledger_entries.flags` value `unknown_model` | not renamed | a response model the price book doesn't list; the public word for the case is "unpriced" |
+
+[Deprecations](deprecations.md) lists the old input names that are still read.
 
 ## A request in the ledger
 
@@ -155,7 +177,7 @@ These hold whoever writes: the gateway, the admin API, the seed or someone in `p
 |---|---|---|
 | No row is ever deleted or truncated | `BEFORE DELETE` / `BEFORE TRUNCATE` triggers on every table | `GR001` |
 | The ledger, audit log, budgets, policies and price overrides are never updated | `BEFORE UPDATE` triggers | `GR001` |
-| Orgs, teams, developers, memberships, keys and admin keys change only in listed columns (names, `archived_at`, `removed_at`, key `status`/`expires_at`/`revoked_at`, admin key `status`/`revoked_at` only) | `garmr_allow_changes_to(...)` allow-list triggers | `GR001` |
+| Orgs, teams, members, memberships, keys and admin keys change only in listed columns (names, `archived_at`, `removed_at`, key `status`/`expires_at`/`revoked_at`, admin key `status`/`revoked_at` only) | `garmr_allow_changes_to(...)` allow-list triggers | `GR001` |
 | A revoked key or admin key stays revoked | `keys_stay_revoked`, `admin_keys_stay_revoked` | `GR001` |
 | A spend counter keeps its subject and period | `spend_counters_keep_identity` (`UPDATE OF`, so the hot path never fires it) | `GR001` |
 | No cross-org or cross-team links | Composite foreign keys | 23503 |
@@ -179,7 +201,7 @@ A statement-level trigger on each control table runs `pg_notify('garmr_control',
 
 ## Changing the control plane
 
-Every change goes through the admin service (`src/admin/`): the admin API and the seed file both call it. Each change runs in one transaction (a savepoint inside a caller's transaction) and writes exactly one `admin_audit` row in it, built from an explicit list of fields, so the audit log can never hold a key hash. The service refuses to create anything under an archived org, team or developer or a removed membership, or to restore anything under an archived org. Removing a membership revokes its keys in the same change; adding the developer back restores the same membership (its spend carries on), not its keys. A membership holds at most 100 active keys. A key's label and an admin key's name may not be a hyphenated UUID (`keys_label_not_uuid`, `admin_keys_name_not_uuid`, a 400 `invalid_request` from the admin API), so the admin API can read a path segment in that form as an id and anything else as a name; slugs already can't take that form (`garmr_slug_format`). These two are the service's rules, not the schema's: a row written in `psql` can still have such a label, and is then reachable by id only. Version writes (budgets, policies, price overrides) run one at a time per org, and a version without an explicit start begins at the moment it is written.
+Every change goes through the admin service (`src/admin/`): the admin API and the seed file both call it. Each change runs in one transaction (a savepoint inside a caller's transaction) and writes exactly one `admin_audit` row in it, built from an explicit list of fields, so the audit log can never hold a key hash. The service refuses to create anything under an archived org, team or member or a removed membership, or to restore anything under an archived org. Removing a membership revokes its keys in the same change; adding the member back restores the same membership (its spend carries on), not its keys. A membership holds at most 100 active keys. A key's label and an admin key's name may not be a hyphenated UUID (`keys_label_not_uuid`, `admin_keys_name_not_uuid`, a 400 `invalid_request` from the admin API), so the admin API can read a path segment in that form as an id and anything else as a name; slugs already can't take that form (`garmr_slug_format`). These two are the service's rules, not the schema's: a row written in `psql` can still have such a label, and is then reachable by id only. Version writes (budgets, policies, price overrides) run one at a time per org, and a version without an explicit start begins at the moment it is written.
 
 The seed file ([`config/seed.example.toml`](../config/seed.example.toml)) is checked in full before anything is written, then applied in one transaction, as actor `seed`, only while the database has no orgs. An advisory lock makes gateways that start together seed once.
 

@@ -2,6 +2,8 @@
 
 Each record explains one decision: the context, what was decided, the consequences and the alternatives turned down. Records are not edited after acceptance. A changed decision gets a new record that supersedes the old one.
 
+Vocabulary: ADRs 0002 to 0004 were written before the vocabulary freeze (milestone 4b) and say "developer" for what is now a **member**, "unknown model" for an **unpriced** one, and `charge_reservation` for `hold_estimate`. They keep the words of their day; the [glossary](../glossary.md) and [deprecations](../deprecations.md) map them to today's.
+
 | # | Decision | Status |
 |---|---|---|
 | [0001](0001-price-catalog.md) | Prices come from a versioned catalog, and Garmr computes cost itself | Accepted |

@@ -36,7 +36,7 @@ curl -X POST -H "Authorization: Bearer $GARMR_ADMIN_TOKEN" \
   http://127.0.0.1:8081/admin/v1/keys/<key id>/revoke
 ```
 
-Revocation is permanent: the database refuses to un-revoke a key. Prefer the admin API to SQL: SQL bypasses the admin service's rules and audit log. Removing a membership by hand (`removed_at`) leaves its keys active, and clearing `removed_at` again would bring them back. A key also stops working when it expires (`expires_at`), or when its membership is removed or its team, developer or org is archived.
+Revocation is permanent: the database refuses to un-revoke a key. Prefer the admin API to SQL: SQL bypasses the admin service's rules and audit log. Removing a membership by hand (`removed_at`) leaves its keys active, and clearing `removed_at` again would bring them back. A key also stops working when it expires (`expires_at`), or when its membership is removed or its team, member or org is archived.
 
 ## Admin API
 
@@ -58,7 +58,7 @@ Every route, body and error is in [`admin-api.openapi.yaml`](admin-api.openapi.y
 - **Every change goes through the admin service**, so it follows the same rules as the seed and writes one audit row naming the caller (`bootstrap-admin`, or `admin-key:<name>`), with the response's `x-garmr-request-id`. `GET /admin/v1/audit` pages through the log.
 - **A new key's secret is in the create response only** (`Cache-Control: no-store`); Garmr keeps its SHA-256. To move an existing key, send its `key_sha256` instead. Gateways accept a new key within about a second.
 - **Money in, dollars as strings** (`"limit_usd": "12.50"`); **money out, both**: integer micro-dollars (`limit_micros`) and, beside each, the same amount as a decimal dollar string (`limit_usd`, exactly micros ÷ 10⁶).
-- **Paths take an id or a name**: an org, team or developer slug, a key's label or an admin key's name (memberships take their id only). A hyphenated UUID is always an id; a name nothing has is 404, and one several rows share (a team slug in two orgs) is `409 ambiguous`. See [naming things in a path](admin-api.md#naming-things-in-a-path).
+- **Paths take an id or a name**: an org, team or member slug, a key's label or an admin key's name (memberships take their id only). A hyphenated UUID is always an id; a name nothing has is 404, and one several rows share (a team slug in two orgs) is `409 ambiguous`. See [naming things in a path](admin-api.md#naming-things-in-a-path).
 - **Errors** are `{"error": {"type", "message"}}`, with a stable `type`: `invalid_request` 400 (including unknown fields), `authentication_error` 401, `permission_error` 403 (an admin key issuing an admin key), `not_found` 404, `conflict`/`inactive`/`limit_reached`/`forbidden_change`/`ambiguous` 409, `request_too_large` 413 (over 64 KiB), `invalid_reference`/`unknown_provider`/`rates_not_supported` 422, `busy`/`unavailable` 503 (with `Retry-After: 1`); also `method_not_allowed` 405 and `internal` 500, and a wrong content type is `invalid_request` (415). Messages never echo the request or the database.
 - **The admin API can't starve the gateway.** It has its own pool of 4 database connections (every statement limited to 5 s, lock waits to 2 s), handles at most 8 requests at once, and gives each 10 s, body included.
 - **If the create response is lost** (the client disconnects, or gets a 503 timeout, after the key is committed), the key exists but nobody has its secret. Before retrying, list the membership's keys; revoke the stray one and issue another.
@@ -165,7 +165,7 @@ The image binds `0.0.0.0:8080` (`GARMR_LISTEN_ADDR`) and needs no mounted config
 
 With no config file, ephemeral needs no opt-in. A config file without a database needs `GARMR_ALLOW_EPHEMERAL=1`, so a deployment that lost its URL never quietly starts in memory. `[database]` and `[admin]` are refused (the admin API writes to Postgres). `[metrics]` works.
 
-**The dev key.** Garmr serves one identity, `dev` (org, team, developer and key label), with a strict daily cap:
+**The dev key.** Garmr serves one identity, `dev` (org, team, member and key label), with a strict daily cap:
 
 | Variable | Default | |
 |---|---|---|
@@ -284,7 +284,7 @@ Points to know:
 
 ## Providers
 
-Anthropic is a provider when `[upstream]` is set, when an `[[providers]]` entry has `slug = "anthropic"` (which may replace `[upstream]` but not join it), or when `ANTHROPIC_API_KEY` alone is set (with or without a config file, with the defaults). The first two need the key. Without any of them there is no Anthropic provider: `POST /v1/messages` is refused with 404, and startup warns. No provider is required: with none at all, Garmr starts and refuses every routed request. With no config file, `OPENAI_API_KEY` adds an `openai` provider priced by the built-in catalog; a config file never gains OpenAI from the environment. Every other provider is an `[[providers]]` entry with `format = "openai_chat"`. Its models are served on `POST /v1/chat/completions`, routed by exact model name. Startup logs each provider's slug and format, never its URL.
+Anthropic is a provider when an `[[providers]]` entry has `slug = "anthropic"`, when the deprecated `[upstream]` table is set (an entry may replace it but not join it), or when `ANTHROPIC_API_KEY` alone is set (with or without a config file, with the defaults). The first two need the key. `[upstream]` is read as the `anthropic` entry until Garmr 1.0 and warns once at load; `ANTHROPIC_API_KEY` alone never warns. See [deprecations](deprecations.md). Without any of them there is no Anthropic provider: `POST /v1/messages` is refused with 404, and startup warns. No provider is required: with none at all, Garmr starts and refuses every routed request. With no config file, `OPENAI_API_KEY` adds an `openai` provider priced by the built-in catalog; a config file never gains OpenAI from the environment. Every other provider is an `[[providers]]` entry with `format = "openai_chat"`. Its models are served on `POST /v1/chat/completions`, routed by exact model name. Startup logs each provider's slug and format, never its URL. A provider location is its own provider slug ([ADR 0006](adr/0006-one-model-many-providers.md)): when one model is served from several locations, each location is a provider with a slug of its own, such as `vertex-global`.
 
 ### Fields
 
@@ -297,7 +297,7 @@ Anthropic is a provider when `[upstream]` is set, when an `[[providers]]` entry 
 | `catalog` | none | `"openai"`: the built-in prices in `catalog/openai.toml`. A provider with a catalog takes no `models` or `default_model`. |
 | `quirks` | `[]` | `["ollama"]`. See [quirks](#quirks). |
 | `stream_usage` | `inject` | `inject` sets `stream_options.include_usage` on streamed requests. `always_sent` for a server that reports usage unasked. Refused on `anthropic`. |
-| `connect_timeout_secs` | `10` | As `[upstream]`: above 0, and not above the read timeout. |
+| `connect_timeout_secs` | `10` | Above 0, and not above the read timeout. (The deprecated `[upstream]` table takes the same two timeouts.) |
 | `read_timeout_secs` | `600` | The longest silence allowed, not a total limit. |
 | `allow_cleartext` | `false` | Allows `http://` to a host that isn't loopback. See [cleartext](#cleartext). |
 | `models."<name>"` | none | A self-hosted model, priced and limited in config. Its name must be an exact model name (1 to 128 characters of `A-Z a-z 0-9 . _ : @ / -`). |
@@ -371,18 +371,18 @@ max_output_tokens = 8192
 
 ### Cleartext
 
-`http://` to a host other than loopback (`127.0.0.1`, `::1`, `localhost`) is refused, because prompts and any key would cross the network in clear text. `allow_cleartext = true` allows it, for a private network you control. Otherwise put TLS in front of the server. The `anthropic` provider keeps `[upstream]`'s old behaviour: a startup warning, not a refusal.
+`http://` to a host other than loopback (`127.0.0.1`, `::1`, `localhost`) is refused, because prompts and any key would cross the network in clear text. `allow_cleartext = true` allows it, for a private network you control. Otherwise put TLS in front of the server. The deprecated `[upstream]` table keeps its old behaviour: a startup warning, not a refusal.
 
 ### Self-hosted pricing
 
 - Rates come from config. An explicit `"0"` is free by policy: the request still counts against token budgets, and its ledger row carries `configured_free` in `usage_detail`, so a configured zero is never mistaken for a computed one.
-- A model the provider doesn't list is unknown. If the provider has a `default_model`, that prices it instead; if not, the org's `on_unknown_model` applies, as for any model Garmr can't price.
+- A model the provider doesn't list is unknown. If the provider has a `default_model`, that prices it instead; if not, the org's `on_unpriced_model` applies, as for any model Garmr can't price.
 - A `default_model` never under-charges a listed model. If a request names a listed model but the response names an unlisted one, the response is priced at the dearer of the two (flagged `assumed_model`).
 - Overrides on a self-hosted provider are discounts only. The admin API refuses rates there. See [usage accounting](usage-accounting.md#openai-chat-pricing).
 
 ### Models no provider lists
 
-By default an unlisted model is a `404` and is never sent. One `openai_chat` provider can take them instead, with `unlisted_models = "forward"`. The org's `on_unknown_model = "block"` still refuses a forwarded model nothing prices. The rules, the budget caveat and how to find these rows are in the section below and in [usage accounting](usage-accounting.md#forwarded-unlisted-models).
+By default an unlisted model is a `404` and is never sent. One `openai_chat` provider can take them instead, with `unlisted_models = "forward"`. The org's `on_unpriced_model = "block"` still refuses a forwarded model nothing prices. The rules, the budget caveat and how to find these rows are in the section below and in [usage accounting](usage-accounting.md#forwarded-unlisted-models).
 
 ### Upstream error bodies
 
@@ -427,7 +427,7 @@ unlisted_models = "forward"
 ```
 
 - At most one provider may forward, and never `anthropic`. A self-hosted provider that forwards needs `default_model`, which then prices and caps what it forwards.
-- Each org still decides: `on_unknown_model = "block"` refuses a forwarded model nothing prices (`403 model_not_priced`, nothing held).
+- Each org still decides: `on_unpriced_model = "block"` refuses a forwarded model nothing prices (`403 model_not_priced`, nothing held).
 - Otherwise, under strict enforcement, such a request is **held like any unlisted model**: its token estimate and its reservation at the catalog's dearest reachable rates, so a dollar or token budget it doesn't fit refuses it. It then **settles at its real tokens and $0**, flagged `unpriced` in the ledger, which releases the dollar hold, until milestone 16 back-prices it. So a dollar budget gates each request but doesn't count what forwarded models spent: give a team a token budget too if it may use them. If the response names a model the catalog prices, it is priced as that model. Loose enforcement holds nothing, as for any request.
 - Find them with `SELECT … FROM ledger_entries WHERE kind = 'settle' AND 'unpriced' = ANY(flags)`, and watch `garmr_unpriced_requests_total{provider}`. Garmr logs a warning at startup while a provider forwards.
 - A dated snapshot of a catalog model (`gpt-6-astra-2026-11-01`) is never unlisted: it is priced as the listed model, forwarding or not.
@@ -497,7 +497,7 @@ Off unless the config has a `[metrics]` section. Then Garmr serves `GET /metrics
 ```toml
 [metrics]
 listen_addr = "127.0.0.1:9464"   # default
-per_developer = false            # default
+per_member = false               # default
 ```
 
 - **Memory only.** A scrape reads counters, the outage state and the snapshot's age. It never touches Postgres, so it works while the database is down. Nothing else is served there: any other path gets `404`.
@@ -511,9 +511,9 @@ Counters count from the start of the process, and every family is written from t
 
 | Metric | Type | Labels | Meaning |
 |---|---|---|---|
-| `garmr_requests_total` | counter | `provider`, `team`, `model`, `status`, `developer`* | Authenticated requests that finished (one usage record each). `status` is `none` if no response was sent. Requests with no valid key aren't counted. |
-| `garmr_spend_usd_micros_total` | counter | `provider`, `team`, `model`, `developer`* | Spend counted against budgets, in micro-dollars, as each request finishes. |
-| `garmr_tokens_total` | counter | `provider`, `team`, `model`, `developer`* | Tokens counted against budgets, as above. |
+| `garmr_requests_total` | counter | `provider`, `team`, `model`, `status`, `member`* | Authenticated requests that finished (one usage record each). `status` is `none` if no response was sent. Requests with no valid key aren't counted. |
+| `garmr_spend_usd_micros_total` | counter | `provider`, `team`, `model`, `member`* | Spend counted against budgets, in micro-dollars, as each request finishes. |
+| `garmr_tokens_total` | counter | `provider`, `team`, `model`, `member`* | Tokens counted against budgets, as above. |
 | `garmr_unpriced_requests_total` | counter | `provider` | Requests settled at $0 flagged `unpriced`: models forwarded by `unlisted_models = "forward"` that nothing prices. Their dollar hold is released at settlement, so they count against token budgets only, until milestone 16 back-prices them ([models no provider lists](#models-no-provider-lists)). |
 | `garmr_admission_refusals_total` | counter | `reason` | Requests turned away before reaching the provider, by reason (below). |
 | `garmr_admission_duration_seconds` | histogram | | Time to admit or refuse a request, the budget check (buckets from 1 ms to 2.5 s). |
@@ -537,14 +537,14 @@ Counters count from the start of the process, and every family is written from t
 | `garmr_snapshot_reload_failures_total` | counter | | Reloads that failed. The last snapshot is kept. |
 | `garmr_control_listener_reconnects_total` | counter | | Reconnections of the change listener. |
 
-\* `developer` appears only with `per_developer = true`, with one series per developer.
+\* `member` appears only with `per_member = true`, with one series per member. The deprecated `per_developer` sets the same switch, and the label was `developer` before the vocabulary freeze (milestone 4b): Prometheus sees it as a new series, so a dashboard or alert on the old label needs `member`. See [deprecations](deprecations.md).
 
 Refusal reasons, the `reason` label of `garmr_admission_refusals_total`:
 
 | Reason | Meaning |
 |---|---|
 | `budget_exhausted` | A budget refused the request: any scope, the organisation's included. |
-| `model_not_priced` | The model is not in the price catalog, and `on_unknown_model` is `block`; on `/v1/chat/completions`, a model forwarded by `unlisted_models = "forward"` that nothing prices. |
+| `model_not_priced` | The model is not in the price catalog, and `on_unpriced_model` is `block`; on `/v1/chat/completions`, a model forwarded by `unlisted_models = "forward"` that nothing prices. |
 | `cost_not_estimable` | The request's cost can't be estimated (a 500). |
 | `backlog` | Settlements are at the high-water mark. |
 | `outage_block` | The store is down and the outage policy is `block`. |
@@ -552,14 +552,14 @@ Refusal reasons, the `reason` label of `garmr_admission_refusals_total`:
 | `store_busy` | The store is slow or out of connections (it may be down). |
 | `store_error` | The store answered with an error a retry won't fix: look for a bug. |
 | `org_missing` | The key's organisation is missing from the snapshot. |
-| `provider_not_priced` | The request's provider has no price book (a config or catalog gap): refused whatever `on_unknown_model` says, as `403` model not priced. |
+| `provider_not_priced` | The request's provider has no price book (a config or catalog gap): refused whatever `on_unpriced_model` says, as `403` model not priced. |
 
 A refusal a client is also told about carries the same name as its reason code (`x-garmr-reason`, `error.garmr.reason`): `budget_exhausted`, `model_not_priced`, `cost_not_estimable` and `provider_not_priced`. The other six are the operator's alone. Before the vocabulary freeze (milestone 4b) the first, third and last were `exhausted`, `unpriceable` and `no_price_book`: a dashboard or alert that matches those needs the new names, and the old series go stale.
 
 Notes on the numbers:
 
 - **Labels.** `provider`, `team` and `model` on requests and spend. `provider` is the configured slug that served the request (`anthropic`, `openai`, `ollama`, …), or `none` for a request never routed (on `/v1/chat/completions`, a model no provider lists and none forwards). A model forwarded by `unlisted_models = "forward"` is labelled `model="other"` under the forwarding provider, with its real tokens and, if nothing prices it, spend 0. `model` is the one the provider reported (the requested one if it reported none), by its exact name; a model that provider's catalog or configured `models` don't list is `other`. So a model is labelled only under the provider that lists it, and a self-hosted model counts under its own name (before milestone 4, every non-Anthropic model was `other`). The slugs `other` and `none` are refused in config for that reason.
-- **Cardinality.** Each labelled family holds at most 10,000 label sets. Past that, a new set is counted under `other` (for team, model and developer; the provider and status stay, both from a small fixed set). Label values come only from the snapshot, the config and the catalogs.
+- **Cardinality.** Each labelled family holds at most 10,000 label sets. Past that, a new set is counted under `other` (for team, model and member; the provider and status stay, both from a small fixed set). Label values come only from the snapshot, the config and the catalogs.
 - **Series identity changed in milestone 4.** Every request, spend and token series gained `provider`, Anthropic's included (`provider="anthropic"`). Prometheus sees these as new series: counters restart from zero under the new label set at the upgrade, and the old series go stale. Queries that aggregate (`sum by (team)`) are unaffected; a panel, recording rule or alert that matches the exact old label set needs `provider` added, or `sum without (provider)`.
 - **Spend counts when the request finishes.** If a settlement is later lost, its spend stays in `garmr_spend_usd_micros_total` and `garmr_settlements_lost_total` goes up.
 - **The budget endpoint isn't counted** in these families. Its refusals (busy, or a missing org) aren't in the refusal counter either.

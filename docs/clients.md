@@ -49,7 +49,7 @@ Budgets only count what goes through Garmr. A developer can go around it by sign
 ```
 
 - `allowedProviders: ["customEndpoint"]` (Claude Code 2.1.285 or later) refuses sessions pointed anywhere but the pinned `ANTHROPIC_BASE_URL`: not Anthropic directly, not Bedrock, not a developer's own proxy.
-- The key is per developer, so it can't sit in managed settings: the helper reads each developer's own key (here a script around the keychain lookup above). Issue keys through the admin API and hand each over through a secret channel.
+- The key is per person, so it can't sit in managed settings: the helper reads each developer's own key (here a script around the keychain lookup above). Issue keys through the admin API and hand each over through a secret channel.
 - Don't also set `forceLoginMethod` or `forceLoginOrgUUID`: with either in managed settings, Claude Code refuses gateway credentials at startup.
 - Managed settings are a client-side control: someone with admin rights on their own machine can change them. The enforcement that holds is on the network: hold your Anthropic API keys only in Garmr, and block egress to `api.anthropic.com` (and to the cloud model endpoints you don't use) from developer machines. Claude Code's WebFetch safety check calls Anthropic directly; `skipWebFetchPreflight: true` turns it off. `CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1` stops telemetry, error reports and auto-updates (plan another way to update).
 
@@ -160,6 +160,8 @@ A stream that ends without that chunk is charged its estimate, and its record is
 Release dates are unknown, so `created` is `0` and `created_at` is `1970-01-01T00:00:00Z`. Only listed names appear. A provider with `unlisted_models = "forward"` shows only its listed models, though it also accepts any other valid name. Dated snapshots (`<model>-YYYY-MM-DD`) and Ollama spellings also route but are not listed. Everything comes in one page: `limit`, `after_id` and `before_id` are ignored, and `GET /v1/models/{id}` is not served (`404`).
 
 The list comes from configuration alone: no provider is called, nothing is recorded or held, and no base URL or key appears.
+
+A model name today is exactly a name a provider lists. Model aliases, which let an operator name a model once however many providers serve it, come in milestone 8 (see the [glossary](glossary.md)).
 
 ## Reason codes
 

@@ -243,7 +243,8 @@ Garmr runs on any container platform. `docs/` gets a short page of platform gotc
 
 ### Glossary (user-facing terms)
 
-- **User-facing terms:** org, team, member (a developer or an agent; replaces "developer" and hides "membership"), key, budget, hard cap and soft cap, policy, provider, model alias, extension.
+- **User-facing terms:** org, team, member (a person or an agent; replaces "developer"), membership (a member's place in one team; keys and a member's own budgets attach to it, and the word stays visible in the admin API), key, budget, hard cap and soft cap, policy, provider, model alias, canonical model, pinned alias, provider location, extension.
+- **Model names (ADR 0006), reserved by milestone 4b and not configurable before milestone 8:** a *canonical model* is one model however many providers serve it, named once. A *model alias* is any name an operator configures for clients to send; the canonical name is the default alias. A *pinned alias* is an alias that goes to one provider and never falls back. A *provider location* is one provider slug per location, such as `vertex-global`.
 - **Internal only:** slot, module, plan, phase, capability, decision record.
 - **Rules:**
   - "unlisted" means a model no provider lists (routing).
