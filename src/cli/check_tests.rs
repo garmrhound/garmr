@@ -427,3 +427,66 @@ fn without_a_flag_the_file_comes_from_the_environment_and_the_old_name_warns() {
         report.warnings
     );
 }
+
+#[test]
+fn each_deprecated_config_name_is_listed_once_under_warnings() {
+    // Arrange: both old names the config still reads.
+    let path = file("[upstream]\n\n[metrics]\nper_developer = true\n");
+
+    // Act
+    let report = check(Some(&path), env(&secrets()), no_default_file).unwrap();
+
+    // Assert
+    let notices: Vec<_> = report
+        .warnings
+        .iter()
+        .filter(|warning| warning.contains("is deprecated"))
+        .collect();
+    assert_eq!(
+        notices,
+        [
+            "[upstream] is deprecated: use a [[providers]] entry with slug = \"anthropic\" (the \
+             old name is read until Garmr 1.0)",
+            "[metrics] per_developer is deprecated: use [metrics] per_member (the old name is \
+             read until Garmr 1.0)",
+        ]
+    );
+    let text = report.to_string();
+    assert!(text.contains("\nwarnings\n"), "{text}");
+    assert!(text.contains("  - [upstream] is deprecated"), "{text}");
+}
+
+#[test]
+fn a_config_with_only_current_names_prints_no_notice_and_no_old_name() {
+    // Arrange
+    let path = file(&format!("{TWO_PROVIDERS}\n[metrics]\nper_member = true\n"));
+
+    // Act
+    let report = check(Some(&path), env(&secrets()), no_default_file).unwrap();
+
+    // Assert
+    let text = report.to_string();
+    assert!(report.warnings.is_empty(), "{:?}", report.warnings);
+    for old in ["developer", "upstream", "deprecated", "on_unknown_model"] {
+        assert!(!text.contains(old), "{old}: {text}");
+    }
+}
+
+#[test]
+fn the_key_alone_and_an_anthropic_entry_warn_of_nothing_deprecated() {
+    // Arrange
+    let entry = file(TWO_PROVIDERS);
+
+    // Act
+    let entry = check(Some(&entry), env(&secrets()), no_default_file).unwrap();
+    let key_alone = check(None, env(&secrets()), no_default_file).unwrap();
+
+    // Assert
+    for report in [entry, key_alone] {
+        assert!(
+            report.warnings.iter().all(|w| !w.contains("deprecated")),
+            "{:?}",
+            report.warnings
+        );
+    }
+}

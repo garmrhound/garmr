@@ -38,6 +38,7 @@ mod limits;
 pub mod lookup;
 mod model;
 pub mod queries;
+mod scope;
 pub mod seed;
 
 use std::fmt;
@@ -62,6 +63,7 @@ pub use limits::{
 pub use model::{
     AdminKey, Budget, Developer, Key, Membership, Org, Policy, PriceOverrideVersion, Team,
 };
+pub use scope::{Scope, ScopeInput};
 
 /// Who is making a change, for the audit log.
 #[derive(Debug, Clone)]

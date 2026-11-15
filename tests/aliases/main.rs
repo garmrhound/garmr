@@ -1,0 +1,86 @@
+//! The vocabulary freeze (milestone 4b, Task 9): a renamed input name is
+//! read as an alias until Garmr 1.0 with one notice, a document that spells
+//! one name both ways is refused, and output always uses the new names.
+//!
+//! One module per surface. A deprecation notice names the old spelling on
+//! purpose, so the output scans skip it ([`is_deprecation_notice`]).
+
+use std::{collections::HashMap, path::PathBuf};
+
+mod config;
+
+/// Names renamed in the vocabulary freeze, as a scan for "output uses an old
+/// name" looks for them.
+const OLD_NAMES: [&str; 6] = [
+    "per_developer",
+    "on_unknown_model",
+    "charge_reservation",
+    "team_default_developer",
+    "developer",
+    "[upstream]",
+];
+
+/// Whether `line` is a deprecation notice: the one output allowed to name an
+/// old spelling. Matches the notice text, and the structured log field.
+fn is_deprecation_notice(line: &str) -> bool {
+    line.contains("is deprecated") || line.contains("\"deprecated\":")
+}
+
+/// `text` without its deprecation notices.
+fn without_notices(text: &str) -> String {
+    text.lines()
+        .filter(|line| !is_deprecation_notice(line))
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// The first old name `text` uses, ignoring deprecation notices.
+fn old_name_in(text: &str) -> Option<&'static str> {
+    let text = without_notices(text);
+    OLD_NAMES.into_iter().find(|name| text.contains(name))
+}
+
+/// An environment of `pairs`, for the config's injected lookups.
+fn env(pairs: &[(&str, &str)]) -> impl Fn(&str) -> Option<String> + use<> {
+    let map: HashMap<String, String> = pairs
+        .iter()
+        .map(|(name, value)| ((*name).to_owned(), (*value).to_owned()))
+        .collect();
+    move |name| map.get(name).cloned()
+}
+
+/// A fresh, empty directory in the temp directory.
+fn empty_dir() -> PathBuf {
+    let dir = std::env::temp_dir().join(format!("garmr-aliases-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir(&dir).unwrap();
+    dir
+}
+
+/// `text` written to `garmr.toml` in a fresh directory.
+fn temp_file(text: &str) -> PathBuf {
+    let path = empty_dir().join("garmr.toml");
+    std::fs::write(&path, text).unwrap();
+    path
+}
+
+#[test]
+fn a_notice_is_recognised_by_its_text_or_its_log_field() {
+    // Assert
+    assert!(is_deprecation_notice(
+        "  - [upstream] is deprecated: use a [[providers]] entry"
+    ));
+    assert!(is_deprecation_notice(
+        r#"{"fields":{"message":"x","deprecated":"[upstream]"}}"#
+    ));
+    assert!(!is_deprecation_notice("listen 127.0.0.1:8080"));
+}
+
+#[test]
+fn old_names_are_found_outside_notices_only() {
+    // Arrange
+    let text = "providers\n  - [upstream] is deprecated: use a [[providers]] entry\nper_developer";
+
+    // Act + Assert
+    assert_eq!(old_name_in(text), Some("per_developer"));
+    assert_eq!(old_name_in("a\n[upstream] is deprecated\nb"), None);
+}

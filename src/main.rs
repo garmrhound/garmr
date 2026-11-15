@@ -115,6 +115,13 @@ async fn run() -> anyhow::Result<()> {
         );
     }
     let config = Config::load(location.file.as_deref()).context("failed to load configuration")?;
+    for notice in &config.deprecations {
+        tracing::warn!(
+            deprecated = notice.rename().old,
+            replacement = notice.rename().new,
+            "{notice}"
+        );
+    }
     match &location.file {
         Some(file) => tracing::info!(file = %file.display(), "config file loaded"),
         None => tracing::info!(
@@ -536,8 +543,8 @@ fn log_providers(providers: &Providers) {
         );
     } else if providers.anthropic().is_none() {
         tracing::warn!(
-            "no anthropic provider is configured (no ANTHROPIC_API_KEY or [upstream]): \
-             POST /v1/messages will be refused (404)"
+            "no anthropic provider is configured (no ANTHROPIC_API_KEY or `anthropic` \
+             [[providers]] entry): POST /v1/messages will be refused (404)"
         );
     }
     if let Some(forward) = providers.forward() {

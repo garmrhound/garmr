@@ -13,7 +13,7 @@ listen_addr = "0.0.0.0:8080"
 listen_addr = "0.0.0.0:8081"
 
 [database]
-# The demo org, teams, developer, budgets, policy and price override, applied on first start
+# The demo org, teams, member, budgets, policy and price override, applied on first start
 # (config/seed.example.toml, mounted here). It holds no keys: issue them
 # through the admin API (docs/admin-api.md).
 seed_file = "/etc/garmr/seed.toml"

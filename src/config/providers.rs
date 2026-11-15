@@ -1,5 +1,6 @@
-//! `[[providers]]`: the upstreams Garmr sends to. `[upstream]` is still the
-//! `anthropic` provider; an `anthropic` entry here may replace it, never
+//! `[[providers]]`: the upstreams Garmr sends to. The `anthropic` entry is
+//! the way to configure Anthropic; the old `[upstream]` table (deprecated)
+//! is still read as that provider, and an `anthropic` entry here may not
 //! join it. With neither, Anthropic exists only when `ANTHROPIC_API_KEY` is
 //! set and not empty, with or without a config file, as it always has: no
 //! provider is required.
@@ -161,7 +162,8 @@ pub(super) fn validate(
         } else if upstream.is_some() {
             return Err(invalid(
                 &entry,
-                "the anthropic provider is also set by [upstream]; keep one",
+                "the anthropic provider is also set by [upstream] (deprecated); keep the \
+                 [[providers]] entry",
             ));
         } else {
             anthropic = Some(validate_anthropic(&entry, raw, env)?);
@@ -252,8 +254,8 @@ fn validate_anthropic(
     }
     if raw.unlisted_models.is_some() {
         return fail(
-            "unlisted_models is for openai_chat providers; an unknown Claude model follows the \
-             org's on_unknown_model",
+            "unlisted_models is for openai_chat providers; an unpriced Claude model follows the \
+             org's on_unpriced_model",
         );
     }
     check_catalog(entry, raw.format, raw.catalog.as_deref())?;

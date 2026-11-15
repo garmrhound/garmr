@@ -205,6 +205,35 @@ mod tests {
     }
 
     #[test]
+    fn the_starter_uses_no_renamed_name() {
+        // Assert: a new config must not start out with a deprecation notice.
+        for old in [
+            "per_developer",
+            "on_unknown_model",
+            "charge_reservation",
+            "developer",
+        ] {
+            assert!(!STARTER_CONFIG.contains(old), "{old}");
+        }
+    }
+
+    #[test]
+    fn the_starter_parses_with_no_deprecation_notice() {
+        // Act
+        let config = Config::parse(
+            STARTER_CONFIG,
+            env(&[
+                (ANTHROPIC_API_KEY_ENV, "sk-ant-test"),
+                (DATABASE_URL_ENV, "postgres://garmr@localhost/garmr"),
+            ]),
+        )
+        .unwrap();
+
+        // Assert
+        assert!(config.deprecations.is_empty(), "{:?}", config.deprecations);
+    }
+
+    #[test]
     fn next_steps_name_the_path_written() {
         // Act
         let text = next_steps(Path::new("conf/garmr.toml"));

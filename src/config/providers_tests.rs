@@ -263,6 +263,45 @@ fn an_anthropic_providers_entry_configures_the_anthropic_provider() {
 }
 
 #[test]
+fn an_upstream_table_is_deprecated_even_when_empty() {
+    for table in [
+        "[upstream]\n",
+        "[upstream]\nbase_url = \"http://localhost:9999\"\n",
+    ] {
+        // Arrange
+        let source = config_toml(table);
+
+        // Act
+        let config = Config::parse(&source, env_with_secrets).unwrap();
+
+        // Assert
+        let [notice] = config.deprecations.as_slice() else {
+            panic!("{table}: {:?}", config.deprecations);
+        };
+        assert_eq!(notice.rename(), crate::alias::UPSTREAM_TABLE);
+        assert!(config.upstream.is_some(), "{table}");
+    }
+}
+
+#[test]
+fn an_anthropic_entry_and_the_key_alone_are_not_deprecated() {
+    // Arrange
+    let entry = config_toml(&anthropic(""));
+    let key_alone = config_toml("");
+
+    // Act
+    let entry = Config::parse(&entry, env_with_secrets).unwrap();
+    let key_alone = Config::parse(&key_alone, env_with_secrets).unwrap();
+    let no_file = Config::load_from(None, env_with_secrets).unwrap();
+
+    // Assert
+    for config in [&entry, &key_alone, &no_file] {
+        assert!(config.upstream.is_some());
+        assert!(config.deprecations.is_empty(), "{:?}", config.deprecations);
+    }
+}
+
+#[test]
 fn the_anthropic_providers_key_can_come_from_another_variable() {
     // Arrange: ANTHROPIC_API_KEY is not set at all.
     let env = |name: &str| match name {
@@ -296,7 +335,7 @@ fn the_anthropic_provider_cannot_be_set_twice() {
     assert_eq!(
         both,
         "invalid config: providers[0] (anthropic): the anthropic provider is also set by \
-         [upstream]; keep one"
+         [upstream] (deprecated); keep the [[providers]] entry"
     );
     assert_eq!(
         twice,

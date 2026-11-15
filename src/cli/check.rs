@@ -94,6 +94,7 @@ pub fn check(
             "{DEPRECATED_CONFIG_PATH_ENV} is deprecated: set {CONFIG_PATH_ENV} instead"
         ));
     }
+    warnings.extend(loaded.deprecations.iter().map(ToString::to_string));
     if matches!(loaded.store, StoreConfig::Ephemeral) {
         warnings.push(format!(
             "ephemeral: keys, budgets and spend are in memory and lost on restart; set \
