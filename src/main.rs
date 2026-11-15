@@ -10,7 +10,7 @@ use garmr::{
     AppState,
     admin::seed::{Seed, SeedOutcome},
     admin_api::{AdminState, build_admin_app},
-    alias::Deprecation,
+    alias::warn_deprecated,
     banner::{Banner, KeySource},
     build_app,
     cli::{self, Command, USAGE, parse_args},
@@ -103,17 +103,6 @@ async fn serve() -> ExitCode {
             tracing::error!(error = format!("{error:#}"), "gateway stopped");
             ExitCode::FAILURE
         }
-    }
-}
-
-/// Logs each notice once, with the old and the new spelling as fields.
-fn warn_deprecated(notices: &[Deprecation]) {
-    for notice in notices {
-        tracing::warn!(
-            deprecated = notice.rename().old,
-            replacement = notice.rename().new,
-            "{notice}"
-        );
     }
 }
 

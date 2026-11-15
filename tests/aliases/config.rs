@@ -229,8 +229,9 @@ fn init_prints_and_writes_no_old_name() {
 }
 
 /// Starts the real binary on `config`, in memory, on a port that is taken, so
-/// it stops at the bind with its start-up log written.
-fn start_on_a_taken_port(config: &str) -> Output {
+/// it stops at the bind with its start-up log written. `secrets` is the whole
+/// environment besides the config path and the listen address.
+fn start_with(config: &str, secrets: &[(&str, &str)]) -> Output {
     let taken = TcpListener::bind("127.0.0.1:0").unwrap();
     let address = taken.local_addr().unwrap().to_string();
     let path = temp_file(config);
@@ -238,10 +239,15 @@ fn start_on_a_taken_port(config: &str) -> Output {
         .env_clear()
         .env("GARMR_CONFIG", &path)
         .env(ALLOW_EPHEMERAL_ENV, "1")
-        .env(ANTHROPIC_API_KEY_ENV, ANTHROPIC_KEY)
         .env("GARMR_LISTEN_ADDR", address)
+        .envs(secrets.iter().copied())
         .output()
         .unwrap()
+}
+
+/// [`start_with`] holding the Anthropic key alone.
+fn start_on_a_taken_port(config: &str) -> Output {
+    start_with(config, &[(ANTHROPIC_API_KEY_ENV, ANTHROPIC_KEY)])
 }
 
 #[test]
@@ -270,4 +276,43 @@ fn the_binary_logs_no_notice_for_a_config_with_current_names() {
     assert!(stdout.contains("config file loaded"), "{stdout}");
     assert!(logged_notices(&output.stdout).is_empty(), "{stdout}");
     assert!(!stdout.contains("is deprecated"), "{stdout}");
+}
+
+#[test]
+fn help_describes_member_budgets_and_uses_no_old_name() {
+    // Act
+    let output = Command::new(env!("CARGO_BIN_EXE_garmr"))
+        .arg("help")
+        .env_clear()
+        .output()
+        .unwrap();
+
+    // Assert
+    assert!(output.status.success());
+    let shown = String::from_utf8_lossy(&output.stdout);
+    assert!(shown.contains("per-member and per-team budgets"), "{shown}");
+    assert_eq!(old_name_in(&shown), None, "{shown}");
+}
+
+#[test]
+fn the_warning_for_a_missing_anthropic_provider_names_the_providers_entry_not_upstream() {
+    // Arrange: an OpenAI provider alone, so /v1/messages has nowhere to go
+    let config = "[[providers]]\nslug = \"openai\"\nformat = \"openai_chat\"\n\
+         base_url = \"https://api.openai.com/v1\"\napi_key_env = \"OPENAI_API_KEY\"\n\
+         catalog = \"openai\"\n";
+
+    // Act
+    let output = start_with(config, &[("OPENAI_API_KEY", "sk-openai-alias-secret")]);
+
+    // Assert
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        stdout.contains("no anthropic provider is configured"),
+        "{stdout}"
+    );
+    assert!(
+        stdout.contains("`anthropic` [[providers]] entry"),
+        "{stdout}"
+    );
+    assert_eq!(old_name_in(&stdout), None, "{stdout}");
 }

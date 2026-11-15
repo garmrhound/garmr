@@ -147,6 +147,17 @@ impl fmt::Display for Deprecation {
     }
 }
 
+/// Logs each notice once, with the old and the new spelling as fields.
+pub fn warn_deprecated(notices: &[Deprecation]) {
+    for notice in notices {
+        tracing::warn!(
+            deprecated = notice.rename().old,
+            replacement = notice.rename().new,
+            "{notice}"
+        );
+    }
+}
+
 /// Which spellings of each rename a document used, in first-use order. Owned
 /// by one parse (or one admin request) and consumed by [`Self::finish`].
 #[derive(Debug, Default)]

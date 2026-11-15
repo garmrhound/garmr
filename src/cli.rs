@@ -242,6 +242,12 @@ mod tests {
     }
 
     #[test]
+    fn usage_says_member_budgets_not_developer_budgets() {
+        assert!(USAGE.contains("per-member and per-team budgets"), "{USAGE}");
+        assert!(!USAGE.contains("developer"), "{USAGE}");
+    }
+
+    #[test]
     fn usage_lists_the_ephemeral_settings_and_no_longer_requires_a_database() {
         for word in [
             "GARMR_DEV_KEY",
