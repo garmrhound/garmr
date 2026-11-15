@@ -1,6 +1,6 @@
 # CLAUDE.md
 
-Garmr is a lean Rust LLM gateway (axum 0.8, reqwest 0.13 with rustls, tokio). Product goals live in `.claude/prds/ai-gateway.prd.md`. The current milestone plan, including every review follow-up, lives in `.claude/plans/`.
+Garmr is a lean Rust LLM gateway (axum 0.8, reqwest 0.13 with rustls, tokio). Product goals live in `.claude/prds/ai-gateway.prd.md`. The current milestone plan, including every review follow-up, lives in `.claude/plans/`. Open items and the next step are in the PRD's "To check later" section: start each session there.
 
 ## Commands
 

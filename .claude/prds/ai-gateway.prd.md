@@ -310,7 +310,15 @@ Re-prioritised and confirmed 2026-11-06, and re-prioritised again on 2026-11-15 
 
 Open items when this session ended. Start the next session here.
 
+**Next step: plan milestone 4b** (first run and developer experience). Use `/plan` on this PRD; it writes `.claude/plans/ai-gateway-m4b-first-run.plan.md` and sets row 4b to in-progress. The 4b row lists its scope. Suggested phases:
+1. **Zero to first request:** ephemeral mode, the container contract, `init`/`check`/`version`, `/v1/models`, the cost header, refusal reason codes.
+2. **The vocabulary freeze:** renames with aliases, slugs in the admin API, one provider declaration, `[[extensions]]`.
+3. **Open-source readiness:** CI, signed multi-arch releases, SBOM, the community and security files, the README rewrite, `docs/limitations.md`, the platform-gotchas page, and the 5-minute fresh-clone check. Before the repo goes public, decide whether to rewrite git history: earlier commits hold session housekeeping text, though no keys.
+
+The design inputs for 4b and 5 are already in this PRD: Developer experience, Architecture, Deployment modes, Glossary, Open source commitments, and Evidence. The research and persona reviews behind them are summarised in the Evidence section and in commit `ee89560`.
+
 **Milestone 4: complete (2026-11-15). One live check is left**
+- **Done instead:** a free live run against OpenRouter (`PROVIDER=openrouter`, 2026-11-15) passed every check against a real hosted OpenAI-format API. See the plan's "Live check against OpenRouter".
 - **OpenAI live pass (run by the user, a few tokens):** `OPENAI_API_KEY=... scripts/live-openai-compatible.sh`.
   - It checks `gpt-6-luna`, and a forwarded `gpt-5.4-nano` recorded at $0 and flagged `unpriced`.
   - It hasn't run yet: the account returns `credit_balance_exhausted`, even for a direct call to OpenAI. Check the organisation, the project limits and data sharing (for the free daily tokens).
