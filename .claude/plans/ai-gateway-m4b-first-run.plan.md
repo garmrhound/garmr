@@ -3,7 +3,7 @@
 **Source PRD**: `.claude/prds/ai-gateway.prd.md`
 **Selected Milestone**: 4b. First run and developer experience
 **Complexity**: Large. Postgres becomes optional, which touches config, startup and every store-backed trait. A new CLI surface and two new response surfaces (`/v1/models`, the cost header). The user-facing vocabulary is renamed with aliases, and the release and community engineering starts from nothing (there is no `.github/` yet).
-**Status**: IN PROGRESS. Confirmed by the user on 2026-11-15, with Decision 8 as recommended. Task 1, Wave 1, Wave 2 step 1 (Tasks 3, 4, 5, 7 and 10) and Task 9 (renames with aliases, the vocabulary freeze) done (see Progress; Task 9 is on `m4b/task-9`, not yet merged into `main`); next: the remaining 4b tasks (the CHANGELOG, the README rewrite, `scripts/first-run.sh`, the ephemeral bench, the rest of 19, then 20 and 21).
+**Status**: IN PROGRESS. Confirmed by the user on 2026-11-15, with Decision 8 as recommended. Task 1, Wave 1, Wave 2 step 1 (Tasks 3, 4, 5, 7 and 10) and Task 9 (renames with aliases, the vocabulary freeze) done and merged into `main` (2026-11-16; see Progress); next: the hardening branch (`.claude/plans/ai-gateway-m4b-hardening.plan.md`, from the dependency review), then the remaining 4b tasks (the CHANGELOG, the README rewrite, `scripts/first-run.sh`, the ephemeral bench, the rest of 19, then 20 and 21).
 
 ## Summary
 
@@ -591,7 +591,7 @@ Five branches built in parallel worktrees: Tasks 3, 4, 5, 7 and 10. Task 9 (the 
 - **Found in the full run:** a TempFile label race between `config/providers_tests` and `config/mode_tests` (both used `openai-key` in one process, so one could delete the other's file); fixed in `44e1dae`. It was the "flaky" `a_providers_key_can_come_from_the_file_its_variable_names` Task 7 saw.
 - **After the merge:** full `cargo test` 1368 passed, 0 failed; `cargo llvm-cov` 96.82% of lines (regions 95.29%, functions 96.65%); `cargo deny` ok; all 28 diagrams render.
 
-### Task 9 (2026-11-16): done on `m4b/task-9` (`31a3593`, `937c03d`, `6cb367e`, `ea8277e`, `724f1c7`, `96c27b7`, then the review-fix commit)
+### Task 9 (2026-11-16): done, merged into `main` (`31a3593`, `937c03d`, `6cb367e`, `ea8277e`, `724f1c7`, `96c27b7`, `fac256d`, `e6a3f08`)
 The user accepted all nine decisions on 2026-11-16 ("accept all nine"). Built in four stages, each left fmt, clippy and its tests green, then a review pass.
 - **Decisions as accepted:**
   1. "Both forms in one document" is refused per rename, across the whole document (config, seed, one admin request body); different renames are independent, so a half-migrated file loads.
@@ -619,7 +619,11 @@ The user accepted all nine decisions on 2026-11-16 ("accept all nine"). Built in
   4. Comments that still presented `on_unknown_model` (and `[upstream]`) as the setting now say `on_unpriced_model` (and the deprecated `[upstream]`).
   5. Parity tests for `MembershipView`, `BudgetView` and `PolicyView` (a column added to a row can't go missing from the API).
   6. `alias::Rename` gained `old_toml`, so a test checks `DEPRECATED_SPELLINGS` against the renames both ways; the unreachable `both` texts (`UPSTREAM_TABLE`, the two paths) say why they exist.
-- **Not run by the stage agents:** `scripts/smoke-test.sh` and `PROVIDER=vertex scripts/live-openai-compatible.sh`. The orchestrator runs them after the review fixes (they call real provider APIs; the scripts were only `bash -n` checked).
+- **Live checks and the full gate (orchestrator, 2026-11-16, after both fix passes):**
+  - `PROVIDER=vertex scripts/live-openai-compatible.sh`: PASS in 49 s (gpt-oss through Garmr; the admin flow on `/orgs/{id}/members`, `member_id` and scope `member`; `/garmr/v1/budget` `scope == "member"`, admin spend, ledger, metrics, refusals, a revoked key; no keys or tokens in the log).
+  - `scripts/smoke-test.sh` (Vertex default, Gemini 2.5 Flash through the compose stack): PASS, `member/daily` in the budget header, 104 micro-USD spent.
+  - `cargo llvm-cov`: 97.21% of lines (96.82% before Task 9), no failures; `cargo deny check` ok; DCO ok; MSRV check (`cargo +1.98 check --all-targets --locked`): ok (1.98).
+  - Process note: a stage agent chasing a flaky log-capture test started CPU-burning load loops and its shell timed out before killing them (40 leaked loops, load average 127). They were killed, and later agent briefs forbid load generators. The flake was a real capture race, fixed by one process-wide capture in `tests/aliases/main.rs`.
 
 ## Review follow-ups
 
@@ -656,3 +660,7 @@ The user accepted all nine decisions on 2026-11-16 ("accept all nine"). Built in
 - **Task 9: the CHANGELOG (Task 12) must list the renames,** the metrics changes (the `developer` label is now `member`; three refusal reasons renamed; old series go stale, so dashboards and alerts must change) and the usage log field. `docs/deprecations.md` is the source.
 - **Task 9: at Garmr 1.0, remove the aliases.** `docs/deprecations.md` is the list, and `tests/vocabulary.rs` checks it against `alias::DEPRECATED_SPELLINGS` and `admin_api::deprecated_routes()`, so removing one without the other fails the test.
 - **Task 9 (LOW): the four constraint names** (`developers_slug_unique` and the others) still appear in admin 409/422 text (Decision 3). Map them to public names if a second name for each rule becomes worth it.
+- **Task 9 (LOW): `docs/admin-api.openapi.yaml` is not scanned by `tests/vocabulary.rs`** (its spec test covers routes and the deprecated flags). Add it, with the deprecated operations exempt.
+- **Task 9 (LOW): nothing scans every gateway response for an old name.** `tests/aliases/gateway.rs` checks the known surfaces (headers, `/garmr/v1/budget`, both refusal shapes, the usage log, metrics); a new output surface needs adding there.
+- **Task 9 (LOW): the README's Roadmap and the PRD's milestone titles still say "per developer and team"** (history, exempted by the vocabulary guard). Reword in the README rewrite (Task 16).
+- **From the dependency review (2026-11-16):** the hardening branch (`.claude/plans/ai-gateway-m4b-hardening.plan.md`, H1 to H7) is next. Its "Before 1.0" list goes here: Garmr's own accept loop (header-read timeout, HTTP/2 decided explicitly), a total request-body deadline (408), a gateway in-flight cap held to the end of the body, a catch-panic layer, the metrics histogram's `+Inf`/`_count` race, fuzz or property tests for the SSE framer, both facts parsers and `ChatRewrite::apply`, the CLI's `--opt=value` and `<cmd> --help`, one bearer-token parser, the two trust stores documented, `cargo auditable` builds, and a build-vs-buy ADR. Its "when triggered" items (lexopt, prometheus-client, milestone 8's event-stream decoder and auth crates, the milestone 5 crate split, milestone 17's proxy-or-aggregator choice) stay in that plan.

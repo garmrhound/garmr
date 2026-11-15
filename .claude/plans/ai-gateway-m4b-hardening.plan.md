@@ -1,6 +1,6 @@
 # Milestone 4b hardening (from the dependency review, 2026-11-16)
 
-*Status: queued. Starts after Task 9 (renames with aliases) is merged into `main`. Approved by the user on 2026-11-16, the database TLS refusal (H5) included.*
+*Status: queued. Starts now that Task 9 (renames with aliases) is merged into `main`. Approved by the user on 2026-11-16, the database TLS refusal (H5) included.*
 
 Source: a senior review of Garmr's dependency and build-vs-buy decisions (three lenses: architecture, the hand-written code, supply chain; plus a fact-check against crates.io, docs.rs and upstream sources). Its report is the appendix below. The user approved this branch ("yes"), the database TLS refusal included. Branch `m4b/hardening` from `main` **after Task 9 is merged**, so every text uses Task 9's vocabulary (member, `on_unpriced_model`, `[[providers]]`; `tests/vocabulary.rs` enforces it). Run the full checks in CLAUDE.md's Commands before committing.
 
@@ -51,6 +51,14 @@ Facts checked by the orchestrator before writing this:
 - Tests first: config table tests (loopback, `localhost`, `::1`, a socket path, `verify-full`, `verify-ca` → fine; a remote host with no sslmode, `prefer`, `require`, `disable` → refused; each with `allow_insecure_tls = true` → fine; `allow_insecure_tls` with no database → refused); the message contains no part of the URL (use a URL with a recognisable password and host and assert neither appears); `garmr check` reports it (`src/cli/check_tests.rs`); `tests/example_config.rs` still parses the compose and example configs.
 - Docs: README config table row for `database.allow_insecure_tls`; `docs/operations.md`'s database/TLS text; `config/gateway.example.toml` a commented `# allow_insecure_tls = false` line under `[database]` if that table appears there; `CHANGELOG.md` (create the Unreleased section if missing): "Breaking: a remote DATABASE_URL without sslmode=verify-full or verify-ca is now refused; set [database] allow_insecure_tls = true to keep the old behaviour".
 - CLAUDE.md `config` row: `[database] allow_insecure_tls`; the `store` row: the rule moved or is shared.
+
+## H7. The audit's `actor` field becomes `changed_by` (vocabulary, decided 2026-11-16)
+
+- Why: the author keeps "actor" for the request's actor type (person, agent, agent_for_person, app_for_person; milestone 6a, PRD Identity) and RFC 8693's `act` chain. The admin caller recorded on each audit row is renamed in output to `changed_by`, beside the `created_by` the API already returns. Output only, like Task 9's renames: no input takes it, so no alias.
+- `GET /admin/v1/audit`: the `actor` key becomes `changed_by` in every entry (through the audit view Task 9 added, `admin_api::views`); the values (`seed`, `bootstrap-admin`, `admin-key:<name>`) are unchanged. Storage keeps `admin_audit.actor` and the `garmr_actor` domain (migrations are never edited).
+- Rust: rename `admin_api::Actor` (and `ADMIN_ACTOR`, `SEED_ACTOR`, the `actor` fields in `admin` and `admin::queries`) to an admin-caller name such as `AdminCaller`, so milestone 6a's actor type has the word to itself. Keep the change mechanical.
+- Docs and spec: `docs/admin-api.openapi.yaml` (the audit entry's `required` list and property, and `created_by`'s description "The actor that issued it"), `docs/admin-api.md` (the audit paragraph and its `jq` example), `docs/deprecations.md` (renamed with no alias), `docs/glossary.md` if it lists the term, CLAUDE.md's `admin` and `admin_api` rows.
+- Tests first: the audit response has `changed_by` and no `actor` key (extend Task 9's audit output scan); the OpenAPI spec test; `tests/admin/**` service tests stay untouched (storage is unchanged).
 
 ## H6. Cleartext HTTP/2: documented now, fixed with the accept loop
 
