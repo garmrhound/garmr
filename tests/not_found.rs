@@ -70,12 +70,16 @@ async fn an_unknown_path_is_a_logged_anthropic_style_404() {
     let app = common::gateway("http://127.0.0.1:9", "");
 
     // Act: one logged request with a query that must not appear, then the
-    // other paths Claude Code is documented to try.
+    // other paths Garmr doesn't serve (`GET /v1/models` is served; one
+    // model by ID is not).
     let (status, has_id, body) = send(&app, "POST", "/v1/messages/count_tokens?secret=hunter2")
         .with_subscriber(subscriber)
         .await;
     let mut statuses = Vec::new();
-    for (method, uri) in [("GET", "/v1/models?limit=1000"), ("HEAD", "/api/hello")] {
+    for (method, uri) in [
+        ("HEAD", "/api/hello"),
+        ("GET", "/v1/models/claude-fable-5-1"),
+    ] {
         statuses.push(send(&app, method, uri).await.0);
     }
 

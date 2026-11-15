@@ -1,0 +1,208 @@
+//! `GET /v1/models`: the models a gateway key can route, in the list shape
+//! its client's SDK parses.
+//!
+//! - With `anthropic-version` (every Anthropic SDK sends it), Anthropic's
+//!   list: the models `/v1/messages` serves, which is `anthropic`'s built-in
+//!   catalog when that provider is configured, else none.
+//!   <https://platform.claude.com/docs/en/api/models/list>
+//! - Otherwise OpenAI's: every model `/v1/chat/completions` routes by name,
+//!   each `owned_by` its provider's slug.
+//!   <https://developers.openai.com/api/reference/resources/models/methods/list>
+//!
+//! Only listed names appear: configured models and catalog models. A
+//! provider forwarding unlisted models shows its listed ones only (what it
+//! forwards is open-ended), and dated snapshots and Ollama spellings that
+//! also route are left out. One page, sorted by ID, the same every time;
+//! pagination parameters are ignored and `has_more` is always false.
+//!
+//! The list comes from configuration alone: it never reaches a provider,
+//! records no usage, holds no budget and shows no base URL or key.
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use axum::{
+    Json,
+    extract::State,
+    http::HeaderMap,
+    response::{IntoResponse, Response},
+};
+use serde::Serialize;
+
+use crate::{
+    AppState,
+    error::ErrorShape,
+    provider::{Providers, WireFormat},
+};
+
+/// `created_at` for every model in Anthropic's shape: Garmr doesn't know
+/// release dates, and Anthropic documents the epoch for an unknown one.
+const UNKNOWN_RELEASE: &str = "1970-01-01T00:00:00Z";
+/// `created` for every model in OpenAI's shape, for the same reason.
+const UNKNOWN_CREATED: u64 = 0;
+
+/// `GET /v1/models`, behind [`crate::auth::require_identity_by_client`].
+pub async fn list_models(State(state): State<AppState>, headers: HeaderMap) -> Response {
+    match ErrorShape::of_client(&headers) {
+        ErrorShape::Anthropic => Json(anthropic_list(&state.providers)).into_response(),
+        ErrorShape::OpenAi => Json(openai_list(&state.providers)).into_response(),
+    }
+}
+
+/// Anthropic's `ModelInfo`, with the fields its SDKs require.
+#[derive(Debug, Serialize, PartialEq, Eq)]
+struct AnthropicModel<'a> {
+    #[serde(rename = "type")]
+    kind: &'static str,
+    id: &'a str,
+    display_name: &'a str,
+    created_at: &'static str,
+}
+
+/// Anthropic's list page.
+#[derive(Debug, Serialize, PartialEq, Eq)]
+struct AnthropicList<'a> {
+    data: Vec<AnthropicModel<'a>>,
+    has_more: bool,
+    first_id: Option<&'a str>,
+    last_id: Option<&'a str>,
+}
+
+/// OpenAI's `Model`.
+#[derive(Debug, Serialize, PartialEq, Eq)]
+struct OpenAiModel<'a> {
+    id: &'a str,
+    object: &'static str,
+    created: u64,
+    owned_by: &'a str,
+}
+
+/// OpenAI's list.
+#[derive(Debug, Serialize, PartialEq, Eq)]
+struct OpenAiList<'a> {
+    object: &'static str,
+    data: Vec<OpenAiModel<'a>>,
+}
+
+/// The models `/v1/messages` serves, by ID, each named as its catalog
+/// names it (else by its ID).
+fn anthropic_list(providers: &Providers) -> AnthropicList<'_> {
+    let Some(anthropic) = providers.anthropic() else {
+        return AnthropicList {
+            data: Vec::new(),
+            has_more: false,
+            first_id: None,
+            last_id: None,
+        };
+    };
+    let ids: BTreeSet<&str> = anthropic.model_names().collect();
+    let data: Vec<AnthropicModel<'_>> = ids
+        .into_iter()
+        .map(|id| AnthropicModel {
+            kind: "model",
+            id,
+            display_name: anthropic
+                .prices()
+                .and_then(|prices| prices.display_name(id))
+                .unwrap_or(id),
+            created_at: UNKNOWN_RELEASE,
+        })
+        .collect();
+    AnthropicList {
+        first_id: data.first().map(|model| model.id),
+        last_id: data.last().map(|model| model.id),
+        has_more: false,
+        data,
+    }
+}
+
+/// The models `/v1/chat/completions` routes by name, by ID. A model
+/// belongs to one provider per format (the registry refuses otherwise),
+/// so each ID has one owner.
+fn openai_list(providers: &Providers) -> OpenAiList<'_> {
+    let owners: BTreeMap<&str, &str> = providers
+        .iter()
+        .filter(|provider| provider.format() == WireFormat::OpenAiChat)
+        .flat_map(|provider| provider.model_names().map(move |id| (id, provider.slug())))
+        .collect();
+    OpenAiList {
+        object: "list",
+        data: owners
+            .into_iter()
+            .map(|(id, owned_by)| OpenAiModel {
+                id,
+                object: "model",
+                created: UNKNOWN_CREATED,
+                owned_by,
+            })
+            .collect(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use axum::http::HeaderValue;
+
+    use super::*;
+    use crate::proxy::test_support::unused_upstream;
+
+    #[test]
+    fn the_anthropic_list_is_one_page_from_the_catalog() {
+        // Arrange
+        let providers = Providers::anthropic_only(Arc::unwrap_or_clone(unused_upstream())).unwrap();
+
+        // Act
+        let list = anthropic_list(&providers);
+
+        // Assert
+        assert!(!list.has_more);
+        assert_eq!(list.first_id, list.data.first().map(|model| model.id));
+        assert_eq!(list.last_id, list.data.last().map(|model| model.id));
+        let fable = list
+            .data
+            .iter()
+            .find(|model| model.id == "claude-fable-5-1")
+            .unwrap();
+        assert_eq!(fable.display_name, "Claude Fable 5.1");
+        assert_eq!(fable.created_at, UNKNOWN_RELEASE);
+    }
+
+    #[test]
+    fn anthropic_alone_has_an_empty_openai_list() {
+        // Arrange
+        let providers = Providers::anthropic_only(Arc::unwrap_or_clone(unused_upstream())).unwrap();
+
+        // Act
+        let list = openai_list(&providers);
+
+        // Assert
+        assert_eq!(list.object, "list");
+        assert!(list.data.is_empty());
+    }
+
+    #[test]
+    fn no_provider_means_empty_lists() {
+        // Arrange
+        let providers = Providers::from_config(None, &[]).unwrap();
+
+        // Act
+        let anthropic = anthropic_list(&providers);
+
+        // Assert
+        assert!(anthropic.data.is_empty());
+        assert_eq!((anthropic.first_id, anthropic.last_id), (None, None));
+        assert!(openai_list(&providers).data.is_empty());
+    }
+
+    #[test]
+    fn only_the_presence_of_anthropic_version_picks_anthropic_s_shape() {
+        // Arrange
+        let mut anthropic = HeaderMap::new();
+        anthropic.insert("anthropic-version", HeaderValue::from_static(""));
+
+        // Act + Assert
+        assert_eq!(ErrorShape::of_client(&anthropic), ErrorShape::Anthropic);
+        assert_eq!(ErrorShape::of_client(&HeaderMap::new()), ErrorShape::OpenAi);
+    }
+}

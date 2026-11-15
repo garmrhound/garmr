@@ -103,6 +103,23 @@ pub enum ErrorShape {
     OpenAi,
 }
 
+/// The header every Anthropic SDK sends, and OpenAI's never do.
+pub const ANTHROPIC_VERSION: HeaderName = HeaderName::from_static("anthropic-version");
+
+impl ErrorShape {
+    /// The shape for a route both kinds of client call (`GET /v1/models`):
+    /// Anthropic's when the request carries `anthropic-version`, else
+    /// OpenAI's. Only the header's presence counts, never its value.
+    #[must_use]
+    pub fn of_client(headers: &axum::http::HeaderMap) -> Self {
+        if headers.contains_key(ANTHROPIC_VERSION) {
+            Self::Anthropic
+        } else {
+            Self::OpenAi
+        }
+    }
+}
+
 impl GatewayError {
     /// HTTP status sent to the client.
     pub(crate) fn status(&self) -> StatusCode {
