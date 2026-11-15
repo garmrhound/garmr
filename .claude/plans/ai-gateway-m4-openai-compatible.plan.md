@@ -3,7 +3,7 @@
 **Source PRD**: `.claude/prds/ai-gateway.prd.md`
 **Selected Milestone**: 4. Second provider: OpenAI-compatible upstreams
 **Complexity**: Large. This milestone introduces the provider layer, a second client endpoint, a second usage parser and a second price model, and touches the proxy, pricing, the snapshot, the ledger and metrics.
-**Status**: IN PROGRESS. Confirmed by the user, 2026-11-06. Tasks 1–11 and 8b done; Task 12's milestone-wide review fixes done (not yet committed; the Anthropic smoke test is still to run). See Progress.
+**Status**: COMPLETE (2026-11-15). Tasks 1–12 and 8b done; the Anthropic smoke test passed. The OpenAI live pass hasn't run yet: the account has no credit (see the PRD's "To check later").
 
 ## Summary
 
@@ -396,6 +396,19 @@ The Rust and security reviews of the whole milestone found nothing CRITICAL or H
 - **Rust LOW 3.** CLAUDE.md's `record` row: `/v1/messages` sets `provider = anthropic` before reading the body; `None` before routing is `/v1/chat/completions`.
 
 **Validation** (2026-11-15): fmt, clippy (`-D warnings`), `cargo doc` (`-D warnings`) and `cargo deny` clean; `cargo test` 1086 passed, 5 ignored (1069 before; the loose `settle_pg` tests didn't flake); line coverage 96.91%; `scripts/check-diagrams.sh` 28 of 28 render; `PROVIDER=all scripts/live-openai-compatible.sh` without `OPENAI_API_KEY`: vLLM 0.33.0 PASS in 20 s, Ollama PASS in 14 s (275 tokens, three settle rows), and vLLM still up afterwards. The Anthropic smoke test (`scripts/smoke-test.sh`, paid) was not run.
+
+### Anthropic smoke test (2026-11-15, run by the user)
+
+`scripts/smoke-test.sh` against the real Anthropic API (`claude-haiku-5-5`) passed every check:
+- the non-streamed and streamed requests (200; 8 events);
+- `x-garmr-budget-remaining-usd: 0.999983`;
+- a reserve and a settle for both, 18 micro-USD spent;
+- "my budget" at $0.999982;
+- 24 metric families (23 before; the new one is `garmr_unpriced_requests_total`);
+- a bad key and a revoked key both 401;
+- a clean shutdown, 2 usage records, and no keys or tokens in the log.
+
+`/v1/messages` is unchanged after Tasks 2, 3, 8 and 12. Anthropic's response now carries fields added since milestone 3 (`output_tokens_details.thinking_tokens`, `stop_details`, `diagnostics`). They pass through, and metering is unaffected.
 
 ## Review follow-ups
 
