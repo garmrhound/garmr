@@ -80,7 +80,7 @@ sequenceDiagram
 
     M->>M: parse args (no args = serve)
     M->>L: log_filter(RUST_LOG) + force usage=info
-    M->>C: Config::load(GATEWAY_CONFIG or config/gateway.toml)
+    M->>C: Config::load(GARMR_CONFIG, else config/gateway.toml if present, else defaults)
     C->>C: TOML → validate: unknown fields, timeouts,<br/>database settings, no [[keys]] table,<br/>[[providers]] (slugs, models, cleartext, key variables,<br/>at most one unlisted_models = "forward")
     C->>C: the Anthropic key, each provider's api_key_env<br/>and DATABASE_URL from env or *_FILE (trimmed)
     alt invalid config or missing secret
@@ -195,7 +195,7 @@ Points to know:
 
 ## Providers
 
-Anthropic is always a provider: it comes from `[upstream]`, or from an `[[providers]]` entry with `slug = "anthropic"`, which may replace `[upstream]` but not join it. Every other provider is an `[[providers]]` entry with `format = "openai_chat"`. Its models are served on `POST /v1/chat/completions`, routed by exact model name. Startup logs each provider's slug and format, never its URL.
+Anthropic is a provider when `[upstream]` is set, when an `[[providers]]` entry has `slug = "anthropic"` (which may replace `[upstream]` but not join it), or when `ANTHROPIC_API_KEY` alone is set (with or without a config file, with the defaults). The first two need the key. Without any of them there is no Anthropic provider: `POST /v1/messages` is refused with 404, and startup warns. No provider is required: with none at all, Garmr starts and refuses every routed request. With no config file, `OPENAI_API_KEY` adds an `openai` provider priced by the built-in catalog; a config file never gains OpenAI from the environment. Every other provider is an `[[providers]]` entry with `format = "openai_chat"`. Its models are served on `POST /v1/chat/completions`, routed by exact model name. Startup logs each provider's slug and format, never its URL.
 
 ### Fields
 

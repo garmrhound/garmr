@@ -1,6 +1,8 @@
 //! `[[providers]]`: the upstreams Garmr sends to. `[upstream]` is still the
 //! `anthropic` provider; an `anthropic` entry here may replace it, never
-//! join it.
+//! join it. With neither, Anthropic exists only when `ANTHROPIC_API_KEY` is
+//! set and not empty, with or without a config file, as it always has: no
+//! provider is required.
 //!
 //! Errors name the entry (`providers[2] (ollama)`) once its slug is valid,
 //! and never echo a URL or a value that failed to parse. `api_key_env` is
@@ -17,7 +19,8 @@ use serde::Deserialize;
 
 use super::{
     ADMIN_TOKEN_ENV, ANTHROPIC_API_KEY_ENV, ConfigError, DATABASE_URL_ENV, FileUpstream,
-    METRICS_TOKEN_ENV, UpstreamConfig, base_url, secret, timeouts, validate_upstream,
+    METRICS_TOKEN_ENV, UpstreamConfig, base_url, optional_secret, secret, timeouts,
+    validate_upstream, without_empty,
 };
 use crate::{
     model_name,
@@ -125,7 +128,7 @@ pub(super) fn validate(
     upstream: Option<FileUpstream>,
     entries: Vec<FileProvider>,
     env: &impl Fn(&str) -> Option<String>,
-) -> Result<(UpstreamConfig, Vec<ProviderConfig>), ConfigError> {
+) -> Result<(Option<UpstreamConfig>, Vec<ProviderConfig>), ConfigError> {
     let mut slugs = HashSet::new();
     let mut owners = HashMap::new();
     let mut key_owners = HashMap::new();
@@ -164,12 +167,14 @@ pub(super) fn validate(
             anthropic = Some(validate_anthropic(&entry, raw, env)?);
         }
     }
-    let anthropic = match anthropic {
-        Some(anthropic) => anthropic,
-        None => validate_upstream(
-            upstream.unwrap_or_default(),
-            secret(env, ANTHROPIC_API_KEY_ENV)?,
-        )?,
+    // `[upstream]` needs the key. Without it (or an `anthropic` entry),
+    // Anthropic exists only when its key is set.
+    let anthropic = match (anthropic, upstream) {
+        (Some(anthropic), _) => Some(anthropic),
+        (None, Some(raw)) => Some(validate_upstream(raw, secret(env, ANTHROPIC_API_KEY_ENV)?)?),
+        (None, None) => optional_secret(&without_empty(env), ANTHROPIC_API_KEY_ENV)?
+            .map(|key| validate_upstream(FileUpstream::default(), key))
+            .transpose()?,
     };
     Ok((anthropic, others))
 }

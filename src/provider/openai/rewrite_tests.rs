@@ -622,7 +622,7 @@ fn providers(default: bool) -> Providers {
         _ => None,
     })
     .unwrap();
-    Providers::from_config(&config.upstream, &config.providers).unwrap()
+    Providers::from_config(config.upstream.as_ref(), &config.providers).unwrap()
 }
 
 /// `body` rewritten for the provider `slug`.
@@ -735,7 +735,7 @@ fn the_anthropic_provider_has_no_maximum_and_no_ollama_quirk() {
     let facts = ChatFacts::parse(STREAMED.as_bytes()).unwrap();
 
     // Act
-    let anthropic = providers.anthropic();
+    let anthropic = providers.anthropic().unwrap();
     let rewrite = ChatRewrite::for_provider(&facts, anthropic).unwrap();
 
     // Assert

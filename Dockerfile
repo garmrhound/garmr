@@ -40,7 +40,7 @@ FROM gcr.io/distroless/cc-debian13:nonroot@sha256:08476c244888bfb425bae1ae4dd7c1
 
 COPY --from=build /garmr /usr/local/bin/garmr
 
-ENV GATEWAY_CONFIG=/etc/garmr/gateway.toml
+ENV GARMR_CONFIG=/etc/garmr/gateway.toml
 EXPOSE 8080
 USER nonroot:nonroot
 

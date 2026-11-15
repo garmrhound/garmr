@@ -4,7 +4,7 @@
 use std::{
     fmt,
     io::Read,
-    net::SocketAddr,
+    net::{IpAddr, Ipv4Addr, SocketAddr},
     path::{Path, PathBuf},
     time::Duration,
 };
@@ -20,7 +20,28 @@ use crate::{
 
 mod providers;
 
+/// Names the config file.
+pub const CONFIG_PATH_ENV: &str = "GARMR_CONFIG";
+/// The old name for [`CONFIG_PATH_ENV`], still read, with a warning.
+pub const DEPRECATED_CONFIG_PATH_ENV: &str = "GATEWAY_CONFIG";
+/// Read when neither variable is set, if it exists; otherwise there is no
+/// file and every setting has its default.
+pub const DEFAULT_CONFIG_PATH: &str = "config/gateway.toml";
+/// Replaces `server.listen_addr`: how the image binds every interface
+/// without a config file.
+pub const LISTEN_ADDR_ENV: &str = "GARMR_LISTEN_ADDR";
+/// The listen port, as container platforms set it. It replaces only the
+/// port of the address, so alone it stays on loopback.
+pub const PORT_ENV: &str = "PORT";
+/// `1` allows ephemeral mode (in memory) with a config file, which
+/// otherwise needs a database: a deployment that lost its `DATABASE_URL`
+/// must not quietly start in memory. Without a file, ephemeral needs no
+/// opt-in.
+pub const ALLOW_EPHEMERAL_ENV: &str = "GARMR_ALLOW_EPHEMERAL";
+const DEFAULT_LISTEN_ADDR: SocketAddr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 8080);
+
 pub const ANTHROPIC_API_KEY_ENV: &str = "ANTHROPIC_API_KEY";
+/// Set: durable mode (Postgres). Unset, with no `[database]`: ephemeral.
 pub const DATABASE_URL_ENV: &str = "DATABASE_URL";
 /// The admin API's bearer token. Required when `[admin]` is set.
 pub const ADMIN_TOKEN_ENV: &str = "GARMR_ADMIN_TOKEN";
@@ -134,16 +155,120 @@ impl fmt::Debug for Secret {
 pub struct Config {
     pub listen_addr: SocketAddr,
     /// The `anthropic` provider: `[upstream]`, its `[[providers]]` entry, or
-    /// the defaults.
-    pub upstream: UpstreamConfig,
+    /// the defaults when only `ANTHROPIC_API_KEY` is set; `None` without
+    /// any of them.
+    pub upstream: Option<UpstreamConfig>,
     /// Every other `[[providers]]` entry, in file order.
     pub providers: Vec<ProviderConfig>,
-    pub database: DatabaseConfig,
+    pub store: StoreConfig,
     pub budget: BudgetConfig,
     /// The admin API; `None` when the file has no `[admin]` section.
     pub admin: Option<AdminConfig>,
     /// Prometheus metrics; `None` when the file has no `[metrics]` section.
     pub metrics: Option<MetricsConfig>,
+}
+
+/// Where keys, budgets and spend live, chosen by whether `DATABASE_URL` is
+/// set.
+#[derive(Debug, Clone)]
+pub enum StoreConfig {
+    /// In memory, lost on restart; one instance, no admin API.
+    Ephemeral,
+    /// Postgres: every feature.
+    Durable(DatabaseConfig),
+}
+
+impl Config {
+    /// The database settings, in durable mode.
+    #[must_use]
+    pub fn database(&self) -> Option<&DatabaseConfig> {
+        match &self.store {
+            StoreConfig::Ephemeral => None,
+            StoreConfig::Durable(database) => Some(database),
+        }
+    }
+}
+
+/// Which config file to read, from [`CONFIG_PATH_ENV`] (or the deprecated
+/// [`DEPRECATED_CONFIG_PATH_ENV`]), else [`DEFAULT_CONFIG_PATH`] if it
+/// exists.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ConfigLocation {
+    /// `None`: no file; every setting has its default.
+    pub file: Option<PathBuf>,
+    /// The deprecated variable was set: worth a warning.
+    pub deprecated_variable: bool,
+}
+
+impl ConfigLocation {
+    /// `exists` says whether the default file is there ([`probe_default_file`]
+    /// in `main`), injected so tests don't touch the file system.
+    ///
+    /// # Errors
+    /// A variable set but empty, the two naming different files, or the
+    /// default file can't be checked.
+    pub fn from_env(
+        env: impl Fn(&str) -> Option<String>,
+        exists: impl Fn(&Path) -> Result<bool, ConfigError>,
+    ) -> Result<Self, ConfigError> {
+        let current = env(CONFIG_PATH_ENV);
+        let deprecated = env(DEPRECATED_CONFIG_PATH_ENV);
+        for (name, value) in [
+            (CONFIG_PATH_ENV, &current),
+            (DEPRECATED_CONFIG_PATH_ENV, &deprecated),
+        ] {
+            if value.as_deref().is_some_and(str::is_empty) {
+                return Err(ConfigError::Invalid(format!("{name} must not be empty")));
+            }
+        }
+        let deprecated_variable = deprecated.is_some();
+        let file = match (current, deprecated) {
+            (Some(current), Some(deprecated)) if current != deprecated => {
+                return Err(ConfigError::Invalid(format!(
+                    "{CONFIG_PATH_ENV} and {DEPRECATED_CONFIG_PATH_ENV} (deprecated) name \
+                     different files: set {CONFIG_PATH_ENV} only"
+                )));
+            }
+            (Some(path), _) | (None, Some(path)) => Some(PathBuf::from(path)),
+            (None, None) => {
+                let default = Path::new(DEFAULT_CONFIG_PATH);
+                exists(default)?.then(|| default.to_path_buf())
+            }
+        };
+        Ok(Self {
+            file,
+            deprecated_variable,
+        })
+    }
+}
+
+/// Whether the default config file is there. Only "not found" means it
+/// isn't: any other failure (a permission, a directory in its place) is an
+/// error, so an operator's file is never silently skipped.
+///
+/// # Errors
+/// The path exists but isn't a regular file, or can't be checked.
+pub fn probe_default_file(path: &Path) -> Result<bool, ConfigError> {
+    match std::fs::metadata(path) {
+        Ok(metadata) if metadata.is_file() => Ok(true),
+        Ok(_) => Err(ConfigError::Invalid(format!(
+            "{} exists but is not a regular file",
+            path.display()
+        ))),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(source) => Err(ConfigError::Io {
+            path: path.to_path_buf(),
+            source,
+        }),
+    }
+}
+
+/// Where the config text came from: a file the operator wrote, or nothing
+/// (every setting defaulted).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Origin {
+    File,
+    NoFile,
 }
 
 /// The metrics listener: `GET /metrics`, from memory only.
@@ -237,14 +362,15 @@ pub struct DatabaseConfig {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct FileConfig {
-    server: FileServer,
+    server: Option<FileServer>,
     /// Kept apart from the defaults, so a `[[providers]]` entry for
     /// `anthropic` can be refused when it is also set.
     upstream: Option<FileUpstream>,
     #[serde(default)]
     providers: Vec<providers::FileProvider>,
-    #[serde(default)]
-    database: FileDatabase,
+    /// Kept apart from the defaults, so a `[database]` without
+    /// `DATABASE_URL` can be refused.
+    database: Option<FileDatabase>,
     #[serde(default)]
     budget: FileBudget,
     admin: Option<FileAdmin>,
@@ -301,19 +427,40 @@ struct FileDatabase {
 }
 
 impl Config {
-    /// Reads the config file at `path` and secrets from the process environment.
-    pub fn load(path: &Path) -> Result<Self, ConfigError> {
+    /// Reads the config file at `file` (none: every setting defaulted) and
+    /// secrets from the process environment.
+    pub fn load(file: Option<&Path>) -> Result<Self, ConfigError> {
+        Self::load_from(file, |name| std::env::var(name).ok())
+    }
+
+    /// [`Self::load`] with the environment injected.
+    pub fn load_from(
+        file: Option<&Path>,
+        env: impl Fn(&str) -> Option<String>,
+    ) -> Result<Self, ConfigError> {
+        let Some(path) = file else {
+            return Self::parse_from(&zero_config(&env), Origin::NoFile, env);
+        };
         let source = std::fs::read_to_string(path).map_err(|source| ConfigError::Io {
             path: path.to_path_buf(),
             source,
         })?;
-        Self::parse(&source, |name| std::env::var(name).ok())
+        Self::parse(&source, env)
     }
 
-    /// Parses and validates config text. `env` looks up environment variables,
-    /// injected so tests don't touch the real process environment. A secret
-    /// may instead be in the file that `<NAME>_FILE` names.
+    /// Parses and validates the text of a config file. `env` looks up
+    /// environment variables, injected so tests don't touch the real
+    /// process environment. A secret may instead be in the file that
+    /// `<NAME>_FILE` names.
     pub fn parse(source: &str, env: impl Fn(&str) -> Option<String>) -> Result<Self, ConfigError> {
+        Self::parse_from(source, Origin::File, env)
+    }
+
+    fn parse_from(
+        source: &str,
+        origin: Origin,
+        env: impl Fn(&str) -> Option<String>,
+    ) -> Result<Self, ConfigError> {
         let file: FileConfig = toml::from_str(source).map_err(|error| {
             let RedactedParseError { line, message } = RedactedParseError::new(source, &error);
             ConfigError::Parse { line, message }
@@ -322,22 +469,29 @@ impl Config {
             return Err(ConfigError::Invalid(KEYS_MOVED.to_string()));
         }
         let (upstream, providers) = providers::validate(file.upstream, file.providers, &env)?;
-        let database_url = secret(&env, DATABASE_URL_ENV)?;
+        let listen_addr = listen_addr(file.server.map(|server| server.listen_addr), &env)?;
+        let store = validate_store(file.database, origin, &env)?;
+        if file.admin.is_some() && matches!(store, StoreConfig::Ephemeral) {
+            return Err(ConfigError::Invalid(format!(
+                "[admin] needs a database: set {DATABASE_URL_ENV}, or remove [admin] to run \
+                 ephemeral (in memory)"
+            )));
+        }
         let admin = file
             .admin
-            .map(|admin| validate_admin(admin, file.server.listen_addr, &env))
+            .map(|admin| validate_admin(admin, listen_addr, &env))
             .transpose()?;
         let admin_addr = admin.as_ref().map(|admin| admin.listen_addr);
         let metrics = file
             .metrics
-            .map(|metrics| validate_metrics(metrics, file.server.listen_addr, admin_addr, &env))
+            .map(|metrics| validate_metrics(metrics, listen_addr, admin_addr, &env))
             .transpose()?;
 
         Ok(Self {
-            listen_addr: file.server.listen_addr,
+            listen_addr,
             upstream,
             providers,
-            database: validate_database(file.database, database_url)?,
+            store,
             budget: BudgetConfig {
                 default_server_tool_uses: in_range(
                     "budget.default_server_tool_uses",
@@ -350,6 +504,111 @@ impl Config {
             admin,
             metrics,
         })
+    }
+}
+
+/// The OpenAI provider zero-config adds when its key (or the key's file)
+/// is set and not empty: the built-in catalog prices it. Anthropic needs
+/// nothing here: its key alone configures it, with or without a file, as
+/// it always has.
+const ZERO_CONFIG_OPENAI: &str = r#"
+[[providers]]
+slug = "openai"
+format = "openai_chat"
+base_url = "https://api.openai.com/v1"
+api_key_env = "OPENAI_API_KEY"
+catalog = "openai"
+"#;
+const ZERO_CONFIG_OPENAI_KEY_ENV: &str = "OPENAI_API_KEY";
+
+/// The config used without a file: every setting defaulted, plus the
+/// OpenAI provider if its key is set. A file never gains OpenAI this way:
+/// it lists its providers.
+fn zero_config(env: &impl Fn(&str) -> Option<String>) -> String {
+    let env = without_empty(env);
+    let file_var = format!("{ZERO_CONFIG_OPENAI_KEY_ENV}{FILE_SUFFIX}");
+    if env(ZERO_CONFIG_OPENAI_KEY_ENV).is_some() || env(&file_var).is_some() {
+        ZERO_CONFIG_OPENAI.to_string()
+    } else {
+        String::new()
+    }
+}
+
+/// `env` with empty values treated as unset, for optional provider keys:
+/// compose files and platforms often pass `KEY=` for "not set". Never for
+/// `DATABASE_URL`, where an empty value must not mean "run in memory".
+fn without_empty(env: &impl Fn(&str) -> Option<String>) -> impl Fn(&str) -> Option<String> + '_ {
+    move |name| env(name).filter(|value| !value.trim().is_empty())
+}
+
+/// [`LISTEN_ADDR_ENV`], else `server.listen_addr`, else loopback 8080, with
+/// [`PORT_ENV`] replacing the port: `PORT` never widens the bind. Values are
+/// never echoed.
+fn listen_addr(
+    configured: Option<SocketAddr>,
+    env: &impl Fn(&str) -> Option<String>,
+) -> Result<SocketAddr, ConfigError> {
+    let from_env = env(LISTEN_ADDR_ENV)
+        .map(|raw| {
+            raw.parse::<SocketAddr>().map_err(|_| {
+                ConfigError::Invalid(format!(
+                    "{LISTEN_ADDR_ENV} must be an IP address and port, such as 0.0.0.0:8080"
+                ))
+            })
+        })
+        .transpose()?;
+    let addr = from_env.or(configured).unwrap_or(DEFAULT_LISTEN_ADDR);
+    let Some(raw) = env(PORT_ENV) else {
+        return Ok(addr);
+    };
+    let port = raw
+        .parse::<u16>()
+        .ok()
+        .filter(|port| *port != 0)
+        .ok_or_else(|| {
+            ConfigError::Invalid(format!("{PORT_ENV} must be a port number from 1 to 65535"))
+        })?;
+    Ok(SocketAddr::new(addr.ip(), port))
+}
+
+/// Durable when `DATABASE_URL` (or its file) is set. Otherwise ephemeral,
+/// but only when nothing suggests a database was meant: `[database]` alone
+/// is most likely a forgotten URL, and a config file needs
+/// [`ALLOW_EPHEMERAL_ENV`], so a deployment that lost its URL never quietly
+/// starts in memory and loses its spend.
+fn validate_store(
+    raw: Option<FileDatabase>,
+    origin: Origin,
+    env: &impl Fn(&str) -> Option<String>,
+) -> Result<StoreConfig, ConfigError> {
+    match (optional_secret(env, DATABASE_URL_ENV)?, raw) {
+        (Some(url), raw) => Ok(StoreConfig::Durable(validate_database(
+            raw.unwrap_or_default(),
+            url,
+        )?)),
+        (None, Some(_)) => Err(ConfigError::Invalid(format!(
+            "[database] is set but {DATABASE_URL_ENV} is not: set it to keep spend in \
+             Postgres, or remove [database] to run ephemeral (in memory)"
+        ))),
+        (None, None) if origin == Origin::NoFile || ephemeral_allowed(env)? => {
+            Ok(StoreConfig::Ephemeral)
+        }
+        (None, None) => Err(ConfigError::Invalid(format!(
+            "{DATABASE_URL_ENV} is not set: set it to keep spend in Postgres, or set \
+             {ALLOW_EPHEMERAL_ENV}=1 to run this config in memory (spend is lost on restart)"
+        ))),
+    }
+}
+
+/// Whether [`ALLOW_EPHEMERAL_ENV`] is `1`. Any other value is refused, so
+/// `0` or `false` can't be mistaken for an opt-in.
+fn ephemeral_allowed(env: &impl Fn(&str) -> Option<String>) -> Result<bool, ConfigError> {
+    match env(ALLOW_EPHEMERAL_ENV).as_deref() {
+        None => Ok(false),
+        Some("1") => Ok(true),
+        Some(_) => Err(ConfigError::Invalid(format!(
+            "{ALLOW_EPHEMERAL_ENV} must be 1 when set"
+        ))),
     }
 }
 
@@ -634,3 +893,7 @@ fn in_range<T: PartialOrd + fmt::Display>(
 #[cfg(test)]
 #[path = "config_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "config/mode_tests.rs"]
+mod mode_tests;

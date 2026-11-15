@@ -110,7 +110,7 @@ fn an_openai_compatible_provider_is_read_with_its_key_models_and_defaults() {
     assert_eq!(gpt.context_window, 400_000);
     assert_eq!(gpt.max_output_tokens, 128_000);
     assert_eq!(
-        config.upstream.base_url.as_str(),
+        config.upstream.as_ref().unwrap().base_url.as_str(),
         "https://api.anthropic.com/"
     );
 }
@@ -196,9 +196,18 @@ fn the_upstream_table_is_still_the_anthropic_provider() {
     let config = Config::parse(&source, env_with_secrets).unwrap();
 
     // Assert
-    assert_eq!(config.upstream.format, WireFormat::AnthropicMessages);
-    assert_eq!(config.upstream.base_url.as_str(), "http://localhost:9999/");
-    assert_eq!(x_api_key(&config.upstream.auth), Some("sk-ant-test"));
+    assert_eq!(
+        config.upstream.as_ref().unwrap().format,
+        WireFormat::AnthropicMessages
+    );
+    assert_eq!(
+        config.upstream.as_ref().unwrap().base_url.as_str(),
+        "http://localhost:9999/"
+    );
+    assert_eq!(
+        x_api_key(&config.upstream.as_ref().unwrap().auth),
+        Some("sk-ant-test")
+    );
     assert_eq!(config.providers.len(), 1);
     assert_eq!(config.providers[0].slug, "ollama");
 }
@@ -212,7 +221,10 @@ fn the_upstream_table_keeps_allowing_cleartext_beyond_loopback() {
     let config = Config::parse(&source, env_with_secrets).unwrap();
 
     // Assert
-    assert_eq!(config.upstream.base_url.as_str(), "http://10.0.0.5:8080/");
+    assert_eq!(
+        config.upstream.as_ref().unwrap().base_url.as_str(),
+        "http://10.0.0.5:8080/"
+    );
 }
 
 #[test]
@@ -227,14 +239,26 @@ fn an_anthropic_providers_entry_configures_the_anthropic_provider() {
     let config = Config::parse(&source, env_with_secrets).unwrap();
 
     // Assert
-    assert_eq!(config.upstream.format, WireFormat::AnthropicMessages);
     assert_eq!(
-        config.upstream.base_url.as_str(),
+        config.upstream.as_ref().unwrap().format,
+        WireFormat::AnthropicMessages
+    );
+    assert_eq!(
+        config.upstream.as_ref().unwrap().base_url.as_str(),
         "https://proxy.internal/anthropic"
     );
-    assert_eq!(config.upstream.connect_timeout, Duration::from_secs(3));
-    assert_eq!(config.upstream.read_timeout, Duration::from_secs(30));
-    assert_eq!(x_api_key(&config.upstream.auth), Some("sk-ant-test"));
+    assert_eq!(
+        config.upstream.as_ref().unwrap().connect_timeout,
+        Duration::from_secs(3)
+    );
+    assert_eq!(
+        config.upstream.as_ref().unwrap().read_timeout,
+        Duration::from_secs(30)
+    );
+    assert_eq!(
+        x_api_key(&config.upstream.as_ref().unwrap().auth),
+        Some("sk-ant-test")
+    );
     assert!(config.providers.is_empty());
 }
 
@@ -252,7 +276,10 @@ fn the_anthropic_providers_key_can_come_from_another_variable() {
     let config = Config::parse(&source, env).unwrap();
 
     // Assert
-    assert_eq!(x_api_key(&config.upstream.auth), Some("sk-ant-prod"));
+    assert_eq!(
+        x_api_key(&config.upstream.as_ref().unwrap().auth),
+        Some("sk-ant-prod")
+    );
 }
 
 #[test]
@@ -883,9 +910,12 @@ fn an_anthropic_entry_may_allow_cleartext_beyond_loopback() {
     let config = Config::parse(&source, env_with_secrets).unwrap();
 
     // Assert
-    assert_eq!(config.upstream.base_url.as_str(), "http://proxy.internal/");
+    assert_eq!(
+        config.upstream.as_ref().unwrap().base_url.as_str(),
+        "http://proxy.internal/"
+    );
     assert!(crate::provider::is_cleartext_remote(
-        &config.upstream.base_url
+        &config.upstream.as_ref().unwrap().base_url
     ));
 }
 

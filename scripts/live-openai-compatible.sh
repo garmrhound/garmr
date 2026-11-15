@@ -318,7 +318,7 @@ start_gateway() { # on $work/gateway.toml, appending to $work/gateway.log
   before="$(listening)"
   # The Anthropic key is required by the config but never used: no request
   # here goes to /v1/messages.
-  GATEWAY_CONFIG="$work/gateway.toml" ANTHROPIC_API_KEY=sk-ant-unused-live-check \
+  GARMR_CONFIG="$work/gateway.toml" ANTHROPIC_API_KEY=sk-ant-unused-live-check \
     GARMR_ADMIN_TOKEN_FILE="$work/admin-token" DATABASE_URL="$DATABASE_URL" \
     ./target/debug/garmr >>"$work/gateway.log" 2>&1 &
   gateway_pid=$!

@@ -29,7 +29,7 @@ fn config() -> Config {
 
 fn providers() -> Providers {
     let config = config();
-    Providers::from_config(&config.upstream, &config.providers).unwrap()
+    Providers::from_config(config.upstream.as_ref(), &config.providers).unwrap()
 }
 
 fn slug(provider: Option<&Provider>) -> Option<&str> {
@@ -137,7 +137,7 @@ fn catalog_models_route_to_the_provider_using_the_catalog() {
     let config = with_openai();
 
     // Act
-    let providers = Providers::from_config(&config.upstream, &config.providers).unwrap();
+    let providers = Providers::from_config(config.upstream.as_ref(), &config.providers).unwrap();
 
     // Assert
     for model in [
@@ -168,7 +168,7 @@ fn catalog_models_route_to_the_provider_using_the_catalog() {
 fn every_provider_with_prices_has_a_catalog_under_its_own_slug() {
     // Arrange
     let config = with_openai();
-    let providers = Providers::from_config(&config.upstream, &config.providers).unwrap();
+    let providers = Providers::from_config(config.upstream.as_ref(), &config.providers).unwrap();
 
     // Act
     let catalogs = providers.catalogs();
@@ -207,10 +207,10 @@ fn a_catalog_model_also_listed_by_another_provider_is_refused() {
     }];
 
     // Act
-    let twice = Providers::from_config(&config.upstream, &twice)
+    let twice = Providers::from_config(config.upstream.as_ref(), &twice)
         .err()
         .unwrap();
-    let wrong_format = Providers::from_config(&config.upstream, &wrong_format)
+    let wrong_format = Providers::from_config(config.upstream.as_ref(), &wrong_format)
         .err()
         .unwrap();
 
@@ -235,8 +235,8 @@ fn a_single_provider_registry_holds_only_anthropic() {
 
     // Assert
     assert_eq!(providers.iter().count(), 1);
-    assert_eq!(providers.anthropic().slug(), ANTHROPIC);
-    assert!(providers.anthropic().is_cleartext_remote());
+    assert_eq!(providers.anthropic().unwrap().slug(), ANTHROPIC);
+    assert!(providers.anthropic().unwrap().is_cleartext_remote());
     assert!(providers.route(WireFormat::OpenAiChat, LLAMA).is_none());
 }
 
@@ -247,7 +247,7 @@ fn a_providers_bad_key_fails_naming_the_provider_not_the_key() {
     config.providers[0].upstream.auth = UpstreamAuth::Bearer(Secret::new("sk-bad\nkey"));
 
     // Act
-    let error = Providers::from_config(&config.upstream, &config.providers)
+    let error = Providers::from_config(config.upstream.as_ref(), &config.providers)
         .err()
         .unwrap();
 
@@ -294,7 +294,7 @@ fn providers_that_clash_are_refused_even_without_the_config_checks() {
 
     for (others, problem) in cases {
         // Act
-        let error = Providers::from_config(&config.upstream, &others)
+        let error = Providers::from_config(config.upstream.as_ref(), &others)
             .err()
             .unwrap();
 
@@ -316,7 +316,9 @@ fn an_anthropic_upstream_in_another_format_is_refused_by_both_constructors() {
     let upstream = Upstream::new(&openai_shaped).unwrap();
 
     // Act
-    let from_config = Providers::from_config(&openai_shaped, &[]).err().unwrap();
+    let from_config = Providers::from_config(Some(&openai_shaped), &[])
+        .err()
+        .unwrap();
     let only = Providers::anthropic_only(upstream).err().unwrap();
 
     // Assert
@@ -326,4 +328,19 @@ fn an_anthropic_upstream_in_another_format_is_refused_by_both_constructors() {
             "provider anthropic: the anthropic provider's format must be anthropic_messages"
         );
     }
+}
+
+#[test]
+fn without_anthropic_no_messages_request_routes() {
+    // Act
+    let providers = Providers::from_config(None, &[]).unwrap();
+
+    // Assert
+    assert!(providers.anthropic().is_none());
+    assert!(
+        providers
+            .route(WireFormat::AnthropicMessages, "claude-sonnet-4-5")
+            .is_none()
+    );
+    assert_eq!(providers.iter().count(), 0);
 }

@@ -81,7 +81,9 @@ max_output_tokens = 4096
         _ => None,
     })
     .expect("test config is valid");
-    Arc::new(Providers::from_config(&config.upstream, &config.providers).expect("providers"))
+    Arc::new(
+        Providers::from_config(config.upstream.as_ref(), &config.providers).expect("providers"),
+    )
 }
 
 /// OpenAI forwarding unlisted models.

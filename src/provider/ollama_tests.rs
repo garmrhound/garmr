@@ -39,7 +39,7 @@ fn providers(quirks: &str, extra: &str) -> Providers {
         _ => None,
     })
     .unwrap();
-    Providers::from_config(&config.upstream, &config.providers).unwrap()
+    Providers::from_config(config.upstream.as_ref(), &config.providers).unwrap()
 }
 
 const OLLAMA: &str = "quirks = [\"ollama\"]";
@@ -155,8 +155,8 @@ fn two_ollama_providers_listing_the_same_model_under_aliases_are_refused() {
     let one = config("");
 
     // Act
-    let refused = Providers::from_config(&both.upstream, &both.providers);
-    let allowed = Providers::from_config(&one.upstream, &one.providers);
+    let refused = Providers::from_config(both.upstream.as_ref(), &both.providers);
+    let allowed = Providers::from_config(one.upstream.as_ref(), &one.providers);
 
     // Assert: with both quirked, `Llama3.1` would name either.
     assert!(
@@ -186,13 +186,18 @@ fn a_forwarding_default_cheaper_than_a_listed_model_is_reported() {
             },
         )
         .unwrap();
-        Providers::from_config(&config.upstream, &config.providers).unwrap()
+        Providers::from_config(config.upstream.as_ref(), &config.providers).unwrap()
     };
 
     // Act + Assert
     let ollama = cheap_default.get("ollama").unwrap();
     assert!(ollama.default_undercuts_listed());
-    assert!(!cheap_default.anthropic().default_undercuts_listed());
+    assert!(
+        !cheap_default
+            .anthropic()
+            .unwrap()
+            .default_undercuts_listed()
+    );
     assert!(
         !not_forwarding
             .get("vllm")

@@ -95,7 +95,8 @@ base_url = "{base_url}"
     .expect("test config is valid");
 
     let keys = Arc::new(alice_store());
-    let upstream = Arc::new(Upstream::new(&config.upstream).expect("upstream builds"));
+    let upstream =
+        Arc::new(Upstream::new(config.upstream.as_ref().unwrap()).expect("upstream builds"));
     AppState::new(keys, upstream, budget).expect("state builds")
 }
 

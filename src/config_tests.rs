@@ -59,14 +59,23 @@ fn parses_valid_config_with_defaults() {
 
     assert_eq!(config.listen_addr, "127.0.0.1:8080".parse().unwrap());
     assert_eq!(
-        config.upstream.base_url.as_str(),
+        config.upstream.as_ref().unwrap().base_url.as_str(),
         "https://api.anthropic.com/"
     );
-    assert_eq!(anthropic_key(&config.upstream), "sk-ant-test");
-    assert_eq!(config.upstream.format, WireFormat::AnthropicMessages);
-    assert_eq!(config.upstream.read_timeout, Duration::from_secs(600));
+    assert_eq!(
+        anthropic_key(config.upstream.as_ref().unwrap()),
+        "sk-ant-test"
+    );
+    assert_eq!(
+        config.upstream.as_ref().unwrap().format,
+        WireFormat::AnthropicMessages
+    );
+    assert_eq!(
+        config.upstream.as_ref().unwrap().read_timeout,
+        Duration::from_secs(600)
+    );
     assert!(config.providers.is_empty());
-    let database = &config.database;
+    let database = config.database().unwrap();
     assert_eq!(database.url.expose(), DB_URL);
     assert_eq!(database.max_connections, 16);
     assert_eq!(database.connect_timeout, Duration::from_secs(5));
@@ -101,7 +110,8 @@ fn database_settings_override_defaults() {
          seed_file = \"config/seed.toml\"\n",
     );
 
-    let database = Config::parse(&source, env_with_secrets).unwrap().database;
+    let config = Config::parse(&source, env_with_secrets).unwrap();
+    let database = config.database().unwrap();
 
     assert_eq!(database.max_connections, 4);
     assert_eq!(database.connect_timeout, Duration::from_secs(2));
@@ -173,32 +183,34 @@ fn upstream_settings_override_defaults() {
 
     let config = Config::parse(&source, env_with_secrets).unwrap();
 
-    assert_eq!(config.upstream.base_url.as_str(), "http://localhost:9999/");
-    assert_eq!(config.upstream.connect_timeout, Duration::from_secs(2));
-    assert_eq!(config.upstream.read_timeout, Duration::from_secs(5));
-}
-
-#[test]
-fn each_missing_secret_is_named() {
-    for missing in [ANTHROPIC_API_KEY_ENV, DATABASE_URL_ENV] {
-        let env = |name: &str| (name != missing).then(|| env_with_secrets(name)).flatten();
-
-        let result = Config::parse(&config_toml(""), env);
-
-        assert!(
-            matches!(&result, Err(ConfigError::MissingEnv(name)) if name == missing),
-            "{missing}: {result:?}"
-        );
-    }
+    assert_eq!(
+        config.upstream.as_ref().unwrap().base_url.as_str(),
+        "http://localhost:9999/"
+    );
+    assert_eq!(
+        config.upstream.as_ref().unwrap().connect_timeout,
+        Duration::from_secs(2)
+    );
+    assert_eq!(
+        config.upstream.as_ref().unwrap().read_timeout,
+        Duration::from_secs(5)
+    );
 }
 
 #[test]
 fn empty_secret_env_is_rejected() {
-    let env = |name: &str| (!name.ends_with(FILE_SUFFIX)).then(|| "  \n".to_string());
+    // An empty optional provider key is unset (`mode_tests`); an empty
+    // DATABASE_URL never is.
+    let env = |name: &str| {
+        matches!(name, ANTHROPIC_API_KEY_ENV | DATABASE_URL_ENV).then(|| "  \n".to_string())
+    };
 
     let result = Config::parse(&config_toml(""), env);
 
-    assert!(matches!(result, Err(ConfigError::MissingEnv(_))));
+    assert!(
+        matches!(&result, Err(ConfigError::MissingEnv(name)) if name == DATABASE_URL_ENV),
+        "{result:?}"
+    );
 }
 
 #[test]
@@ -208,8 +220,11 @@ fn secret_from_env_is_trimmed() {
 
     let config = Config::parse(&config_toml(""), env).unwrap();
 
-    assert_eq!(anthropic_key(&config.upstream), "sk-ant-test");
-    assert_eq!(config.database.url.expose(), DB_URL);
+    assert_eq!(
+        anthropic_key(config.upstream.as_ref().unwrap()),
+        "sk-ant-test"
+    );
+    assert_eq!(config.database().unwrap().url.expose(), DB_URL);
 }
 
 #[test]
@@ -227,8 +242,14 @@ fn secrets_can_come_from_files() {
     let config = Config::parse(&config_toml(""), env).unwrap();
 
     // Assert
-    assert_eq!(anthropic_key(&config.upstream), "sk-ant-from-file");
-    assert_eq!(config.database.url.expose(), "postgres://from-file/garmr");
+    assert_eq!(
+        anthropic_key(config.upstream.as_ref().unwrap()),
+        "sk-ant-from-file"
+    );
+    assert_eq!(
+        config.database().unwrap().url.expose(),
+        "postgres://from-file/garmr"
+    );
 }
 
 #[test]

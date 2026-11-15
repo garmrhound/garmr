@@ -1,8 +1,9 @@
 //! [`Providers`]: every configured provider, found by slug or by model.
 //!
-//! Anthropic is always there (from `[upstream]`, its `[[providers]]` entry
-//! or the defaults) and takes every Anthropic Messages request, whatever the
+//! Anthropic, when configured (from `[upstream]`, its `[[providers]]` entry
+//! or just its key), takes every Anthropic Messages request, whatever the
 //! model, as it always has: an unknown model follows `on_unknown_model`.
+//! Without it, no Anthropic Messages request routes.
 //! OpenAI Chat requests route by exact model name to the one provider that
 //! lists it, in its config or its catalog; under the `ollama` quirk, also by
 //! any name Ollama resolves to a listed model ([`NameMatch::Ollama`]), so a
@@ -280,7 +281,7 @@ pub struct Routed<'a> {
 
 /// Every provider the gateway can send to.
 pub struct Providers {
-    anthropic: Provider,
+    anthropic: Option<Provider>,
     others: Vec<Provider>,
     /// OpenAI Chat model name → index in `others`.
     openai_chat: HashMap<String, usize>,
@@ -298,7 +299,7 @@ impl Providers {
     /// `upstream` isn't in the Anthropic Messages format.
     pub fn anthropic_only(upstream: Upstream) -> Result<Self, ProvidersError> {
         Ok(Self {
-            anthropic: anthropic_provider(upstream)?,
+            anthropic: Some(anthropic_provider(upstream)?),
             others: Vec::new(),
             openai_chat: HashMap::new(),
             ollama: HashMap::new(),
@@ -312,7 +313,8 @@ impl Providers {
         Catalogs::new(self.iter().filter_map(|provider| provider.prices.clone()))
     }
 
-    /// Anthropic at `anthropic`, plus `others`, each with its own client.
+    /// Anthropic at `anthropic` (if configured), plus `others`, each with
+    /// its own client.
     ///
     /// # Errors
     /// A provider's client or prices can't be built, Anthropic's upstream
@@ -322,14 +324,19 @@ impl Providers {
     /// second provider forwarding unlisted models, or one that would forward
     /// them with no price or cap for them.
     pub fn from_config(
-        anthropic: &UpstreamConfig,
+        anthropic: Option<&UpstreamConfig>,
         others: &[ProviderConfig],
     ) -> Result<Self, ProvidersError> {
-        let upstream = Upstream::new(anthropic).map_err(|source| ProvidersError::Upstream {
-            slug: ANTHROPIC.to_owned(),
-            source,
-        })?;
-        let anthropic = anthropic_provider(upstream)?;
+        let anthropic = anthropic
+            .map(|config| {
+                let upstream =
+                    Upstream::new(config).map_err(|source| ProvidersError::Upstream {
+                        slug: ANTHROPIC.to_owned(),
+                        source,
+                    })?;
+                anthropic_provider(upstream)
+            })
+            .transpose()?;
         let others = others
             .iter()
             .map(Provider::new)
@@ -346,10 +353,10 @@ impl Providers {
         })
     }
 
-    /// The provider behind `/v1/messages`.
+    /// The provider behind `/v1/messages`, if configured.
     #[must_use]
-    pub fn anthropic(&self) -> &Provider {
-        &self.anthropic
+    pub fn anthropic(&self) -> Option<&Provider> {
+        self.anthropic.as_ref()
     }
 
     #[must_use]
@@ -365,7 +372,7 @@ impl Providers {
     #[must_use]
     pub fn route(&self, format: WireFormat, model: &str) -> Option<&Provider> {
         match format {
-            WireFormat::AnthropicMessages => Some(&self.anthropic),
+            WireFormat::AnthropicMessages => self.anthropic.as_ref(),
             WireFormat::OpenAiChat => self.route_chat(model).map(|routed| routed.provider),
         }
     }
@@ -418,7 +425,7 @@ impl Providers {
 
     /// Anthropic first, then the others in config order.
     pub fn iter(&self) -> impl Iterator<Item = &Provider> {
-        std::iter::once(&self.anthropic).chain(&self.others)
+        self.anthropic.iter().chain(&self.others)
     }
 }
 

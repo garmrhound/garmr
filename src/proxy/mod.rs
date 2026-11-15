@@ -68,6 +68,7 @@ pub const MAX_REQUEST_BODY_BYTES: usize = 32 * 1024 * 1024;
 /// read (a bad body is a 400) and the budget gate admits the request (or
 /// refuses it with 403 or 503); nothing reaches Anthropic before both.
 /// Always the `anthropic` provider: this route never routes by model.
+/// Without one, every request is a 404, recorded with no provider.
 pub async fn messages(
     State(state): State<AppState>,
     Extension(request_id): Extension<RequestId>,
@@ -76,7 +77,17 @@ pub async fn messages(
     body: Result<Bytes, BytesRejection>,
 ) -> Response {
     let started_at = UtcDateTime::now();
-    let provider = state.providers.anthropic();
+    let Some(provider) = state.providers.anthropic() else {
+        // The usage record logs the refusal; startup warned once already.
+        tracing::debug!("no anthropic provider is configured: /v1/messages serves nothing");
+        return UsageRecorder::start(
+            Arc::clone(&state.usage_sink),
+            request_id,
+            Arc::clone(&identity),
+        )
+        .with_error_shape(ErrorShape::Anthropic)
+        .fail(GatewayError::ModelNotFound, None, false);
+    };
     let exchange = Exchange::new(
         &state,
         provider,
@@ -475,6 +486,7 @@ pub(crate) mod test_support {
         })
         .unwrap()
         .upstream
+        .expect("[upstream] configures anthropic")
     }
 
     /// An upstream for tests that never reach it.

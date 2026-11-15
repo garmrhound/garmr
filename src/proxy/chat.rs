@@ -206,7 +206,7 @@ max_output_tokens = 100
             _ => None,
         })
         .expect("config");
-        Providers::from_config(&config.upstream, &config.providers).expect("providers")
+        Providers::from_config(config.upstream.as_ref(), &config.providers).expect("providers")
     }
 
     fn ollama(providers: &Providers) -> &Provider {

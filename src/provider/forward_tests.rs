@@ -23,7 +23,7 @@ fn providers(openai_extra: &str) -> Providers {
         _ => None,
     })
     .unwrap();
-    Providers::from_config(&config.upstream, &config.providers).unwrap()
+    Providers::from_config(config.upstream.as_ref(), &config.providers).unwrap()
 }
 
 fn chat(providers: &Providers, model: &str) -> Option<String> {
@@ -125,10 +125,10 @@ fn the_registry_refuses_forwarding_the_config_would_refuse() {
     }];
 
     // Act
-    let twice = Providers::from_config(&config.upstream, &twice)
+    let twice = Providers::from_config(config.upstream.as_ref(), &twice)
         .err()
         .unwrap();
-    let unpriceable = Providers::from_config(&config.upstream, &unpriceable)
+    let unpriceable = Providers::from_config(config.upstream.as_ref(), &unpriceable)
         .err()
         .unwrap();
 

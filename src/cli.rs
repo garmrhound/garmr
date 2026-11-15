@@ -20,8 +20,12 @@ Usage:
   garmr help       Show this help
 
 Environment:
-  GATEWAY_CONFIG     Config file path (default: config/gateway.toml)
-  ANTHROPIC_API_KEY  The Anthropic API key the gateway uses upstream (required to serve)
+  GARMR_CONFIG       Config file path (default: config/gateway.toml if present;
+                     GATEWAY_CONFIG is the deprecated name)
+  GARMR_LISTEN_ADDR  Listen address, replacing server.listen_addr
+  PORT               Listen port, replacing only the address's port
+  ANTHROPIC_API_KEY  The Anthropic API key; configures the anthropic provider
+  OPENAI_API_KEY     With no config file, configures the openai provider
   DATABASE_URL       Postgres for keys, budgets and spend (required to serve)
   GARMR_ADMIN_TOKEN  Bearer token for the admin API (required when [admin] is set)
   RUST_LOG           Log filter (default: info); usage records are always logged
@@ -75,7 +79,13 @@ mod tests {
 
     #[test]
     fn usage_mentions_every_command_and_the_config_variable() {
-        for word in ["keygen", "help", "GATEWAY_CONFIG", "ANTHROPIC_API_KEY"] {
+        for word in [
+            "keygen",
+            "help",
+            "GARMR_CONFIG",
+            "PORT",
+            "ANTHROPIC_API_KEY",
+        ] {
             assert!(USAGE.contains(word), "usage should mention {word}");
         }
     }

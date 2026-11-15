@@ -101,7 +101,7 @@ async fn fleet(options: PgPoolOptions, connect: PgConnectOptions, enforcement: E
         "nothing over a limit or admitted during an outage"
     );
     assert!(
-        run.deepest_queue < config.database.settle_queue_entries,
+        run.deepest_queue < config.database().expect("durable").settle_queue_entries,
         "the settlement queue never filled"
     );
     assert_eq!(

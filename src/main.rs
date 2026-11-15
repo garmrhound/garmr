@@ -1,10 +1,5 @@
 use std::{
-    ffi::OsString,
-    io::Write,
-    net::SocketAddr,
-    path::{Path, PathBuf},
-    process::ExitCode,
-    sync::Arc,
+    ffi::OsString, io::Write, net::SocketAddr, path::Path, process::ExitCode, sync::Arc,
     time::Duration,
 };
 
@@ -15,7 +10,11 @@ use garmr::{
     admin_api::{AdminState, build_admin_app},
     build_app,
     cli::{Command, USAGE, parse_args},
-    config::{AdminConfig, Config, DatabaseConfig, MetricsConfig},
+    config::{
+        AdminConfig, CONFIG_PATH_ENV, Config, ConfigLocation, DATABASE_URL_ENV,
+        DEFAULT_CONFIG_PATH, DEPRECATED_CONFIG_PATH_ENV, DatabaseConfig, MetricsConfig,
+        probe_default_file,
+    },
     control::ControlCache,
     keygen::{GeneratedKey, keygen_output},
     logging::log_filter,
@@ -28,8 +27,6 @@ use garmr::{
 use tokio::{net::TcpListener, sync::watch};
 use tracing_subscriber::{EnvFilter, fmt};
 
-const CONFIG_PATH_ENV: &str = "GATEWAY_CONFIG";
-const DEFAULT_CONFIG_PATH: &str = "config/gateway.toml";
 /// Exit status for bad command-line usage (BSD `EX_USAGE`).
 const USAGE_ERROR: u8 = 64;
 /// How long open requests (including streams) may finish after a shutdown
@@ -85,11 +82,7 @@ async fn serve() -> ExitCode {
         tracing::warn!("RUST_LOG is invalid; using the default log level");
     }
 
-    let config_path = std::env::var(CONFIG_PATH_ENV)
-        .map(PathBuf::from)
-        .unwrap_or_else(|_| PathBuf::from(DEFAULT_CONFIG_PATH));
-
-    match run(&config_path).await {
+    match run().await {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
             tracing::error!(error = format!("{error:#}"), "gateway stopped");
@@ -98,10 +91,32 @@ async fn serve() -> ExitCode {
     }
 }
 
-async fn run(config_path: &Path) -> anyhow::Result<()> {
-    let config = Config::load(config_path).context("failed to load configuration")?;
+async fn run() -> anyhow::Result<()> {
+    let location = ConfigLocation::from_env(|name| std::env::var(name).ok(), probe_default_file)
+        .context("failed to find the configuration")?;
+    if location.deprecated_variable {
+        tracing::warn!(
+            "{DEPRECATED_CONFIG_PATH_ENV} is deprecated: set {CONFIG_PATH_ENV} instead (the old \
+             name is read until 1.0)"
+        );
+    }
+    let config = Config::load(location.file.as_deref()).context("failed to load configuration")?;
+    match &location.file {
+        Some(file) => tracing::info!(file = %file.display(), "config file loaded"),
+        None => tracing::info!(
+            "no config file ({CONFIG_PATH_ENV} unset, {DEFAULT_CONFIG_PATH} absent): every \
+             setting has its default"
+        ),
+    }
+    // Ephemeral mode (no database) is wired in milestone 4b Task 2.
+    let Some(database) = config.database() else {
+        anyhow::bail!(
+            "{DATABASE_URL_ENV} is not set: running without a database (ephemeral mode) is not \
+             available yet"
+        );
+    };
     let providers = Arc::new(
-        Providers::from_config(&config.upstream, &config.providers)
+        Providers::from_config(config.upstream.as_ref(), &config.providers)
             .context("failed to set up the providers")?,
     );
     log_providers(&providers);
@@ -111,7 +126,7 @@ async fn run(config_path: &Path) -> anyhow::Result<()> {
     log_prices(&providers);
 
     // Any failure here exits non-zero: never serve with an unknown key set.
-    let store = open_store(&config.database).await?;
+    let store = open_store(database).await?;
     let snapshot = store
         .load_snapshot(&catalogs)
         .await
@@ -126,10 +141,10 @@ async fn run(config_path: &Path) -> anyhow::Result<()> {
         store.clone(),
         Arc::clone(&cache),
         catalogs,
-        config.database.refresh_interval,
+        database.refresh_interval,
     );
     // The spend counters in memory, used to admit while Postgres is down.
-    let outage = Outage::load(&store, config.database.outage_buffer_entries)
+    let outage = Outage::load(&store, database.outage_buffer_entries)
         .await
         .context("failed to load the spend counters from the database")?;
     // Counted only when the metrics listener is configured.
@@ -145,7 +160,7 @@ async fn run(config_path: &Path) -> anyhow::Result<()> {
         store.clone(),
         Arc::clone(&cache),
         config.budget.default_server_tool_uses,
-        config.database.reserve_timeout,
+        database.reserve_timeout,
         Arc::clone(&outage),
     ));
 
@@ -164,7 +179,7 @@ async fn run(config_path: &Path) -> anyhow::Result<()> {
 
     let (sink, writer) = ledger(
         store.clone(),
-        config.database.settle_queue_entries,
+        database.settle_queue_entries,
         Arc::clone(&outage),
     );
     let sink: Arc<dyn UsageSink> = Arc::new(sink);
@@ -198,9 +213,7 @@ async fn run(config_path: &Path) -> anyhow::Result<()> {
     });
     let state = AppState::from_providers(cache, providers, budget)
         .with_usage_sink(sink)
-        .with_budget_reads(garmr::my_budget::budget_reads_for(
-            config.database.max_connections,
-        ));
+        .with_budget_reads(garmr::my_budget::budget_reads_for(database.max_connections));
     let state = match metrics {
         Some(metrics) => state.with_metrics(metrics),
         None => state,
@@ -223,6 +236,17 @@ async fn run(config_path: &Path) -> anyhow::Result<()> {
 /// One line per provider (never its URL, which may hold credentials), and a
 /// warning for any that sends in the clear beyond loopback.
 fn log_providers(providers: &Providers) {
+    if providers.iter().next().is_none() {
+        tracing::warn!(
+            "no provider is configured: every request will be refused (404). Set \
+             ANTHROPIC_API_KEY or OPENAI_API_KEY, or add [[providers]] to the config"
+        );
+    } else if providers.anthropic().is_none() {
+        tracing::warn!(
+            "no anthropic provider is configured (no ANTHROPIC_API_KEY or [upstream]): \
+             POST /v1/messages will be refused (404)"
+        );
+    }
     if let Some(forward) = providers.forward() {
         tracing::warn!(
             provider = forward.slug(),

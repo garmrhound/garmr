@@ -46,7 +46,7 @@ fn example_config_parses() {
 
     // Assert
     assert_eq!(config.listen_addr.to_string(), "127.0.0.1:8080");
-    assert!(config.database.migrate_on_start);
+    assert!(config.database().expect("durable").migrate_on_start);
     assert!(config.providers.is_empty());
 }
 

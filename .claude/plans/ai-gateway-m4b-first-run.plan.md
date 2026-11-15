@@ -68,7 +68,7 @@ Today a first request needs Postgres, a config file, a seed file and an Anthropi
 
 ### Container contract
 
-- `$PORT` overrides `server.listen_addr`'s port. The image sets `0.0.0.0`.
+- `GARMR_LISTEN_ADDR` replaces `server.listen_addr`, and `$PORT` replaces only its port (never widening the bind). The image sets `GARMR_LISTEN_ADDR=0.0.0.0:8080`.
 - `/healthz` is liveness (unchanged).
 - `/readyz` returns 200 only once the key snapshot has loaded, and 503 during shutdown drain.
 - Logs are JSON on stdout (already).
@@ -166,7 +166,7 @@ Each task is test-first (RED, then GREEN) with Arrange-Act-Assert tests. 🔒 ma
 - **Action**:
   - The banner: mode, listen address, providers, where the dev key went, and "ephemeral: spend is lost on restart".
   - Add `/readyz`, plus `garmr_store_mode` and `x-garmr-store: ephemeral`.
-  - The Dockerfile sets `PORT`, binds `0.0.0.0`, and runs with no mounted config.
+  - The Dockerfile sets `GARMR_LISTEN_ADDR=0.0.0.0:8080` (so a platform's `PORT` changes only the port), drops its fixed `GARMR_CONFIG`, and runs with no mounted config.
 - **Validate**:
   - `/readyz` returns 503 before the snapshot loads and during drain, and 200 otherwise;
   - the header is present on every response in ephemeral mode, including refusals and 404s, and absent in durable mode;
@@ -380,6 +380,37 @@ PROVIDER=openrouter OPENROUTER_API_KEY=... scripts/live-openai-compatible.sh   #
 - [ ] README, `docs/limitations.md` and `docs/platforms.md` are written. CLAUDE.md and the PRD are updated.
 - [ ] Coverage ≥ 80%; `cargo deny` passes; reviews are done; CRITICAL and HIGH fixed
 - [ ] The public-release decisions are made (Task 21)
+
+## Progress
+
+### Task 1 (2026-11-15): done
+Two parts:
+- **1a:** `StoreConfig`, `ConfigLocation`, `PORT`, the optional file.
+- **1b:** Anthropic optional, and providers taken from the environment with no file.
+
+**Choices made while building:**
+- `[database]` without `DATABASE_URL` is refused rather than run ephemeral, since it is most likely a forgotten URL.
+- `PORT` alone binds `0.0.0.0`; with `server.listen_addr` it replaces only the port.
+- `[upstream]` or an `anthropic` entry still needs the key. Without either, the key alone configures Anthropic.
+- Only zero-config (no file) takes providers from the environment (`OPENAI_API_KEY` gives `openai`). A file says exactly which providers exist.
+- Until Task 2, `main` refuses ephemeral mode with a clear message.
+
+**Status:** 47 config tests in `config/mode_tests.rs`, one registry test, and one integration test (`/v1/messages` with no Anthropic provider is a 404, recorded). The full suite is green, clippy is clean, and all 28 diagrams render.
+
+**Reviews:** `/rust-review` and `security-reviewer` found no CRITICAL. Fixed:
+- **Security H-1 (latent, real once Task 2 lands).** A config file with no `[database]` and a missing `DATABASE_URL` would have gone ephemeral silently and lost spend. Now only no file at all is implicitly ephemeral; a file needs `GARMR_ALLOW_EPHEMERAL=1` (exactly `1`).
+- **`PORT` alone no longer binds `0.0.0.0`.** It replaces only the port, so it never widens the bind (both reviews' MEDIUM). `GARMR_LISTEN_ADDR` replaces the address: the image will set it to `0.0.0.0:8080` (Task 3), and a platform's `PORT` then changes only the port.
+- **`probe_default_file`.** Only "not found" means no default file; other failures are errors. Startup logs which file was loaded, or that there is none (both reviews' MEDIUM).
+- **Empty provider keys count as unset**, while an empty `DATABASE_URL` stays an error.
+- **Docs.** "Anthropic is always a provider" fixed in operations, architecture and usage-accounting. The Anthropic key alone still configures Anthropic with a file, documented and tested.
+- **Smaller fixes:**
+  - the per-request 404 log is now `debug`;
+  - test gaps filled (key and URL `_FILE` forms, IPv6 with `PORT`, `unwrap_err` in place of `unreachable!`).
+
+**Left as is (LOW):**
+- `PORT=+8080` is accepted (`u16::from_str`); it's harmless.
+- A non-UTF-8 `GARMR_CONFIG` counts as unset.
+- The README and `garmr help` still say `DATABASE_URL` is required. That stays true until Task 2 wires ephemeral mode, which updates them.
 
 ## Review follow-ups
 

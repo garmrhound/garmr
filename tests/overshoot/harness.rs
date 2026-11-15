@@ -150,8 +150,8 @@ pub fn config_with(upstream: &str, database: &str) -> Config {
 /// A pool sized as `main` sizes it from `config`.
 pub async fn pool(options: PgPoolOptions, connect: PgConnectOptions, config: &Config) -> PgPool {
     options
-        .max_connections(config.database.max_connections)
-        .acquire_timeout(config.database.connect_timeout)
+        .max_connections(config.database().expect("durable").max_connections)
+        .acquire_timeout(config.database().expect("durable").connect_timeout)
         .connect_with(connect)
         .await
         .expect("pool")
@@ -219,22 +219,30 @@ impl Gateway {
         let catalog = Arc::new(Catalog::built_in().expect("catalog"));
         let snapshot = store.load_snapshot(&catalog).await.expect("snapshot");
         let cache = Arc::new(ControlCache::new(snapshot));
-        let outage = Outage::load(&store, config.database.outage_buffer_entries)
-            .await
-            .expect("outage state");
+        let outage = Outage::load(
+            &store,
+            config.database().expect("durable").outage_buffer_entries,
+        )
+        .await
+        .expect("outage state");
         let admits = Arc::new(Timings::default());
         let gate = TimedGate {
             inner: PgBudgetGate::new(
                 store.clone(),
                 Arc::clone(&cache),
                 DEFAULT_SERVER_TOOL_USES,
-                config.database.reserve_timeout,
+                config.database().expect("durable").reserve_timeout,
                 Arc::clone(&outage),
             ),
             timings: Arc::clone(&admits),
         };
-        let (sink, writer) = ledger(store, config.database.settle_queue_entries, outage);
-        let upstream = Arc::new(Upstream::new(&config.upstream).expect("upstream"));
+        let (sink, writer) = ledger(
+            store,
+            config.database().expect("durable").settle_queue_entries,
+            outage,
+        );
+        let upstream =
+            Arc::new(Upstream::new(config.upstream.as_ref().unwrap()).expect("upstream"));
         let state = AppState::new(cache, upstream, Arc::new(gate))
             .expect("state")
             .with_usage_sink(Arc::new(sink));

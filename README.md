@@ -119,11 +119,11 @@ The hardening flags are optional, but Garmr runs fine with all of them. It only 
 
 ## Configuration
 
-Settings come from a TOML file. Its path is `GATEWAY_CONFIG`, defaulting to `config/gateway.toml`. Secrets come only from the environment. The full annotated example is in [`config/gateway.example.toml`](config/gateway.example.toml), and a test keeps it valid.
+Settings come from a TOML file. Its path is `GARMR_CONFIG`, defaulting to `config/gateway.toml` when that file exists; without a file every setting has its default. Secrets come only from the environment. The full annotated example is in [`config/gateway.example.toml`](config/gateway.example.toml), and a test keeps it valid.
 
 | Setting | Default | Meaning |
 |---|---|---|
-| `server.listen_addr` | required | Address and port to listen on. |
+| `server.listen_addr` | `127.0.0.1:8080` | Address and port to listen on. `GARMR_LISTEN_ADDR` replaces it, and `PORT` replaces its port. |
 | `upstream.base_url` | `https://api.anthropic.com` | Where requests go. A path prefix is kept; a query or fragment is rejected. |
 | `upstream.connect_timeout_secs` | `10` | Time allowed to connect to upstream. |
 | `upstream.read_timeout_secs` | `600` | The longest silence allowed from upstream. This is not a total limit, so a stream that keeps sending can run as long as it needs. Both timeouts must be above 0, and the connect timeout must not exceed the read timeout. |
@@ -147,13 +147,15 @@ Gateway keys are no longer listed in this file. A config that still has a `[[key
 
 | Environment variable | Meaning |
 |---|---|
-| `ANTHROPIC_API_KEY` | Required. The Anthropic key Garmr uses upstream. |
+| `ANTHROPIC_API_KEY` | Configures the `anthropic` provider (with its defaults, unless `[upstream]` or an `anthropic` `[[providers]]` entry sets them, which then require it). Without it, `POST /v1/messages` is refused with 404 and Garmr warns at startup. No provider is required. |
 | `DATABASE_URL` | Required. The Postgres connection URL (Postgres 15 or later). It is never logged. For a server that isn't local, add `?sslmode=verify-full`; Garmr warns unless the server's certificate is verified (`verify-ca` or `verify-full`). |
 | `GARMR_ADMIN_TOKEN` | Required when `[admin]` is set. The admin API's bearer token, at least 32 bytes (`openssl rand -hex 32`). Never logged. |
 | `GARMR_METRICS_TOKEN` | Optional, when `[metrics]` is set. A bearer token for `GET /metrics`, at least 32 bytes. Without it, scrapes need no token: Garmr then refuses a listener beyond loopback unless `[metrics] allow_unauthenticated = true` says it is on a private network. Never logged. |
 | `ANTHROPIC_API_KEY_FILE`, `DATABASE_URL_FILE`, `GARMR_ADMIN_TOKEN_FILE`, `GARMR_METRICS_TOKEN_FILE` | Instead of the variable itself, the path of a file holding the value (trailing newline ignored). Setting both forms is an error. |
 | A provider's `api_key_env`, such as `OPENAI_API_KEY` | Optional. Only for a `[[providers]]` entry that names it: that provider's key, read like the others (or from its `_FILE` form). Never shared between providers. See [provider keys](docs/operations.md#provider-keys). |
-| `GATEWAY_CONFIG` | Path to the config file. |
+| `GARMR_CONFIG` | Path to the config file. `GATEWAY_CONFIG` is the deprecated name, still read with a warning until 1.0; setting both to different files is an error. |
+| `GARMR_LISTEN_ADDR` | Optional. Replaces `server.listen_addr`, such as `0.0.0.0:8080`. |
+| `PORT` | Optional. The listen port, as container platforms set it. It replaces only the port of the address (`GARMR_LISTEN_ADDR`, else `server.listen_addr`, else `127.0.0.1`), so it never widens the bind. |
 | `RUST_LOG` | Log filter (default `info`). Usage records are always logged, whatever this says. |
 
 Unknown config fields are errors, so typos fail at startup rather than being ignored.
