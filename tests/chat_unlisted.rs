@@ -246,6 +246,52 @@ async fn an_unpriced_stream_without_usage_counts_its_token_estimate() {
 }
 
 #[tokio::test]
+async fn a_forwarded_unpriced_stream_says_its_estimate_is_unpriced() {
+    // Arrange
+    let openai = scripted_upstream(
+        "text/event-stream",
+        vec![Step::Send(fixture("openai_chat_stream.sse"))],
+    )
+    .await;
+    let providers = forwarding(&openai);
+    let (app, _) = app(Arc::clone(&providers), strict(&providers, "openai"));
+
+    // Act
+    let response = app
+        .oneshot(chat(&unlisted(json!({"stream": true}))))
+        .await
+        .unwrap();
+
+    // Assert
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(response.headers()["x-garmr-cost-usd"], "0.000000");
+    assert_eq!(response.headers()["x-garmr-cost-basis"], "unpriced");
+    let _ = text(response).await;
+}
+
+#[tokio::test]
+async fn a_forwarded_unpriced_answer_settles_at_nothing_and_says_so() {
+    // Arrange
+    let openai = openai_answering(
+        ResponseTemplate::new(200).set_body_raw(snapshot_completion(), "application/json"),
+    )
+    .await;
+    let providers = forwarding(&openai.uri());
+    let (app, sink) = app(Arc::clone(&providers), strict(&providers, "openai"));
+
+    // Act
+    let response = app.oneshot(chat(&unlisted(json!({})))).await.unwrap();
+
+    // Assert
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(response.headers()["x-garmr-cost-usd"], "0.000000");
+    assert_eq!(response.headers()["x-garmr-cost-basis"], "unpriced");
+    let _ = text(response).await;
+    let settled = budget_spend(&sink.reports()[0]).expect("settled");
+    assert_eq!(settled.amount, Micros::ZERO);
+}
+
+#[tokio::test]
 async fn a_forwarding_provider_s_default_model_prices_and_caps_a_forwarded_model() {
     // Arrange: vLLM forwards, with a default model at $1 / $2 per million.
     let vllm = openai_answering(ResponseTemplate::new(200).set_body_raw(

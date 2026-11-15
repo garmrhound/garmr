@@ -482,12 +482,26 @@ async fn a_request_through_the_gateway_reserves_then_settles(pool: PgPool) {
     // Act
     let response = app.clone().oneshot(request).await.expect("response");
     let status = response.status();
+    let cost = response.headers()["x-garmr-cost-usd"].clone();
+    let basis = response.headers()["x-garmr-cost-basis"].clone();
     response.into_body().collect().await.expect("body");
     drop(app);
     writer.finish(Duration::from_secs(5)).await;
 
     // Assert
     assert_eq!(status, StatusCode::OK);
+    let settled: i64 =
+        sqlx::query_scalar("SELECT amount_micros FROM ledger_entries WHERE kind = 'settle'")
+            .fetch_one(&pool)
+            .await
+            .expect("settle entry");
+    assert!(settled > 0);
+    assert_eq!(
+        cost.to_str().expect("ascii"),
+        format!("{}.{:06}", settled / 1_000_000, settled % 1_000_000),
+        "the header is the ledger's settled cost"
+    );
+    assert_eq!(basis, "settled");
     let kinds: Vec<String> = sqlx::query_scalar("SELECT kind FROM ledger_entries ORDER BY kind")
         .fetch_all(&pool)
         .await
