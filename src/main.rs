@@ -299,7 +299,8 @@ fn place(
             tracing::warn!(
                 %addr,
                 "single-port mode: the admin API is on the gateway's listener, beyond loopback: \
-                 keep it on a private network, behind TLS"
+                 keep it off the public internet (block /admin/ at the proxy), behind TLS; \
+                 anyone who reaches it can fill its request slots with made-up admin keys"
             );
         }
         tracing::info!(%addr, path = "/admin/v1", "admin API on the gateway listener");
