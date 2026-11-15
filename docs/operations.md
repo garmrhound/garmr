@@ -182,6 +182,24 @@ Verified with the container (Docker Desktop 29.7.2):
 - `stop_grace_period: 10s` in Compose;
 - `terminationGracePeriodSeconds` in Kubernetes (its default of 30 s is fine).
 
+## Google Cloud SQL
+
+Garmr runs on Cloud SQL for PostgreSQL (15 or later) with no code change, through the [Cloud SQL Auth Proxy](https://cloud.google.com/sql/docs/postgres/connect-auth-proxy). It was checked against Postgres 16 on 2026-11-15: migrations, the seed, metering into the ledger, key revocation through `LISTEN/NOTIFY` (refused 262 ms after the revoke committed), and a proxy stop mid-run (one retryable 503, then admission from memory, and the buffered writes replayed once it was back).
+
+- **Run the proxy next to Garmr.** On a laptop or VM, run the binary. On GKE, run it as a sidecar. Cloud Run's built-in Cloud SQL connection exposes a Unix socket instead, which hasn't been tested with Garmr. The proxy is a plain TCP tunnel, not a pooler, so `LISTEN` and the admin pool's startup options work.
+- **Log in with IAM, with no database password.** Make a service account an IAM database user, grant it `roles/cloudsql.client`, and start the proxy with `--auto-iam-authn`. The proxy then supplies short-lived tokens itself.
+
+  ```sh
+  cloud-sql-proxy --port 6432 --auto-iam-authn \
+    --credentials-file ~/.config/garmr/sa-key.json PROJECT:REGION:INSTANCE
+  DATABASE_URL='postgres://SA_NAME%40PROJECT.iam@127.0.0.1:6432/garmr?sslmode=disable'
+  ```
+
+  The URL holds no secret. `%40` is the `@` in the service account's database user name. `sslmode=disable` is right here: the proxy encrypts the link to Cloud SQL, and Garmr doesn't warn about a loopback address. Port 6432 keeps clear of a local Postgres on 5432.
+- **Create the database as the service account** (`CREATE DATABASE garmr`), so it owns the tables the migrations make.
+- **Keep the key file out of the repo** (`.gitignore` refuses common key-file names) and readable only by you (`chmod 600`). A service-account key never expires: delete it in the console when you are done.
+- **Mind `max_connections`.** Garmr opens about 11 to 23 connections per instance. Small Cloud SQL tiers have low limits, and `database.max_connections` can go down to 4.
+
 ## Deployment topology
 
 ```mermaid
@@ -347,6 +365,9 @@ Garmr reads the fields it meters and caps, refuses the few it can't price or bou
 The request, spend and token metrics carry `provider` (the slug that served the request, or `none` for a request no provider served). The model label is the exact name for a model that provider lists, else `other`. Series identity changed in milestone 4: every such series now has `provider`, Anthropic's included (`provider="anthropic"`), so counters restart under the new label set at the upgrade. Dashboards and alerts that match the exact old label set need `provider` added, or `sum without (provider)`, for example `sum without (provider) (rate(garmr_requests_total[5m]))`. Queries that already aggregate by `team` or `model` keep working. The unpriced counter is `garmr_unpriced_requests_total{provider}`. See [metrics](#metrics).
 
 ### Live check
+
+`scripts/live-vertex.py` makes tiny real calls to Vertex AI models (Gemini and gpt-oss through the OpenAI-compatible endpoint, Claude through `rawPredict` and `streamRawPredict`). It costs about a cent, and records usage shapes as evidence for milestone 8: `VERTEX_PROJECT=… GOOGLE_APPLICATION_CREDENTIALS=… python3 -I scripts/live-vertex.py gemini gpt-oss claude haiku`. It mints a token from the key file in a throwaway gcloud profile, never prints it, and leaves your own gcloud login alone.
+
 
 `scripts/live-openai-compatible.sh` runs the gateway with a local Ollama (needs `ollama pull llama3.1:latest`, or `OLLAMA_MODEL`), or with `PROVIDER=vllm` a local vLLM (`VLLM_URL`, default `http://127.0.0.1:8000`; `VLLM_MODEL`, default the first model `/v1/models` lists, its `context_window` taken from `max_model_len`; `VLLM_API_KEY` sent as a Bearer key when set). `PROVIDER=all` runs vLLM, then Ollama. `PROVIDER=openrouter` uses OpenRouter's hosted free models (`OPENROUTER_MODEL`, default `nvidia/nemotron-3.5-lightning:free`; `OPENROUTER_URL`, default `https://openrouter.ai/api/v1`): it needs `OPENROUTER_API_KEY` and is free within OpenRouter's free limits (20 requests a minute, 50 a day without bought credits; a run sends 4), stops on a 429 without retrying, and reports a 5xx as OpenRouter being unavailable, not a Garmr failure. It checks, against a new org, budget and key, the capped and streamed requests, the cap, the budget endpoint, the ledger, the metric labels, the refusals in OpenAI's shape and that the server's own error body never reaches the client (vLLM's lists the models it serves). Against vLLM, the uncapped request sets vLLM's `ignore_eos`, so exactly 200 tokens show the cap arrived as `max_tokens`; it also checks that a request that isn't streamed succeeds (vLLM answers 400 to `stream_options` there, so Garmr added none) and that `n: 2` gives two choices metered at the reported `total_tokens`. Without `OPENAI_API_KEY` it calls no paid API. With it, it adds one plain and one streamed request to OpenAI (`OPENAI_MODEL`, default `gpt-6-luna`), and one forwarded request to `OPENAI_UNLISTED_MODEL` (default `gpt-5.4-nano`), costing a few tokens. The latest recorded runs, against Ollama 0.40.16 and vLLM 0.33.0 (Apple Silicon, `mlx-community/Qwen2.5-0.5B-Instruct-4bit`), passed; the OpenAI pass has not been run against OpenAI yet. On a Mac running both, Ollama keeps a model in GPU memory for five minutes after use (`llama3.1` at a 131072 context: 22 GB), and vLLM's Metal engine then dies of out-of-memory, answering 500 and exiting: run vLLM first, or `ollama stop <model>`. The vLLM preflight warns when Ollama holds a model.
 
