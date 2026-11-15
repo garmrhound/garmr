@@ -1,0 +1,429 @@
+use std::collections::HashMap;
+
+use super::*;
+use crate::config::{ALLOW_EPHEMERAL_ENV, ANTHROPIC_API_KEY_ENV};
+
+const ANTHROPIC_KEY: &str = "sk-ant-secret-value-1";
+const OLLAMA_KEY: &str = "ollama-secret-value-2";
+const DATABASE_URL: &str = "postgres://garmr:db-secret-value-3@db.internal/garmr";
+const PINNED_DEV_KEY: &str =
+    "sk-garmr-00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff";
+
+const TWO_PROVIDERS: &str = r#"
+[[providers]]
+slug = "anthropic"
+format = "anthropic_messages"
+base_url = "https://api.anthropic.com"
+api_key_env = "ANTHROPIC_API_KEY"
+catalog = "anthropic"
+
+[[providers]]
+slug = "ollama"
+format = "openai_chat"
+base_url = "http://127.0.0.1:11434/v1"
+api_key_env = "OLLAMA_API_KEY"
+quirks = ["ollama"]
+[providers.models."llama3.1:latest"]
+input_usd_per_mtok = "0"
+output_usd_per_mtok = "0"
+context_window = 131072
+max_output_tokens = 8192
+[providers.models."qwen3:8b"]
+input_usd_per_mtok = "0.10"
+output_usd_per_mtok = "0.20"
+context_window = 32768
+max_output_tokens = 4096
+"#;
+
+const FORWARDING: &str = r#"
+[[providers]]
+slug = "openai"
+format = "openai_chat"
+base_url = "https://api.openai.com/v1"
+api_key_env = "OPENAI_API_KEY"
+catalog = "openai"
+unlisted_models = "forward"
+"#;
+
+fn env(pairs: &[(&str, &str)]) -> impl Fn(&str) -> Option<String> + use<> {
+    let map: HashMap<String, String> = pairs
+        .iter()
+        .map(|(name, value)| ((*name).to_owned(), (*value).to_owned()))
+        .collect();
+    move |name| map.get(name).cloned()
+}
+
+fn secrets() -> Vec<(&'static str, &'static str)> {
+    vec![
+        (ANTHROPIC_API_KEY_ENV, ANTHROPIC_KEY),
+        ("OLLAMA_API_KEY", OLLAMA_KEY),
+        (DATABASE_URL_ENV, DATABASE_URL),
+    ]
+}
+
+/// `text` written to a fresh file in the temp directory.
+fn file(text: &str) -> PathBuf {
+    let dir = std::env::temp_dir().join(format!("garmr-check-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir(&dir).unwrap();
+    let path = dir.join("garmr.toml");
+    std::fs::write(&path, text).unwrap();
+    path
+}
+
+fn no_default_file(_: &Path) -> Result<bool, ConfigError> {
+    Ok(false)
+}
+
+fn route<'a>(report: &'a CheckReport, model: &str) -> &'a RouteRow {
+    report
+        .routes
+        .iter()
+        .find(|row| row.model == model)
+        .unwrap_or_else(|| panic!("no route for {model}: {:?}", report.routes))
+}
+
+#[test]
+fn a_two_provider_config_prints_each_model_with_its_provider_and_price_source() {
+    // Arrange
+    let path = file(TWO_PROVIDERS);
+
+    // Act
+    let report = check(Some(&path), env(&secrets()), no_default_file).unwrap();
+
+    // Assert
+    let anthropic_catalog = crate::pricing::Catalog::built_in().unwrap();
+    let catalog = format!("catalog {}", anthropic_catalog.version());
+    assert_eq!(
+        route(&report, "claude-fable-5-1"),
+        &RouteRow {
+            endpoint: "/v1/messages",
+            model: "claude-fable-5-1".to_owned(),
+            provider: "anthropic".to_owned(),
+            prices: catalog.clone(),
+        }
+    );
+    for model in ["llama3.1:latest", "qwen3:8b"] {
+        assert_eq!(
+            route(&report, model),
+            &RouteRow {
+                endpoint: "/v1/chat/completions",
+                model: model.to_owned(),
+                provider: "ollama".to_owned(),
+                prices: "config".to_owned(),
+            }
+        );
+    }
+    assert_eq!(
+        report.providers,
+        vec![
+            ProviderRow {
+                slug: "anthropic".to_owned(),
+                format: "anthropic_messages",
+                key: "x-api-key".to_owned(),
+                prices: catalog,
+            },
+            ProviderRow {
+                slug: "ollama".to_owned(),
+                format: "openai_chat",
+                key: "authorization".to_owned(),
+                prices: "config".to_owned(),
+            },
+        ]
+    );
+    assert!(report.store.starts_with("durable"), "{}", report.store);
+    assert_eq!(report.config_file.as_deref(), Some(path.as_path()));
+}
+
+#[test]
+fn routes_are_sorted_by_endpoint_then_model_and_listed_once() {
+    // Arrange
+    let path = file(TWO_PROVIDERS);
+
+    // Act
+    let report = check(Some(&path), env(&secrets()), no_default_file).unwrap();
+
+    // Assert
+    let keys: Vec<_> = report
+        .routes
+        .iter()
+        .map(|row| (row.endpoint, row.model.as_str()))
+        .collect();
+    let mut sorted = keys.clone();
+    sorted.sort_unstable();
+    sorted.dedup();
+    assert_eq!(keys, sorted);
+}
+
+#[test]
+fn the_printed_report_never_holds_a_secret_value_or_a_base_url() {
+    // Arrange
+    let path = file(TWO_PROVIDERS);
+
+    // Act
+    let text = check(Some(&path), env(&secrets()), no_default_file)
+        .unwrap()
+        .to_string();
+
+    // Assert
+    for secret in [ANTHROPIC_KEY, OLLAMA_KEY, DATABASE_URL, "db-secret-value-3"] {
+        assert!(!text.contains(secret), "printed {secret}:\n{text}");
+    }
+    for url in ["https://api.anthropic.com", "127.0.0.1:11434"] {
+        assert!(!text.contains(url), "printed {url}:\n{text}");
+    }
+    assert!(text.starts_with("configuration is valid\n"), "{text}");
+    assert!(text.contains("claude-fable-5-1"), "{text}");
+    assert!(text.contains("llama3.1:latest"), "{text}");
+}
+
+#[test]
+fn the_printed_routing_table_aligns_its_columns() {
+    // Arrange
+    let path = file(TWO_PROVIDERS);
+
+    // Act
+    let text = check(Some(&path), env(&secrets()), no_default_file)
+        .unwrap()
+        .to_string();
+
+    // Assert
+    let routes = text.split("\nroutes\n").nth(1).unwrap();
+    let header = routes.lines().next().unwrap();
+    assert!(header.starts_with("  ENDPOINT"), "{header}");
+    let column = header.find("PROVIDER").unwrap();
+    let llama = routes
+        .lines()
+        .find(|line| line.contains("llama3.1:latest"))
+        .unwrap();
+    assert_eq!(
+        &llama[column..column + "ollama".len()],
+        "ollama",
+        "{routes}"
+    );
+}
+
+#[test]
+fn a_forwarding_provider_gets_a_row_for_unlisted_models() {
+    // Arrange
+    let path = file(FORWARDING);
+    let env = env(&[
+        ("OPENAI_API_KEY", "sk-openai"),
+        (DATABASE_URL_ENV, DATABASE_URL),
+    ]);
+
+    // Act
+    let report = check(Some(&path), env, no_default_file).unwrap();
+
+    // Assert
+    let last = report.routes.last().unwrap();
+    assert_eq!(last.model, UNLISTED_MODELS);
+    assert_eq!(last.provider, "openai");
+    assert!(
+        last.prices.starts_with("forward: unpriced"),
+        "{}",
+        last.prices
+    );
+    assert!(
+        report
+            .warnings
+            .iter()
+            .any(|w| w.contains("no anthropic provider"))
+    );
+}
+
+#[test]
+fn an_invalid_config_is_an_error_that_echoes_no_value() {
+    // Arrange
+    let path = file("[server]\nlisten_addr = \"sk-ant-pasted-key\"\n");
+
+    // Act
+    let error = check(Some(&path), env(&secrets()), no_default_file).unwrap_err();
+
+    // Assert
+    let message = format!("{error:#}");
+    assert!(message.contains("invalid configuration"), "{message}");
+    assert!(!message.contains("sk-ant-pasted-key"), "{message}");
+}
+
+#[test]
+fn a_missing_provider_key_is_named_but_never_shown() {
+    // Arrange
+    let path = file(TWO_PROVIDERS);
+    let env = env(&[
+        (ANTHROPIC_API_KEY_ENV, ANTHROPIC_KEY),
+        (DATABASE_URL_ENV, DATABASE_URL),
+    ]);
+
+    // Act
+    let error = check(Some(&path), env, no_default_file).unwrap_err();
+
+    // Assert
+    let message = format!("{error:#}");
+    assert!(message.contains("OLLAMA_API_KEY"), "{message}");
+    assert!(!message.contains(ANTHROPIC_KEY), "{message}");
+}
+
+#[test]
+fn a_missing_file_is_an_error() {
+    // Arrange
+    let path = std::env::temp_dir().join(format!("garmr-check-{}.toml", uuid::Uuid::new_v4()));
+
+    // Act
+    let error = check(Some(&path), env(&secrets()), no_default_file).unwrap_err();
+
+    // Assert
+    assert!(
+        format!("{error:#}").contains("cannot read config file"),
+        "{error:#}"
+    );
+}
+
+#[test]
+fn no_file_and_no_keys_is_valid_ephemeral_with_no_routes() {
+    // Act
+    let report = check(None, env(&[]), no_default_file).unwrap();
+
+    // Assert
+    assert_eq!(report.config_file, None);
+    assert!(report.store.starts_with("ephemeral"), "{}", report.store);
+    assert!(
+        report.keys.contains("generated at startup"),
+        "{}",
+        report.keys
+    );
+    assert!(report.providers.is_empty() && report.routes.is_empty());
+    assert!(report.warnings.iter().any(|w| w.contains("no provider")));
+    assert!(
+        report
+            .warnings
+            .iter()
+            .any(|w| w.contains("lost on restart"))
+    );
+    let text = report.to_string();
+    assert!(text.contains("none (every setting defaulted)"), "{text}");
+}
+
+#[test]
+fn a_pinned_dev_key_is_reported_by_name_only() {
+    // Act
+    let report = check(
+        None,
+        env(&[
+            ("GARMR_DEV_KEY", PINNED_DEV_KEY),
+            ("GARMR_DEV_DAILY_USD", "2.50"),
+        ]),
+        no_default_file,
+    )
+    .unwrap();
+
+    // Assert
+    let text = report.to_string();
+    assert!(
+        text.contains("the dev key from GARMR_DEV_KEY, daily cap $2.50"),
+        "{text}"
+    );
+    assert!(!text.contains(PINNED_DEV_KEY), "{text}");
+}
+
+#[test]
+fn a_malformed_dev_key_is_refused_without_echoing_it() {
+    // Act
+    let error = check(
+        None,
+        env(&[("GARMR_DEV_KEY", "hand-made-key")]),
+        no_default_file,
+    )
+    .unwrap_err();
+
+    // Assert
+    let message = format!("{error:#}");
+    assert!(message.contains("invalid ephemeral settings"), "{message}");
+    assert!(!message.contains("hand-made-key"), "{message}");
+}
+
+#[test]
+fn ephemeral_settings_are_refused_in_durable_mode() {
+    // Act
+    let error = check(
+        None,
+        env(&[
+            (DATABASE_URL_ENV, DATABASE_URL),
+            ("GARMR_DEV_DAILY_USD", "1"),
+        ]),
+        no_default_file,
+    )
+    .unwrap_err();
+
+    // Assert
+    assert!(
+        format!("{error:#}").contains("GARMR_DEV_DAILY_USD"),
+        "{error:#}"
+    );
+}
+
+#[test]
+fn a_seed_file_in_memory_is_validated_and_counted() {
+    // Arrange
+    let seed = std::fs::read_to_string("config/seed.example.toml").unwrap();
+    let seed_path = file(&seed);
+    let seed_var = seed_path.to_str().unwrap();
+
+    // Act
+    let report = check(
+        None,
+        env(&[("GARMR_SEED_FILE", seed_var), (ALLOW_EPHEMERAL_ENV, "1")]),
+        no_default_file,
+    )
+    .unwrap();
+
+    // Assert
+    assert!(
+        report.keys.contains("loaded into memory"),
+        "{}",
+        report.keys
+    );
+    assert!(report.keys.contains("1 orgs"), "{}", report.keys);
+}
+
+#[test]
+fn a_broken_seed_file_is_an_error() {
+    // Arrange
+    let seed_path = file("[[orgs]]\nslug = 7\n");
+    let seed_var = seed_path.to_str().unwrap();
+
+    // Act
+    let error = check(
+        None,
+        env(&[("GARMR_SEED_FILE", seed_var), (ALLOW_EPHEMERAL_ENV, "1")]),
+        no_default_file,
+    )
+    .unwrap_err();
+
+    // Assert
+    assert!(
+        format!("{error:#}").contains("invalid seed file"),
+        "{error:#}"
+    );
+}
+
+#[test]
+fn without_a_flag_the_file_comes_from_the_environment_and_the_old_name_warns() {
+    // Arrange
+    let path = file(TWO_PROVIDERS);
+    let mut pairs = secrets();
+    pairs.push(("GATEWAY_CONFIG", path.to_str().unwrap()));
+
+    // Act
+    let report = check(None, env(&pairs), no_default_file).unwrap();
+
+    // Assert
+    assert_eq!(report.config_file.as_deref(), Some(path.as_path()));
+    assert!(
+        report
+            .warnings
+            .iter()
+            .any(|w| w.contains("GATEWAY_CONFIG is deprecated")),
+        "{:?}",
+        report.warnings
+    );
+}

@@ -1,0 +1,73 @@
+# Garmr config, written by `garmr init`. Validate it with
+#   garmr check --config <this file>
+# and run with GARMR_CONFIG=<this file> (or move it to config/gateway.toml,
+# which Garmr reads when GARMR_CONFIG is unset).
+#
+# No secrets go in this file. Provider keys, DATABASE_URL and the admin and
+# metrics tokens come from the environment, or from the file <NAME>_FILE
+# names. Every setting is in docs/operations.md.
+
+[server]
+# Plain HTTP: keep it on loopback, or put a TLS-terminating proxy in front.
+# GARMR_LISTEN_ADDR replaces this address; PORT replaces only its port.
+listen_addr = "127.0.0.1:8080"
+
+# Providers: where requests go. Each model name belongs to one provider.
+# POST /v1/messages always goes to the anthropic provider; POST
+# /v1/chat/completions goes to the openai_chat provider that lists the
+# model. A model no provider lists is refused (404).
+
+# Anthropic, priced by the built-in catalog. Needs ANTHROPIC_API_KEY.
+[[providers]]
+slug = "anthropic"
+format = "anthropic_messages"
+base_url = "https://api.anthropic.com"
+api_key_env = "ANTHROPIC_API_KEY"
+catalog = "anthropic"
+
+# OpenAI, priced by the built-in catalog. Uncomment and set OPENAI_API_KEY.
+# [[providers]]
+# slug = "openai"
+# format = "openai_chat"
+# base_url = "https://api.openai.com/v1"
+# api_key_env = "OPENAI_API_KEY"
+# catalog = "openai"
+
+# A self-hosted, OpenAI-compatible server (here Ollama), priced by the rates
+# listed below ("0" is free by policy). Plain http beyond loopback needs
+# allow_cleartext = true. vLLM is the same without the quirk.
+# [[providers]]
+# slug = "ollama"
+# format = "openai_chat"
+# base_url = "http://127.0.0.1:11434/v1"
+# quirks = ["ollama"]
+# [providers.models."llama3.1:latest"]
+# input_usd_per_mtok = "0"
+# output_usd_per_mtok = "0"
+# context_window = 131072
+# max_output_tokens = 8192
+
+[budget]
+# Web searches or fetches assumed when estimating a request whose tool sets
+# no max_uses (0 to 1000). Budgets and policies live in the store.
+# default_server_tool_uses = 10
+
+# Where keys, budgets and spend live.
+# - DATABASE_URL set: Postgres (durable). Add [database] only to change its
+#   defaults (docs/operations.md).
+# - DATABASE_URL unset: in memory, lost on restart. A config file runs that
+#   way only with GARMR_ALLOW_EPHEMERAL=1, so a deployment that lost its
+#   URL never starts in memory by accident.
+# [database]
+# max_connections = 16
+# migrate_on_start = true
+
+# The admin API (needs a database and GARMR_ADMIN_TOKEN, 32+ bytes). Its own
+# port, never the gateway's.
+# [admin]
+# listen_addr = "127.0.0.1:8081"
+
+# Prometheus metrics: GET /metrics. Its own port. Beyond loopback, set
+# GARMR_METRICS_TOKEN (32+ bytes).
+# [metrics]
+# listen_addr = "127.0.0.1:9464"

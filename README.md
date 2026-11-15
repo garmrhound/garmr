@@ -144,6 +144,16 @@ The hardening flags are optional, but Garmr runs fine with all of them. It only 
 
 Settings come from a TOML file. Its path is `GARMR_CONFIG`, defaulting to `config/gateway.toml` when that file exists; without a file every setting has its default. Secrets come only from the environment. The full annotated example is in [`config/gateway.example.toml`](config/gateway.example.toml), and a test keeps it valid.
 
+`garmr init` writes a shorter, commented starter (`garmr.toml`, or `--path P`): the `anthropic` provider as a `[[providers]]` entry, OpenAI and Ollama commented out, and no secrets. It never overwrites a file. `garmr check` then validates a config the way `serve` would, without opening a network connection, and prints the store mode, the listeners, where keys come from, each provider and the routing table: every listed model, the provider it goes to, and its price source (`catalog <version>`, `config`, or `forward` for a provider taking unlisted models). It never prints a secret value or a base URL, and exits 1 with the error if anything is invalid.
+
+```sh
+garmr init                                       # writes garmr.toml
+ANTHROPIC_API_KEY=... DATABASE_URL=... garmr check --config garmr.toml
+garmr version                                    # version, build commit, built-in catalogs, MSRV
+```
+
+`garmr check` reads the same environment as `serve`: the provider keys a config names, `DATABASE_URL`, and in ephemeral mode the dev key settings or `GARMR_SEED_FILE` (a seed file is loaded and checked too). Without `--config` it checks the file `serve` would read. `garmr serve` is an explicit name for `garmr` with no arguments. The commit `garmr version` prints comes from the build's git checkout, or from `GARMR_GIT_COMMIT` at build time; it is `unknown` otherwise (as in an image built without `.git`).
+
 | Setting | Default | Meaning |
 |---|---|---|
 | `server.listen_addr` | `127.0.0.1:8080` | Address and port to listen on. `GARMR_LISTEN_ADDR` replaces it, and `PORT` replaces its port. |

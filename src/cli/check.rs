@@ -1,0 +1,379 @@
+//! `garmr check`: loads the config and secrets as `serve` would, then
+//! prints what would run: the store mode, the listeners, where keys come
+//! from, each provider, and the routing table (model → provider → price
+//! source). It opens no network connection: no database, no provider.
+//!
+//! Secret values are never printed, and neither are base URLs (one may hold
+//! credentials). Errors are the config's own, which never echo a value.
+
+use std::{
+    fmt::{self, Write as _},
+    net::SocketAddr,
+    path::{Path, PathBuf},
+    process::ExitCode,
+};
+
+use anyhow::Context;
+use time::UtcDateTime;
+
+use crate::{
+    admin::seed::Seed,
+    config::{
+        CONFIG_PATH_ENV, Config, ConfigError, ConfigLocation, DATABASE_URL_ENV,
+        DEPRECATED_CONFIG_PATH_ENV, StoreConfig, probe_default_file,
+    },
+    control::dev::{self, EphemeralSource},
+    provider::{Provider, Providers, WireFormat},
+};
+
+/// The model column of the row for models no provider lists.
+pub const UNLISTED_MODELS: &str = "(any unlisted model)";
+
+/// What `garmr check` found: everything it prints.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CheckReport {
+    /// `None`: no file, every setting defaulted.
+    pub config_file: Option<PathBuf>,
+    pub store: String,
+    /// Where gateway keys come from.
+    pub keys: String,
+    pub listen_addr: SocketAddr,
+    pub admin_addr: Option<SocketAddr>,
+    pub metrics_addr: Option<SocketAddr>,
+    pub providers: Vec<ProviderRow>,
+    pub routes: Vec<RouteRow>,
+    pub warnings: Vec<String>,
+}
+
+/// One provider: never its URL or key.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProviderRow {
+    pub slug: String,
+    pub format: &'static str,
+    /// How it authenticates: the header its key goes in, or `none`.
+    pub key: String,
+    pub prices: String,
+}
+
+/// One routed name: `model` on `endpoint` goes to `provider`, priced by
+/// `prices`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RouteRow {
+    pub endpoint: &'static str,
+    pub model: String,
+    pub provider: String,
+    pub prices: String,
+}
+
+/// Loads and validates everything `serve` would read before it connects
+/// anywhere. `config` replaces the file `serve` would find; `env` and
+/// `exists` are injected so tests don't touch the process.
+///
+/// # Errors
+/// The config, a secret, the ephemeral settings or a seed file is invalid.
+pub fn check(
+    config: Option<&Path>,
+    env: impl Fn(&str) -> Option<String>,
+    exists: impl Fn(&Path) -> Result<bool, ConfigError>,
+) -> anyhow::Result<CheckReport> {
+    let location = match config {
+        Some(file) => ConfigLocation {
+            file: Some(file.to_path_buf()),
+            deprecated_variable: false,
+        },
+        None => ConfigLocation::from_env(&env, exists).context("cannot find the configuration")?,
+    };
+    let loaded =
+        Config::load_from(location.file.as_deref(), &env).context("invalid configuration")?;
+    let providers = Providers::from_config(loaded.upstream.as_ref(), &loaded.providers)
+        .context("cannot set up the providers")?;
+    let (store, keys) = store_and_keys(&loaded, &providers, &env)?;
+    let mut warnings = provider_warnings(&providers);
+    if location.deprecated_variable {
+        warnings.push(format!(
+            "{DEPRECATED_CONFIG_PATH_ENV} is deprecated: set {CONFIG_PATH_ENV} instead"
+        ));
+    }
+    if matches!(loaded.store, StoreConfig::Ephemeral) {
+        warnings.push(format!(
+            "ephemeral: keys, budgets and spend are in memory and lost on restart; set \
+             {DATABASE_URL_ENV} to keep them in Postgres"
+        ));
+    }
+    Ok(CheckReport {
+        config_file: location.file,
+        store,
+        keys,
+        listen_addr: loaded.listen_addr,
+        admin_addr: loaded.admin.as_ref().map(|admin| admin.listen_addr),
+        metrics_addr: loaded.metrics.as_ref().map(|metrics| metrics.listen_addr),
+        providers: providers.iter().map(provider_row).collect(),
+        routes: routes(&providers),
+        warnings,
+    })
+}
+
+/// The store mode and where keys come from, checking what `serve` checks:
+/// the ephemeral settings (refused in durable mode) and any seed file.
+fn store_and_keys(
+    config: &Config,
+    providers: &Providers,
+    env: &impl Fn(&str) -> Option<String>,
+) -> anyhow::Result<(String, String)> {
+    match &config.store {
+        StoreConfig::Durable(database) => {
+            dev::refuse_in_durable_mode(env).context("invalid configuration")?;
+            let store = format!("durable: Postgres from {DATABASE_URL_ENV} (not contacted)");
+            let keys = match &database.seed_file {
+                Some(path) => {
+                    Seed::load(path).context("invalid seed file")?;
+                    format!(
+                        "the database; seed file {} is valid (applied once, while the database \
+                         has no orgs)",
+                        path.display()
+                    )
+                }
+                None => "the database".to_owned(),
+            };
+            Ok((store, keys))
+        }
+        StoreConfig::Ephemeral => {
+            let store = "ephemeral: in memory, lost on restart".to_owned();
+            let source = EphemeralSource::from_env(env).context("invalid ephemeral settings")?;
+            let keys = match source {
+                EphemeralSource::Dev(settings) => match settings.key {
+                    Some(_) => format!(
+                        "the dev key from GARMR_DEV_KEY, daily cap ${}",
+                        settings.daily_limit
+                    ),
+                    None => format!(
+                        "a dev key generated at startup and printed once to stderr, daily cap \
+                         ${}",
+                        settings.daily_limit
+                    ),
+                },
+                EphemeralSource::Seed(path) => {
+                    let snapshot = Seed::load(&path)
+                        .context("invalid seed file")?
+                        .snapshot(&providers.catalogs(), UtcDateTime::now())
+                        .context("invalid seed file")?;
+                    format!(
+                        "seed file {} loaded into memory: {} orgs, {} keys",
+                        path.display(),
+                        snapshot.org_count(),
+                        snapshot.key_count()
+                    )
+                }
+            };
+            Ok((store, keys))
+        }
+    }
+}
+
+fn provider_row(provider: &Provider) -> ProviderRow {
+    let key = provider
+        .upstream()
+        .auth_header()
+        .map_or_else(|| "none".to_owned(), |(name, _)| name.as_str().to_owned());
+    let prices = match provider.prices() {
+        None => "none: every request refused".to_owned(),
+        Some(_) if provider.is_config_priced() => "config".to_owned(),
+        Some(catalog) => format!("catalog {}", catalog.version()),
+    };
+    ProviderRow {
+        slug: provider.slug().to_owned(),
+        format: provider.format().as_str(),
+        key,
+        prices,
+    }
+}
+
+/// Every listed model, by endpoint then name, then the forwarding row.
+/// Listed names only, as `GET /v1/models` shows them: dated snapshots and
+/// Ollama spellings that also route are left out.
+fn routes(providers: &Providers) -> Vec<RouteRow> {
+    let mut rows: Vec<RouteRow> = providers
+        .iter()
+        .flat_map(|provider| {
+            let prices = price_source(provider);
+            provider.model_names().map(move |model| RouteRow {
+                endpoint: endpoint(provider.format()),
+                model: model.to_owned(),
+                provider: provider.slug().to_owned(),
+                prices: prices.clone(),
+            })
+        })
+        .collect();
+    rows.sort_by(|a, b| (a.endpoint, &a.model).cmp(&(b.endpoint, &b.model)));
+    rows.dedup();
+    rows.extend(providers.forward().map(|provider| RouteRow {
+        endpoint: endpoint(provider.format()),
+        model: UNLISTED_MODELS.to_owned(),
+        provider: provider.slug().to_owned(),
+        prices: if provider.is_config_priced() {
+            "forward: config (default_model)".to_owned()
+        } else {
+            "forward: unpriced ($0, flagged) unless the catalog prices it".to_owned()
+        },
+    }));
+    rows
+}
+
+fn price_source(provider: &Provider) -> String {
+    match provider.prices() {
+        Some(_) if provider.is_config_priced() => "config".to_owned(),
+        Some(catalog) => format!("catalog {}", catalog.version()),
+        None => "none".to_owned(),
+    }
+}
+
+const fn endpoint(format: WireFormat) -> &'static str {
+    match format {
+        WireFormat::AnthropicMessages => "/v1/messages",
+        WireFormat::OpenAiChat => "/v1/chat/completions",
+    }
+}
+
+/// What `serve` would warn about the providers, in short.
+fn provider_warnings(providers: &Providers) -> Vec<String> {
+    let mut warnings = Vec::new();
+    if providers.iter().next().is_none() {
+        warnings.push("no provider is configured: every request will be refused (404)".to_owned());
+    } else if providers.anthropic().is_none() {
+        warnings.push("no anthropic provider: POST /v1/messages will be refused (404)".to_owned());
+    }
+    for provider in providers.iter() {
+        let slug = provider.slug();
+        if provider.prices().is_none() {
+            warnings.push(format!(
+                "{slug} has no prices (no catalog, models or default_model): its requests will \
+                 be refused"
+            ));
+        }
+        if provider.is_cleartext_remote() {
+            warnings.push(format!(
+                "{slug} uses plain http to a non-local host: prompts and any key are sent \
+                 unencrypted"
+            ));
+        }
+        if provider.default_undercuts_listed() {
+            warnings.push(format!(
+                "{slug}: default_model is cheaper than a model it lists, so a misspelt listed \
+                 model would be charged the default's rates"
+            ));
+        }
+    }
+    warnings
+}
+
+impl fmt::Display for CheckReport {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let off =
+            |addr: Option<SocketAddr>| addr.map_or_else(|| "off".to_owned(), |a| a.to_string());
+        let file = self.config_file.as_ref().map_or_else(
+            || "none (every setting defaulted)".to_owned(),
+            |path| path.display().to_string(),
+        );
+        writeln!(f, "configuration is valid\n")?;
+        let summary = [
+            ["config file", file.as_str()],
+            ["store", &self.store],
+            ["keys", &self.keys],
+            ["listen", &self.listen_addr.to_string()],
+            ["admin API", &off(self.admin_addr)],
+            ["metrics", &off(self.metrics_addr)],
+        ];
+        f.write_str(&table(&summary.map(|row| row.map(str::to_owned))))?;
+        writeln!(f, "\nproviders")?;
+        if self.providers.is_empty() {
+            writeln!(f, "  none")?;
+        } else {
+            let rows = self.providers.iter().map(|row| {
+                [
+                    row.slug.clone(),
+                    row.format.to_owned(),
+                    row.key.clone(),
+                    row.prices.clone(),
+                ]
+            });
+            let header = ["SLUG", "FORMAT", "KEY", "PRICES"].map(str::to_owned);
+            f.write_str(&indent(&table(&with_header(header, rows))))?;
+        }
+        writeln!(f, "\nroutes")?;
+        if self.routes.is_empty() {
+            writeln!(f, "  none")?;
+        } else {
+            let rows = self.routes.iter().map(|row| {
+                [
+                    row.endpoint.to_owned(),
+                    row.model.clone(),
+                    row.provider.clone(),
+                    row.prices.clone(),
+                ]
+            });
+            let header = ["ENDPOINT", "MODEL", "PROVIDER", "PRICES"].map(str::to_owned);
+            f.write_str(&indent(&table(&with_header(header, rows))))?;
+        }
+        if !self.warnings.is_empty() {
+            writeln!(f, "\nwarnings")?;
+            for warning in &self.warnings {
+                writeln!(f, "  - {warning}")?;
+            }
+        }
+        Ok(())
+    }
+}
+
+fn with_header<const N: usize>(
+    header: [String; N],
+    rows: impl Iterator<Item = [String; N]>,
+) -> Vec<[String; N]> {
+    std::iter::once(header).chain(rows).collect()
+}
+
+/// Rows as aligned columns, two spaces apart; the last column unpadded.
+fn table<const N: usize>(rows: &[[String; N]]) -> String {
+    let widths: Vec<usize> = (0..N)
+        .map(|column| {
+            rows.iter()
+                .map(|row| row[column].chars().count())
+                .max()
+                .unwrap_or(0)
+        })
+        .collect();
+    let mut out = String::new();
+    for row in rows {
+        let mut line = String::new();
+        for (column, cell) in row.iter().enumerate() {
+            if column + 1 == N {
+                line.push_str(cell);
+            } else {
+                let _ = write!(line, "{cell:<width$}  ", width = widths[column]);
+            }
+        }
+        out.push_str(line.trim_end());
+        out.push('\n');
+    }
+    out
+}
+
+fn indent(text: &str) -> String {
+    text.lines().map(|line| format!("  {line}\n")).collect()
+}
+
+/// `garmr check`: the report on stdout and exit 0, or the error on stderr
+/// and exit 1.
+#[must_use]
+pub fn run(config: Option<&Path>) -> ExitCode {
+    match check(config, |name| std::env::var(name).ok(), probe_default_file) {
+        Ok(report) => crate::cli::print_stdout(&report.to_string()),
+        Err(error) => {
+            eprintln!("garmr check: {error:#}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+#[cfg(test)]
+#[path = "check_tests.rs"]
+mod tests;
