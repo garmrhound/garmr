@@ -79,12 +79,12 @@ pub fn keygen_output(key: &GeneratedKey) -> String {
     {key}
 
 Add this entry to the seed file, replacing the CHANGE-ME values with the
-slugs of an org, team and developer in the seed, and a label for the key:
+slugs of an org, team and member in the seed, and a label for the key:
 
 [[keys]]
 org = "CHANGE-ME"
 team = "CHANGE-ME"
-developer = "CHANGE-ME"
+member = "CHANGE-ME"
 label = "CHANGE-ME"         # e.g. "laptop"
 key_sha256 = "{hash}"
 "#,
@@ -151,14 +151,16 @@ mod tests {
         let key = GeneratedKey::generate().unwrap();
         let tenant = "[[orgs]]\nslug = \"acme\"\nname = \"Acme\"\n\
                       [[teams]]\norg = \"acme\"\nslug = \"payments\"\nname = \"Payments\"\n\
-                      [[developers]]\norg = \"acme\"\nslug = \"alice\"\ndisplay_name = \"Alice\"\n\
-                      [[memberships]]\norg = \"acme\"\nteam = \"payments\"\ndeveloper = \"alice\"\n";
+                      [[members]]\norg = \"acme\"\nslug = \"alice\"\ndisplay_name = \"Alice\"\n\
+                      [[memberships]]\norg = \"acme\"\nteam = \"payments\"\nmember = \"alice\"\n";
 
         // Act
         let output = keygen_output(&key);
 
         // Assert
         assert!(output.contains(key.key()));
+        assert!(!output.contains("developer"), "{output}");
+        assert!(output.contains("member = \"CHANGE-ME\""), "{output}");
         let entry = &output[output.find("[[keys]]").unwrap()..];
         assert!(entry.contains(&format!(
             "key_sha256 = \"{}\"",
@@ -169,6 +171,8 @@ mod tests {
             .fold(entry.to_string(), |text, value| {
                 text.replacen("CHANGE-ME", value, 1)
             });
-        Seed::parse(&format!("{tenant}{filled}")).expect("the entry is a valid seed key");
+        let seed =
+            Seed::parse(&format!("{tenant}{filled}")).expect("the entry is a valid seed key");
+        assert_eq!(seed.deprecations(), [], "the entry uses the current names");
     }
 }

@@ -184,7 +184,7 @@ impl Seed {
         }
     }
 
-    /// Orgs, teams, developers and memberships, recording their ids.
+    /// Orgs, teams, members and memberships, recording their ids.
     async fn write_directory(
         &self,
         conn: &mut PgConnection,
@@ -224,7 +224,7 @@ impl Seed {
                 .developers
                 .get(&(membership.org.clone(), membership.developer.clone()))
                 .copied()
-                .ok_or_else(|| invalid(entry, "developer was not created"))?;
+                .ok_or_else(|| invalid(entry, "member was not created"))?;
             let id = super::add_membership(conn, ctx, team_id, developer_id)
                 .await
                 .map_err(at(entry))?

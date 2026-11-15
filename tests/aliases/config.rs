@@ -13,7 +13,7 @@ use garmr::{
     config::{ALLOW_EPHEMERAL_ENV, ANTHROPIC_API_KEY_ENV, Config, ConfigError, DATABASE_URL_ENV},
 };
 
-use super::{empty_dir, env, old_name_in, temp_file};
+use super::{empty_dir, env, logged_notices, old_name_in, temp_file};
 
 const ANTHROPIC_KEY: &str = "sk-ant-alias-secret";
 const DATABASE_URL: &str = "postgres://garmr:alias-secret@db.internal/garmr";
@@ -242,15 +242,6 @@ fn start_on_a_taken_port(config: &str) -> Output {
         .env("GARMR_LISTEN_ADDR", address)
         .output()
         .unwrap()
-}
-
-/// The `deprecated` field of each structured log line that has one.
-fn logged_notices(stdout: &[u8]) -> Vec<String> {
-    String::from_utf8_lossy(stdout)
-        .lines()
-        .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
-        .filter_map(|entry| entry["fields"]["deprecated"].as_str().map(str::to_owned))
-        .collect()
 }
 
 #[test]

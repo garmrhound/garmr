@@ -33,12 +33,12 @@ org = "acme"
 slug = "payments"
 name = "Payments"
 
-[[developers]]
+[[members]]
 org = "acme"
 slug = "alice"
 display_name = "Alice"
 
-[[developers]]
+[[members]]
 org = "acme"
 slug = "bob"
 display_name = "Bob"
@@ -46,30 +46,30 @@ display_name = "Bob"
 [[memberships]]
 org = "acme"
 team = "payments"
-developer = "alice"
+member = "alice"
 
 [[memberships]]
 org = "acme"
 team = "payments"
-developer = "bob"
+member = "bob"
 
 [[keys]]
 org = "acme"
 team = "payments"
-developer = "alice"
+member = "alice"
 label = "laptop"
 key_sha256 = "{alice}"
 
 [[keys]]
 org = "acme"
 team = "payments"
-developer = "bob"
+member = "bob"
 label = "ci"
 key_sha256 = "{bob}"
 
 [[budgets]]
 org = "acme"
-scope = "team_default_developer"
+scope = "team_default_member"
 team = "payments"
 period = "daily"
 limit_usd = "50.00"
@@ -77,9 +77,9 @@ limit_tokens = 20000000
 
 [[budgets]]
 org = "acme"
-scope = "developer"
+scope = "member"
 team = "payments"
-developer = "alice"
+member = "alice"
 period = "daily"
 limit_usd = "100.00"
 
@@ -150,7 +150,7 @@ fn every_seeded_key_resolves_to_its_member() {
 }
 
 #[test]
-fn a_developer_budget_wins_over_the_team_default_and_future_budgets_wait() {
+fn a_member_budget_wins_over_the_team_default_and_future_budgets_wait() {
     // Arrange
     let snapshot = snapshot();
     let alice = snapshot.lookup(&hash_key(ALICE_KEY), now()).expect("alice");

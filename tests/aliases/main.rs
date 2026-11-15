@@ -8,6 +8,7 @@
 use std::{collections::HashMap, path::PathBuf};
 
 mod config;
+mod seed;
 
 /// Names renamed in the vocabulary freeze, as a scan for "output uses an old
 /// name" looks for them.
@@ -38,6 +39,15 @@ fn without_notices(text: &str) -> String {
 fn old_name_in(text: &str) -> Option<&'static str> {
     let text = without_notices(text);
     OLD_NAMES.into_iter().find(|name| text.contains(name))
+}
+
+/// The `deprecated` field of each structured log line that has one.
+fn logged_notices(stdout: &[u8]) -> Vec<String> {
+    String::from_utf8_lossy(stdout)
+        .lines()
+        .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+        .filter_map(|entry| entry["fields"]["deprecated"].as_str().map(str::to_owned))
+        .collect()
 }
 
 /// An environment of `pairs`, for the config's injected lookups.

@@ -18,6 +18,7 @@ use time::UtcDateTime;
 
 use crate::{
     admin::seed::Seed,
+    alias::Deprecation,
     config::{
         CONFIG_PATH_ENV, Config, ConfigError, ConfigLocation, DATABASE_URL_ENV,
         DEPRECATED_CONFIG_PATH_ENV, StoreConfig, probe_default_file,
@@ -87,7 +88,7 @@ pub fn check(
         Config::load_from(location.file.as_deref(), &env).context("invalid configuration")?;
     let providers = Providers::from_config(loaded.upstream.as_ref(), &loaded.providers)
         .context("cannot set up the providers")?;
-    let (store, keys) = store_and_keys(&loaded, &providers, &env)?;
+    let (store, keys, seed_notices) = store_and_keys(&loaded, &providers, &env)?;
     let mut warnings = provider_warnings(&providers);
     if location.deprecated_variable {
         warnings.push(format!(
@@ -95,6 +96,7 @@ pub fn check(
         ));
     }
     warnings.extend(loaded.deprecations.iter().map(ToString::to_string));
+    warnings.extend(seed_notices.iter().map(ToString::to_string));
     if matches!(loaded.store, StoreConfig::Ephemeral) {
         warnings.push(format!(
             "ephemeral: keys, budgets and spend are in memory and lost on restart; set \
@@ -114,59 +116,65 @@ pub fn check(
     })
 }
 
-/// The store mode and where keys come from, checking what `serve` checks:
-/// the ephemeral settings (refused in durable mode) and any seed file.
+/// The store mode, where keys come from and the seed file's notices, checking
+/// what `serve` checks: the ephemeral settings (refused in durable mode) and
+/// any seed file.
 fn store_and_keys(
     config: &Config,
     providers: &Providers,
     env: &impl Fn(&str) -> Option<String>,
-) -> anyhow::Result<(String, String)> {
+) -> anyhow::Result<(String, String, Vec<Deprecation>)> {
     match &config.store {
         StoreConfig::Durable(database) => {
             dev::refuse_in_durable_mode(env).context("invalid configuration")?;
             let store = format!("durable: Postgres from {DATABASE_URL_ENV} (not contacted)");
-            let keys = match &database.seed_file {
+            let (keys, notices) = match &database.seed_file {
                 Some(path) => {
-                    Seed::load(path).context("invalid seed file")?;
-                    format!(
+                    let seed = Seed::load(path).context("invalid seed file")?;
+                    let keys = format!(
                         "the database; seed file {} is valid (applied once, while the database \
                          has no orgs)",
                         path.display()
-                    )
+                    );
+                    (keys, seed.deprecations().to_vec())
                 }
-                None => "the database".to_owned(),
+                None => ("the database".to_owned(), Vec::new()),
             };
-            Ok((store, keys))
+            Ok((store, keys, notices))
         }
         StoreConfig::Ephemeral => {
             let store = "ephemeral: in memory, lost on restart".to_owned();
             let source = EphemeralSource::from_env(env).context("invalid ephemeral settings")?;
-            let keys = match source {
-                EphemeralSource::Dev(settings) => match settings.key {
-                    Some(_) => format!(
-                        "the dev key from GARMR_DEV_KEY, daily cap ${}",
-                        settings.daily_limit
-                    ),
-                    None => format!(
-                        "a dev key generated at startup and printed once to stderr, daily cap \
-                         ${}",
-                        settings.daily_limit
-                    ),
-                },
+            let (keys, notices) = match source {
+                EphemeralSource::Dev(settings) => {
+                    let keys = match settings.key {
+                        Some(_) => format!(
+                            "the dev key from GARMR_DEV_KEY, daily cap ${}",
+                            settings.daily_limit
+                        ),
+                        None => format!(
+                            "a dev key generated at startup and printed once to stderr, daily \
+                             cap ${}",
+                            settings.daily_limit
+                        ),
+                    };
+                    (keys, Vec::new())
+                }
                 EphemeralSource::Seed(path) => {
-                    let snapshot = Seed::load(&path)
-                        .context("invalid seed file")?
+                    let seed = Seed::load(&path).context("invalid seed file")?;
+                    let snapshot = seed
                         .snapshot(&providers.catalogs(), UtcDateTime::now())
                         .context("invalid seed file")?;
-                    format!(
+                    let keys = format!(
                         "seed file {} loaded into memory: {} orgs, {} keys",
                         path.display(),
                         snapshot.org_count(),
                         snapshot.key_count()
-                    )
+                    );
+                    (keys, seed.deprecations().to_vec())
                 }
             };
-            Ok((store, keys))
+            Ok((store, keys, notices))
         }
     }
 }

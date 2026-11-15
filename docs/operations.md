@@ -19,7 +19,7 @@ sequenceDiagram
     K->>OS: 32 random bytes
     K->>K: key = "sk-garmr-" + hex(bytes)<br/>hash = SHA-256(key)
     K-->>Op: key (shown once) + seed [[keys]] entry with hash
-    Op->>Seed: paste entry, set org / team / developer / label
+    Op->>Seed: paste entry, set org / team / member / label
     Op->>G: first start
     G->>PG: apply seed (only while there are no orgs)
     Op-->>Dev: hand over key via a secret channel

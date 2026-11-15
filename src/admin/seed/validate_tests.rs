@@ -1,9 +1,13 @@
 //! Unit tests for seed validation: every refusal names its entry.
 
 use super::*;
+use crate::alias;
 
 const ORG: &str = "[[orgs]]\nslug = \"acme\"\nname = \"Acme\"\n\
                    [[teams]]\norg = \"acme\"\nslug = \"payments\"\nname = \"Payments\"\n";
+
+/// A member `a`, with no membership yet.
+const MEMBER: &str = "[[members]]\norg = \"acme\"\nslug = \"a\"\ndisplay_name = \"A\"\n";
 
 fn problem(source: &str) -> String {
     Seed::parse(source).expect_err("must fail").to_string()
@@ -41,15 +45,35 @@ fn budget_targets_must_match_their_scope() {
     let cases = [
         (
             budget("scope = \"team\"\n"),
-            "a team budget needs a team and no developer",
+            "a team budget needs a team and no member",
         ),
         (
+            budget("scope = \"team_default_member\"\nteam = \"payments\"\nmember = \"a\"\n"),
+            "a team_default_member budget needs a team and no member",
+        ),
+        (
+            budget("scope = \"member\"\nteam = \"payments\"\n"),
+            "a member budget needs a team and a member",
+        ),
+        (
+            budget("scope = \"org\"\nmember = \"a\"\n"),
+            "an org budget takes no team or member",
+        ),
+        (
+            format!(
+                "{MEMBER}{}",
+                budget("scope = \"member\"\nteam = \"payments\"\nmember = \"a\"\n")
+            ),
+            "member \"a\" has no membership in team \"payments\"",
+        ),
+        // The old spellings are refused in the new words.
+        (
             budget("scope = \"team_default_developer\"\nteam = \"payments\"\ndeveloper = \"a\"\n"),
-            "a team_default_developer budget needs a team and no developer",
+            "a team_default_member budget needs a team and no member",
         ),
         (
             budget("scope = \"developer\"\nteam = \"payments\"\n"),
-            "a developer budget needs a team and a developer",
+            "a member budget needs a team and a member",
         ),
         (
             budget("scope = \"team\"\nteam = \"search\"\n"),
@@ -157,13 +181,13 @@ fn repeated_entries_and_the_placeholder_hash_are_refused() {
     // Arrange
     let key = |hash: &str| {
         format!(
-            "[[keys]]\norg = \"acme\"\nteam = \"payments\"\ndeveloper = \"alice\"\n\
+            "[[keys]]\norg = \"acme\"\nteam = \"payments\"\nmember = \"alice\"\n\
              label = \"{}\"\nkey_sha256 = \"{hash}\"\n",
             hash.len()
         )
     };
-    let membership = "[[developers]]\norg = \"acme\"\nslug = \"alice\"\ndisplay_name = \"A\"\n\
-                      [[memberships]]\norg = \"acme\"\nteam = \"payments\"\ndeveloper = \"alice\"\n";
+    let membership = "[[members]]\norg = \"acme\"\nslug = \"alice\"\ndisplay_name = \"A\"\n\
+                      [[memberships]]\norg = \"acme\"\nteam = \"payments\"\nmember = \"alice\"\n";
     let cases = [
         (
             format!("{ORG}[[orgs]]\nslug = \"acme\"\nname = \"Again\"\n"),
@@ -172,6 +196,10 @@ fn repeated_entries_and_the_placeholder_hash_are_refused() {
         (
             format!("{ORG}[[teams]]\norg = \"acme\"\nslug = \"payments\"\nname = \"P\"\n"),
             "teams[1] (acme/payments): the team appears twice in the seed",
+        ),
+        (
+            format!("{ORG}{MEMBER}{MEMBER}"),
+            "members[1] (acme/a): the member appears twice in the seed",
         ),
         (
             format!(
@@ -268,4 +296,423 @@ fn an_override_provider_must_be_a_provider_name() {
         message.ends_with("provider \"Bed Rock\" is not a valid provider name"),
         "{message}"
     );
+}
+
+// ---- The vocabulary freeze: old names are read as aliases ----
+
+const HASH: &str = "ab00000000000000000000000000000000000000000000000000000000000000";
+
+/// One seed that uses every renamed name, spelled with `@…@` placeholders.
+const TEMPLATE: &str = r#"
+[[orgs]]
+slug = "acme"
+name = "Acme"
+
+[[teams]]
+org = "acme"
+slug = "payments"
+name = "Payments"
+
+[[@MEMBERS@]]
+org = "acme"
+slug = "alice"
+display_name = "Alice"
+
+[[memberships]]
+org = "acme"
+team = "payments"
+@MEMBER@ = "alice"
+
+[[keys]]
+org = "acme"
+team = "payments"
+@MEMBER@ = "alice"
+label = "laptop"
+key_sha256 = "ab00000000000000000000000000000000000000000000000000000000000000"
+
+[[budgets]]
+org = "acme"
+scope = "@TEAM_DEFAULT@"
+team = "payments"
+period = "daily"
+limit_usd = "50"
+
+[[budgets]]
+org = "acme"
+scope = "@SCOPE@"
+team = "payments"
+@MEMBER@ = "alice"
+period = "daily"
+limit_usd = "100"
+
+[[policies]]
+org = "acme"
+@UNPRICED@ = "@HOLD@"
+"#;
+
+fn current_names() -> String {
+    TEMPLATE
+        .replace("@MEMBERS@", "members")
+        .replace("@MEMBER@", "member")
+        .replace("@TEAM_DEFAULT@", "team_default_member")
+        .replace("@SCOPE@", "member")
+        .replace("@UNPRICED@", "on_unpriced_model")
+        .replace("@HOLD@", "hold_estimate")
+}
+
+fn old_names() -> String {
+    TEMPLATE
+        .replace("@MEMBERS@", "developers")
+        .replace("@MEMBER@", "developer")
+        .replace("@TEAM_DEFAULT@", "team_default_developer")
+        .replace("@SCOPE@", "developer")
+        .replace("@UNPRICED@", "on_unknown_model")
+        .replace("@HOLD@", "charge_reservation")
+}
+
+fn renames(seed: &Seed) -> Vec<alias::Rename> {
+    seed.deprecations()
+        .iter()
+        .map(|notice| notice.rename())
+        .collect()
+}
+
+#[test]
+fn the_old_names_parse_to_the_same_entries_as_the_new_ones() {
+    // Act
+    let old = Seed::parse(&old_names()).expect("old names");
+    let new = Seed::parse(&current_names()).expect("new names");
+
+    // Assert
+    assert_eq!(old.orgs, new.orgs);
+    assert_eq!(old.teams, new.teams);
+    assert_eq!(old.developers, new.developers);
+    assert_eq!(old.memberships, new.memberships);
+    assert_eq!(old.keys, new.keys);
+    assert_eq!(old.budgets, new.budgets);
+    assert_eq!(old.policies, new.policies);
+    assert_eq!(
+        new.policies[0].on_unknown_model,
+        Some(UnknownModel::ChargeReservation)
+    );
+}
+
+#[test]
+fn the_new_names_give_no_notice() {
+    // Act
+    let seed = Seed::parse(&current_names()).expect("parse");
+
+    // Assert
+    assert_eq!(seed.deprecations(), []);
+}
+
+#[test]
+fn every_old_name_gives_exactly_one_notice_in_first_use_order() {
+    // Act
+    let seed = Seed::parse(&old_names()).expect("parse");
+
+    // Assert: the table, the key (used four times), both scopes, the policy
+    // key, then its value.
+    assert_eq!(
+        renames(&seed),
+        [
+            alias::MEMBERS_TABLE,
+            alias::MEMBER_KEY,
+            alias::SCOPE_TEAM_DEFAULT_MEMBER,
+            alias::SCOPE_MEMBER,
+            alias::ON_UNPRICED_MODEL,
+            alias::HOLD_ESTIMATE,
+        ]
+    );
+}
+
+#[test]
+fn different_renames_are_independent_in_one_file() {
+    // Arrange: the old key with the new value, and the old table with the
+    // new key.
+    let source = old_names()
+        .replace("developer = ", "member = ")
+        .replace("charge_reservation", "hold_estimate")
+        .replace("team_default_developer", "team_default_member")
+        .replace("scope = \"developer\"", "scope = \"member\"");
+
+    // Act
+    let seed = Seed::parse(&source).expect("parse");
+
+    // Assert
+    assert_eq!(
+        renames(&seed),
+        [alias::MEMBERS_TABLE, alias::ON_UNPRICED_MODEL]
+    );
+}
+
+#[test]
+fn an_old_policy_value_under_the_new_key_gives_the_value_notice_only() {
+    // Arrange
+    let source =
+        format!("{ORG}[[policies]]\norg = \"acme\"\non_unpriced_model = \"charge_reservation\"\n");
+
+    // Act
+    let seed = Seed::parse(&source).expect("parse");
+
+    // Assert
+    assert_eq!(renames(&seed), [alias::HOLD_ESTIMATE]);
+    assert_eq!(
+        seed.policies[0].on_unknown_model,
+        Some(UnknownModel::ChargeReservation)
+    );
+}
+
+#[test]
+fn block_is_not_a_renamed_value() {
+    // Arrange
+    let source = format!("{ORG}[[policies]]\norg = \"acme\"\non_unpriced_model = \"block\"\n");
+
+    // Act
+    let seed = Seed::parse(&source).expect("parse");
+
+    // Assert
+    assert_eq!(seed.deprecations(), []);
+    assert_eq!(seed.policies[0].on_unknown_model, Some(UnknownModel::Block));
+}
+
+#[test]
+fn a_name_spelled_both_ways_is_refused_with_the_rename_s_text() {
+    // Arrange
+    let members = |first: &str, second: &str| {
+        format!(
+            "{ORG}[[{first}]]\norg = \"acme\"\nslug = \"a\"\ndisplay_name = \"A\"\n\
+             [[{second}]]\norg = \"acme\"\nslug = \"b\"\ndisplay_name = \"B\"\n"
+        )
+    };
+    let memberships = |first: &str, second: &str| {
+        format!(
+            "{ORG}{MEMBER}[[members]]\norg = \"acme\"\nslug = \"b\"\ndisplay_name = \"B\"\n\
+             [[memberships]]\norg = \"acme\"\nteam = \"payments\"\n{first} = \"a\"\n\
+             [[memberships]]\norg = \"acme\"\nteam = \"payments\"\n{second} = \"b\"\n"
+        )
+    };
+    let budgets = |first: &str, second: &str| {
+        format!(
+            "{ORG}[[budgets]]\norg = \"acme\"\nscope = \"{first}\"\nteam = \"payments\"\n\
+             period = \"daily\"\nlimit_usd = \"1\"\n\
+             [[budgets]]\norg = \"acme\"\nscope = \"{second}\"\nteam = \"payments\"\n\
+             period = \"weekly\"\nlimit_usd = \"1\"\n"
+        )
+    };
+    let policies = |first: &str, second: &str| {
+        format!(
+            "{ORG}[[policies]]\norg = \"acme\"\n{first}\n[[policies]]\norg = \"acme\"\n{second}\n"
+        )
+    };
+    let cases = [
+        (members("members", "developers"), alias::MEMBERS_TABLE),
+        (memberships("member", "developer"), alias::MEMBER_KEY),
+        (
+            budgets("team_default_member", "team_default_developer"),
+            alias::SCOPE_TEAM_DEFAULT_MEMBER,
+        ),
+        (
+            policies(
+                "on_unpriced_model = \"block\"",
+                "on_unknown_model = \"block\"",
+            ),
+            alias::ON_UNPRICED_MODEL,
+        ),
+        (
+            policies(
+                "on_unpriced_model = \"hold_estimate\"",
+                "on_unpriced_model = \"charge_reservation\"",
+            ),
+            alias::HOLD_ESTIMATE,
+        ),
+    ];
+
+    for (source, rename) in cases {
+        // Act
+        let message = problem(&source);
+
+        // Assert: across entries the refusal is about the seed.
+        assert_eq!(message, format!("invalid seed file: seed: {}", rename.both));
+        assert!(!message.contains("duplicate field"), "{message}");
+    }
+}
+
+#[test]
+fn a_member_scope_spelled_both_ways_is_refused() {
+    // Arrange
+    let source = format!(
+        "{ORG}{MEMBER}\
+         [[memberships]]\norg = \"acme\"\nteam = \"payments\"\nmember = \"a\"\n\
+         [[budgets]]\norg = \"acme\"\nscope = \"member\"\nteam = \"payments\"\nmember = \"a\"\n\
+         period = \"daily\"\nlimit_usd = \"1\"\n\
+         [[budgets]]\norg = \"acme\"\nscope = \"developer\"\nteam = \"payments\"\nmember = \"a\"\n\
+         period = \"weekly\"\nlimit_usd = \"1\"\n"
+    );
+
+    // Act
+    let message = problem(&source);
+
+    // Assert
+    assert_eq!(
+        message,
+        format!("invalid seed file: seed: {}", alias::SCOPE_MEMBER.both)
+    );
+}
+
+#[test]
+fn a_member_named_both_ways_in_one_entry_is_refused_naming_the_entry() {
+    // Arrange
+    let both = "member = \"a\"\ndeveloper = \"a\"\n";
+    let cases = [
+        (
+            format!("{ORG}{MEMBER}[[memberships]]\norg = \"acme\"\nteam = \"payments\"\n{both}"),
+            "memberships[0] (acme/payments/?)",
+        ),
+        (
+            format!(
+                "{ORG}{MEMBER}[[keys]]\norg = \"acme\"\nteam = \"payments\"\n{both}\
+                 label = \"laptop\"\nkey_sha256 = \"{HASH}\"\n"
+            ),
+            "keys[0] (acme/payments/? laptop)",
+        ),
+        (
+            format!(
+                "{ORG}{MEMBER}[[budgets]]\norg = \"acme\"\nscope = \"member\"\n\
+                 team = \"payments\"\n{both}period = \"daily\"\nlimit_usd = \"1\"\n"
+            ),
+            "budgets[0] (acme/payments/? member daily)",
+        ),
+    ];
+
+    for (source, entry) in cases {
+        // Act
+        let message = problem(&source);
+
+        // Assert
+        assert_eq!(
+            message,
+            format!("invalid seed file: {entry}: {}", alias::MEMBER_KEY.both)
+        );
+    }
+}
+
+#[test]
+fn both_policy_keys_in_one_entry_are_refused_naming_the_entry() {
+    // Arrange
+    let source = format!(
+        "{ORG}[[policies]]\norg = \"acme\"\nteam = \"payments\"\n\
+         on_unpriced_model = \"block\"\non_unknown_model = \"block\"\n"
+    );
+
+    // Act
+    let message = problem(&source);
+
+    // Assert
+    assert_eq!(
+        message,
+        format!(
+            "invalid seed file: policies[0] (acme/payments): {}",
+            alias::ON_UNPRICED_MODEL.both
+        )
+    );
+}
+
+#[test]
+fn a_membership_or_key_with_no_member_says_it_needs_one() {
+    // Arrange
+    let cases = [
+        (
+            format!("{ORG}[[memberships]]\norg = \"acme\"\nteam = \"payments\"\n"),
+            "memberships[0] (acme/payments/?): needs a member",
+        ),
+        (
+            format!(
+                "{ORG}[[keys]]\norg = \"acme\"\nteam = \"payments\"\nlabel = \"laptop\"\n\
+                 key_sha256 = \"{HASH}\"\n"
+            ),
+            "keys[0] (acme/payments/? laptop): needs a member",
+        ),
+    ];
+
+    for (source, expected) in cases {
+        // Act
+        let message = problem(&source);
+
+        // Assert
+        assert_eq!(message, format!("invalid seed file: {expected}"));
+    }
+}
+
+#[test]
+fn a_membership_of_an_unknown_member_names_the_member() {
+    // Arrange
+    let source =
+        format!("{ORG}[[memberships]]\norg = \"acme\"\nteam = \"payments\"\nmember = \"ghost\"\n");
+
+    // Act
+    let message = problem(&source);
+
+    // Assert
+    assert_eq!(
+        message,
+        "invalid seed file: memberships[0] (acme/payments/ghost): member \"ghost\" is not in \
+         org \"acme\""
+    );
+}
+
+#[test]
+fn a_misspelled_name_is_offered_only_current_spellings() {
+    // Arrange
+    let membership = |field: &str| {
+        format!("{ORG}[[memberships]]\norg = \"acme\"\nteam = \"payments\"\n{field}\n")
+    };
+    let cases = [
+        (
+            "[[memberz]]\n".to_owned(),
+            "expected one of `orgs`, `teams`, `members`, `memberships`, `keys`, `budgets`, \
+             `policies`, `price_overrides`",
+        ),
+        (
+            membership("membr = \"a\""),
+            "expected one of `org`, `team`, `member`",
+        ),
+        (
+            format!("{ORG}[[budgets]]\norg = \"acme\"\nscope = \"memberr\"\n"),
+            "expected one of `org`, `team`, `team_default_member`, `member`",
+        ),
+        (
+            format!("{ORG}[[policies]]\norg = \"acme\"\non_unpriced_model = \"nope\"\n"),
+            "expected `hold_estimate` or `block`",
+        ),
+    ];
+
+    for (source, expected) in cases {
+        // Act
+        let message = problem(&source);
+
+        // Assert
+        assert!(message.ends_with(expected), "{message}");
+        assert!(!message.contains("developer"), "{message}");
+        assert!(!message.contains("on_unknown_model"), "{message}");
+    }
+}
+
+#[test]
+fn the_example_seed_file_uses_no_old_name_and_gives_no_notice() {
+    // Arrange
+    let path = Path::new(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/config/seed.example.toml"
+    ));
+    let text = std::fs::read_to_string(path).expect("read");
+
+    // Act
+    let seed = Seed::load(path).expect("load");
+
+    // Assert
+    assert_eq!(seed.deprecations(), []);
+    for old in ["developer", "on_unknown_model", "charge_reservation"] {
+        assert!(!text.contains(old), "{old}");
+    }
 }

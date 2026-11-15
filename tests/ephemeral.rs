@@ -298,25 +298,25 @@ name = "Acme"
 org = "acme"
 slug = "payments"
 name = "Payments"
-[[developers]]
+[[members]]
 org = "acme"
 slug = "alice"
 display_name = "Alice"
 [[memberships]]
 org = "acme"
 team = "payments"
-developer = "alice"
+member = "alice"
 [[keys]]
 org = "acme"
 team = "payments"
-developer = "alice"
+member = "alice"
 label = "laptop"
 key_sha256 = "{}"
 [[budgets]]
 org = "acme"
-scope = "developer"
+scope = "member"
 team = "payments"
-developer = "alice"
+member = "alice"
 period = "daily"
 limit_usd = "2.50"
 "#,

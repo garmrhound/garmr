@@ -40,7 +40,7 @@ org = "stubco"
 slug = "core"
 name = "Core"
 
-[[developers]]
+[[members]]
 org = "stubco"
 slug = "dana"
 display_name = "Dana"
@@ -48,12 +48,12 @@ display_name = "Dana"
 [[memberships]]
 org = "stubco"
 team = "core"
-developer = "dana"
+member = "dana"
 
 [[keys]]
 org = "stubco"
 team = "core"
-developer = "dana"
+member = "dana"
 label = "laptop"
 key_sha256 = "{hash}"
 

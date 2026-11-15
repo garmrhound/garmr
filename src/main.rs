@@ -10,6 +10,7 @@ use garmr::{
     AppState,
     admin::seed::{Seed, SeedOutcome},
     admin_api::{AdminState, build_admin_app},
+    alias::Deprecation,
     banner::{Banner, KeySource},
     build_app,
     cli::{self, Command, USAGE, parse_args},
@@ -105,6 +106,17 @@ async fn serve() -> ExitCode {
     }
 }
 
+/// Logs each notice once, with the old and the new spelling as fields.
+fn warn_deprecated(notices: &[Deprecation]) {
+    for notice in notices {
+        tracing::warn!(
+            deprecated = notice.rename().old,
+            replacement = notice.rename().new,
+            "{notice}"
+        );
+    }
+}
+
 async fn run() -> anyhow::Result<()> {
     let location = ConfigLocation::from_env(|name| std::env::var(name).ok(), probe_default_file)
         .context("failed to find the configuration")?;
@@ -115,13 +127,7 @@ async fn run() -> anyhow::Result<()> {
         );
     }
     let config = Config::load(location.file.as_deref()).context("failed to load configuration")?;
-    for notice in &config.deprecations {
-        tracing::warn!(
-            deprecated = notice.rename().old,
-            replacement = notice.rename().new,
-            "{notice}"
-        );
-    }
+    warn_deprecated(&config.deprecations);
     match &location.file {
         Some(file) => tracing::info!(file = %file.display(), "config file loaded"),
         None => tracing::info!(
@@ -478,6 +484,7 @@ fn dev_control(
 /// A seed file loaded into memory (`GARMR_SEED_FILE`).
 fn seed_control(path: &Path, catalogs: &Catalogs) -> anyhow::Result<(ControlSnapshot, KeySource)> {
     let seed = Seed::load(path).context("failed to load the seed file")?;
+    warn_deprecated(seed.deprecations());
     let snapshot = seed
         .snapshot(catalogs, UtcDateTime::now())
         .context("failed to load the seed file into memory")?;
@@ -737,7 +744,10 @@ async fn open_store(database: &DatabaseConfig) -> anyhow::Result<PgStore> {
 }
 
 async fn apply_seed(store: &PgStore, path: &Path) -> anyhow::Result<()> {
+    // Every start loads and checks the file, so every start warns, even when
+    // the seed is then skipped.
     let seed = Seed::load(path).context("failed to load the seed file")?;
+    warn_deprecated(seed.deprecations());
     match seed
         .apply(store.pool())
         .await
@@ -746,7 +756,7 @@ async fn apply_seed(store: &PgStore, path: &Path) -> anyhow::Result<()> {
         SeedOutcome::Applied(summary) => tracing::info!(
             orgs = summary.orgs,
             teams = summary.teams,
-            developers = summary.developers,
+            members = summary.developers,
             memberships = summary.memberships,
             keys = summary.keys,
             budgets = summary.budgets,
