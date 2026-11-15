@@ -1,0 +1,56 @@
+# Weekly update proposals for the crates, the pinned actions and the pinned
+# images. Each proposal is an ordinary pull request, checked by CI like any
+# other. The cooldown leaves a new release a few days before proposing it,
+# so a compromised or yanked release has time to be caught upstream.
+version: 2
+updates:
+  - package-ecosystem: cargo
+    directory: /
+    schedule:
+      interval: weekly
+    cooldown:
+      default-days: 7
+    open-pull-requests-limit: 10
+    commit-message:
+      prefix: chore
+    groups:
+      # Minor and patch bumps in one pull request; majors stay separate.
+      cargo-minor-and-patch:
+        update-types: [minor, patch]
+
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly
+    cooldown:
+      default-days: 7
+    commit-message:
+      prefix: ci
+    groups:
+      actions:
+        patterns: ["*"]
+
+  # The Dockerfile's builder and runtime images, pinned by digest.
+  - package-ecosystem: docker
+    directory: /
+    schedule:
+      interval: weekly
+    cooldown:
+      default-days: 7
+    commit-message:
+      prefix: chore
+
+  # compose.yaml's Postgres, which CI's service container must match: bump
+  # .github/workflows/ci.yml's image in the same pull request.
+  - package-ecosystem: docker-compose
+    directory: /
+    schedule:
+      interval: weekly
+    cooldown:
+      default-days: 7
+    commit-message:
+      prefix: chore
+    ignore:
+      # A new Postgres major is a deliberate upgrade, not a weekly bump.
+      - dependency-name: postgres
+        update-types: [version-update:semver-major]
