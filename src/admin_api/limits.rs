@@ -20,7 +20,7 @@ use crate::{
     period::Period,
     policy::{BudgetExhausted, Enforcement, StoreUnavailable, UnknownModel},
     pricing::Rates,
-    provider,
+    provider::{self, WireFormat},
     request_id::RequestId,
 };
 
@@ -223,7 +223,8 @@ impl RatesBody {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct NewOverrideBody {
-    /// Defaults to `anthropic`, the only provider so far.
+    /// A provider this gateway is configured with prices for; defaults to
+    /// `anthropic`.
     provider: Option<String>,
     model: Option<String>,
     #[serde(default)]
@@ -248,6 +249,7 @@ pub async fn create_price_override(
             "provider is not a valid provider name",
         ));
     }
+    check_override_provider(&state, &provider, new.rates_usd_per_mtok.is_some())?;
     let rates = new
         .rates_usd_per_mtok
         .as_ref()
@@ -264,6 +266,26 @@ pub async fn create_price_override(
     let mut conn = state.conn().await?;
     let version = admin::create_price_override(&mut conn, &change(&actor, &id), new).await?;
     Ok((StatusCode::CREATED, Json(version)))
+}
+
+/// An override must name a provider this gateway prices, and may carry
+/// rates only for one in the Anthropic format. OpenAI Chat prices have
+/// tiers, cached input and long context, which the five rate columns can't
+/// express; the snapshot also ignores (and warns about) any such row
+/// written before this check.
+fn check_override_provider(
+    state: &AdminState,
+    provider: &str,
+    has_rates: bool,
+) -> Result<(), ApiError> {
+    let catalog = state
+        .catalogs
+        .get(provider)
+        .ok_or_else(ApiError::unknown_provider)?;
+    match catalog.format() {
+        WireFormat::OpenAiChat if has_rates => Err(ApiError::rates_not_supported()),
+        WireFormat::OpenAiChat | WireFormat::AnthropicMessages => Ok(()),
+    }
 }
 
 pub async fn list_price_overrides(

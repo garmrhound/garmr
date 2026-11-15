@@ -32,7 +32,9 @@ use sqlx::{Postgres, Transaction};
 use time::UtcOffset;
 use tokio::sync::mpsc::{self, error::TrySendError};
 
-use super::{PgStore, counters::Counters, outage::Outage, writer::LedgerWriter};
+use super::{
+    PgStore, counters::Counters, detail::usage_detail, outage::Outage, writer::LedgerWriter,
+};
 use crate::{
     budget::{
         Admission,
@@ -300,9 +302,9 @@ async fn insert_settle(
              provider, enforcement, override_version, flags, response_model, input_tokens,
              output_tokens, cache_write_5m_tokens, cache_write_1h_tokens, cache_read_tokens,
              web_search_requests, web_fetch_requests, service_tier, inference_geo, speed,
-             outcome, upstream_request_id)
+             outcome, upstream_request_id, usage_detail)
          VALUES ($1, 'settle', $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15,
-                 $16, $17, $18, $19, $20, $21, $22, $23, $24, $25, $26, $27)
+                 $16, $17, $18, $19, $20, $21, $22, $23, $24, $25, $26, $27, $28::jsonb)
          ON CONFLICT (request_id, kind) DO NOTHING",
     )
     .bind(record.request_id.as_str())
@@ -332,6 +334,7 @@ async fn insert_settle(
     .bind(super::batch::speed(anthropic))
     .bind(settlement.outcome.as_str())
     .bind(record.upstream_request_id.as_deref())
+    .bind(usage_detail(usage, settlement.notes))
     .execute(&mut **tx)
     .await?;
     Ok(written.rows_affected())

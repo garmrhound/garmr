@@ -1,5 +1,5 @@
-//! What Garmr counts as it runs: requests, spend and tokens by team and
-//! model (and developer, if enabled), refusals by reason, failures, and two
+//! What Garmr counts as it runs: requests, spend and tokens by provider,
+//! team and model (and developer, if enabled), refusals by reason, failures, and two
 //! timings. Recording never blocks for long and never panics: counters are
 //! atomics, and the labelled maps take a short lock that recovers from
 //! poisoning.
@@ -157,22 +157,59 @@ impl Event {
     }
 }
 
-/// Requests by status, team, model and (if enabled) developer.
+/// The labels of one request's series, already safe and bounded: the
+/// provider and model from [`super::ModelLabels`], the team and developer
+/// from the snapshot.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Series<'a> {
+    pub provider: &'a str,
+    pub team: &'a str,
+    pub developer: &'a str,
+    pub model: &'a str,
+}
+
+/// Requests by status, provider, team, model and (if enabled) developer.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 struct RequestKey {
     /// The HTTP status as written, such as `200`.
     status: String,
+    spend: SpendKey,
+}
+
+/// Spend and tokens by provider, team, model and (if enabled) developer.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+struct SpendKey {
+    provider: String,
     team: String,
     model: String,
     developer: Option<String>,
 }
 
-/// Spend and tokens by team, model and (if enabled) developer.
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
-struct SpendKey {
-    team: String,
-    model: String,
-    developer: Option<String>,
+impl SpendKey {
+    /// Every label set past the cap is counted here: team, model and
+    /// developer become `other`; the provider (one of a few configured
+    /// slugs) stays.
+    fn overflow(&self) -> Self {
+        Self {
+            provider: self.provider.clone(),
+            team: OTHER.into(),
+            model: OTHER.into(),
+            developer: self.developer.as_ref().map(|_| OTHER.into()),
+        }
+    }
+
+    /// Labels in the order they are written.
+    fn labels(&self) -> Vec<(&'static str, &str)> {
+        let mut labels = vec![
+            ("model", self.model.as_str()),
+            ("provider", self.provider.as_str()),
+            ("team", self.team.as_str()),
+        ];
+        if let Some(developer) = &self.developer {
+            labels.push(("developer", developer));
+        }
+        labels
+    }
 }
 
 /// Every counter, gauge-free: the live gauges are read at scrape time.
@@ -217,45 +254,47 @@ impl Metrics {
         }
     }
 
-    /// A finished request. `model` is already a safe, bounded label.
-    /// `status` is `None` for a request that ended with no response.
-    pub fn request(&self, status: Option<u16>, team: &str, developer: &str, model: &str) {
+    /// A finished request. `status` is `None` for a request that ended
+    /// with no response.
+    pub fn request(&self, status: Option<u16>, series: Series<'_>) {
         let status = status.map_or_else(|| "none".to_owned(), |status| status.to_string());
         let key = RequestKey {
-            status: status.clone(),
-            team: team.to_owned(),
-            model: model.to_owned(),
-            developer: self.developer(developer),
+            status,
+            spend: self.spend_key(series),
         };
-        let overflow = || RequestKey {
-            status: status.clone(),
-            team: OTHER.into(),
-            model: OTHER.into(),
-            developer: self.per_developer.then(|| OTHER.into()),
+        let overflow = |key: &RequestKey| RequestKey {
+            status: key.status.clone(),
+            spend: key.spend.overflow(),
         };
         add(&self.requests, key, overflow, 1, self.max_series);
     }
 
     /// Spend settled against the budgets.
-    pub fn spend(&self, team: &str, developer: &str, model: &str, micros: u64, tokens: u64) {
-        let key = SpendKey {
-            team: team.to_owned(),
-            model: model.to_owned(),
-            developer: self.developer(developer),
-        };
-        let overflow = || SpendKey {
-            team: OTHER.into(),
-            model: OTHER.into(),
-            developer: self.per_developer.then(|| OTHER.into()),
-        };
+    pub fn spend(&self, series: Series<'_>, micros: u64, tokens: u64) {
+        let key = self.spend_key(series);
         add(
             &self.spend_micros,
             key.clone(),
-            overflow,
+            SpendKey::overflow,
             micros,
             self.max_series,
         );
-        add(&self.tokens, key, overflow, tokens, self.max_series);
+        add(
+            &self.tokens,
+            key,
+            SpendKey::overflow,
+            tokens,
+            self.max_series,
+        );
+    }
+
+    fn spend_key(&self, series: Series<'_>) -> SpendKey {
+        SpendKey {
+            provider: series.provider.to_owned(),
+            team: series.team.to_owned(),
+            model: series.model.to_owned(),
+            developer: self.per_developer.then(|| series.developer.to_owned()),
+        }
     }
 
     pub fn refused(&self, reason: Refusal) {
@@ -281,16 +320,10 @@ impl Metrics {
         out.family(
             "garmr_requests_total",
             Kind::Counter,
-            "Finished requests by status, team and model.",
+            "Finished requests by status, provider, team and model.",
             requests.iter().map(|(key, count)| {
-                let mut labels = vec![
-                    ("model", key.model.as_str()),
-                    ("status", key.status.as_str()),
-                    ("team", key.team.as_str()),
-                ];
-                if let Some(developer) = &key.developer {
-                    labels.push(("developer", developer));
-                }
+                let mut labels = key.spend.labels();
+                labels.insert(2, ("status", key.status.as_str()));
                 (labels, Value::Int(*count))
             }),
         );
@@ -325,12 +358,12 @@ impl Metrics {
         let families = [
             (
                 "garmr_spend_usd_micros_total",
-                "Spend counted against budgets, in micro-dollars, by team and model.",
+                "Spend counted against budgets, in micro-dollars, by provider, team and model.",
                 lock(&self.spend_micros).clone(),
             ),
             (
                 "garmr_tokens_total",
-                "Tokens counted against budgets, by team and model.",
+                "Tokens counted against budgets, by provider, team and model.",
                 lock(&self.tokens).clone(),
             ),
         ];
@@ -339,20 +372,11 @@ impl Metrics {
                 name,
                 Kind::Counter,
                 help,
-                values.iter().map(|(key, count)| {
-                    let mut labels =
-                        vec![("model", key.model.as_str()), ("team", key.team.as_str())];
-                    if let Some(developer) = &key.developer {
-                        labels.push(("developer", developer));
-                    }
-                    (labels, Value::Int(*count))
-                }),
+                values
+                    .iter()
+                    .map(|(key, count)| (key.labels(), Value::Int(*count))),
             );
         }
-    }
-
-    fn developer(&self, developer: &str) -> Option<String> {
-        self.per_developer.then(|| developer.to_owned())
     }
 }
 
@@ -360,7 +384,7 @@ impl Metrics {
 fn add<K: Ord>(
     family: &Mutex<BTreeMap<K, u64>>,
     key: K,
-    overflow: impl FnOnce() -> K,
+    overflow: impl FnOnce(&K) -> K,
     amount: u64,
     max_series: usize,
 ) {
@@ -368,7 +392,7 @@ fn add<K: Ord>(
     let key = if map.contains_key(&key) || map.len() < max_series {
         key
     } else {
-        overflow()
+        overflow(&key)
     };
     let total = map.entry(key).or_insert(0);
     *total = total.saturating_add(amount);
@@ -441,33 +465,92 @@ mod tests {
         out.finish()
     }
 
+    fn series<'a>(
+        provider: &'a str,
+        team: &'a str,
+        developer: &'a str,
+        model: &'a str,
+    ) -> Series<'a> {
+        Series {
+            provider,
+            team,
+            developer,
+            model,
+        }
+    }
+
+    fn anthropic<'a>(team: &'a str, developer: &'a str, model: &'a str) -> Series<'a> {
+        series("anthropic", team, developer, model)
+    }
+
     #[test]
-    fn requests_spend_and_tokens_are_counted_by_team_and_model() {
+    fn requests_spend_and_tokens_are_counted_by_provider_team_and_model() {
         // Arrange
         let metrics = Metrics::new(false);
 
         // Act
-        metrics.request(Some(200), "payments", "alice", "claude-sonnet-5-5");
-        metrics.request(Some(200), "payments", "bob", "claude-sonnet-5-5");
-        metrics.request(Some(403), "search", "carol", "claude-haiku-5-5");
-        metrics.spend("payments", "alice", "claude-sonnet-5-5", 1_500, 30);
-        metrics.spend("payments", "bob", "claude-sonnet-5-5", 500, 10);
+        metrics.request(
+            Some(200),
+            anthropic("payments", "alice", "claude-sonnet-5-5"),
+        );
+        metrics.request(Some(200), anthropic("payments", "bob", "claude-sonnet-5-5"));
+        metrics.request(Some(403), anthropic("search", "carol", "claude-haiku-5-5"));
+        metrics.spend(
+            anthropic("payments", "alice", "claude-sonnet-5-5"),
+            1_500,
+            30,
+        );
+        metrics.spend(anthropic("payments", "bob", "claude-sonnet-5-5"), 500, 10);
 
         // Assert
         let text = scrape(&metrics);
         assert!(text.contains(
-            "garmr_requests_total{model=\"claude-sonnet-5-5\",status=\"200\",team=\"payments\"} 2\n"
+            "garmr_requests_total{model=\"claude-sonnet-5-5\",provider=\"anthropic\",status=\"200\",team=\"payments\"} 2\n"
+        ), "{text}");
+        assert!(text.contains(
+            "garmr_requests_total{model=\"claude-haiku-5-5\",provider=\"anthropic\",status=\"403\",team=\"search\"} 1\n"
         ));
         assert!(text.contains(
-            "garmr_requests_total{model=\"claude-haiku-5-5\",status=\"403\",team=\"search\"} 1\n"
+            "garmr_spend_usd_micros_total{model=\"claude-sonnet-5-5\",provider=\"anthropic\",team=\"payments\"} 2000\n"
         ));
         assert!(text.contains(
-            "garmr_spend_usd_micros_total{model=\"claude-sonnet-5-5\",team=\"payments\"} 2000\n"
+            "garmr_tokens_total{model=\"claude-sonnet-5-5\",provider=\"anthropic\",team=\"payments\"} 40\n"
         ));
-        assert!(
-            text.contains("garmr_tokens_total{model=\"claude-sonnet-5-5\",team=\"payments\"} 40\n")
-        );
         assert!(!text.contains("developer"), "off by default");
+    }
+
+    #[test]
+    fn two_providers_are_counted_apart() {
+        // Arrange
+        let metrics = Metrics::new(false);
+
+        // Act
+        metrics.request(
+            Some(200),
+            anthropic("payments", "alice", "claude-sonnet-5-5"),
+        );
+        metrics.request(
+            Some(200),
+            series("ollama", "payments", "alice", "llama3.1:latest"),
+        );
+        metrics.request(Some(404), series("none", "payments", "alice", "other"));
+        metrics.spend(
+            series("ollama", "payments", "alice", "llama3.1:latest"),
+            0,
+            267,
+        );
+
+        // Assert
+        let text = scrape(&metrics);
+        for line in [
+            "garmr_requests_total{model=\"claude-sonnet-5-5\",provider=\"anthropic\",status=\"200\",team=\"payments\"} 1\n",
+            "garmr_requests_total{model=\"llama3.1:latest\",provider=\"ollama\",status=\"200\",team=\"payments\"} 1\n",
+            "garmr_requests_total{model=\"other\",provider=\"none\",status=\"404\",team=\"payments\"} 1\n",
+            "garmr_spend_usd_micros_total{model=\"llama3.1:latest\",provider=\"ollama\",team=\"payments\"} 0\n",
+            "garmr_tokens_total{model=\"llama3.1:latest\",provider=\"ollama\",team=\"payments\"} 267\n",
+        ] {
+            assert!(text.contains(line), "{line}in\n{text}");
+        }
     }
 
     #[test]
@@ -476,34 +559,57 @@ mod tests {
         let metrics = Metrics::new(true);
 
         // Act
-        metrics.request(Some(200), "payments", "alice", "claude-sonnet-5-5");
+        metrics.request(
+            Some(200),
+            anthropic("payments", "alice", "claude-sonnet-5-5"),
+        );
 
         // Assert
         assert!(scrape(&metrics).contains(
-            "garmr_requests_total{model=\"claude-sonnet-5-5\",status=\"200\",team=\"payments\",developer=\"alice\"} 1\n"
+            "garmr_requests_total{model=\"claude-sonnet-5-5\",provider=\"anthropic\",status=\"200\",team=\"payments\",developer=\"alice\"} 1\n"
         ));
     }
 
     #[test]
-    fn label_sets_past_the_cap_are_counted_under_other() {
+    fn label_sets_past_the_cap_are_counted_under_other_keeping_the_provider() {
         // Arrange: room for two label sets.
         let metrics = Metrics::bounded(false, 2);
 
         // Act
         for team in ["a", "b", "c", "d"] {
-            metrics.spend(team, "dev", "claude-sonnet-5-5", 1, 1);
+            metrics.spend(anthropic(team, "dev", "claude-sonnet-5-5"), 1, 1);
         }
-        metrics.spend("a", "dev", "claude-sonnet-5-5", 1, 1);
+        metrics.spend(anthropic("a", "dev", "claude-sonnet-5-5"), 1, 1);
+        metrics.spend(series("ollama", "a", "dev", "llama3.1:latest"), 1, 1);
 
         // Assert
         let text = scrape(&metrics);
-        assert!(
-            text.contains(
-                "garmr_spend_usd_micros_total{model=\"claude-sonnet-5-5\",team=\"a\"} 2\n"
-            )
-        );
-        assert!(text.contains("garmr_spend_usd_micros_total{model=\"other\",team=\"other\"} 2\n"));
+        assert!(text.contains(
+            "garmr_spend_usd_micros_total{model=\"claude-sonnet-5-5\",provider=\"anthropic\",team=\"a\"} 2\n"
+        ));
+        assert!(text.contains(
+            "garmr_spend_usd_micros_total{model=\"other\",provider=\"anthropic\",team=\"other\"} 2\n"
+        ), "{text}");
+        assert!(text.contains(
+            "garmr_spend_usd_micros_total{model=\"other\",provider=\"ollama\",team=\"other\"} 1\n"
+        ), "{text}");
         assert!(!text.contains("team=\"d\""));
+        assert!(!text.contains("llama3"));
+    }
+
+    #[test]
+    fn past_the_cap_developers_are_other_too() {
+        // Arrange
+        let metrics = Metrics::bounded(true, 1);
+
+        // Act
+        metrics.request(Some(200), anthropic("a", "alice", "claude-sonnet-5-5"));
+        metrics.request(Some(200), anthropic("b", "bob", "claude-sonnet-5-5"));
+
+        // Assert
+        assert!(scrape(&metrics).contains(
+            "garmr_requests_total{model=\"other\",provider=\"anthropic\",status=\"200\",team=\"other\",developer=\"other\"} 1\n"
+        ));
     }
 
     #[test]

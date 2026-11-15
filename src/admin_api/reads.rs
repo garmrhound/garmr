@@ -1,9 +1,9 @@
-//! Read-only views: current spend, the audit log, the price catalog and
-//! the policies in effect.
+//! Read-only views: current spend, the audit log and the policies in
+//! effect. The price catalog's view is in `catalog`.
 
 use axum::{Json, extract::State};
 use serde::Serialize;
-use time::{OffsetDateTime, UtcDateTime};
+use time::UtcDateTime;
 use uuid::Uuid;
 
 use super::{
@@ -18,7 +18,6 @@ use crate::{
     },
     budget::rules::Policies,
     period::PeriodStarts,
-    pricing::{ModelPrice, Rates},
 };
 
 /// Spend for the org, its teams and its memberships in the current daily,
@@ -44,86 +43,6 @@ pub async fn audit(
     let mut conn = state.conn().await?;
     let entries = queries::list_audit(&mut conn, page).await?;
     Ok(Json(Listed::new(entries, page, |entry| entry.id)))
-}
-
-#[derive(Serialize)]
-pub struct CatalogView {
-    provider: String,
-    version: String,
-    /// The models priced today, with their current rates.
-    models: Vec<ModelView>,
-}
-
-#[derive(Serialize)]
-struct ModelView {
-    name: String,
-    ids: Vec<String>,
-    /// `YYYY-MM-DD`.
-    effective_from: String,
-    context_window: u64,
-    max_output: u64,
-    rates_micros_per_mtok: RatesView,
-    long_prompt: Option<LongPromptView>,
-    us_multiplier_ppm: Option<i64>,
-    fast_multiplier_ppm: Option<i64>,
-}
-
-#[derive(Serialize)]
-struct LongPromptView {
-    above_tokens: u64,
-    rates_micros_per_mtok: RatesView,
-}
-
-#[derive(Serialize)]
-struct RatesView {
-    input: i64,
-    output: i64,
-    cache_write_5m: i64,
-    cache_write_1h: i64,
-    cache_read: i64,
-}
-
-impl From<Rates> for RatesView {
-    fn from(rates: Rates) -> Self {
-        Self {
-            input: rates.input.get(),
-            output: rates.output.get(),
-            cache_write_5m: rates.cache_write_5m.get(),
-            cache_write_1h: rates.cache_write_1h.get(),
-            cache_read: rates.cache_read.get(),
-        }
-    }
-}
-
-impl From<&ModelPrice> for ModelView {
-    fn from(model: &ModelPrice) -> Self {
-        Self {
-            name: model.name().to_owned(),
-            ids: model.ids().to_vec(),
-            effective_from: model.effective_from().to_string(),
-            context_window: model.context_window(),
-            max_output: model.max_output(),
-            rates_micros_per_mtok: model.rates().into(),
-            long_prompt: model.long_prompt.map(|long| LongPromptView {
-                above_tokens: long.above_tokens,
-                rates_micros_per_mtok: long.rates.into(),
-            }),
-            us_multiplier_ppm: model.us_multiplier_ppm(),
-            fast_multiplier_ppm: model.fast_multiplier_ppm(),
-        }
-    }
-}
-
-/// The built-in catalog's prices in force today, before any org's
-/// overrides.
-pub async fn catalog(State(state): State<AdminState>) -> Json<CatalogView> {
-    let today = OffsetDateTime::now_utc().date();
-    let catalog = &state.catalog;
-    Json(CatalogView {
-        provider: catalog.provider().to_owned(),
-        version: catalog.version().to_owned(),
-        models: catalog.models_on(today).map(ModelView::from).collect(),
-    })
 }
 
 /// The policies in effect, as the gateway enforces them now.

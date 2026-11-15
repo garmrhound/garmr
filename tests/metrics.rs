@@ -155,7 +155,7 @@ async fn a_request_through_the_gateway_shows_in_the_next_scrape() {
 
     // Assert
     assert!(
-        text.contains("model=\"claude-sonnet-5-5\",status=\"200\""),
+        text.contains("model=\"claude-sonnet-5-5\",provider=\"anthropic\",status=\"200\""),
         "{text}"
     );
     assert!(

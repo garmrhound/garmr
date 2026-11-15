@@ -4,11 +4,13 @@
 //! only, so a scrape works while Postgres is down.
 
 pub mod exposition;
+mod labels;
 mod registry;
 mod sink;
 
 pub use exposition::{CONTENT_TYPE, Exposition};
-pub use registry::{Event, MAX_SERIES, Metrics, OTHER, Refusal};
+pub use labels::{ModelLabels, UNROUTED};
+pub use registry::{Event, MAX_SERIES, Metrics, OTHER, Refusal, Series};
 pub use sink::MetricsSink;
 
 use exposition::{Kind, Value};

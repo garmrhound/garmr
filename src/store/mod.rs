@@ -7,6 +7,7 @@ mod backlog;
 mod batch;
 mod check;
 mod counters;
+mod detail;
 mod gate;
 mod ledger;
 mod outage;

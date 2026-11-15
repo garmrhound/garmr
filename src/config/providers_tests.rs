@@ -1082,3 +1082,24 @@ fn catalog_models_count_toward_one_provider_per_model_per_format() {
         );
     }
 }
+
+#[test]
+fn the_metrics_sentinels_are_not_provider_slugs() {
+    for (index, slug) in ["other", "none"].into_iter().enumerate() {
+        // Arrange
+        let source = config_toml(&provider(slug, "http://127.0.0.1:1/v1", ""));
+
+        // Act
+        let message = assert_invalid(&source);
+
+        // Assert
+        assert_eq!(
+            message,
+            format!(
+                "invalid config: providers[0] ({slug}): the slug is reserved: the metrics use \
+                 `other` and `none` as provider labels"
+            ),
+            "case {index}"
+        );
+    }
+}

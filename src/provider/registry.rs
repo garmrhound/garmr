@@ -150,8 +150,9 @@ impl Provider {
         self.prices.as_ref()
     }
 
-    /// Every model name that routes here: configured and catalog models.
-    fn model_names(&self) -> impl Iterator<Item = &str> {
+    /// Every model name that routes here: configured and catalog models
+    /// (a name may repeat).
+    pub fn model_names(&self) -> impl Iterator<Item = &str> {
         let catalog = self.prices.iter().flat_map(|prices| prices.model_ids());
         self.models.keys().map(String::as_str).chain(catalog)
     }

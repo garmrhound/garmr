@@ -8,6 +8,8 @@
 #[allow(dead_code)]
 mod fixtures;
 
+mod detail;
+
 use std::{sync::Arc, time::Duration};
 
 use axum::{

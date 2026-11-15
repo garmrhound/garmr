@@ -16,7 +16,7 @@
 use super::Admission;
 use crate::{
     money::Micros,
-    pricing::Priced,
+    pricing::{PriceNotes, Priced},
     record::UsageRecord,
     usage::{StreamOutcome, Usage},
 };
@@ -60,6 +60,9 @@ pub struct Settlement {
     pub flags: Vec<&'static str>,
     /// The price override used, for the ledger; `None` for catalog prices.
     pub override_version: Option<i64>,
+    /// What the priced part rested on (`NONE` when nothing was priced),
+    /// for the ledger's `usage_detail`. Its flags are already in `flags`.
+    pub notes: PriceNotes,
 }
 
 /// The settlement for `record`, or `None` if it has no ticket.
@@ -79,6 +82,7 @@ pub fn budget_spend(record: &UsageRecord) -> Option<Settlement> {
         outcome,
         flags,
         override_version: None,
+        notes: PriceNotes::NONE,
     };
     let unsure = record.usage_uncertain;
     match record.upstream_status {
@@ -121,6 +125,7 @@ pub fn budget_spend(record: &UsageRecord) -> Option<Settlement> {
             outcome: SettleOutcome::Completed,
             flags,
             override_version,
+            notes,
         });
     }
     flags.extend(incomplete_reasons(
@@ -164,7 +169,7 @@ fn fallback(
         .input_tokens
         .saturating_add(admission.estimate.output_tokens);
     let known_tokens = priced.map_or(0, |(usage, _)| usage.total_tokens());
-    let (known, override_version) = match priced {
+    let (known, override_version, notes) = match priced {
         Some((
             _,
             Priced::Cost {
@@ -174,9 +179,9 @@ fn fallback(
             },
         )) => {
             flags.extend(notes.flags());
-            (amount, override_version)
+            (amount, override_version, notes)
         }
-        _ => (Micros::ZERO, None),
+        _ => (Micros::ZERO, None, PriceNotes::NONE),
     };
     let (amount, override_version) = if known > admission.estimated_cost {
         (known, override_version)
@@ -190,6 +195,7 @@ fn fallback(
         outcome: SettleOutcome::Incomplete,
         flags,
         override_version,
+        notes,
     }
 }
 
@@ -526,6 +532,59 @@ mod tests {
         // Assert: big's rates, 5,000 + 15,000, flagged.
         assert_eq!(settled.amount, Micros::new(20_000));
         assert_eq!(settled.flags, ["assumed_model"]);
+        assert!(settled.notes.assumed_model);
+        assert!(!settled.notes.configured_free);
+    }
+
+    #[test]
+    fn configured_free_reaches_the_settlement_complete_or_not() {
+        // Arrange: every model free by configuration.
+        let free = crate::pricing::ConfiguredPrice {
+            input: Micros::ZERO,
+            output: Micros::ZERO,
+            context_window: 8_192,
+            max_output: 1_024,
+        };
+        let catalog =
+            crate::pricing::Catalog::configured("ollama", [("llama".to_owned(), free)], None)
+                .unwrap();
+        let ticket = Admission {
+            prices: Arc::new(crate::pricing::PriceBook::new(
+                Arc::new(catalog),
+                Vec::new(),
+            )),
+            ..admission()
+        };
+        let complete = UsageRecord {
+            model: Some("llama".into()),
+            response_model: Some("llama".into()),
+            admission: Some(ticket),
+            ..completed(Usage {
+                input_tokens: 100,
+                output_tokens: 10,
+                ..Usage::OPENAI_ZERO
+            })
+        };
+        let cut_short = UsageRecord {
+            outcome: Some(StreamOutcome::Truncated),
+            ..complete.clone()
+        };
+        let not_sent = UsageRecord {
+            upstream_status: None,
+            ..complete.clone()
+        };
+
+        // Act
+        let complete = budget_spend(&complete).unwrap();
+        let cut_short = budget_spend(&cut_short).unwrap();
+        let not_sent = budget_spend(&not_sent).unwrap();
+
+        // Assert: noted wherever the free rates priced something, and never
+        // a flag.
+        assert!(complete.notes.configured_free);
+        assert!(cut_short.notes.configured_free);
+        assert_eq!(not_sent.notes, PriceNotes::NONE);
+        assert!(!complete.flags.contains(&"configured_free"));
     }
 
     #[test]

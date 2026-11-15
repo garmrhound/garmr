@@ -4,13 +4,9 @@
 
 use std::sync::Arc;
 
-use time::OffsetDateTime;
-
-use super::{Metrics, OTHER};
+use super::{Metrics, ModelLabels, Series};
 use crate::{
     budget::settle::budget_spend,
-    model_name,
-    pricing::Catalog,
     record::{UsageRecord, UsageSink},
 };
 
@@ -18,56 +14,47 @@ use crate::{
 pub struct MetricsSink {
     inner: Arc<dyn UsageSink>,
     metrics: Arc<Metrics>,
-    /// Bounds the model label: a model not in the catalog is `other`.
-    catalog: Arc<Catalog>,
+    /// Bounds the provider and model labels: a provider that isn't
+    /// configured, or a model its catalog or config doesn't list, is `other`.
+    labels: Arc<ModelLabels>,
 }
 
 impl MetricsSink {
     #[must_use]
-    pub fn new(inner: Arc<dyn UsageSink>, metrics: Arc<Metrics>, catalog: Arc<Catalog>) -> Self {
+    pub fn new(inner: Arc<dyn UsageSink>, metrics: Arc<Metrics>, labels: Arc<ModelLabels>) -> Self {
         Self {
             inner,
             metrics,
-            catalog,
+            labels,
         }
     }
 
-    /// The model the provider reported, or else the one requested, as a
-    /// label; `other` unless the catalog lists it, so the label set stays
-    /// small whatever clients send.
-    fn model_label(&self, record: &UsageRecord) -> String {
+    fn count(&self, record: &UsageRecord) {
+        // The model the provider reported, or else the one requested.
         let raw = record.response_model.as_deref().or(record.model.as_deref());
-        let today = OffsetDateTime::now_utc().date();
-        raw.map(model_name::label)
-            .filter(|label| self.catalog.model(label, today).is_some())
-            .unwrap_or_else(|| OTHER.to_owned())
+        let provider = self.labels.provider(record.provider.as_deref());
+        let identity = &record.identity;
+        let series = Series {
+            provider,
+            team: &identity.team,
+            developer: &identity.developer,
+            model: self.labels.model(provider, raw),
+        };
+        self.metrics
+            .request(record.status.map(|status| status.as_u16()), series);
+        self.metrics.request_took(record.latency);
+        if let Some(settlement) = budget_spend(record) {
+            let micros = u64::try_from(settlement.amount.get()).unwrap_or(0);
+            self.metrics.spend(series, micros, settlement.tokens);
+        }
     }
 }
 
 impl UsageSink for MetricsSink {
     fn record(&self, record: UsageRecord) {
         // Counting must never stop the record reaching the ledger.
-        let counted = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            let model = self.model_label(&record);
-            let identity = &record.identity;
-            self.metrics.request(
-                record.status.map(|status| status.as_u16()),
-                &identity.team,
-                &identity.developer,
-                &model,
-            );
-            self.metrics.request_took(record.latency);
-            if let Some(settlement) = budget_spend(&record) {
-                let micros = u64::try_from(settlement.amount.get()).unwrap_or(0);
-                self.metrics.spend(
-                    &identity.team,
-                    &identity.developer,
-                    &model,
-                    micros,
-                    settlement.tokens,
-                );
-            }
-        }));
+        let counted =
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.count(&record)));
         if counted.is_err() {
             tracing::error!("counting a request's metrics panicked; the record is kept");
         }
@@ -119,8 +106,11 @@ mod tests {
     fn sink() -> (MetricsSink, Arc<Recorder>, Arc<Metrics>) {
         let inner = Arc::new(Recorder::default());
         let metrics = Arc::new(Metrics::new(false));
-        let catalog = Arc::new(Catalog::built_in().expect("catalog"));
-        let sink = MetricsSink::new(inner.clone(), Arc::clone(&metrics), catalog);
+        let labels = ModelLabels::new([
+            ("anthropic", vec!["claude-sonnet-5-5"]),
+            ("ollama", vec!["llama3.1:latest"]),
+        ]);
+        let sink = MetricsSink::new(inner.clone(), Arc::clone(&metrics), Arc::new(labels));
         (sink, inner, metrics)
     }
 
@@ -142,10 +132,10 @@ mod tests {
         let text = scrape(&metrics);
         let team = &alice().team;
         assert!(text.contains(&format!(
-            "garmr_requests_total{{model=\"claude-sonnet-5-5\",status=\"200\",team=\"{team}\"}} 1\n"
+            "garmr_requests_total{{model=\"claude-sonnet-5-5\",provider=\"anthropic\",status=\"200\",team=\"{team}\"}} 1\n"
         )), "{text}");
         assert!(text.contains(&format!(
-            "garmr_spend_usd_micros_total{{model=\"claude-sonnet-5-5\",team=\"{team}\"}} {spent}\n"
+            "garmr_spend_usd_micros_total{{model=\"claude-sonnet-5-5\",provider=\"anthropic\",team=\"{team}\"}} {spent}\n"
         )), "{text}");
         assert!(text.contains("garmr_request_duration_seconds_count 1\n"));
         assert_eq!(inner.0.lock().unwrap().len(), 1, "the ledger still gets it");
@@ -167,5 +157,48 @@ mod tests {
             !text.contains("garmr_spend_usd_micros_total{"),
             "no ticket, no spend"
         );
+    }
+
+    #[test]
+    fn each_provider_s_models_are_labelled_by_its_own_list() {
+        // Arrange
+        let (sink, _, metrics) = sink();
+        let ollama = |model: &str| UsageRecord {
+            provider: Some("ollama".into()),
+            ..record(model, false)
+        };
+        let team = &alice().team;
+
+        // Act
+        sink.record(ollama("llama3.1:latest"));
+        sink.record(ollama("claude-sonnet-5-5"));
+        sink.record(UsageRecord {
+            provider: Some("vllm".into()),
+            ..record("llama3.1:latest", false)
+        });
+        sink.record(UsageRecord {
+            provider: None,
+            ..record("gpt-6-astra", false)
+        });
+
+        // Assert
+        let text = scrape(&metrics);
+        for line in [
+            format!(
+                "garmr_requests_total{{model=\"llama3.1:latest\",provider=\"ollama\",status=\"200\",team=\"{team}\"}} 1\n"
+            ),
+            format!(
+                "garmr_requests_total{{model=\"other\",provider=\"ollama\",status=\"200\",team=\"{team}\"}} 1\n"
+            ),
+            format!(
+                "garmr_requests_total{{model=\"other\",provider=\"other\",status=\"200\",team=\"{team}\"}} 1\n"
+            ),
+            format!(
+                "garmr_requests_total{{model=\"other\",provider=\"none\",status=\"200\",team=\"{team}\"}} 1\n"
+            ),
+        ] {
+            assert!(text.contains(&line), "{line}in\n{text}");
+        }
+        assert!(!text.contains("vllm") && !text.contains("gpt-6"));
     }
 }

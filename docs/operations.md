@@ -58,7 +58,7 @@ Every route, body and error is in [`admin-api.openapi.yaml`](admin-api.openapi.y
 - **Every change goes through the admin service**, so it follows the same rules as the seed and writes one audit row naming the caller (`bootstrap-admin`, or `admin-key:<name>`), with the response's `x-garmr-request-id`. `GET /admin/v1/audit` pages through the log.
 - **A new key's secret is in the create response only** (`Cache-Control: no-store`); Garmr keeps its SHA-256. To move an existing key, send its `key_sha256` instead. Gateways accept a new key within about a second.
 - **Money in, dollars as strings** (`"limit_usd": "12.50"`); **money out, integer micro-dollars** (`limit_micros`).
-- **Errors** are `{"error": {"type", "message"}}`, with a stable `type`: `invalid_request` 400 (including unknown fields), `authentication_error` 401, `permission_error` 403 (an admin key issuing an admin key), `not_found` 404, `conflict`/`inactive`/`limit_reached`/`forbidden_change` 409, `request_too_large` 413 (over 64 KiB), `invalid_reference` 422, `busy`/`unavailable` 503 (with `Retry-After: 1`); also `method_not_allowed` 405 and `internal` 500, and a wrong content type is `invalid_request` (415). Messages never echo the request or the database.
+- **Errors** are `{"error": {"type", "message"}}`, with a stable `type`: `invalid_request` 400 (including unknown fields), `authentication_error` 401, `permission_error` 403 (an admin key issuing an admin key), `not_found` 404, `conflict`/`inactive`/`limit_reached`/`forbidden_change` 409, `request_too_large` 413 (over 64 KiB), `invalid_reference`/`unknown_provider`/`rates_not_supported` 422, `busy`/`unavailable` 503 (with `Retry-After: 1`); also `method_not_allowed` 405 and `internal` 500, and a wrong content type is `invalid_request` (415). Messages never echo the request or the database.
 - **The admin API can't starve the gateway.** It has its own pool of 4 database connections (every statement limited to 5 s, lock waits to 2 s), handles at most 8 requests at once, and gives each 10 s, body included.
 - **If the create response is lost** (the client disconnects, or gets a 503 timeout, after the key is committed), the key exists but nobody has its secret. Before retrying, list the membership's keys; revoke the stray one and issue another.
 - **Behind PgBouncer** (session mode only: see [running more than one instance](#running-more-than-one-instance)), set `ignore_startup_parameters = options`: the admin pool sets its timeouts as startup options.
@@ -249,9 +249,9 @@ Counters count from the start of the process, and every family is written from t
 
 | Metric | Type | Labels | Meaning |
 |---|---|---|---|
-| `garmr_requests_total` | counter | `team`, `model`, `status`, `developer`* | Authenticated requests that finished (one usage record each). `status` is `none` if no response was sent. Requests with no valid key aren't counted. |
-| `garmr_spend_usd_micros_total` | counter | `team`, `model`, `developer`* | Spend counted against budgets, in micro-dollars, as each request finishes. |
-| `garmr_tokens_total` | counter | `team`, `model`, `developer`* | Tokens counted against budgets, as above. |
+| `garmr_requests_total` | counter | `provider`, `team`, `model`, `status`, `developer`* | Authenticated requests that finished (one usage record each). `status` is `none` if no response was sent. Requests with no valid key aren't counted. |
+| `garmr_spend_usd_micros_total` | counter | `provider`, `team`, `model`, `developer`* | Spend counted against budgets, in micro-dollars, as each request finishes. |
+| `garmr_tokens_total` | counter | `provider`, `team`, `model`, `developer`* | Tokens counted against budgets, as above. |
 | `garmr_admission_refusals_total` | counter | `reason` | Requests turned away before reaching the provider, by reason (below). |
 | `garmr_admission_duration_seconds` | histogram | | Time to admit or refuse a request, the budget check (buckets from 1 ms to 2.5 s). |
 | `garmr_request_duration_seconds` | histogram | | Time from request to the end of the response, streams included (buckets from 0.1 s to 10 min). |
@@ -292,8 +292,9 @@ Refusal reasons, the `reason` label of `garmr_admission_refusals_total`:
 
 Notes on the numbers:
 
-- **Labels.** `team` and `model` on requests and spend. `model` is the one the provider reported (the requested one if it reported none), cleaned as in the usage records; a model the catalog doesn't list is `other`.
-- **Cardinality.** Each labelled family holds at most 10,000 label sets. Past that, a new set is counted under `other` (for team and model; the status stays). Label values come only from the snapshot and the catalog.
+- **Labels.** `provider`, `team` and `model` on requests and spend. `provider` is the configured slug that served the request (`anthropic`, `openai`, `ollama`, …), or `none` for a request never routed (on `/v1/chat/completions`, a model no provider lists). `model` is the one the provider reported (the requested one if it reported none), by its exact name; a model that provider's catalog or configured `models` don't list is `other`. So a model is labelled only under the provider that lists it, and a self-hosted model counts under its own name (before milestone 4, every non-Anthropic model was `other`). The slugs `other` and `none` are refused in config for that reason.
+- **Cardinality.** Each labelled family holds at most 10,000 label sets. Past that, a new set is counted under `other` (for team, model and developer; the provider and status stay, both from a small fixed set). Label values come only from the snapshot, the config and the catalogs.
+- **Series identity changed in milestone 4.** Every request, spend and token series gained `provider`, Anthropic's included (`provider="anthropic"`). Prometheus sees these as new series: counters restart from zero under the new label set at the upgrade, and the old series go stale. Queries that aggregate (`sum by (team)`) are unaffected; a panel, recording rule or alert that matches the exact old label set needs `provider` added, or `sum without (provider)`.
 - **Spend counts when the request finishes.** If a settlement is later lost, its spend stays in `garmr_spend_usd_micros_total` and `garmr_settlements_lost_total` goes up.
 - **The budget endpoint isn't counted** in these families. Its refusals (busy, or a missing org) aren't in the refusal counter either.
 - **Escaping.** Label values escape `\`, `"` and line feed; any other control character is written as `?`.

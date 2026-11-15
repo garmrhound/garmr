@@ -132,6 +132,20 @@ Admission keeps room in the queue for every request it lets in (`store::backlog`
 
 A replayed settlement changes nothing (the ledger's key), spend counts against the periods the request started in, and the price is as of its start.
 
+### What a settle entry records beyond the counts
+
+Every entry names the `provider` that served it (from the ticket's price book). Anthropic's own dimensions have columns (`web_search_requests`, `web_fetch_requests`, `service_tier`, `inference_geo`, `speed`), `NULL` for any other format. Anything else a format reports, and what its price rested on, goes in the settle's `usage_detail`, one small JSON object (`store::detail`, the same for the single and the batch writer):
+
+| Key | When | Value |
+|---|---|---|
+| `reasoning_tokens`, `audio_input_tokens`, `audio_output_tokens` | every OpenAI Chat settle with usage | as reported, 0 if not; reasoning is already inside `output_tokens` |
+| `service_tier` | the response reported one | normalised: `default`, `flex`, `priority` (a reported `fast` too), `ultrafast` or `unknown` |
+| `unreported_output_tokens` | not zero | how far `total_tokens` exceeded prompt + completion (already counted as output, and flagged uncertain) |
+| `configured_free` | the applied rates were $0 by configuration | `true`: a self-hosted zero by policy, not a price that came to nothing |
+| `assumed_model` | the response model wasn't listed and was priced at the dearer of the requested model and `default_model` | `true` (also the flag of that name) |
+
+For example, a free Ollama request: `{"reasoning_tokens": 0, "audio_input_tokens": 0, "audio_output_tokens": 0, "configured_free": true}`. Anthropic settles write no detail (`NULL`), as before. `assumed_service_tier` stays a flag only. The notes come from whatever was priced, so a request counted at its estimate keeps them too; one with no usage, or never sent, has none. Counts are capped at the ledger's cap, as the columns are. The schema only requires an object under 4 KiB (`ledger_entries_usage_detail_shape`); these are under 250 bytes.
+
 Prices come from the ticket's price book. Each org has one book per provider (`pricing::PriceBooks`, in `OrgRules`): that provider's base catalog with the org's overrides for that provider only. Admission takes the book of the provider the request goes to (`AdmitRequest::provider`; `/v1/messages` always goes to `anthropic`) and the ticket keeps it, so settlement prices with the same book. `main` takes each provider's base prices from the registry (`Providers::catalogs`): Anthropic's built-in catalog, a built-in catalog named by `catalog = "…"` (kept under the provider's own slug), or a self-hosted provider's configured rates. A provider with none of these has no book and is refused with `ModelNotPriced` (403) whatever `on_unknown_model` says, and nothing is held: a missing book never means $0.
 
 While Postgres is down, settlements go to the outage buffer instead, flagged `during_outage`, and are replayed in order once it is back (see [operations](operations.md#budget-store-outages)). The same table decides what each counts.
@@ -189,9 +203,9 @@ OpenAI-format usage (`UsageDetail::OpenAi`) is priced by `pricing::chat`, from o
 | Reasoning | `output_tokens` is `completion_tokens`, which already includes `reasoning_tokens`: reasoning is never counted again. |
 | Audio | Any audio input or output token is `audio_tokens` (unpriced): charged its reservation and flagged. |
 | A prompt beyond the context window | `prompt_beyond_context_window` (unpriced). |
-| Overrides | Only `discount_ppm` applies. An override with rates is left out of an OpenAI Chat book whole, discount included, because the rate columns are Anthropic-shaped; the snapshot warns once per org and override version. |
+| Overrides | Only `discount_ppm` applies. The admin API refuses an override with rates for an OpenAI Chat provider (`422 rates_not_supported`). One written anyway (a seed file, or an older gateway) is left out of the book whole, discount included, because the rate columns are Anthropic-shaped; the snapshot warns once per org and override version. |
 | The reservation | The model's dearest tier that Chat Completions can reach (Fast, not Ultrafast), its long-context rates once the estimate is within 75% of the threshold, and every input token at the dearest input-side rate. A model the book can't price reserves at the dearest reachable rates of every model, without overrides. |
-| $0 | Only from configured rates. When the rates applied are $0, `Priced::Cost` carries `PriceNotes::configured_free`, so the ledger can record that the zero was configured, not computed; zero tokens on a paid model are $0 but not free. |
+| $0 | Only from configured rates. When the rates applied are $0, `Priced::Cost` carries `PriceNotes::configured_free`, and the settle's `usage_detail` records `"configured_free": true`, so a configured zero is told apart from a computed one; zero tokens on a paid model are $0 but not free. |
 
 Not priced yet: Batch (its own API), 12-hour cache writes (Responses API only), and the 10% uplift for regional processing, which a response doesn't report.
 

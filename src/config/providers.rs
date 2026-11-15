@@ -112,6 +112,11 @@ struct FileModel {
 
 /// The `anthropic` provider's upstream, and every other provider in file
 /// order. `upstream` is the `[upstream]` table, if the file has one.
+/// Slugs the metrics use as provider labels (`metrics::OTHER` for an
+/// unconfigured provider or overflow, `metrics::UNROUTED` for a request no
+/// provider served): a provider with one of them would be indistinguishable.
+const RESERVED_SLUGS: [&str; 2] = [crate::metrics::OTHER, crate::metrics::UNROUTED];
+
 pub(super) fn validate(
     upstream: Option<FileUpstream>,
     entries: Vec<FileProvider>,
@@ -124,6 +129,12 @@ pub(super) fn validate(
     let mut others = Vec::new();
     for (index, raw) in entries.into_iter().enumerate() {
         let entry = entry_name(index, &raw.slug)?;
+        if RESERVED_SLUGS.contains(&raw.slug.as_str()) {
+            return Err(invalid(
+                &entry,
+                "the slug is reserved: the metrics use `other` and `none` as provider labels",
+            ));
+        }
         if !slugs.insert(raw.slug.clone()) {
             return Err(invalid(&entry, "the slug is already used"));
         }

@@ -770,6 +770,9 @@ fn hosted_rates(
     Ok(rates)
 }
 
+#[path = "chat_view.rs"]
+mod view;
+
 #[cfg(test)]
 #[path = "chat_tests.rs"]
 mod tests;

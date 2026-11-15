@@ -19,7 +19,7 @@ use garmr::{
     control::ControlCache,
     keygen::{GeneratedKey, keygen_output},
     logging::log_filter,
-    metrics::{Metrics, MetricsSink},
+    metrics::{Metrics, MetricsSink, ModelLabels},
     metrics_api::{MetricsState, build_metrics_app},
     provider::{ANTHROPIC, Providers},
     record::UsageSink,
@@ -109,13 +109,6 @@ async fn run(config_path: &Path) -> anyhow::Result<()> {
     // Every provider's base prices: built-in catalogs and configured rates.
     let catalogs = providers.catalogs();
     log_prices(&providers);
-    // Metrics and the admin catalog view still show Anthropic's catalog.
-    let catalog = Arc::clone(
-        providers
-            .anthropic()
-            .prices()
-            .context("the anthropic provider has no price catalog")?,
-    );
 
     // Any failure here exits non-zero: never serve with an unknown key set.
     let store = open_store(&config.database).await?;
@@ -179,7 +172,7 @@ async fn run(config_path: &Path) -> anyhow::Result<()> {
         Some(metrics) => Arc::new(MetricsSink::new(
             sink,
             Arc::clone(metrics),
-            Arc::clone(&catalog),
+            Arc::new(ModelLabels::from_providers(&providers)),
         )),
         None => sink,
     };
@@ -199,7 +192,7 @@ async fn run(config_path: &Path) -> anyhow::Result<()> {
             store.admin_pool(),
             &admin.token,
             Arc::clone(&cache),
-            Arc::clone(&catalog),
+            providers.catalogs(),
         );
         build_admin_app(state)
     });

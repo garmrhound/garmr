@@ -114,7 +114,16 @@ admin POST "/orgs/$org/price-overrides" '{"discount_ppm":150000}'
 admin GET /catalog | jq '.models[0]'   # the built-in prices it applies to
 ```
 
-A discount is in parts per million (100000 = 10%). `rates_usd_per_mtok` replaces a model's rates outright instead.
+A discount is in parts per million (100000 = 10%). `rates_usd_per_mtok` replaces a model's rates outright instead, for Anthropic only.
+
+For another provider, name it with `provider`. It must be one this gateway is configured with prices for (else `422 unknown_provider`, so a typo isn't stored and silently ignored). An `openai_chat` provider (OpenAI, or a self-hosted vLLM or Ollama) takes a discount only: its prices have tiers, cached input and long-context rates that the five rate fields can't express, so an override with rates is `422 rates_not_supported`.
+
+```sh
+admin POST "/orgs/$org/price-overrides" '{"provider":"openai","discount_ppm":100000}'
+admin GET "/catalog?provider=openai" | jq '.models[0].tiers.default'
+```
+
+`GET /catalog` shows Anthropic's prices; `?provider=<slug>` shows any configured provider's, in its format (`format`: `anthropic_messages`, or `openai_chat` with rates by service tier and `source` `hosted` or `configured`).
 
 ## Watch spend
 

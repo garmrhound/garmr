@@ -49,11 +49,11 @@ pub fn gateway_with_metrics(
     budget: Arc<dyn BudgetGate>,
     metrics: Arc<garmr::metrics::Metrics>,
 ) -> Router {
-    let catalog = Arc::new(garmr::pricing::Catalog::built_in().expect("catalog"));
+    let catalog = garmr::pricing::Catalog::built_in().expect("catalog");
     let sink = Arc::new(garmr::metrics::MetricsSink::new(
         Arc::new(RecordingSink::default()),
         Arc::clone(&metrics),
-        catalog,
+        Arc::new(garmr::metrics::ModelLabels::from_catalog(&catalog)),
     ));
     build_app(
         state_with(base_url, "", budget)

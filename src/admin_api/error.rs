@@ -67,6 +67,36 @@ impl ApiError {
         Self::new(StatusCode::FORBIDDEN, "permission_error", message)
     }
 
+    /// 404 with a fixed message, for something that isn't a database row.
+    #[must_use]
+    pub fn not_found(message: &'static str) -> Self {
+        Self::new(StatusCode::NOT_FOUND, "not_found", message)
+    }
+
+    /// 422: a price override for a provider this gateway has no prices
+    /// for (not configured, or configured without prices). The name isn't
+    /// echoed.
+    #[must_use]
+    pub fn unknown_provider() -> Self {
+        Self::new(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "unknown_provider",
+            "provider is not configured with prices on this gateway",
+        )
+    }
+
+    /// 422: replacement rates for a provider in the OpenAI Chat format,
+    /// whose prices the five Anthropic-shaped rate columns can't express.
+    #[must_use]
+    pub fn rates_not_supported() -> Self {
+        Self::new(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "rates_not_supported",
+            "this provider is priced in the OpenAI Chat format: an override may set only \
+             discount_ppm, not rates_usd_per_mtok",
+        )
+    }
+
     #[must_use]
     pub fn no_route() -> Self {
         Self::new(StatusCode::NOT_FOUND, "not_found", "no such admin route")

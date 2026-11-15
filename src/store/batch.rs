@@ -22,6 +22,7 @@ use uuid::Uuid;
 
 use super::{
     PgStore,
+    detail::usage_detail,
     ledger::{LEDGER_MAX, Pending, WRITE_BEGIN, capped},
 };
 use crate::{
@@ -193,6 +194,7 @@ struct SettleColumns<'a> {
     speeds: Vec<Option<&'static str>>,
     outcomes: Vec<&'static str>,
     upstream_ids: Vec<Option<&'a str>>,
+    details: Vec<Option<String>>,
 }
 
 impl<'a> SettleColumns<'a> {
@@ -235,6 +237,7 @@ impl<'a> SettleColumns<'a> {
         self.outcomes.push(settlement.outcome.as_str());
         self.upstream_ids
             .push(record.upstream_request_id.as_deref());
+        self.details.push(usage_detail(usage, settlement.notes));
     }
 }
 
@@ -252,22 +255,22 @@ async fn insert_settles(
              provider, enforcement, override_version, flags, response_model, input_tokens,
              output_tokens, cache_write_5m_tokens, cache_write_1h_tokens, cache_read_tokens,
              web_search_requests, web_fetch_requests, service_tier, inference_geo, speed,
-             outcome, upstream_request_id)
+             outcome, upstream_request_id, usage_detail)
          SELECT r.id, 'settle', r.started_at, r.org_id, r.team_id, r.membership_id, r.key_id,
                 r.amount, r.tokens, r.model, r.catalog, r.provider, r.enforcement,
                 r.override_version, string_to_array(r.flags, ','), r.response_model,
                 r.input, r.output, r.write_5m, r.write_1h, r.read, r.searches, r.fetches,
-                r.tier, r.geo, r.speed, r.outcome, r.upstream_id
+                r.tier, r.geo, r.speed, r.outcome, r.upstream_id, r.detail::jsonb
          FROM unnest($1::text[], $2::timestamptz[], $3::uuid[], $4::uuid[], $5::uuid[],
                      $6::uuid[], $7::bigint[], $8::bigint[], $9::text[], $10::text[],
                      $11::text[], $12::text[], $13::bigint[], $14::text[], $15::text[],
                      $16::bigint[], $17::bigint[], $18::bigint[], $19::bigint[], $20::bigint[],
                      $21::bigint[], $22::bigint[], $23::text[], $24::text[], $25::text[],
-                     $26::text[], $27::text[])
+                     $26::text[], $27::text[], $28::text[])
              AS r(id, started_at, org_id, team_id, membership_id, key_id, amount, tokens,
                   model, catalog, provider, enforcement, override_version, flags,
                   response_model, input, output, write_5m, write_1h, read, searches, fetches,
-                  tier, geo, speed, outcome, upstream_id)
+                  tier, geo, speed, outcome, upstream_id, detail)
          ON CONFLICT (request_id, kind) DO NOTHING
          RETURNING request_id",
     )
@@ -298,6 +301,7 @@ async fn insert_settles(
     .bind(&c.speeds)
     .bind(&c.outcomes)
     .bind(&c.upstream_ids)
+    .bind(&c.details)
     .fetch_all(&mut **tx)
     .await?;
     Ok(written.into_iter().collect())

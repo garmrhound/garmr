@@ -420,6 +420,15 @@ paths:
     post:
       operationId: createPriceOverride
       summary: Add a price override version (rates, a discount, or both)
+      description: |
+        `provider` must be one this gateway is configured with prices for
+        (422 `unknown_provider` otherwise; the name isn't echoed). Rates
+        replace a provider's catalog only in the Anthropic format: for an
+        `openai_chat` provider (a hosted catalog or prices from config), an
+        override may set `discount_ppm` only, and one with
+        `rates_usd_per_mtok` is refused with 422 `rates_not_supported`.
+        Rows written before this check are ignored by the gateway, with a
+        warning.
       parameters:
         - $ref: '#/components/parameters/Id'
       requestBody:
@@ -453,13 +462,26 @@ paths:
   /admin/v1/catalog:
     get:
       operationId: getCatalog
-      summary: The built-in prices in force today, before any org's overrides
+      summary: A configured provider's base prices in force today, before any org's overrides
+      description: |
+        Anthropic's by default. The shape follows the provider's `format`:
+        `anthropic_messages` (five rates and multipliers) or `openai_chat`
+        (rates by service tier, from a hosted catalog or from config). A
+        provider that isn't configured, or has no prices, is a 404.
+      parameters:
+        - name: provider
+          in: query
+          description: The provider's slug.
+          schema: { type: string, default: anthropic }
       responses:
         '200':
           description: The catalog
           content:
             application/json:
-              schema: { $ref: '#/components/schemas/Catalog' }
+              schema:
+                oneOf:
+                  - $ref: '#/components/schemas/Catalog'
+                  - $ref: '#/components/schemas/ChatCatalog'
         default: { $ref: '#/components/responses/Error' }
   /admin/v1/audit:
     get:
@@ -561,7 +583,8 @@ components:
         `invalid_request` (400), `authentication_error` (401),
         `permission_error` (403), `not_found` (404), `method_not_allowed` (405), `conflict`,
         `inactive`, `limit_reached` or `forbidden_change` (409),
-        `request_too_large` (413), `invalid_reference` (422), `internal`
+        `request_too_large` (413), `invalid_reference`, `unknown_provider` or
+        `rates_not_supported` (422), `internal`
         (500), `busy` or `unavailable` (503, with `Retry-After`: retry).
         At most 8 admin requests run at once and each gets 10 s; past
         either, `busy` or `unavailable`.
@@ -583,7 +606,7 @@ components:
                      method_not_allowed,
                      conflict, inactive,
                      limit_reached, forbidden_change, request_too_large, invalid_reference,
-                     internal, busy, unavailable]
+                     unknown_provider, rates_not_supported, internal, busy, unavailable]
             message: { type: string }
     Slug:
       type: string
@@ -848,6 +871,7 @@ components:
         provider:
           type: string
           default: anthropic
+          description: A provider this gateway is configured with prices for.
         model:
           type: string
           description: Omit to cover every model of the provider.
@@ -857,7 +881,9 @@ components:
           maximum: 999999
           default: 0
           description: Parts per million off; 100000 is 10%.
-        rates_usd_per_mtok: { $ref: '#/components/schemas/Rates' }
+        rates_usd_per_mtok:
+          $ref: '#/components/schemas/Rates'
+          description: Anthropic-format providers only (else 422 `rates_not_supported`).
         effective_from: { $ref: '#/components/schemas/Timestamp' }
     PriceOverride:
       type: object
@@ -908,9 +934,10 @@ components:
         cache_read: { type: integer, format: int64 }
     Catalog:
       type: object
-      required: [provider, version, models]
+      required: [provider, format, version, models]
       properties:
         provider: { type: string }
+        format: { type: string, const: anthropic_messages }
         version: { type: string }
         models:
           type: array
@@ -932,6 +959,62 @@ components:
                   rates_micros_per_mtok: { $ref: '#/components/schemas/RatesMicros' }
               us_multiplier_ppm: { type: [integer, 'null'] }
               fast_multiplier_ppm: { type: [integer, 'null'] }
+    ChatCatalog:
+      type: object
+      required: [provider, format, source, version, models, default_model]
+      properties:
+        provider: { type: string }
+        format: { type: string, const: openai_chat }
+        source:
+          type: string
+          enum: [hosted, configured]
+          description: A built-in catalog, or rates from the gateway's config (version `config`).
+        version: { type: string }
+        models:
+          type: array
+          items: { $ref: '#/components/schemas/ChatModel' }
+        default_model:
+          description: Prices any model the provider doesn't list (configured prices only).
+          oneOf:
+            - $ref: '#/components/schemas/ChatModel'
+            - type: 'null'
+    ChatModel:
+      type: object
+      required: [name, ids, effective_from, context_window, max_output, long_context_above, tiers]
+      properties:
+        name: { type: string }
+        ids: { type: array, items: { type: string } }
+        effective_from: { type: string, format: date }
+        context_window: { type: integer }
+        max_output: { type: integer }
+        long_context_above:
+          type: [integer, 'null']
+          description: Long-context rates apply above this many input tokens.
+        tiers:
+          type: object
+          description: By the `service_tier` a response reports (`default`, `flex`, `priority`, `ultrafast`).
+          additionalProperties:
+            type: object
+            required: [chat_completions, rates_micros_per_mtok, long_context]
+            properties:
+              chat_completions:
+                type: boolean
+                description: Whether a Chat Completions request can get this tier.
+              rates_micros_per_mtok: { $ref: '#/components/schemas/ChatRatesMicros' }
+              long_context:
+                oneOf:
+                  - $ref: '#/components/schemas/ChatRatesMicros'
+                  - type: 'null'
+    ChatRatesMicros:
+      type: object
+      required: [input, cached_input, cache_write, output]
+      properties:
+        input: { type: integer, format: int64 }
+        cached_input: { type: integer, format: int64 }
+        cache_write:
+          type: [integer, 'null']
+          description: '`null`: cache writes cost the input rate.'
+        output: { type: integer, format: int64 }
     AuditEntry:
       type: object
       required: [id, at, actor, action, entity_kind, entity_id, before, after, request_id]

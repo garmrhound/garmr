@@ -138,6 +138,8 @@ Settings come from a TOML file. Its path is `GATEWAY_CONFIG`, defaulting to `con
 | `admin.listen_addr` | `127.0.0.1:8081` | The admin API's own address. The API is off unless the file has an `[admin]` section. It may not share the gateway's port; anything but loopback logs a warning. |
 | `metrics.listen_addr` | `127.0.0.1:9464` | Prometheus metrics: `GET /metrics` only, from memory. The listener is off unless the file has a `[metrics]` section. It may not share a port with the gateway or the admin API; anything but loopback logs a warning. See [metrics](docs/operations.md#metrics). |
 | `metrics.per_developer` | `false` | Adds a `developer` label to the request and spend metrics: one series per developer. |
+
+The request, spend and token metrics carry a `provider` label (since milestone 4), Anthropic's series included (`provider="anthropic"`). That changes their series identity: a dashboard or alert that matches on the exact label set needs the new label, or `sum without (provider)`. See [metrics](docs/operations.md#metrics).
 | `database.seed_file` | none | A seed file ([`config/seed.example.toml`](config/seed.example.toml)) applied at startup while the database has no orgs: orgs, teams, developers, memberships, keys (by hash), budgets, policies and price overrides. Checked in full before anything is written, then applied in one transaction. |
 
 Gateway keys are no longer listed in this file. A config that still has a `[[keys]]` table is refused, with a message saying to move the entries to the seed file.
@@ -209,7 +211,7 @@ Records never contain prompts, responses or keys. Requests with a bad gateway ke
 - **Strict reserves the most a request could cost.** Every request holds its full `max_tokens` (and the estimate of its input) until it settles, so near a cap a large request can be refused even when its real cost would fit. Loose never refuses for that, but can overshoot a cap by whatever is in flight when it runs out.
 - **Prices change only with releases.** The built-in catalogs (`catalog/anthropic.toml`, `catalog/openai.toml`) are updated by hand from each provider's pricing page; until the pricing API exists, a price change needs a new release or an org price override. Self-hosted providers take their rates from config.
 - **Large bodies are parsed a few at a time.** Bodies over 1 MiB are parsed (and rewritten) on blocking threads, at most 8 at once per gateway across both routes; a request that waits more than a second for its turn gets a retryable `503` (`x-should-retry: true`, `retry-after: 1`).
-- **Overrides on OpenAI-format providers are discount-only.** The admin API still accepts an override with rates for them, but the gateway ignores the whole override, its discount included, and logs a warning once per org and override version. Use a discount-only override instead.
+- **Overrides on OpenAI-format providers are discount-only.** The admin API refuses an override with rates for an `openai_chat` provider (`422 rates_not_supported`), and one for a provider the gateway isn't configured with prices for (`422 unknown_provider`). A seed file isn't checked against the config: if it (or an older gateway) wrote a rate override for such a provider, the gateway ignores the whole override, its discount included, and logs a warning once per org and override version.
 
 ## API surface
 

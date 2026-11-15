@@ -644,6 +644,7 @@ mod tests {
                 outcome: SettleOutcome::Completed,
                 flags: Vec::new(),
                 override_version: None,
+                notes: crate::pricing::PriceNotes::NONE,
             },
         })
     }

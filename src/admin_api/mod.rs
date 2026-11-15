@@ -18,6 +18,7 @@
 
 mod admin_keys;
 mod auth;
+mod catalog;
 mod directory;
 mod error;
 mod extract;
@@ -45,7 +46,7 @@ use crate::{
     admin::ChangeContext,
     config::Secret,
     control::ControlCache,
-    pricing::Catalog,
+    pricing::Catalogs,
     request_id::{RequestId, assign_request_id},
 };
 
@@ -67,23 +68,27 @@ pub struct AdminState {
     in_flight: Arc<Semaphore>,
     /// The gateway's snapshot, for the policies in effect.
     cache: Arc<ControlCache>,
-    catalog: Arc<Catalog>,
+    /// Every configured provider's base prices, by slug: the catalog view,
+    /// and the provider (and its format) a price override names.
+    catalogs: Arc<Catalogs>,
 }
 
 impl AdminState {
+    /// `catalogs` holds every configured provider's prices
+    /// (`Providers::catalogs`).
     #[must_use]
     pub fn new(
         pool: PgPool,
         token: &Secret,
         cache: Arc<ControlCache>,
-        catalog: Arc<Catalog>,
+        catalogs: impl Into<Catalogs>,
     ) -> Self {
         Self {
             pool,
             token: Arc::new(AdminToken::new(token)),
             in_flight: Arc::new(Semaphore::new(MAX_CONCURRENT_ADMIN_REQUESTS)),
             cache,
-            catalog,
+            catalogs: Arc::new(catalogs.into()),
         }
     }
 
@@ -202,7 +207,7 @@ fn table() -> Vec<(Method, &'static str, MethodRouter<AdminState>)> {
             post(limits::create_price_override),
         ),
         (Method::GET, "/orgs/{id}/spend", get(reads::org_spend)),
-        (Method::GET, "/catalog", get(reads::catalog)),
+        (Method::GET, "/catalog", get(catalog::catalog)),
         (Method::GET, "/audit", get(reads::audit)),
         (Method::GET, "/admin-keys", get(admin_keys::list_admin_keys)),
         (
