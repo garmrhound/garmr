@@ -202,12 +202,12 @@ curl -s http://127.0.0.1:8080/garmr/v1/budget -H "x-api-key: sk-garmr-…"
 - **Reach Garmr privately, behind TLS.** Garmr speaks plain HTTP; put a TLS-terminating proxy in front and keep both on a private network the agent runtime can reach.
 - **Sizing:** agents keep many requests open at once. See [capacity](operations.md#capacity) and the [sizing example](operations.md#sizing-example).
 
-An agent on a managed platform that calls Claude through the Anthropic SDK works as above. One that reaches Claude through its cloud's own model service (Vertex AI, Bedrock), with that cloud's credentials, doesn't go through Garmr: those providers come in milestones 8 and 9.
+An agent on a managed platform that calls Claude through the Anthropic SDK works as above. One that reaches Claude through its cloud's own model service (Vertex AI, Bedrock), with that cloud's credentials, doesn't go through Garmr: those providers come in milestone 8.
 
 ## What doesn't work yet
 
-- **Translation between the two formats** (milestone 5). An OpenAI-format client can't reach a Claude model on `/v1/chat/completions` (`404`), and an Anthropic-format client can't reach an OpenAI-compatible provider: `/v1/messages` always goes to Anthropic.
+- **Translation between the two formats** (milestone 8). An OpenAI-format client can't reach a Claude model on `/v1/chat/completions` (`404`), and an Anthropic-format client can't reach an OpenAI-compatible provider: `/v1/messages` always goes to Anthropic.
 - **Providers beyond the launch set** (OpenAI, vLLM, Ollama). DeepSeek is next; the rest follow one at a time ([operations](operations.md#providers)).
 - **Tools that send requests from their vendor's cloud**, not from the developer's machine: they can't reach a Garmr on a private network.
-- **Claude through Vertex AI or Bedrock** (milestones 8 and 9).
+- **Claude through Vertex AI or Bedrock** (milestone 8).
 - **Endpoints other than `POST /v1/messages`, `POST /v1/chat/completions` and `GET /garmr/v1/budget`**: token counting, the model list, the Responses API, embeddings, Message Batches and Files get `404`.

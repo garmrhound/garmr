@@ -2,7 +2,7 @@
 
 - **Status:** Accepted
 - **Date:** 2026-11-05
-- **Milestone:** 2a (single instance), 4 (several instances)
+- **Milestone:** 2a (single instance), 4 (several instances). Renumbered 2026-11-15: several instances and leases are now milestone 7 (production hardening).
 
 ## Context
 

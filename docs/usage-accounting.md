@@ -126,7 +126,7 @@ Admission keeps room in the queue for every request it lets in (`store::backlog`
 |---|---|
 | No ticket (refused, or never admitted) | nothing |
 | Never reached the provider | 0 (a strict hold is released) |
-| The provider answered with an error status | 0, flagged `upstream_error` (Anthropic's docs don't say whether these are billed; reconciliation in milestone 6 will check) |
+| The provider answered with an error status | 0, flagged `upstream_error` (Anthropic's docs don't say whether these are billed; reconciliation in milestone 13 will check) |
 | 2xx, complete, usage certain, model and every price dimension known | the priced actual, flagged `exceeded_estimate` if above the estimate, `assumed_service_tier` if an OpenAI tier was missing or unknown, and `assumed_model` if a self-hosted response model wasn't listed (see [OpenAI Chat pricing](#openai-chat-pricing)) |
 | Anything else: cut short, errored mid-stream, client gone, usage missing or uncertain, unpriceable | the larger of the estimate and the priced known part, flagged with the reasons and `counted_estimate` |
 | A forwarded model nothing prices | See [forwarded unlisted models](#forwarded-unlisted-models): the one flagged $0 settlement. |
@@ -144,7 +144,7 @@ Every entry names the `provider` that served it (from the ticket's price book). 
 | `unreported_output_tokens` | not zero | how far `total_tokens` exceeded prompt + completion (already counted as output, and flagged uncertain) |
 | `configured_free` | the applied rates were $0 by configuration | `true`: a self-hosted zero by policy, not a price that came to nothing |
 | `assumed_model` | the response model wasn't listed and was priced at the dearer of the requested model and `default_model` | `true` (also the flag of that name) |
-| `unpriced` | a forwarded model nothing priced | `true` (also the flag of that name): recorded at $0 until back-priced (milestone 13). The requested and response models are already the `requested_model` and `response_model` columns |
+| `unpriced` | a forwarded model nothing priced | `true` (also the flag of that name): recorded at $0 until back-priced (milestone 16). The requested and response models are already the `requested_model` and `response_model` columns |
 
 For example, a free Ollama request: `{"reasoning_tokens": 0, "audio_input_tokens": 0, "audio_output_tokens": 0, "configured_free": true}`. Anthropic settles write no detail (`NULL`), as before. `assumed_service_tier` stays a flag only. The notes come from whatever was priced, so a request counted at its estimate keeps them too; one with no usage, or never sent, has none. Counts are capped at the ledger's cap, as the columns are. The schema only requires an object under 4 KiB (`ledger_entries_usage_detail_shape`); these are under 250 bytes.
 
@@ -227,7 +227,7 @@ By default an OpenAI Chat model no provider lists is a `404 model_not_found` and
 | Metrics | `model="other"` (a name no provider lists is never a label), `provider` the forwarding provider, spend 0, tokens real; `garmr_unpriced_requests_total{provider}` counts each settled `unpriced`. At startup a forwarding provider is logged with a warning that such models are settled at $0, and a second one when a config-priced forwarder's `default_model` is cheaper than a model it lists (`Provider::default_undercuts_listed`). |
 | Headers | The `x-garmr-budget-*` headers, as for any request. |
 
-This is the one deliberate exception to "never $0": every such entry is flagged `unpriced`, so milestone 13 can price it once the model has a price, and no other path writes an unflagged $0 for a model nothing priced.
+This is the one deliberate exception to "never $0": every such entry is flagged `unpriced`, so milestone 16 can price it once the model has a price, and no other path writes an unflagged $0 for a model nothing priced.
 
 Not priced yet: Batch (its own API), 12-hour cache writes (Responses API only), and the 10% uplift for regional processing, which a response doesn't report.
 

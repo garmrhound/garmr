@@ -29,7 +29,7 @@ listen_addr = "127.0.0.1:8080"
 # on_unknown_model = "block" still refuses a forwarded model nothing
 # prices; otherwise it is held at the catalog's dearest rates (so budgets
 # gate it) but recorded at $0, flagged unpriced, until back-priced
-# (milestone 13). A self-hosted
+# (milestone 16). A self-hosted
 # provider that forwards needs default_model, which then prices and caps
 # what it forwards.
 # [[providers]]

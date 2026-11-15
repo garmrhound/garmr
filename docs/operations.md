@@ -62,7 +62,7 @@ Every route, body and error is in [`admin-api.openapi.yaml`](admin-api.openapi.y
 - **The admin API can't starve the gateway.** It has its own pool of 4 database connections (every statement limited to 5 s, lock waits to 2 s), handles at most 8 requests at once, and gives each 10 s, body included.
 - **If the create response is lost** (the client disconnects, or gets a 503 timeout, after the key is committed), the key exists but nobody has its secret. Before retrying, list the membership's keys; revoke the stray one and issue another.
 - **Behind PgBouncer** (session mode only: see [running more than one instance](#running-more-than-one-instance)), set `ignore_startup_parameters = options`: the admin pool sets its timeouts as startup options.
-- **The bootstrap token and every admin key are nearly all-powerful.** The only difference: just the bootstrap token can issue admin keys, so a leaked key can't create a replacement for itself; any admin key can revoke any other (refused from its next request). Treat each like the database password. Give each person or script their own admin key and revoke it when they leave; keep the bootstrap token for issuing keys and emergencies, since rotating it needs a restart. Keep the port on loopback or a private network, behind TLS; Garmr warns at startup otherwise. Gateway keys never open it, and a wrong token is logged (at most once a second), never the token itself. A token shaped exactly like an admin key costs one indexed lookup, so a flood of made-up keys can fill the admin API's 8 request slots (callers then get `503 busy`); there is no per-client limit yet (milestone 7).
+- **The bootstrap token and every admin key are nearly all-powerful.** The only difference: just the bootstrap token can issue admin keys, so a leaked key can't create a replacement for itself; any admin key can revoke any other (refused from its next request). Treat each like the database password. Give each person or script their own admin key and revoke it when they leave; keep the bootstrap token for issuing keys and emergencies, since rotating it needs a restart. Keep the port on loopback or a private network, behind TLS; Garmr warns at startup otherwise. Gateway keys never open it, and a wrong token is logged (at most once a second), never the token itself. A token shaped exactly like an admin key costs one indexed lookup, so a flood of made-up keys can fill the admin API's 8 request slots (callers then get `503 busy`); there is no per-client limit yet (milestone 5b).
 - **Policies in effect** (`GET …/orgs/{id}/policy`, `…/teams/{id}/policy`) come from the gateway's own snapshot, so they show exactly what is enforced; a change appears within about a second.
 
 ## Startup
@@ -187,7 +187,7 @@ flowchart LR
 
 Points to know:
 
-- Run **one instance** for now. Keys are shared through Postgres, and every instance picks up changes within a second, and several instances share budgets through Postgres (see [running more than one instance](#running-more-than-one-instance)); leases and tested scale-out come in milestone 11.
+- Run **one instance** for now. Keys are shared through Postgres, and every instance picks up changes within a second, and several instances share budgets through Postgres (see [running more than one instance](#running-more-than-one-instance)); leases and tested scale-out come in milestone 7.
 - **The metrics port** is a third listener, off by default. Keep it on a private network or set a token; see [metrics](#metrics).
 - **Postgres outages:** a running gateway keeps accepting the keys it last loaded and logs a warning with the snapshot's age on every failed reload. The age is also `garmr_snapshot_age_seconds` on the metrics listener. Budgets follow each org's `on_store_unavailable` policy (see [budget store outages](#budget-store-outages)). It can't start without the database.
 - **Behind a load balancer, the logged peer IP is the balancer's.** `X-Forwarded-For` is deliberately ignored.
@@ -336,10 +336,10 @@ unlisted_models = "forward"
 
 - At most one provider may forward, and never `anthropic`. A self-hosted provider that forwards needs `default_model`, which then prices and caps what it forwards.
 - Each org still decides: `on_unknown_model = "block"` refuses a forwarded model nothing prices (`403 model_not_priced`, nothing held).
-- Otherwise, under strict enforcement, such a request is **held like any unlisted model**: its token estimate and its reservation at the catalog's dearest reachable rates, so a dollar or token budget it doesn't fit refuses it. It then **settles at its real tokens and $0**, flagged `unpriced` in the ledger, which releases the dollar hold, until milestone 13 back-prices it. So a dollar budget gates each request but doesn't count what forwarded models spent: give a team a token budget too if it may use them. If the response names a model the catalog prices, it is priced as that model. Loose enforcement holds nothing, as for any request.
+- Otherwise, under strict enforcement, such a request is **held like any unlisted model**: its token estimate and its reservation at the catalog's dearest reachable rates, so a dollar or token budget it doesn't fit refuses it. It then **settles at its real tokens and $0**, flagged `unpriced` in the ledger, which releases the dollar hold, until milestone 16 back-prices it. So a dollar budget gates each request but doesn't count what forwarded models spent: give a team a token budget too if it may use them. If the response names a model the catalog prices, it is priced as that model. Loose enforcement holds nothing, as for any request.
 - Find them with `SELECT … FROM ledger_entries WHERE kind = 'settle' AND 'unpriced' = ANY(flags)`, and watch `garmr_unpriced_requests_total{provider}`. Garmr logs a warning at startup while a provider forwards.
 - A dated snapshot of a catalog model (`gpt-6-astra-2026-11-01`) is never unlisted: it is priced as the listed model, forwarding or not.
-- Considered and deferred to milestone 13: refusing forwarded requests from an identity with dollar budgets only. Today a dollar budget refuses a request whose hold doesn't fit, but spend on forwarded models never accumulates against it.
+- Considered and deferred to milestone 16: refusing forwarded requests from an identity with dollar budgets only. Today a dollar budget refuses a request whose hold doesn't fit, but spend on forwarded models never accumulates against it.
 
 The full rules are in [usage accounting](usage-accounting.md#forwarded-unlisted-models).
 
@@ -402,7 +402,7 @@ Counters count from the start of the process, and every family is written from t
 | `garmr_requests_total` | counter | `provider`, `team`, `model`, `status`, `developer`* | Authenticated requests that finished (one usage record each). `status` is `none` if no response was sent. Requests with no valid key aren't counted. |
 | `garmr_spend_usd_micros_total` | counter | `provider`, `team`, `model`, `developer`* | Spend counted against budgets, in micro-dollars, as each request finishes. |
 | `garmr_tokens_total` | counter | `provider`, `team`, `model`, `developer`* | Tokens counted against budgets, as above. |
-| `garmr_unpriced_requests_total` | counter | `provider` | Requests settled at $0 flagged `unpriced`: models forwarded by `unlisted_models = "forward"` that nothing prices. Their dollar hold is released at settlement, so they count against token budgets only, until milestone 13 back-prices them ([models no provider lists](#models-no-provider-lists)). |
+| `garmr_unpriced_requests_total` | counter | `provider` | Requests settled at $0 flagged `unpriced`: models forwarded by `unlisted_models = "forward"` that nothing prices. Their dollar hold is released at settlement, so they count against token budgets only, until milestone 16 back-prices them ([models no provider lists](#models-no-provider-lists)). |
 | `garmr_admission_refusals_total` | counter | `reason` | Requests turned away before reaching the provider, by reason (below). |
 | `garmr_admission_duration_seconds` | histogram | | Time to admit or refuse a request, the budget check (buckets from 1 ms to 2.5 s). |
 | `garmr_request_duration_seconds` | histogram | | Time from request to the end of the response, streams included (buckets from 0.1 s to 10 min). |
@@ -533,7 +533,7 @@ Requests in flight are the number to watch: streamed replies last 10–60 s, so 
 
 ## Running more than one instance
 
-Only one instance is tested; leases and tested scale-out come in milestone 11. Several instances against one Postgres work today, with these limits:
+Only one instance is tested; leases and tested scale-out come in milestone 7. Several instances against one Postgres work today, with these limits:
 
 - **Budgets still hold.** Counters and strict reservations live in Postgres, locked in one order, so every instance sees one total; loose reads Postgres too. Key and policy changes reach every instance by change notice, within about a second.
 - **What grows with instances:** settlements (each has its own writer), loose admissions, and requests in flight (each has its own queue). **What doesn't:** strict admissions per org stay at about 320 a second in total at a 1 ms round trip, because every instance takes turns on the same counter rows.
