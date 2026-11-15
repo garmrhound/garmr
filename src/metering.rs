@@ -17,6 +17,7 @@ use bytes::Bytes;
 use futures_util::Stream;
 
 use crate::{
+    budget::headers::Cost,
     provider::{
         WireFormat,
         anthropic::{self, SseUsageParser},
@@ -97,7 +98,30 @@ impl Meter {
         }
     }
 
+    /// Gives up on a JSON body, as past [`MAX_METERED_JSON_BYTES`].
+    fn overflow(&mut self) {
+        if let Self::Json {
+            body, overflowed, ..
+        } = self
+        {
+            *body = Vec::new();
+            *overflowed = true;
+        }
+    }
+
     fn finish(self, status: StatusCode, body_end: BodyEnd) -> BodyReport {
+        self.finish_read(status, body_end, None)
+    }
+
+    /// Like [`Self::finish`]; a JSON meter reads `whole`, a body read in
+    /// full elsewhere ([`MeteredBody::read_whole`]), in place of a copy of
+    /// its own.
+    fn finish_read(
+        self,
+        status: StatusCode,
+        body_end: BodyEnd,
+        whole: Option<&[u8]>,
+    ) -> BodyReport {
         let body_complete = body_end == BodyEnd::Complete;
         let ended = if body_complete {
             StreamOutcome::Completed
@@ -112,7 +136,8 @@ impl Meter {
                 body,
                 overflowed,
             } => {
-                let summary = (!overflowed && body_complete).then(|| json_summary(format, &body));
+                let body = whole.unwrap_or(body.as_slice());
+                let summary = (!overflowed && body_complete).then(|| json_summary(format, body));
                 let usage = summary.as_ref().and_then(|summary| summary.usage);
                 let uncertain = summary
                     .as_ref()
@@ -201,6 +226,134 @@ impl<S> MeteredBody<S> {
             pending.recorder.finish_body(report);
         }
     }
+
+    /// The body's cost when it is known before the body is read: an error
+    /// status, which carries no usage, settles the same however its body
+    /// ends.
+    #[must_use]
+    pub fn cost_before_body(&self) -> Option<Cost> {
+        let pending = self.pending.as_ref()?;
+        let Meter::Unmetered { uncertain: false } = pending.meter else {
+            return None;
+        };
+        let report =
+            Meter::Unmetered { uncertain: false }.finish(pending.status, BodyEnd::Complete);
+        Some(pending.recorder.cost_if(&report))
+    }
+
+    /// The admission's estimate, for a body whose usage comes after its
+    /// headers.
+    #[must_use]
+    pub fn estimated_cost(&self) -> Cost {
+        self.pending
+            .as_ref()
+            .map_or(Cost::NOTHING, |pending| pending.recorder.estimated_cost())
+    }
+
+    /// A whole JSON body, read before any of it is sent, so its headers
+    /// can carry what it settles at. Other bodies aren't read first.
+    #[must_use]
+    pub fn reads_whole(&self) -> bool {
+        self.pending
+            .as_ref()
+            .is_some_and(|pending| matches!(pending.meter, Meter::Json { .. }))
+    }
+
+    /// Writes the record for a body read to its end, returning its cost.
+    fn report_whole(&mut self, body: &[u8]) -> Cost {
+        self.pending.take().map_or(Cost::NOTHING, |pending| {
+            let report = pending
+                .meter
+                .finish_read(pending.status, BodyEnd::Complete, Some(body));
+            pending.recorder.finish_body_costed(report)
+        })
+    }
+}
+
+/// What reading a body before sending it gave ([`MeteredBody::read_whole`]).
+pub enum ReadBody<S, E> {
+    /// The whole body, metered and recorded, and what it settles at.
+    Whole { body: Bytes, cost: Cost },
+    /// The body passed [`MAX_METERED_JSON_BYTES`] or upstream failed: what
+    /// was read, to send first, then the rest, still metered.
+    Partial {
+        read: Vec<Result<Bytes, E>>,
+        rest: Box<MeteredBody<S>>,
+    },
+}
+
+impl<S, E> MeteredBody<S>
+where
+    S: Stream<Item = Result<Bytes, E>> + Unpin,
+    E: Debug,
+{
+    /// Reads the body to its end, up to [`MAX_METERED_JSON_BYTES`], before
+    /// any of it is sent. The chunks are kept (refcounted, not copied) and
+    /// the meter reads the joined body once at the end, so the body is in
+    /// memory once (twice only while the chunks are joined). Past the cap
+    /// the meter gives up, as it would streaming. If the future is dropped
+    /// (the client left), the body's `Drop` reports.
+    pub async fn read_whole(mut self) -> ReadBody<S, E> {
+        let mut read = Vec::new();
+        let mut length = 0_usize;
+        loop {
+            match futures_util::StreamExt::next(&mut self.inner).await {
+                Some(Ok(chunk)) => {
+                    // Kept, not copied: the meter reads the whole body at
+                    // the end, so it holds no copy of its own.
+                    length = length.saturating_add(chunk.len());
+                    read.push(Ok(chunk));
+                    if length > MAX_METERED_JSON_BYTES {
+                        if let Some(pending) = self.pending.as_mut() {
+                            pending.meter.overflow();
+                        }
+                        return ReadBody::Partial {
+                            read,
+                            rest: Box::new(self),
+                        };
+                    }
+                }
+                Some(Err(error)) => {
+                    self.upstream_failed(&error);
+                    read.push(Err(error));
+                    return ReadBody::Partial {
+                        read,
+                        rest: Box::new(self),
+                    };
+                }
+                None => {
+                    let body = concat(read.into_iter().flatten());
+                    let cost = self.report_whole(&body);
+                    return ReadBody::Whole { body, cost };
+                }
+            }
+        }
+    }
+
+    /// Logs a failed upstream body and reports it.
+    fn upstream_failed(&mut self, error: &E) {
+        // Polled after the request span has closed, so name the request.
+        // Debug shows the cause chain; Display is just "error decoding body".
+        let request_id = self
+            .pending
+            .as_ref()
+            .map(|pending| pending.recorder.request_id().to_string());
+        tracing::warn!(request_id, error = ?error, "upstream response body failed");
+        self.report(BodyEnd::UpstreamFailed);
+    }
+}
+
+/// `chunks` as one buffer; a single chunk is not copied.
+fn concat(chunks: impl Iterator<Item = Bytes>) -> Bytes {
+    let chunks: Vec<Bytes> = chunks.collect();
+    if let [only] = chunks.as_slice() {
+        return only.clone();
+    }
+    let mut whole = bytes::BytesMut::with_capacity(chunks.iter().map(Bytes::len).sum());
+    for chunk in &chunks {
+        whole.extend_from_slice(chunk);
+    }
+    whole.freeze()
 }
 
 impl<S, E> Stream for MeteredBody<S>
@@ -219,16 +372,7 @@ where
                     pending.meter.observe(chunk);
                 }
             }
-            Poll::Ready(Some(Err(error))) => {
-                // Polled after the request span has closed, so name the request.
-                // Debug shows the cause chain; Display is just "error decoding body".
-                let request_id = this
-                    .pending
-                    .as_ref()
-                    .map(|pending| pending.recorder.request_id().to_string());
-                tracing::warn!(request_id, error = ?error, "upstream response body failed");
-                this.report(BodyEnd::UpstreamFailed);
-            }
+            Poll::Ready(Some(Err(error))) => this.upstream_failed(error),
             Poll::Ready(None) => this.report(BodyEnd::Complete),
             Poll::Pending => {}
         }
@@ -479,6 +623,133 @@ mod tests {
         let reports = sink.0.lock().unwrap();
         assert_eq!(reports.len(), 1);
         assert_eq!(reports[0].body_end, Some(BodyEnd::UpstreamFailed));
+    }
+
+    #[tokio::test]
+    async fn a_whole_json_body_is_read_first_and_reported_once() {
+        // Arrange
+        let sink = Arc::new(Recorder::default());
+        let chunks = vec![Ok(Bytes::from(&BODY[..10])), Ok(Bytes::from(&BODY[10..]))];
+        let body = metered(chunks, &sink);
+        assert!(body.reads_whole());
+
+        // Act
+        let read = body.read_whole().await;
+
+        // Assert: reported before any byte is sent; no ticket costs nothing.
+        let ReadBody::Whole { body, cost } = read else {
+            panic!("whole");
+        };
+        assert_eq!(body, BODY.as_bytes());
+        assert_eq!(cost, Cost::NOTHING);
+        let reports = sink.0.lock().unwrap();
+        assert_eq!(reports.len(), 1);
+        assert_eq!(reports[0].usage.unwrap().input_tokens, 3);
+        assert_eq!(reports[0].body_end, Some(BodyEnd::Complete));
+    }
+
+    #[tokio::test]
+    async fn a_body_past_the_cap_is_handed_back_to_stream_and_reported_once() {
+        // Arrange
+        let sink = Arc::new(Recorder::default());
+        let big = Bytes::from(vec![b' '; MAX_METERED_JSON_BYTES]);
+        let body = metered(
+            vec![Ok(big), Ok(Bytes::from(BODY)), Ok(Bytes::from("x"))],
+            &sink,
+        );
+
+        // Act
+        let ReadBody::Partial { read, rest } = body.read_whole().await else {
+            panic!("partial");
+        };
+        assert!(sink.0.lock().unwrap().is_empty(), "not reported yet");
+        let rest: Vec<_> = rest.collect().await;
+
+        // Assert: every byte once, in order.
+        let sent: Vec<u8> = read
+            .into_iter()
+            .chain(rest)
+            .flat_map(|chunk| chunk.unwrap().to_vec())
+            .collect();
+        assert_eq!(sent.len(), MAX_METERED_JSON_BYTES + BODY.len() + 1);
+        let reports = sink.0.lock().unwrap();
+        assert_eq!(reports.len(), 1);
+        assert!(reports[0].usage_uncertain);
+    }
+
+    #[tokio::test]
+    async fn an_upstream_failure_while_reading_is_reported_once() {
+        // Arrange
+        let sink = Arc::new(Recorder::default());
+        let body = metered(
+            vec![Ok(Bytes::from(&BODY[..10])), Err("reset".to_string())],
+            &sink,
+        );
+
+        // Act
+        let ReadBody::Partial { read, rest } = body.read_whole().await else {
+            panic!("partial");
+        };
+        let rest: Vec<_> = rest.collect().await;
+        drop(read);
+
+        // Assert
+        assert!(rest.is_empty());
+        let reports = sink.0.lock().unwrap();
+        assert_eq!(reports.len(), 1);
+        assert_eq!(reports[0].body_end, Some(BodyEnd::UpstreamFailed));
+    }
+
+    #[tokio::test]
+    async fn a_client_gone_while_reading_is_reported_once() {
+        // Arrange: upstream sends part, then nothing.
+        let sink = Arc::new(Recorder::default());
+        let first = stream::iter(vec![Ok::<_, String>(Bytes::from(&BODY[..10]))]);
+        let body = MeteredBody::new(
+            first.chain(stream::pending()),
+            json_meter(),
+            StatusCode::OK,
+            recorder_into(&sink),
+        );
+
+        // Act: the reading future is dropped.
+        let reading =
+            tokio::time::timeout(std::time::Duration::from_millis(20), body.read_whole()).await;
+
+        // Assert
+        assert!(reading.is_err());
+        let reports = sink.0.lock().unwrap();
+        assert_eq!(reports.len(), 1);
+        assert_eq!(reports[0].body_end, Some(BodyEnd::ClientGone));
+    }
+
+    #[test]
+    fn only_a_json_body_is_read_first_and_only_an_error_is_costed_before_it() {
+        // Arrange
+        let sink = Arc::new(Recorder::default());
+        let sse = MeteredBody::new(
+            stream::empty::<Result<Bytes, String>>(),
+            openai_meter("text/event-stream"),
+            StatusCode::OK,
+            recorder_into(&sink),
+        );
+        let error = MeteredBody::new(
+            stream::empty::<Result<Bytes, String>>(),
+            Meter::for_response(
+                WireFormat::OpenAiChat,
+                StatusCode::TOO_MANY_REQUESTS,
+                &HeaderMap::new(),
+            ),
+            StatusCode::TOO_MANY_REQUESTS,
+            recorder_into(&sink),
+        );
+
+        // Act + Assert
+        assert!(!sse.reads_whole());
+        assert_eq!(sse.cost_before_body(), None);
+        assert_eq!(sse.estimated_cost(), Cost::NOTHING);
+        assert!(!error.reads_whole());
+        assert_eq!(error.cost_before_body(), Some(Cost::NOTHING));
     }
 
     #[tokio::test]

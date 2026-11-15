@@ -1,11 +1,16 @@
-//! The remaining-budget headers Garmr adds to responses (decision 9 of the
-//! milestone 3 plan). Values come only from a [`BudgetView`] or a refusal,
-//! never from upstream, and never describe the org's budget.
+//! The budget headers Garmr adds to responses: what is left (decision 9 of
+//! the milestone 3 plan) and what the request cost (decision 3 of the
+//! milestone 4b plan). Values come only from a [`BudgetView`], a refusal,
+//! an admission or a settlement, never from upstream, and never describe
+//! the org's budget.
 
 use axum::http::{HeaderMap, HeaderName, HeaderValue};
 
-use super::{AdmitError, BudgetScope, BudgetView};
-use crate::period::Period;
+use super::{Admission, AdmitError, BudgetScope, BudgetView, settle::Settlement};
+use crate::{
+    money::{MICROS_PER_DOLLAR, Micros},
+    period::Period,
+};
 
 /// Dollars left of the tightest budget, such as `41.25`.
 pub const REMAINING_USD: HeaderName = HeaderName::from_static("x-garmr-budget-remaining-usd");
@@ -22,6 +27,93 @@ pub const REMAINING_TOKENS_FOR: HeaderName =
 pub const OVER_LIMIT: HeaderName = HeaderName::from_static("x-garmr-budget-over-limit");
 /// On a refusal: the team or developer budget that is used up.
 pub const EXHAUSTED: HeaderName = HeaderName::from_static("x-garmr-budget-exhausted");
+
+/// What the request cost, in decimal dollars with six places: `0.004215`.
+pub const COST_USD: HeaderName = HeaderName::from_static("x-garmr-cost-usd");
+/// What [`COST_USD`] rests on: `settled`, `estimate` or `unpriced`.
+pub const COST_BASIS: HeaderName = HeaderName::from_static("x-garmr-cost-basis");
+
+/// What a response's [`COST_USD`] rests on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CostBasis {
+    /// What settlement counts against the budgets: final.
+    Settled,
+    /// The admission estimate: the usage wasn't known when the headers
+    /// left (a stream, or a body too large to read first).
+    Estimate,
+    /// Nothing prices the model (a forwarded unlisted model): `0` until
+    /// back-priced.
+    Unpriced,
+}
+
+impl CostBasis {
+    #[must_use]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Settled => "settled",
+            Self::Estimate => "estimate",
+            Self::Unpriced => "unpriced",
+        }
+    }
+}
+
+/// A request's cost as its response headers say it. A convenience: the
+/// ledger stays the record.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Cost {
+    pub amount: Micros,
+    pub basis: CostBasis,
+}
+
+impl Cost {
+    /// A request that counts nothing: refused, or never admitted.
+    pub const NOTHING: Self = Self {
+        amount: Micros::ZERO,
+        basis: CostBasis::Settled,
+    };
+
+    /// What `settlement` counts, or nothing without one (no ticket).
+    #[must_use]
+    pub fn settled(settlement: Option<&Settlement>) -> Self {
+        settlement.map_or(Self::NOTHING, |settlement| Self {
+            amount: settlement.amount,
+            basis: if settlement.notes.unpriced {
+                CostBasis::Unpriced
+            } else {
+                CostBasis::Settled
+            },
+        })
+    }
+
+    /// The admission's estimate, for a response whose usage comes later.
+    #[must_use]
+    pub fn estimate(admission: &Admission) -> Self {
+        Self {
+            amount: admission.estimated_cost,
+            basis: if admission.unpriced {
+                CostBasis::Unpriced
+            } else {
+                CostBasis::Estimate
+            },
+        }
+    }
+}
+
+/// [`COST_USD`] and [`COST_BASIS`] for `cost`: never negative (a
+/// settlement is never below zero, but if one were it would show as `0`).
+#[must_use]
+pub fn cost_headers(cost: Cost) -> HeaderMap {
+    let micros = cost.amount.get().max(0);
+    let usd = format!(
+        "{}.{:06}",
+        micros / MICROS_PER_DOLLAR,
+        micros % MICROS_PER_DOLLAR
+    );
+    let mut headers = HeaderMap::new();
+    headers.insert(COST_USD, text(&usd));
+    headers.insert(COST_BASIS, HeaderValue::from_static(cost.basis.as_str()));
+    headers
+}
 
 /// The headers for an admitted request: the tightest dollar and token
 /// budgets of `view`, each with whose it is. A measure no budget limits
@@ -164,6 +256,74 @@ mod tests {
             ]
         );
         assert_eq!(view_headers(&over)[REMAINING_USD], "0.00");
+    }
+
+    fn settlement(micros: i64, unpriced: bool) -> Settlement {
+        Settlement {
+            amount: Micros::new(micros),
+            tokens: 10,
+            outcome: crate::budget::settle::SettleOutcome::Completed,
+            flags: Vec::new(),
+            override_version: None,
+            notes: crate::pricing::PriceNotes {
+                unpriced,
+                ..crate::pricing::PriceNotes::NONE
+            },
+        }
+    }
+
+    #[test]
+    fn the_cost_is_decimal_dollars_with_six_places_and_its_basis() {
+        // Arrange
+        let cases = [
+            (0, "0.000000"),
+            (1, "0.000001"),
+            (4_215, "0.004215"),
+            (12_500_000, "12.500000"),
+            (-3, "0.000000"),
+        ];
+
+        for (micros, expected) in cases {
+            // Act
+            let headers = cost_headers(Cost::settled(Some(&settlement(micros, false))));
+
+            // Assert
+            assert_eq!(headers[COST_USD], expected, "{micros}");
+            assert_eq!(headers[COST_BASIS], "settled");
+        }
+    }
+
+    #[test]
+    fn no_settlement_costs_nothing_and_an_unpriced_one_says_so() {
+        // Act + Assert
+        assert_eq!(Cost::settled(None), Cost::NOTHING);
+        assert_eq!(Cost::NOTHING.amount, Micros::ZERO);
+        assert_eq!(
+            Cost::settled(Some(&settlement(0, true))).basis,
+            CostBasis::Unpriced
+        );
+    }
+
+    #[test]
+    fn an_estimate_is_the_admission_s_estimated_cost_unless_unpriced() {
+        // Arrange
+        let priced = crate::budget::test_support::admission();
+        let unpriced = Admission {
+            unpriced: true,
+            estimated_cost: Micros::ZERO,
+            ..crate::budget::test_support::admission()
+        };
+
+        // Act
+        let priced = Cost::estimate(&priced);
+        let unpriced = Cost::estimate(&unpriced);
+
+        // Assert
+        assert_eq!(priced.amount, Micros::new(500_000));
+        assert_eq!(priced.basis, CostBasis::Estimate);
+        assert_eq!(cost_headers(priced)[COST_BASIS], "estimate");
+        assert_eq!(unpriced.amount, Micros::ZERO);
+        assert_eq!(cost_headers(unpriced)[COST_BASIS], "unpriced");
     }
 
     #[test]

@@ -16,6 +16,7 @@
 //! requested model name, statuses, counts and timing.
 
 use std::{
+    panic::{AssertUnwindSafe, catch_unwind},
     sync::Arc,
     time::{Duration, Instant},
 };
@@ -23,7 +24,11 @@ use std::{
 use axum::{http::StatusCode, response::Response};
 
 use crate::{
-    budget::Admission,
+    budget::{
+        Admission,
+        headers::{Cost, cost_headers},
+        settle::budget_spend,
+    },
     error::{ErrorShape, GatewayError},
     identity::Identity,
     request_id::RequestId,
@@ -194,6 +199,7 @@ pub struct UsageRecorder {
     draft: Option<Draft>,
 }
 
+#[derive(Clone)]
 struct Draft {
     sink: Arc<dyn UsageSink>,
     request_id: RequestId,
@@ -294,10 +300,45 @@ impl UsageRecorder {
         usage_uncertain: bool,
     ) -> Response {
         let shape = self.shape();
-        if let Some(draft) = self.draft.take() {
-            draft.write(Some(error.status()), upstream_status, None, usage_uncertain);
-        }
-        error.into_response_as(shape)
+        let cost = self.draft.take().map_or(Cost::NOTHING, |draft| {
+            draft.write_costed(Some(error.status()), upstream_status, None, usage_uncertain)
+        });
+        let mut response = error.into_response_as(shape);
+        response.headers_mut().extend(cost_headers(cost));
+        response
+    }
+
+    /// What the request's admission estimated, for a response whose usage
+    /// comes after its headers; nothing without a ticket.
+    #[must_use]
+    pub(crate) fn estimated_cost(&self) -> Cost {
+        self.draft
+            .as_ref()
+            .and_then(|draft| draft.admission.as_ref())
+            .map_or(Cost::NOTHING, Cost::estimate)
+    }
+
+    /// What the request would settle at if its body ended as `report`
+    /// says, without writing anything: for a response whose cost is known
+    /// before its body (an upstream error status).
+    #[must_use]
+    pub(crate) fn cost_if(&self, report: &BodyReport) -> Cost {
+        self.draft.as_ref().map_or(Cost::NOTHING, |draft| {
+            let (_, record) = draft.clone().into_record(
+                report.client_status,
+                report.upstream_status,
+                Some(report.clone()),
+                report.usage_uncertain,
+            );
+            settled_cost(&record)
+        })
+    }
+
+    /// Like [`Self::finish_body`], returning what the record settles at.
+    pub(crate) fn finish_body_costed(mut self, report: BodyReport) -> Cost {
+        self.draft
+            .take()
+            .map_or(Cost::NOTHING, |draft| draft.write_body_costed(report))
     }
 
     /// How errors are rendered for this request.
@@ -338,6 +379,25 @@ impl Drop for UsageRecorder {
     }
 }
 
+/// What `record` settles at, as the cost headers say it: the same
+/// [`budget_spend`] the sinks apply, so the header equals the ledger.
+fn settled_cost(record: &UsageRecord) -> Cost {
+    // A bug here must not lose the record, which is written next.
+    match catch_unwind(AssertUnwindSafe(|| budget_spend(record))) {
+        Ok(settlement) => Cost::settled(settlement.as_ref()),
+        Err(_) => {
+            tracing::error!(
+                request_id = record.request_id.as_str(),
+                "costing a request panicked; its header shows the estimate"
+            );
+            record
+                .admission
+                .as_ref()
+                .map_or(Cost::NOTHING, Cost::estimate)
+        }
+    }
+}
+
 impl Draft {
     fn write(
         self,
@@ -346,6 +406,31 @@ impl Draft {
         body: Option<BodyReport>,
         usage_uncertain: bool,
     ) {
+        let (sink, record) = self.into_record(status, upstream_status, body, usage_uncertain);
+        sink.record(record);
+    }
+
+    /// Like [`Self::write`], returning what the record settles at.
+    fn write_costed(
+        self,
+        status: Option<StatusCode>,
+        upstream_status: Option<StatusCode>,
+        body: Option<BodyReport>,
+        usage_uncertain: bool,
+    ) -> Cost {
+        let (sink, record) = self.into_record(status, upstream_status, body, usage_uncertain);
+        let cost = settled_cost(&record);
+        sink.record(record);
+        cost
+    }
+
+    fn into_record(
+        self,
+        status: Option<StatusCode>,
+        upstream_status: Option<StatusCode>,
+        body: Option<BodyReport>,
+        usage_uncertain: bool,
+    ) -> (Arc<dyn UsageSink>, UsageRecord) {
         let record = UsageRecord {
             request_id: self.request_id.as_str().to_string(),
             identity: self.identity,
@@ -363,7 +448,7 @@ impl Draft {
             admission: self.admission,
             upstream_request_id: self.upstream_request_id,
         };
-        self.sink.record(record);
+        (self.sink, record)
     }
 
     fn write_body(self, body: BodyReport) {
@@ -371,6 +456,13 @@ impl Draft {
         let status = body.client_status;
         let upstream_status = body.upstream_status;
         self.write(status, upstream_status, Some(body), uncertain);
+    }
+
+    fn write_body_costed(self, body: BodyReport) -> Cost {
+        let uncertain = body.usage_uncertain;
+        let status = body.client_status;
+        let upstream_status = body.upstream_status;
+        self.write_costed(status, upstream_status, Some(body), uncertain)
     }
 }
 

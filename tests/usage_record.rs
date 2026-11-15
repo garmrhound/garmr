@@ -221,7 +221,15 @@ async fn streamed_response_gives_a_full_record() {
 
 #[tokio::test]
 async fn response_dropped_unread_gives_one_client_gone_record() {
-    let upstream = ok_upstream().await;
+    // A stream: a JSON body is read whole before its response exists.
+    let upstream = MockServer::start().await;
+    Mock::given(method("POST"))
+        .respond_with(ResponseTemplate::new(200).set_body_raw(
+            "event: ping\ndata: {\"type\":\"ping\"}\n\n",
+            "text/event-stream",
+        ))
+        .mount(&upstream)
+        .await;
     let (app, sink) = gateway_with_sink(&upstream.uri(), "");
 
     let response = app.oneshot(messages_request("m")).await.unwrap();
@@ -230,6 +238,22 @@ async fn response_dropped_unread_gives_one_client_gone_record() {
     let records = sink.reports();
     assert_eq!(records.len(), 1);
     assert_eq!(records[0].body_end, Some(BodyEnd::ClientGone));
+}
+
+#[tokio::test]
+async fn a_json_answer_dropped_unread_was_already_recorded_complete() {
+    // Read whole before the response exists, so its usage is known even
+    // if the client leaves before reading it.
+    let upstream = ok_upstream().await;
+    let (app, sink) = gateway_with_sink(&upstream.uri(), "");
+
+    let response = app.oneshot(messages_request("m")).await.unwrap();
+    drop(response);
+
+    let records = sink.reports();
+    assert_eq!(records.len(), 1);
+    assert_eq!(records[0].body_end, Some(BodyEnd::Complete));
+    assert_eq!(records[0].usage.unwrap().output_tokens, 2);
 }
 
 #[tokio::test]

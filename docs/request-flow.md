@@ -48,18 +48,20 @@ sequenceDiagram
     H->>Rec: with_upstream_request_id(request-id)
     H->>H: Meter::for_response → Json meter
     H->>B: wrap upstream body, move Recorder into it
-    H-->>R: response (status 200, allowlisted upstream headers,<br/>then x-garmr-budget-* from the view)
-    R-->>C: + x-garmr-request-id
-    loop each chunk
+    loop each chunk, before any response exists (up to 8 MiB)
         AN-->>B: bytes
-        B->>B: meter.observe(chunk)
-        B-->>C: same bytes
+        B->>B: meter.observe(chunk), keep the chunk
     end
     AN-->>B: end of body
     B->>B: parse usage from buffered JSON
     B->>Rec: finish_body(report)
+    Rec->>Rec: budget_spend(record), the settled cost
     Rec->>S: record(UsageRecord) — exactly once
+    H-->>R: response (status 200, allowlisted upstream headers,<br/>x-garmr-cost-usd settled, x-garmr-budget-* from the view)<br/>the whole body, once, with content-length
+    R-->>C: + x-garmr-request-id
 ```
+
+A JSON answer is read whole before its headers leave, so `x-garmr-cost-usd` is what settlement counts (basis `settled`). A client waits for the whole body anyway. A body past 8 MiB, or one that fails while it is read, is sent on as it arrives, with the admission estimate (basis `estimate`). Streams are never read first: see section 2.
 
 ## 2. Streaming success
 
@@ -80,7 +82,7 @@ sequenceDiagram
     H->>AN: POST /v1/messages ("stream": true)
     AN-->>H: 200 text/event-stream
     H->>B: Meter::Sse, recorder moved in
-    H-->>C: 200 headers (body starts streaming)
+    H-->>C: 200 headers, x-garmr-cost-usd = the estimate<br/>(basis estimate), body starts streaming
     AN-->>B: event: message_start (input + cache tokens)
     B->>P: feed(chunk)
     B-->>C: message_start
@@ -241,7 +243,9 @@ How the record marks an incomplete count after a mid-body disconnect:
 | Response type | `usage` | `outcome` | `usage_uncertain` |
 |---|---|---|---|
 | SSE stream | tokens seen so far (input known, output partial) | `truncated` | `false` unless the parser hit something unreadable |
-| JSON body | none (an unfinished JSON body can't be parsed) | `truncated` | `true` |
+| JSON body, client gone while Garmr reads it (or past 8 MiB) | none (an unfinished JSON body can't be parsed) | `truncated` | `true` |
+
+A JSON body up to 8 MiB is read whole before its response exists (diagram 1), so once it has arrived its record is already written as `complete`, whether or not the client stays to read it.
 
 Settlement bills `truncated` and uncertain records conservatively, as the table in [usage accounting](usage-accounting.md#settlement) shows.
 

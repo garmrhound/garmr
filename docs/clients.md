@@ -222,6 +222,22 @@ A budget refusal (403) carries only `x-garmr-budget-exhausted: team/daily` (or `
 
 **The organisation's budget is never shown.** Not its value, and not as the tightest budget. So you can see money left and still get a 403 that says "daily budget exhausted for this organization". The refusal names the organisation; ask your admin about its budget.
 
+### What a request cost
+
+Every response from `/v1/messages` and `/v1/chat/completions` (past authentication) says what the request counts against your budgets:
+
+| Header | Example | Meaning |
+|---|---|---|
+| `x-garmr-cost-usd` | `0.004215` | Dollars, always six decimal places, never negative. |
+| `x-garmr-cost-basis` | `settled` | What the figure is: `settled`, `estimate` or `unpriced`. |
+
+- **A non-streamed answer** carries its settled cost (`settled`): the amount the ledger records. Garmr reads the whole JSON body (up to 8 MiB) before sending the headers, then sends it once, with a `content-length`. A non-streaming client waits for the whole body anyway.
+- **A stream**, and a JSON body over 8 MiB, carries the admission estimate (`estimate`): its headers leave before its usage is known. Settlement counts the real usage later (never less than the estimate if the usage isn't known for sure). Read the stream's own usage, or `GET /garmr/v1/budget`, for the settled figure.
+- **A refusal or any other error Garmr writes** carries what it settles at: `0.000000` (`settled`) when nothing was sent upstream, and the estimate when the request was delivered but no answer came back (a timeout), since tokens may have been spent. A provider's error status costs `0.000000`.
+- **A forwarded model nothing prices** (`unlisted_models = "forward"`) carries `0.000000` with `unpriced`: its tokens are counted, its dollars wait for back-pricing.
+
+Only Garmr sets these headers: an upstream's own `x-garmr-cost-*` headers are dropped. They are a convenience for agents and scripts. The ledger stays the record.
+
 The same budgets are on `GET /garmr/v1/budget`, with your gateway key. It holds nothing, so under strict enforcement it can show more than the last response's headers, which also subtract that request's own hold:
 
 ```sh
@@ -249,7 +265,7 @@ curl -s http://127.0.0.1:8080/garmr/v1/budget -H "x-api-key: sk-garmr-…"
 ## Agents
 
 - **One identity per agent.** Register each agent as a developer in the team that owns it, with its own key and budget (`scope = developer`), so its spend is counted and capped on its own. A daily cap is the brake on a runaway loop.
-- **Decide what a spent budget does.** Under `on_budget_exhausted = block` the agent's next request gets a 403 and its task stops partway. `alert` lets it finish and flags the overrun (`x-garmr-budget-over-limit: true`). Handle 403 in the agent as final; don't retry it. An agent can read `x-garmr-budget-remaining-usd` on each response to stop before the cap, or call `GET /garmr/v1/budget`.
+- **Decide what a spent budget does.** Under `on_budget_exhausted = block` the agent's next request gets a 403 and its task stops partway. `alert` lets it finish and flags the overrun (`x-garmr-budget-over-limit: true`). Handle 403 in the agent as final; don't retry it. An agent can read `x-garmr-budget-remaining-usd` on each response to stop before the cap, `x-garmr-cost-usd` for what each request cost (see [what a request cost](#what-a-request-cost)), or call `GET /garmr/v1/budget`.
 - **Keep the key in a secret manager** and inject it at run time; never bake it into an image or a prompt.
 - **Reach Garmr privately, behind TLS.** Garmr speaks plain HTTP; put a TLS-terminating proxy in front and keep both on a private network the agent runtime can reach.
 - **Sizing:** agents keep many requests open at once. See [capacity](operations.md#capacity) and the [sizing example](operations.md#sizing-example).

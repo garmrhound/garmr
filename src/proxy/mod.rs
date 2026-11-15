@@ -32,7 +32,7 @@ use axum::{
     http::{HeaderMap, HeaderName, HeaderValue, StatusCode},
     response::Response,
 };
-use futures_util::TryStreamExt;
+use futures_util::{StreamExt, TryStreamExt};
 use time::UtcDateTime;
 
 pub use self::chat::chat_completions;
@@ -41,11 +41,11 @@ use crate::{
     AppState,
     budget::{
         AdmitFacts, AdmitRequest, BudgetGate, BudgetView, RequestFacts,
-        headers::{refusal_headers, view_headers},
+        headers::{Cost, cost_headers, refusal_headers, view_headers},
     },
     error::{ErrorShape, GatewayError, REASON_HEADER, ReasonCode, reason_header},
     identity::Identity,
-    metering::{Meter, MeteredBody},
+    metering::{Meter, MeteredBody, ReadBody},
     metrics::Metrics,
     provider::{
         Provider, WireFormat,
@@ -212,7 +212,7 @@ impl<'a> Exchange<'a> {
             return with_view(recorder.fail(error, Some(status), false), view);
         }
         // After the upstream allowlist, so only Garmr sets these.
-        with_view(self.relay(response, recorder), view)
+        with_view(self.relay(response, recorder).await, view)
     }
 
     /// The request to the provider's fixed endpoint.
@@ -236,11 +236,11 @@ impl<'a> Exchange<'a> {
             .await
     }
 
-    /// The provider's answer, streamed back as it arrives and metered on
-    /// the way, with the format's allowlisted headers. An error from a
-    /// provider whose error bodies aren't passed on
+    /// The provider's answer, metered on the way, with the format's
+    /// allowlisted headers and Garmr's cost headers (see [`costed`]). An
+    /// error from a provider whose error bodies aren't passed on
     /// ([`Provider::passes_upstream_error_bodies`]) gets a static body.
-    fn relay(&self, response: reqwest::Response, recorder: UsageRecorder) -> Response {
+    async fn relay(&self, response: reqwest::Response, recorder: UsageRecorder) -> Response {
         let format = self.provider.format();
         let status = response.status();
         let headers = client_response_headers(format, response.headers());
@@ -257,16 +257,60 @@ impl<'a> Exchange<'a> {
             let body =
                 futures_util::stream::iter([Ok::<_, std::convert::Infallible>(Bytes::from(body))]);
             let headers = replaced_error_headers(&headers);
-            return streamed(
+            return costed(
                 MeteredBody::new(body, meter, status, recorder),
                 status,
                 headers,
-            );
+            )
+            .await;
         }
         let upstream_body = Box::pin(response.bytes_stream().map_err(reqwest::Error::without_url));
         let metered = MeteredBody::new(upstream_body, meter, status, recorder);
-        streamed(metered, status, headers)
+        costed(metered, status, headers).await
     }
+}
+
+/// The response for a metered body, with `x-garmr-cost-usd` (Decision 3
+/// of the milestone 4b plan):
+/// - an error status: what it settles at (nothing), known before the body;
+/// - a JSON body: read whole first (up to `MAX_METERED_JSON_BYTES`), so the
+///   header is what it settles at; it is then sent once, whole;
+/// - anything else (a stream, a body past the cap, a failed read): the
+///   admission estimate, and the body streams as it arrives.
+async fn costed<S, E>(body: MeteredBody<S>, status: StatusCode, headers: HeaderMap) -> Response
+where
+    S: futures_util::Stream<Item = Result<Bytes, E>> + Unpin + Send + 'static,
+    E: Into<axum::BoxError> + std::fmt::Debug + Send + 'static,
+{
+    if let Some(cost) = body.cost_before_body() {
+        return with_cost(streamed(body, status, headers), cost);
+    }
+    let estimate = body.estimated_cost();
+    if !body.reads_whole() {
+        return with_cost(streamed(body, status, headers), estimate);
+    }
+    match body.read_whole().await {
+        ReadBody::Whole { body, cost } => {
+            let mut response = Response::new(Body::from(body));
+            *response.status_mut() = status;
+            *response.headers_mut() = headers;
+            with_cost(response, cost)
+        }
+        ReadBody::Partial { read, rest } => {
+            let body = futures_util::stream::iter(read).chain(rest);
+            with_cost(streamed(body, status, headers), estimate)
+        }
+    }
+}
+
+/// Adds the cost headers, replacing any already there.
+fn with_cost(mut response: Response, cost: Cost) -> Response {
+    for (name, value) in cost_headers(cost) {
+        if let Some(name) = name {
+            response.headers_mut().insert(name, value);
+        }
+    }
+    response
 }
 
 /// A response whose body is `body`, streamed.

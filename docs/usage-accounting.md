@@ -7,7 +7,7 @@ Budgets are charged from usage records, so the pieces that produce them are buil
 ```mermaid
 flowchart LR
     UP["Provider response<br/>bytes (Anthropic or OpenAI Chat)"] --> MB["MeteredBody<br/>(wraps the body)"]
-    MB -- "same bytes,<br/>unbuffered" --> Client["Client"]
+    MB -- "same bytes: streams unbuffered,<br/>JSON whole once read (8 MiB cap)" --> Client["Client"]
     MB -- "copy of each chunk" --> Meter["Meter<br/>Sse / ChatSse / Json / Unmetered"]
     Meter -- "at end or drop" --> BR["BodyReport<br/>usage, outcome, body_end,<br/>uncertain"]
     BR --> Rec["UsageRecorder<br/>+ identity, model, request ID,<br/>statuses, latency"]
@@ -161,6 +161,20 @@ The `x-garmr-budget-*` headers on a response (see [clients](clients.md#seeing-wh
 - **Settlement comes later.** The next response shows the spend as settled by then, which may differ. A response is never updated afterwards, so a long stream shows the figure it started with.
 
 The headers are computed from team and developer budgets only. The organisation's budget is never in them, so a header can show money left while the org cap still refuses (see [clients](clients.md#seeing-what-is-left)).
+
+## Cost in headers
+
+`x-garmr-cost-usd` and `x-garmr-cost-basis` (see [clients](clients.md#what-a-request-cost)) say what a request counts. Where the figure is final, it comes from the same `budget_spend` that the ledger and memory sinks apply, run on the record just before the sink gets it, so the header equals the settle entry's `amount_micros`:
+
+| Response | When the cost is known | Header | Basis |
+|---|---|---|---|
+| Error Garmr writes (`UsageRecorder::fail`): refusal, bad body, upstream timeout | before the response | what the record settles at | `settled` |
+| Upstream error status (`Unmetered`, not uncertain) | from the status alone | `0` | `settled` |
+| 2xx JSON up to `MAX_METERED_JSON_BYTES` (`Meter::Json`) | after the whole body is read, before the headers leave | what the record settles at | `settled` |
+| 2xx stream, a JSON body past the cap, a read that fails, any other unmetered 2xx | after the headers | the admission's `estimated_cost` | `estimate` |
+| A forwarded model nothing prices (`Admission::unpriced`, or a settlement noted `unpriced`) | either | `0` | `unpriced` |
+
+Reading a JSON body first (`MeteredBody::read_whole`) keeps each chunk as it arrives (a refcounted `Bytes`, not a copy); at the end the chunks are joined, the meter reads that one buffer, and the same buffer is sent once, whole. The meter keeps no copy of its own, so the body is in memory once, as it was when streamed (twice only while the chunks are joined). Past the cap the chunks read so far are sent, then the rest as it arrives, still metered. If the client leaves while the body is read, the body's `Drop` reports `client_gone` as before. A stream is never read first.
 
 ## When is usage "uncertain"?
 
