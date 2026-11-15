@@ -13,7 +13,7 @@ use futures_util::future::BoxFuture;
 use garmr::{
     budget::{
         Admission, AdmitError, AdmitRequest, AllowAll, BudgetGate, BudgetScope, BudgetView,
-        DEFAULT_SERVER_TOOL_USES, Remaining, estimate,
+        DEFAULT_SERVER_TOOL_USES, Remaining,
     },
     identity::Identity,
     money::Micros,
@@ -56,6 +56,15 @@ impl FakeGate {
             calls: AtomicUsize::new(0),
             prices: prices(),
             delay: Duration::ZERO,
+        })
+    }
+
+    /// Like [`FakeGate::new`], pricing from `prices` (another provider's
+    /// book) instead of Anthropic's.
+    pub fn priced_by(enforcement: Enforcement, limit: Micros, prices: Arc<PriceBook>) -> Arc<Self> {
+        Arc::new(Self {
+            prices,
+            ..Arc::into_inner(Self::new(enforcement, limit)).expect("fresh")
         })
     }
 
@@ -110,14 +119,18 @@ impl FakeGate {
         if let Some(refusal) = self.refusal {
             return Err(refusal);
         }
-        let costed = estimate::cost(
-            &self.prices,
-            request.facts,
-            request.body_len,
-            request.started_at,
-            DEFAULT_SERVER_TOOL_USES,
-        )
-        .map_err(|_| AdmitError::Unpriceable)?;
+        if request.provider != self.prices.catalog().provider() {
+            return Err(AdmitError::NoPriceBook);
+        }
+        let costed = request
+            .facts
+            .cost(
+                &self.prices,
+                request.body_len,
+                request.started_at,
+                DEFAULT_SERVER_TOOL_USES,
+            )
+            .map_err(|_| AdmitError::Unpriceable)?;
         let exhausted = AdmitError::Exhausted {
             scope: BudgetScope::Developer,
             period: Period::Daily,

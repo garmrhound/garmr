@@ -1,6 +1,7 @@
 //! Budget admission: whether a request may be sent, decided before it is.
 //!
-//! The proxy parses the request's [`RequestFacts`], then asks the
+//! The proxy parses the request's facts ([`AdmitFacts`]: Anthropic's
+//! [`RequestFacts`] or OpenAI Chat's [`ChatFacts`]), then asks the
 //! [`BudgetGate`] to admit it. An [`Admission`] is the request's ticket: it
 //! rides in the usage recorder into the usage record, so the spend can be
 //! settled exactly once when the response ends (Task 10).
@@ -27,7 +28,9 @@ use crate::{
     money::Micros,
     period::Period,
     policy::Enforcement,
+    pricing::Unpriced,
     pricing::{Estimate, PriceBook},
+    provider::openai::{ChatFacts, RequestedModel},
     request_id::RequestId,
 };
 
@@ -42,12 +45,63 @@ pub struct AdmitRequest<'a> {
     /// The slug of the provider the request goes to: it is priced from
     /// that provider's book, and refused if there is none.
     pub provider: &'a str,
-    pub facts: &'a RequestFacts,
+    pub facts: &'a AdmitFacts,
     /// The request body's length in bytes, for the input estimate.
     pub body_len: usize,
     /// When the request started: it is priced, and its spend counted, as of
     /// this moment, even if it ends in a later period.
     pub started_at: UtcDateTime,
+}
+
+/// A request's facts, in the wire format it arrived in. Admission sizes
+/// and prices it from these; nothing else about the format reaches it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AdmitFacts {
+    /// `POST /v1/messages`.
+    Messages(RequestFacts),
+    /// `POST /v1/chat/completions`.
+    Chat(ChatFacts),
+}
+
+impl AdmitFacts {
+    /// The requested model as a label, for the ledger and logs only.
+    #[must_use]
+    pub fn model_label(&self) -> Option<&str> {
+        match self {
+            Self::Messages(facts) => facts.model.as_deref(),
+            Self::Chat(facts) => facts.model().map(RequestedModel::label),
+        }
+    }
+
+    /// Sizes and prices the request at `at` ([`estimate::cost`] or
+    /// [`estimate::cost_chat`]).
+    ///
+    /// # Errors
+    /// As those functions.
+    pub fn cost(
+        &self,
+        prices: &PriceBook,
+        body_len: usize,
+        at: UtcDateTime,
+        default_tool_uses: u64,
+    ) -> Result<estimate::Costed, Unpriced> {
+        match self {
+            Self::Messages(facts) => estimate::cost(prices, facts, body_len, at, default_tool_uses),
+            Self::Chat(facts) => estimate::cost_chat(prices, facts, body_len, at),
+        }
+    }
+}
+
+impl From<RequestFacts> for AdmitFacts {
+    fn from(facts: RequestFacts) -> Self {
+        Self::Messages(facts)
+    }
+}
+
+impl From<ChatFacts> for AdmitFacts {
+    fn from(facts: ChatFacts) -> Self {
+        Self::Chat(facts)
+    }
 }
 
 /// A request's ticket: how it was admitted and what was held for it.
@@ -167,6 +221,11 @@ pub enum AdmitError {
     /// The requested model has no price, and the policy is block.
     #[error("model not priced")]
     ModelNotPriced,
+    /// The request's provider has no price book, so not even a dearest
+    /// rate to reserve at: refused whatever the policy, never admitted at
+    /// $0. The client sees [`AdmitError::ModelNotPriced`]'s response.
+    #[error("no price book for the provider")]
+    NoPriceBook,
     /// The estimate's amount doesn't fit; only absurd catalogs get here.
     #[error("estimate cannot be priced")]
     Unpriceable,
@@ -179,7 +238,7 @@ impl From<AdmitError> for GatewayError {
                 Self::BudgetExhausted(exhausted_message(scope, period))
             }
             AdmitError::StoreUnavailable => Self::BudgetUnavailable,
-            AdmitError::ModelNotPriced => Self::ModelNotPriced,
+            AdmitError::ModelNotPriced | AdmitError::NoPriceBook => Self::ModelNotPriced,
             AdmitError::Unpriceable => Self::Unpriceable,
         }
     }
@@ -256,35 +315,36 @@ impl BudgetGate for AllowAll {
                 provider = request.provider,
                 "no price book for the request's provider"
             );
-            return Box::pin(std::future::ready(Err(AdmitError::ModelNotPriced)));
+            return Box::pin(std::future::ready(Err(AdmitError::NoPriceBook)));
         }
-        let admitted = estimate::cost(
-            &self.prices,
-            request.facts,
-            request.body_len,
-            request.started_at,
-            self.default_tool_uses,
-        )
-        .map(|costed| Admission {
-            enforcement: Enforcement::Loose,
-            started_at: request.started_at,
-            estimate: costed.estimate,
-            estimated_cost: costed.amount,
-            held: Micros::ZERO,
-            held_tokens: 0,
-            model_listed: costed.model_listed,
-            over_limit: false,
-            during_outage: false,
-            view: BudgetView::default(),
-            prices: Arc::clone(&self.prices),
-        })
-        .map_err(|unpriced| {
-            tracing::warn!(
-                reason = unpriced.as_str(),
-                "cannot price a request's estimate"
-            );
-            AdmitError::Unpriceable
-        });
+        let admitted = request
+            .facts
+            .cost(
+                &self.prices,
+                request.body_len,
+                request.started_at,
+                self.default_tool_uses,
+            )
+            .map(|costed| Admission {
+                enforcement: Enforcement::Loose,
+                started_at: request.started_at,
+                estimate: costed.estimate,
+                estimated_cost: costed.amount,
+                held: Micros::ZERO,
+                held_tokens: 0,
+                model_listed: costed.model_listed,
+                over_limit: false,
+                during_outage: false,
+                view: BudgetView::default(),
+                prices: Arc::clone(&self.prices),
+            })
+            .map_err(|unpriced| {
+                tracing::warn!(
+                    reason = unpriced.as_str(),
+                    "cannot price a request's estimate"
+                );
+                AdmitError::Unpriceable
+            });
         Box::pin(std::future::ready(admitted))
     }
 
@@ -404,7 +464,7 @@ mod tests {
                 request_id: &request_id,
                 identity: &identity,
                 provider: crate::provider::ANTHROPIC,
-                facts: &facts,
+                facts: &AdmitFacts::Messages(facts.clone()),
                 body_len: 300,
                 started_at,
             })
@@ -439,13 +499,17 @@ mod tests {
                 request_id: &request_id,
                 identity: &identity,
                 provider: "ollama",
-                facts: &facts,
+                facts: &facts.into(),
                 body_len: 300,
                 started_at: utc_datetime!(2026-11-06 12:00),
             })
             .await;
 
-        // Assert: never admitted at $0.
-        assert_eq!(refused, Err(AdmitError::ModelNotPriced));
+        // Assert: never admitted at $0, and told apart from an unpriced model.
+        assert_eq!(refused, Err(AdmitError::NoPriceBook));
+        assert!(matches!(
+            GatewayError::from(AdmitError::NoPriceBook),
+            GatewayError::ModelNotPriced
+        ));
     }
 }

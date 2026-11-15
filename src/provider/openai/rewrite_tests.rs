@@ -567,9 +567,12 @@ fn every_odd_case_spelling_the_rewrite_relies_on_is_refused_by_the_facts() {
         let result = ChatFacts::parse(body.as_bytes());
 
         // Assert
-        assert_eq!(
-            result.err(),
-            Some(crate::provider::openai::ChatFactsError::OddCaseField)
+        assert!(
+            matches!(
+                result.err(),
+                Some(crate::provider::openai::ChatFactsError::OddCaseField(_))
+            ),
+            "{body}"
         );
     }
 }

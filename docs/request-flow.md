@@ -1,13 +1,13 @@
 # Request flow
 
-Sequence diagrams for `POST /v1/messages`. The participants are the same in every diagram:
+Sequence diagrams for `POST /v1/messages`, and for `POST /v1/chat/completions` (section 8), which shares its core. The participants are the same in every diagram:
 
 | Participant | Code |
 |---|---|
 | Client | A developer's SDK or curl |
 | RequestId | `request_id::assign_request_id` middleware |
 | Auth | `auth::require_identity` middleware, using the `KeyStore` |
-| Handler | `proxy::messages` |
+| Handler | `proxy::messages` (or `proxy::chat_completions`, section 8); both run the shared core, `proxy::Exchange` |
 | Recorder | `record::UsageRecorder`, the per-request guard |
 | Gate | `budget::BudgetGate`, which admits or refuses each request before it is sent (`store::PgBudgetGate`: limits and policies from the in-memory snapshot, spend counters from Postgres) |
 | Anthropic | The upstream API, reached over HTTPS with the operator key |
@@ -304,6 +304,40 @@ sequenceDiagram
 
 A connection lost during the read marks the store down, and the answer comes from memory, as admission does. A busy read gives the same 503 as the first case.
 
+## 8. OpenAI Chat: `POST /v1/chat/completions`
+
+The same core as `/v1/messages` (recorder, admission task, send, status check, metering, budget headers, one record). What differs: the facts are OpenAI Chat's, the provider is routed by the exact model name, the body is rewritten after admission, the header allowlists and request-ID header are OpenAI's, and every error, authentication's included (`auth::require_identity_openai`), is in OpenAI's shape.
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant C as Client (OpenAI SDK)
+    participant A as Auth (OpenAI shape)
+    participant H as Handler
+    participant Rec as Recorder
+    participant G as Gate
+    participant P as Provider (OpenAI, vLLM, Ollama)
+    participant B as Body
+
+    C->>A: POST /v1/chat/completions<br/>Authorization: Bearer sk-garmr-…
+    A->>A: same key rules as /v1/messages<br/>401 invalid_api_key in OpenAI's shape
+    A->>H: request + identity + request ID
+    H->>Rec: start(…), error shape OpenAI
+    H->>H: ChatFacts::parse (blocking thread above 1 MiB)<br/>bad field → 400 with its param
+    H->>H: providers.route(OpenAiChat, model.exact)<br/>none (unlisted, Claude, malformed, missing) → 404 model_not_found
+    H->>Rec: with_model(label), with_provider(slug)
+    H->>H: ChatRewrite::for_provider (a config gap → 500, nothing held)
+    H->>G: admit(provider = slug, chat estimate)
+    G-->>H: ticket + view (or 403 insufficient_quota / 503)
+    H->>H: rewrite.apply(body): include_usage on streams,<br/>max_tokens for config-priced providers<br/>failure → 500, record not_sent: the hold is released
+    H->>P: POST {base_url}/chat/completions<br/>content-type, accept + the provider's Bearer key (or none)<br/>Content-Length of the rewritten body
+    P-->>H: 200 JSON or SSE + x-request-id
+    H->>H: Meter::for_response(OpenAiChat): chat_summary or ChatSseParser<br/>a non-2xx from a self-hosted provider: body dropped unread,<br/>status kept, static upstream_error body (retry-after, x-ratelimit-* kept)
+    H->>B: wrap the body, move the Recorder into it
+    H-->>C: OpenAI's allowlisted headers + x-garmr-budget-*<br/>(an upstream x-garmr-* is dropped; 401/403 → 502)
+    B->>Rec: finish_body(report): usage, the usage chunk passed through
+```
+
 ## Status codes at a glance
 
 | Situation | Client sees | `upstream_status` | Usage record? |
@@ -330,3 +364,10 @@ A connection lost during the read marks the store down, and the answer comes fro
 | Anthropic rejects operator key | 502 | 401 / 403 | yes |
 | Anthropic redirects | 502 | 3xx | yes |
 | Other Anthropic errors (400, 429, 500, 529…) | passed through | same | yes, no usage |
+| `/v1/chat/completions`: any of the above | the same status, in OpenAI's shape (`{"error":{"message","type","param","code"}}`), with the same retry headers; a budget refusal is `insufficient_quota` | as above | as above |
+| `/v1/chat/completions`: no provider for the model (unlisted, a Claude model, malformed or missing) | 404 `model_not_found`, `param: model` | none | yes, no ticket |
+| `/v1/chat/completions`: a refused field (odd-case key, `n`, `audio`, …) | 400 `invalid_request_error` with its `param` | none | yes, no ticket |
+| `/v1/chat/completions`: the body can't be rewritten | 500 `server_error`; the hold is released (`not_sent`) | none | yes |
+| Either route: a body over 1 MiB waits more than 1 s for one of the 8 large-body permits | 503, `x-should-retry: true`, `retry-after: 1`; on chat after admission, the hold is released (`not_sent`) | none | yes |
+| `/v1/chat/completions`: a hosted provider (OpenAI) answers with an error | passed through | same | yes, no usage |
+| `/v1/chat/completions`: a self-hosted provider (vLLM, Ollama) answers with an error | the same status with a static OpenAI-shape body (`upstream_error`; `code` `rate_limit_exceeded`, `client_error` or `server_error`); only `retry-after`, `x-ratelimit-*` and `x-request-id` kept; logged at warn with status and provider, never the body | same | yes, no usage |

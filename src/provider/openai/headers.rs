@@ -3,7 +3,7 @@
 //! directions are allowlists, so the gateway key, cookies, proxy headers
 //! and a client's `OpenAI-Organization` or `OpenAI-Project` never cross.
 //!
-//! No route uses these yet; `POST /v1/chat/completions` (Task 8) will.
+//! `POST /v1/chat/completions` uses them (`proxy`).
 
 use axum::http::{HeaderMap, HeaderName, HeaderValue, header};
 

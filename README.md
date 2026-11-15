@@ -74,6 +74,21 @@ client = anthropic.Anthropic(
 )
 ```
 
+OpenAI SDK clients point `base_url` at Garmr's `/v1` and use the same gateway key; the model name picks the provider (an `openai_chat` entry under `[[providers]]`):
+
+```python
+from openai import OpenAI
+
+client = OpenAI(
+    base_url="http://127.0.0.1:8080/v1",
+    api_key="sk-garmr-...",  # the gateway key, not an OpenAI key
+)
+client.chat.completions.create(
+    model="gpt-6-astra",
+    messages=[{"role": "user", "content": "Hello"}],
+)
+```
+
 `Authorization: Bearer sk-garmr-...` works as well as `x-api-key`. Send one of them; if both are present they must carry the same key. [Connecting clients](docs/clients.md) covers Claude Code (including managed settings that keep developers from going around Garmr), the SDKs and agents.
 
 ## Container
@@ -193,20 +208,22 @@ Records never contain prompts, responses or keys. Requests with a bad gateway ke
 - **Remaining-budget headers are estimates.** They are taken at admission, and under `strict` they already exclude the request's own hold, so they err low. Settlement corrects spend later, and a response is never updated after it starts.
 - **Strict reserves the most a request could cost.** Every request holds its full `max_tokens` (and the estimate of its input) until it settles, so near a cap a large request can be refused even when its real cost would fit. Loose never refuses for that, but can overshoot a cap by whatever is in flight when it runs out.
 - **Prices change only with releases.** The built-in catalogs (`catalog/anthropic.toml`, `catalog/openai.toml`) are updated by hand from each provider's pricing page; until the pricing API exists, a price change needs a new release or an org price override. Self-hosted providers take their rates from config.
+- **Large bodies are parsed a few at a time.** Bodies over 1 MiB are parsed (and rewritten) on blocking threads, at most 8 at once per gateway across both routes; a request that waits more than a second for its turn gets a retryable `503` (`x-should-retry: true`, `retry-after: 1`).
 - **Overrides on OpenAI-format providers are discount-only.** The admin API still accepts an override with rates for them, but the gateway ignores the whole override, its discount included, and logs a warning once per org and override version. Use a discount-only override instead.
 
 ## API surface
 
 | Route | Auth | Notes |
 |---|---|---|
-| `POST /v1/messages` | gateway key | Anthropic Messages API, streaming and non-streaming. |
+| `POST /v1/messages` | gateway key | Anthropic Messages API, streaming and non-streaming. Always the `anthropic` provider. |
+| `POST /v1/chat/completions` | gateway key | OpenAI Chat Completions, streaming and non-streaming, passed through to the `openai_chat` provider that lists the requested model (exact name; no fallback). An unrouted model, a Claude model included, is `404 model_not_found` (translation is milestone 5). Garmr changes only two fields: `stream_options.include_usage` is forced on for streams, and a self-hosted (config-priced) provider gets `max_tokens` capped at what was reserved, with `max_completion_tokens` removed. Errors, authentication's included, are in OpenAI's shape. A provider's own error answer is passed through from a hosted (catalog-priced) provider such as OpenAI; from a self-hosted (config-priced) one such as vLLM or Ollama, only its status, `retry-after`, `x-ratelimit-*` and `x-request-id` come back, with a static `upstream_error` body, since its text may name internal hosts. |
 | `GET /garmr/v1/budget` | gateway key | The caller's own and team budgets: what is left, in dollars and tokens, and the tightest of each. Never the org's. Bounded to a quarter of the database pool (four at most) per gateway. See [connecting clients](docs/clients.md#seeing-what-is-left). |
 | `GET /healthz` | none | Returns `ok`. |
-| anything else | none | `404 not_found_error`. Logged as "no such route" with the method and path (never the query; a segment that looks like a key, or is over 32 bytes, is `<redacted>`), at most one line a second, so you can see what clients ask for. |
+| anything else | none | `404 not_found_error` (Anthropic's shape). Logged as "no such route" with the method and path (never the query; a segment that looks like a key, or is over 32 bytes, is `<redacted>`), at most one line a second, so you can see what clients ask for. |
 | `GET /metrics` | none, or `GARMR_METRICS_TOKEN` | Only on the metrics listener (`[metrics] listen_addr`, default `127.0.0.1:9464`, off unless configured). Prometheus text format, from memory, so it works while Postgres is down. See [metrics](docs/operations.md#metrics). |
 | `/admin/v1/…` | admin token or admin key | Only on the admin listener (`[admin] listen_addr`). Orgs, teams, developers, memberships, keys, admin keys, budgets, policies and price overrides; current spend, the price catalog and the audit log. Described in [`docs/admin-api.openapi.yaml`](docs/admin-api.openapi.yaml); see [operations](docs/operations.md#admin-api). |
 
-Errors use Anthropic's error shape (`{"type":"error","error":{"type":…,"message":…}}`), so SDKs handle them as usual. Every response carries `x-garmr-request-id`, and Anthropic's own `request-id` header is passed through. An admitted response also carries `x-garmr-budget-remaining-usd` and related headers for the caller's tightest own or team budget. A budget refusal sends `x-should-retry: false`; a briefly unavailable store sends `x-should-retry: true` with `retry-after: 1`.
+Errors use Anthropic's error shape (`{"type":"error","error":{"type":…,"message":…}}`), so SDKs handle them as usual; on `/v1/chat/completions` they use OpenAI's (`{"error":{"message","type","param","code"}}`: `invalid_api_key` for a bad key, `model_not_found`, a 400 naming its `param`, and `insufficient_quota` with status 403 for a budget refusal). Every response carries `x-garmr-request-id`, and the provider's own request ID header (`request-id`, or OpenAI's `x-request-id`) is passed through. An admitted response also carries `x-garmr-budget-remaining-usd` and related headers for the caller's tightest own or team budget. A budget refusal sends `x-should-retry: false`; a briefly unavailable store sends `x-should-retry: true` with `retry-after: 1`.
 
 ## How it works
 

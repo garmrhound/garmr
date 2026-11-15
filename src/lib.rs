@@ -56,7 +56,7 @@ pub struct AppState {
     /// Resolves gateway keys to identities.
     pub keys: Arc<dyn KeyStore>,
     /// Every provider, with the operator's keys. `/v1/messages` goes to
-    /// `anthropic`.
+    /// `anthropic`; `/v1/chat/completions` routes by model.
     pub providers: Arc<Providers>,
     /// Receives one usage record per authenticated request.
     pub usage_sink: Arc<dyn UsageSink>,
@@ -66,6 +66,9 @@ pub struct AppState {
     budget_reads: Arc<Semaphore>,
     /// Counts admissions; `main` shares it with the metrics listener.
     pub metrics: Arc<Metrics>,
+    /// Bounds the large bodies parsed or rewritten at once, both routes
+    /// ([`proxy::MAX_CONCURRENT_LARGE_BODIES`]).
+    large_bodies: proxy::LargeBodies,
 }
 
 impl AppState {
@@ -98,6 +101,16 @@ impl AppState {
             budget,
             budget_reads: Arc::new(Semaphore::new(my_budget::MAX_CONCURRENT_BUDGET_READS)),
             metrics: Arc::new(Metrics::new(false)),
+            large_bodies: proxy::LargeBodies::default(),
+        }
+    }
+
+    /// Allows `permits` large bodies to be parsed or rewritten at once.
+    #[must_use]
+    pub fn with_large_bodies(self, permits: usize) -> Self {
+        Self {
+            large_bodies: proxy::LargeBodies::new(permits),
+            ..self
         }
     }
 
@@ -126,12 +139,21 @@ impl AppState {
 /// Builds the HTTP router. `main` and the integration tests both use this.
 pub fn build_app(state: AppState) -> Router {
     // Everything under `/v1` and `/garmr/v1` needs a gateway key; `/healthz`
-    // does not.
-    let api = Router::new()
+    // does not. Each route's errors, authentication's included, are in its
+    // clients' shape: OpenAI's on `/v1/chat/completions`, else Anthropic's.
+    let anthropic_shaped = Router::new()
         .route("/v1/messages", post(proxy::messages))
         .route("/garmr/v1/budget", get(my_budget::my_budget))
-        .layer(DefaultBodyLimit::max(proxy::MAX_REQUEST_BODY_BYTES))
         .route_layer(from_fn_with_state(state.clone(), auth::require_identity));
+    let openai_shaped = Router::new()
+        .route("/v1/chat/completions", post(proxy::chat_completions))
+        .route_layer(from_fn_with_state(
+            state.clone(),
+            auth::require_identity_openai,
+        ));
+    let api = anthropic_shaped
+        .merge(openai_shaped)
+        .layer(DefaultBodyLimit::max(proxy::MAX_REQUEST_BODY_BYTES));
 
     Router::new()
         .route("/healthz", get(healthz))

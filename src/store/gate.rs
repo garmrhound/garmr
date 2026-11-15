@@ -45,8 +45,8 @@ use super::{
 };
 use crate::{
     budget::{
-        Admission, AdmitError, AdmitRequest, BudgetGate, BudgetScope, BudgetView, estimate,
-        rules::OrgRules, settle::DURING_OUTAGE_FLAG,
+        Admission, AdmitError, AdmitRequest, BudgetGate, BudgetScope, BudgetView, rules::OrgRules,
+        settle::DURING_OUTAGE_FLAG,
     },
     control::ControlCache,
     identity::Identity,
@@ -162,28 +162,25 @@ impl PgBudgetGate {
             return Err(AdmitError::StoreUnavailable);
         };
         let team_policies = rules.policies(identity.team_id, at);
-        // No book means no price: refuse, never admit at $0.
+        // No book means no price: refuse, never admit at $0. Counted in
+        // `admit`, as its own reason.
         let Some(prices) = rules.prices.get(request.provider) else {
             tracing::warn!(
                 provider = request.provider,
                 "no price book for the request's provider"
             );
-            return Err(AdmitError::ModelNotPriced);
+            return Err(AdmitError::NoPriceBook);
         };
-        let costed = estimate::cost(
-            prices,
-            request.facts,
-            request.body_len,
-            at,
-            self.default_tool_uses,
-        )
-        .map_err(|unpriced| {
-            tracing::warn!(
-                reason = unpriced.as_str(),
-                "cannot price a request's estimate"
-            );
-            AdmitError::Unpriceable
-        })?;
+        let costed = request
+            .facts
+            .cost(prices, request.body_len, at, self.default_tool_uses)
+            .map_err(|unpriced| {
+                tracing::warn!(
+                    reason = unpriced.as_str(),
+                    "cannot price a request's estimate"
+                );
+                AdmitError::Unpriceable
+            })?;
         if !costed.model_listed && team_policies.on_unknown_model == UnknownModel::Block {
             return Err(AdmitError::ModelNotPriced);
         }
@@ -241,7 +238,7 @@ impl PgBudgetGate {
         let hold = (admission.enforcement == Enforcement::Strict).then(|| OutageHold {
             request_id: request.request_id.as_str().to_owned(),
             identity: Arc::new(request.identity.clone()),
-            model: request.facts.model.clone(),
+            model: request.facts.model_label().map(str::to_owned),
             admission: admission.clone(),
         });
         let Judged { over_limit, view } =
@@ -475,6 +472,7 @@ impl BudgetGate for PgBudgetGate {
                 // with their reason.
                 Err(AdmitError::Exhausted { .. }) => self.outage.refused(Refusal::Exhausted),
                 Err(AdmitError::ModelNotPriced) => self.outage.refused(Refusal::ModelNotPriced),
+                Err(AdmitError::NoPriceBook) => self.outage.refused(Refusal::NoPriceBook),
                 Err(AdmitError::Unpriceable) => self.outage.refused(Refusal::Unpriceable),
                 Err(AdmitError::StoreUnavailable) => {}
             }
@@ -549,7 +547,7 @@ async fn prepare_reservation(
     let reserve = Reserve {
         request_id: request.request_id.as_str(),
         identity: request.identity,
-        model: request.facts.model.as_deref(),
+        model: request.facts.model_label(),
         admission,
         flags,
     };

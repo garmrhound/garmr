@@ -13,7 +13,8 @@ use fixtures::{ALICE_KEY, Tenant, catalog, conn, ctx, tenant};
 use garmr::{
     admin::{self, BudgetLimit, BudgetTarget, NewBudget, NewDeveloper, NewPolicy},
     budget::{
-        Admission, AdmitError, AdmitRequest, BudgetGate, BudgetScope, RequestFacts, estimate,
+        Admission, AdmitError, AdmitFacts, AdmitRequest, BudgetGate, BudgetScope, RequestFacts,
+        estimate,
     },
     control::ControlCache,
     identity::{Identity, hash_key},
@@ -87,7 +88,7 @@ async fn admit_as(
         request_id: id,
         identity: who,
         provider: garmr::provider::ANTHROPIC,
-        facts: &facts,
+        facts: &AdmitFacts::from(facts.clone()),
         body_len: body().len(),
         started_at: UtcDateTime::now(),
     })
@@ -688,7 +689,7 @@ async fn an_unpriced_model_is_refused_only_under_the_block_policy(pool: PgPool) 
             request_id: &RequestId::generate(),
             identity: &who,
             provider: garmr::provider::ANTHROPIC,
-            facts: &facts,
+            facts: &AdmitFacts::from(facts.clone()),
             body_len: 60,
             started_at: UtcDateTime::now(),
         })
@@ -711,7 +712,20 @@ async fn a_provider_without_a_price_book_is_refused_and_holds_nothing(pool: PgPo
     let mut conn = conn(&pool).await;
     tenant(&mut conn, "acme", ALICE_KEY).await;
     let who = identity(&pool, ALICE_KEY).await;
-    let gate = gate(&pool).await;
+    let metrics = Arc::new(Metrics::new(false));
+    let outage = Arc::new(Outage::new(64));
+    outage.attach_metrics(Arc::clone(&metrics));
+    let snapshot = PgStore::from_pool(pool.clone())
+        .load_snapshot(&catalog())
+        .await
+        .expect("snapshot");
+    let gate = PgBudgetGate::new(
+        PgStore::from_pool(pool.clone()),
+        Arc::new(ControlCache::new(snapshot)),
+        10,
+        Duration::from_secs(5),
+        outage,
+    );
     let facts = RequestFacts::parse(body().as_bytes()).expect("facts");
 
     // Act
@@ -720,16 +734,25 @@ async fn a_provider_without_a_price_book_is_refused_and_holds_nothing(pool: PgPo
             request_id: &RequestId::generate(),
             identity: &who,
             provider: "ollama",
-            facts: &facts,
+            facts: &AdmitFacts::from(facts.clone()),
             body_len: body().len(),
             started_at: UtcDateTime::now(),
         })
         .await;
 
-    // Assert: refused, never admitted at $0.
-    assert_eq!(outcome(refused), Err(AdmitError::ModelNotPriced));
+    // Assert: refused, never admitted at $0, and counted as its own reason.
+    assert_eq!(outcome(refused), Err(AdmitError::NoPriceBook));
     assert_eq!(count(&pool, "SELECT count(*) FROM ledger_entries").await, 0);
     assert_eq!(spent_today(&pool, &who).await, None);
+    let text = render(&metrics, &Gauges::default());
+    assert!(
+        text.contains("garmr_admission_refusals_total{reason=\"no_price_book\"} 1\n"),
+        "{text}"
+    );
+    assert!(
+        text.contains("garmr_admission_refusals_total{reason=\"model_not_priced\"} 0\n"),
+        "{text}"
+    );
 }
 
 #[sqlx::test]
@@ -1362,7 +1385,7 @@ async fn an_unpriced_model_refusal_is_counted(pool: PgPool) {
             request_id: &RequestId::generate(),
             identity: &who,
             provider: garmr::provider::ANTHROPIC,
-            facts: &facts,
+            facts: &AdmitFacts::from(facts.clone()),
             body_len: 60,
             started_at: UtcDateTime::now(),
         })

@@ -28,7 +28,7 @@ use axum::{
 
 use crate::{
     AppState,
-    error::GatewayError,
+    error::{ErrorShape, GatewayError},
     identity::{Identity, KEY_PREFIX, MAX_KEY_LEN},
 };
 
@@ -168,13 +168,32 @@ fn mark_credentials_sensitive(headers: &mut HeaderMap) {
 
 /// Middleware: authenticates the request, marks credential headers sensitive
 /// (so debug output redacts them), and stores the [`Identity`] in the request
-/// extensions for handlers further down.
+/// extensions for handlers further down. Refusals are in Anthropic's shape.
 pub async fn require_identity(
     State(state): State<AppState>,
+    request: Request,
+    next: Next,
+) -> Response {
+    identify(&state, request, next, ErrorShape::Anthropic).await
+}
+
+/// [`require_identity`] for `/v1/chat/completions`: the same rules, with
+/// refusals in OpenAI's shape, which its SDKs parse.
+pub async fn require_identity_openai(
+    State(state): State<AppState>,
+    request: Request,
+    next: Next,
+) -> Response {
+    identify(&state, request, next, ErrorShape::OpenAi).await
+}
+
+async fn identify(
+    state: &AppState,
     mut request: Request,
     next: Next,
-) -> Result<Response, GatewayError> {
-    let identity = match authenticate(&state, request.headers()).await {
+    shape: ErrorShape,
+) -> Response {
+    let identity = match authenticate(state, request.headers()).await {
         Ok(identity) => identity,
         Err(error) => {
             // No usage record for unauthenticated requests: this line is the
@@ -193,12 +212,12 @@ pub async fn require_identity(
                     "rejected unauthenticated request"
                 );
             }
-            return Err(error);
+            return error.into_response_as(shape);
         }
     };
     mark_credentials_sensitive(request.headers_mut());
     request.extensions_mut().insert(identity);
-    Ok(next.run(request).await)
+    next.run(request).await
 }
 
 #[cfg(test)]
@@ -413,6 +432,30 @@ mod tests {
         assert_eq!(status, StatusCode::UNAUTHORIZED);
         let json: serde_json::Value = serde_json::from_str(&body).unwrap();
         assert_eq!(json["error"]["type"], "authentication_error");
+    }
+
+    #[tokio::test]
+    async fn the_openai_middleware_refuses_in_openai_s_shape() {
+        // Arrange
+        let state = AppState::new(Arc::new(alice_store()), unused_upstream(), allow_all())
+            .expect("an Anthropic upstream");
+        let app = Router::new()
+            .route("/whoami", get(|| async { "ok" }))
+            .layer(from_fn_with_state(state.clone(), require_identity_openai))
+            .with_state(state);
+
+        // Act
+        let (missing, missing_body) = call(app.clone(), None).await;
+        let bearer = format!("Bearer {ALICE_KEY}");
+        let (valid, _) = call(app, Some(("authorization", &bearer))).await;
+
+        // Assert
+        assert_eq!(missing, StatusCode::UNAUTHORIZED);
+        let json: serde_json::Value = serde_json::from_str(&missing_body).unwrap();
+        assert_eq!(json["error"]["type"], "invalid_request_error");
+        assert_eq!(json["error"]["code"], "invalid_api_key");
+        assert!(json.get("type").is_none(), "not Anthropic's shape: {json}");
+        assert_eq!(valid, StatusCode::OK);
     }
 
     #[tokio::test]

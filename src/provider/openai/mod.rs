@@ -1,7 +1,7 @@
 //! The OpenAI Chat Completions edge ([`WireFormat::OpenAiChat`]): what
 //! Garmr reads from a Chat Completions request before sending it, the one
 //! change it makes to the body ([`rewrite`]), the header allowlists both
-//! ways ([`headers`]), and the usage readers for its JSON ([`usage`]) and
+//! ways ([`headers`]), its error body ([`error`]), and the usage readers for its JSON ([`usage`]) and
 //! SSE ([`sse`]) responses.
 //!
 //! Everything here is specific to OpenAI's wire format. Budgets size the
@@ -10,6 +10,7 @@
 //!
 //! [`WireFormat::OpenAiChat`]: crate::provider::WireFormat::OpenAiChat
 
+pub mod error;
 pub mod facts;
 #[cfg(test)]
 mod facts_tests;

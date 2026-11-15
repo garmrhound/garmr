@@ -520,7 +520,10 @@ fn every_error_is_a_bad_request_naming_its_field() {
     let cases = [
         (ChatFactsError::NotJson, None),
         (ChatFactsError::RepeatedField, None),
-        (ChatFactsError::OddCaseField, None),
+        (
+            ChatFactsError::OddCaseField("max_tokens"),
+            Some("max_tokens"),
+        ),
         (
             ChatFactsError::MaxCompletionTokens,
             Some("max_completion_tokens"),
@@ -542,11 +545,18 @@ fn every_error_is_a_bad_request_naming_its_field() {
 
         // Assert
         assert_eq!(error.param(), param);
-        let GatewayError::BadRequest(message) = gateway else {
-            panic!("{error:?} is not a bad request");
+        let (message, named) = match gateway {
+            GatewayError::BadRequest(message) => (message, None),
+            GatewayError::InvalidField { message, param } => (message, Some(param)),
+            other => panic!("{error:?} is not a bad request: {other:?}"),
         };
         assert_eq!(message, error.to_string());
-        if let Some(param) = param {
+        assert_eq!(named, param, "the param travels with the 400");
+        // An odd-case spelling is named only in `param`: the message is
+        // about the spelling, whichever field it is.
+        if let Some(param) = param
+            && !matches!(error, ChatFactsError::OddCaseField(_))
+        {
             assert!(message.starts_with(param), "{message}");
         }
     }
@@ -559,23 +569,33 @@ fn an_odd_case_spelling_of_a_read_field_is_refused() {
     let kelvin = format!(r#"{{"max_tokens":1,"max_to{}ens":4096}}"#, '\u{212A}');
     let long_s = format!(r#"{{"{}tream":true}}"#, '\u{17F}');
     let bodies = [
-        r#"{"max_tokens":1,"MAX_TOKENS":4096}"#,
-        r#"{"N":128}"#,
-        r#"{"Model":"gpt-6-luna"}"#,
-        r#"{"Max_Completion_Tokens":5}"#,
-        r#"{"Stream":true}"#,
-        r#"{"Messages":[]}"#,
-        r#"{"Web_Search_Options":{}}"#,
-        r#"{"stream_options":{"Include_Usage":false}}"#,
-        r#"{"tools":[{"Type":"web_search"}]}"#,
-        r#"{"tools":[{"type":"function","TYPE":"code_interpreter"}]}"#,
-        kelvin.as_str(),
-        long_s.as_str(),
+        (r#"{"max_tokens":1,"MAX_TOKENS":4096}"#, "max_tokens"),
+        (r#"{"N":128}"#, "n"),
+        (r#"{"Model":"gpt-6-luna"}"#, "model"),
+        (r#"{"Max_Completion_Tokens":5}"#, "max_completion_tokens"),
+        (r#"{"Stream":true}"#, "stream"),
+        (r#"{"Messages":[]}"#, "messages"),
+        (r#"{"Web_Search_Options":{}}"#, "web_search_options"),
+        (
+            r#"{"stream_options":{"Include_Usage":false}}"#,
+            "stream_options",
+        ),
+        (r#"{"tools":[{"Type":"web_search"}]}"#, "tools"),
+        (
+            r#"{"tools":[{"type":"function","TYPE":"code_interpreter"}]}"#,
+            "tools",
+        ),
+        (kelvin.as_str(), "max_tokens"),
+        (long_s.as_str(), "stream"),
     ];
 
-    for body in bodies {
-        // Act + Assert
-        assert_eq!(parse(body), Err(ChatFactsError::OddCaseField), "{body}");
+    for (body, field) in bodies {
+        // Act + Assert: refused, naming the field it resembles.
+        assert_eq!(
+            parse(body),
+            Err(ChatFactsError::OddCaseField(field)),
+            "{body}"
+        );
     }
 }
 

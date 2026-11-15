@@ -96,6 +96,7 @@ mod tests {
         UsageRecord {
             request_id: "req_garmr_1".into(),
             identity: alice(),
+            provider: Some("anthropic".into()),
             model: Some(response_model.into()),
             response_model: Some(response_model.into()),
             status: Some(StatusCode::OK),

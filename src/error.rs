@@ -1,4 +1,6 @@
-//! Errors returned to clients, shaped like Anthropic API errors so SDKs handle them.
+//! Errors returned to clients, shaped like the route's API errors so SDKs
+//! handle them: Anthropic's on `/v1/messages` (and every other route), and
+//! OpenAI's on `/v1/chat/completions` ([`ErrorShape`]).
 //!
 //! Rule: every message here is sent to the client, so variants carry only
 //! static text. Log the real cause (upstream errors, parse errors, URLs) with
@@ -15,14 +17,27 @@ use serde_json::json;
 pub enum GatewayError {
     #[error("missing API key: send `Authorization: Bearer <key>` or `x-api-key: <key>`")]
     MissingKey,
-    /// A path the gateway doesn't serve (it serves `POST /v1/messages` and
-    /// `GET /garmr/v1/budget`).
-    #[error("not found: this gateway serves POST /v1/messages and GET /garmr/v1/budget")]
+    /// A path the gateway doesn't serve (it serves `POST /v1/messages`,
+    /// `POST /v1/chat/completions` and `GET /garmr/v1/budget`).
+    #[error(
+        "not found: this gateway serves POST /v1/messages, POST /v1/chat/completions and GET /garmr/v1/budget"
+    )]
     NotFound,
     #[error("invalid API key")]
     InvalidKey,
     #[error("invalid request: {0}")]
     BadRequest(&'static str),
+    /// A 400 about one request field, named in OpenAI's `param`. Rendered
+    /// as [`Self::BadRequest`] in Anthropic's shape.
+    #[error("invalid request: {message}")]
+    InvalidField {
+        message: &'static str,
+        param: &'static str,
+    },
+    /// No provider serves the requested model on this route (missing,
+    /// malformed, unlisted, or another format's model). Never a fallback.
+    #[error("model not found: no provider on this route serves the requested model")]
+    ModelNotFound,
     #[error("request body is too large")]
     PayloadTooLarge,
     #[error("upstream provider is unavailable")]
@@ -37,6 +52,10 @@ pub enum GatewayError {
     BudgetExhausted(&'static str),
     #[error("budget service is temporarily unavailable")]
     BudgetUnavailable,
+    /// Too many large bodies are being read at once
+    /// (`proxy::large_body`); a retry soon should get through.
+    #[error("the gateway is busy; retry shortly")]
+    Busy,
     #[error("model is not in the gateway price catalog")]
     ModelNotPriced,
     /// The estimate's cost can't be computed (only absurd catalogs get
@@ -54,17 +73,29 @@ const RETRY_AFTER: &str = "retry-after";
 /// Seconds a client should wait before retrying a briefly unavailable store.
 const RETRY_AFTER_SECS: &str = "1";
 
+/// Whose error body a route sends: its clients' SDKs parse it.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum ErrorShape {
+    /// `{"type":"error","error":{"type","message"}}`.
+    #[default]
+    Anthropic,
+    /// `{"error":{"message","type","param","code"}}`.
+    OpenAi,
+}
+
 impl GatewayError {
     /// HTTP status sent to the client.
     pub(crate) fn status(&self) -> StatusCode {
         match self {
             Self::MissingKey | Self::InvalidKey => StatusCode::UNAUTHORIZED,
-            Self::BadRequest(_) => StatusCode::BAD_REQUEST,
-            Self::NotFound => StatusCode::NOT_FOUND,
+            Self::BadRequest(_) | Self::InvalidField { .. } => StatusCode::BAD_REQUEST,
+            Self::NotFound | Self::ModelNotFound => StatusCode::NOT_FOUND,
             Self::PayloadTooLarge => StatusCode::PAYLOAD_TOO_LARGE,
             Self::UpstreamUnavailable => StatusCode::BAD_GATEWAY,
             Self::UpstreamTimeout => StatusCode::GATEWAY_TIMEOUT,
-            Self::AuthUnavailable | Self::BudgetUnavailable => StatusCode::SERVICE_UNAVAILABLE,
+            Self::AuthUnavailable | Self::BudgetUnavailable | Self::Busy => {
+                StatusCode::SERVICE_UNAVAILABLE
+            }
             Self::BudgetExhausted(_) | Self::ModelNotPriced => StatusCode::FORBIDDEN,
             Self::Unpriceable | Self::Internal => StatusCode::INTERNAL_SERVER_ERROR,
         }
@@ -73,18 +104,20 @@ impl GatewayError {
     /// `x-should-retry` and `retry-after`, for the errors whose outcome a
     /// retry would or wouldn't change; none for the rest, so clients use
     /// their own defaults.
-    fn retry_headers(&self) -> &'static [(&'static str, &'static str)] {
+    pub(crate) fn retry_headers(&self) -> &'static [(&'static str, &'static str)] {
         match self {
             Self::BudgetExhausted(_) | Self::ModelNotPriced | Self::Unpriceable => {
                 &[(SHOULD_RETRY, "false")]
             }
-            Self::AuthUnavailable | Self::BudgetUnavailable => {
+            Self::AuthUnavailable | Self::BudgetUnavailable | Self::Busy => {
                 &[(SHOULD_RETRY, "true"), (RETRY_AFTER, RETRY_AFTER_SECS)]
             }
             Self::MissingKey
             | Self::NotFound
             | Self::InvalidKey
             | Self::BadRequest(_)
+            | Self::InvalidField { .. }
+            | Self::ModelNotFound
             | Self::PayloadTooLarge
             | Self::UpstreamUnavailable
             | Self::UpstreamTimeout
@@ -96,26 +129,32 @@ impl GatewayError {
     fn error_type(&self) -> &'static str {
         match self {
             Self::MissingKey | Self::InvalidKey => "authentication_error",
-            Self::BadRequest(_) => "invalid_request_error",
-            Self::NotFound => "not_found_error",
+            Self::BadRequest(_) | Self::InvalidField { .. } => "invalid_request_error",
+            Self::NotFound | Self::ModelNotFound => "not_found_error",
             Self::BudgetExhausted(_) | Self::ModelNotPriced => "permission_error",
             Self::PayloadTooLarge => "request_too_large",
             Self::UpstreamUnavailable
             | Self::UpstreamTimeout
             | Self::AuthUnavailable
             | Self::BudgetUnavailable
+            | Self::Busy
             | Self::Unpriceable
             | Self::Internal => "api_error",
         }
     }
 }
 
-impl IntoResponse for GatewayError {
-    fn into_response(self) -> Response {
-        let body = json!({
-            "type": "error",
-            "error": { "type": self.error_type(), "message": self.to_string() },
-        });
+impl GatewayError {
+    /// The response in `shape`, with the retry headers either way.
+    #[must_use]
+    pub fn into_response_as(self, shape: ErrorShape) -> Response {
+        let body = match shape {
+            ErrorShape::Anthropic => json!({
+                "type": "error",
+                "error": { "type": self.error_type(), "message": self.to_string() },
+            }),
+            ErrorShape::OpenAi => crate::provider::openai::error::body(&self),
+        };
         let mut response = (self.status(), Json(body)).into_response();
         for &(name, value) in self.retry_headers() {
             response.headers_mut().insert(
@@ -124,6 +163,13 @@ impl IntoResponse for GatewayError {
             );
         }
         response
+    }
+}
+
+/// Anthropic's shape: the default for every route but `/v1/chat/completions`.
+impl IntoResponse for GatewayError {
+    fn into_response(self) -> Response {
+        self.into_response_as(ErrorShape::Anthropic)
     }
 }
 
@@ -145,6 +191,53 @@ mod tests {
         let body = body_json(response).await;
         assert_eq!(body["type"], "error");
         assert_eq!(body["error"]["type"], "authentication_error");
+    }
+
+    #[tokio::test]
+    async fn anthropic_s_shape_is_unchanged_byte_for_byte() {
+        // Arrange: each case builds its error afresh (it isn't `Clone`).
+        type MakeError = fn() -> GatewayError;
+        let cases: [(MakeError, &str); 4] = [
+            (
+                || GatewayError::InvalidKey,
+                r#"{"error":{"message":"invalid API key","type":"authentication_error"},"type":"error"}"#,
+            ),
+            (
+                || GatewayError::BadRequest("x"),
+                r#"{"error":{"message":"invalid request: x","type":"invalid_request_error"},"type":"error"}"#,
+            ),
+            (
+                || GatewayError::InvalidField {
+                    message: "n must be an integer from 1 to 128",
+                    param: "n",
+                },
+                r#"{"error":{"message":"invalid request: n must be an integer from 1 to 128","type":"invalid_request_error"},"type":"error"}"#,
+            ),
+            (
+                || GatewayError::BudgetExhausted("daily budget exhausted for this team"),
+                r#"{"error":{"message":"daily budget exhausted for this team","type":"permission_error"},"type":"error"}"#,
+            ),
+        ];
+
+        for (error, expected) in cases {
+            // Act: the default and the explicit shape alike.
+            let explicit = error().into_response_as(ErrorShape::Anthropic);
+            let default = error().into_response();
+
+            // Assert
+            assert_eq!(explicit.status(), default.status(), "{expected}");
+            assert_eq!(explicit.headers(), default.headers(), "{expected}");
+            let explicit = explicit.into_body().collect().await.unwrap().to_bytes();
+            let default = default.into_body().collect().await.unwrap().to_bytes();
+            assert_eq!(explicit, default);
+            assert_eq!(std::str::from_utf8(&default).unwrap(), expected);
+        }
+        let refused = GatewayError::BudgetExhausted("x").into_response_as(ErrorShape::Anthropic);
+        assert_eq!(
+            refused.headers()["x-should-retry"],
+            "false",
+            "retry headers kept"
+        );
     }
 
     #[tokio::test]
@@ -230,6 +323,7 @@ mod tests {
         for error in [
             GatewayError::BudgetUnavailable,
             GatewayError::AuthUnavailable,
+            GatewayError::Busy,
         ] {
             // Act
             let response = error.into_response();

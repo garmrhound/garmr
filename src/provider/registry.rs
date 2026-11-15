@@ -129,6 +129,16 @@ impl Provider {
             .map(|model| model.max_output_tokens)
     }
 
+    /// Whether a non-2xx answer's body goes back to the client as sent
+    /// (decided by the user, 2026-11-15: "pass hosted, replace
+    /// self-hosted"). A hosted (catalog-priced) provider's errors are
+    /// written for API clients; a self-hosted server's may carry hostnames,
+    /// paths or stack traces, so the gateway sends a static body instead.
+    #[must_use]
+    pub fn passes_upstream_error_bodies(&self) -> bool {
+        !self.is_config_priced()
+    }
+
     #[must_use]
     pub fn upstream(&self) -> &Upstream {
         &self.upstream

@@ -288,6 +288,7 @@ Refusal reasons, the `reason` label of `garmr_admission_refusals_total`:
 | `store_busy` | The store is slow or out of connections (it may be down). |
 | `store_error` | The store answered with an error a retry won't fix: look for a bug. |
 | `org_missing` | The key's organisation is missing from the snapshot. |
+| `no_price_book` | The request's provider has no price book (a config or catalog gap): refused whatever `on_unknown_model` says, as `403` model not priced. |
 
 Notes on the numbers:
 

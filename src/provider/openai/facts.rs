@@ -123,7 +123,8 @@ pub enum ChatFactsError {
     RepeatedField,
     /// A field Garmr reads, spelled another way (`provider::json::is_lookalike`): an
     /// upstream matching keys case-insensitively might read it instead.
-    OddCaseField,
+    /// Holds the top-level field it is (or is inside), for `param`.
+    OddCaseField(&'static str),
     MaxCompletionTokens,
     MaxTokens,
     N,
@@ -143,7 +144,8 @@ impl ChatFactsError {
     #[must_use]
     pub fn param(self) -> Option<&'static str> {
         match self {
-            Self::NotJson | Self::TooManyFields | Self::RepeatedField | Self::OddCaseField => None,
+            Self::NotJson | Self::TooManyFields | Self::RepeatedField => None,
+            Self::OddCaseField(field) => Some(field),
             Self::MaxCompletionTokens => Some("max_completion_tokens"),
             Self::MaxTokens => Some("max_tokens"),
             Self::N => Some("n"),
@@ -164,7 +166,7 @@ impl ChatFactsError {
             Self::NotJson => "request body is not a JSON object",
             Self::TooManyFields => "request body has too many top-level fields",
             Self::RepeatedField => "request body repeats a field",
-            Self::OddCaseField => "request body spells a known field in another case",
+            Self::OddCaseField(_) => "request body spells a known field in another case",
             Self::MaxCompletionTokens => "max_completion_tokens must be a positive integer",
             Self::MaxTokens => "max_tokens must be a positive integer",
             Self::N => "n must be an integer from 1 to 128",
@@ -193,8 +195,15 @@ impl fmt::Display for ChatFactsError {
 impl std::error::Error for ChatFactsError {}
 
 impl From<ChatFactsError> for GatewayError {
+    /// A 400; about one field, it names it (OpenAI's `param`).
     fn from(error: ChatFactsError) -> Self {
-        Self::BadRequest(error.message())
+        match error.param() {
+            Some(param) => Self::InvalidField {
+                message: error.message(),
+                param,
+            },
+            None => Self::BadRequest(error.message()),
+        }
     }
 }
 
@@ -388,11 +397,11 @@ impl Top {
             self.seen |= bit;
             return Some(field);
         }
-        if Field::ALL
+        if let Some(field) = Field::ALL
             .iter()
-            .any(|field| is_lookalike(key, field.name()))
+            .find(|field| is_lookalike(key, field.name()))
         {
-            self.refuse(ChatFactsError::OddCaseField);
+            self.refuse(ChatFactsError::OddCaseField(field.name()));
         }
         None
     }
@@ -610,7 +619,8 @@ visited!(StreamOptionsValue, "stream options", {
             }
             if key != INCLUDE_USAGE_FIELD {
                 if is_lookalike(&key, INCLUDE_USAGE_FIELD) {
-                    refusal.get_or_insert(ChatFactsError::OddCaseField);
+                    refusal
+                        .get_or_insert(ChatFactsError::OddCaseField(Field::StreamOptions.name()));
                 }
                 map.next_value::<IgnoredAny>()?;
                 continue;
@@ -673,7 +683,7 @@ visited!(ToolValue, "a tool", {
         while let Some(Name(key)) = map.next_key()? {
             if key != TYPE_FIELD {
                 if is_lookalike(&key, TYPE_FIELD) {
-                    refusal.get_or_insert(ChatFactsError::OddCaseField);
+                    refusal.get_or_insert(ChatFactsError::OddCaseField(Field::Tools.name()));
                 }
                 map.next_value::<IgnoredAny>()?;
                 continue;

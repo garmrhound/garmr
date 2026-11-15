@@ -52,11 +52,13 @@ pub enum Refusal {
     StoreError,
     /// The key's org is missing from the snapshot.
     OrgMissing,
+    /// The request's provider has no price book.
+    NoPriceBook,
 }
 
 impl Refusal {
     /// In declaration order, so a variant's index is `self as usize`.
-    pub const ALL: [Self; 9] = [
+    pub const ALL: [Self; 10] = [
         Self::Exhausted,
         Self::ModelNotPriced,
         Self::Unpriceable,
@@ -66,6 +68,7 @@ impl Refusal {
         Self::StoreBusy,
         Self::StoreError,
         Self::OrgMissing,
+        Self::NoPriceBook,
     ];
 
     fn as_str(self) -> &'static str {
@@ -79,6 +82,7 @@ impl Refusal {
             Self::StoreBusy => "store_busy",
             Self::StoreError => "store_error",
             Self::OrgMissing => "org_missing",
+            Self::NoPriceBook => "no_price_book",
         }
     }
 

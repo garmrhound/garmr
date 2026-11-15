@@ -21,7 +21,7 @@ use fixtures::{ALICE_KEY, Tenant, catalog, conn, ctx, tenant, within};
 use garmr::{
     AppState,
     admin::{self, BudgetLimit, BudgetTarget, NewBudget, NewPolicy},
-    budget::{Admission, AdmitError, AdmitRequest, BudgetGate, RequestFacts},
+    budget::{Admission, AdmitError, AdmitFacts, AdmitRequest, BudgetGate, RequestFacts},
     build_app,
     config::{ANTHROPIC_API_KEY_ENV, Config, DATABASE_URL_ENV},
     control::ControlCache,
@@ -115,7 +115,7 @@ impl Rig {
                 request_id: id,
                 identity: who,
                 provider: garmr::provider::ANTHROPIC,
-                facts: &facts,
+                facts: &AdmitFacts::from(facts.clone()),
                 body_len: BODY.len(),
                 started_at: UtcDateTime::now(),
             })
@@ -163,6 +163,7 @@ fn completed(
     UsageRecord {
         request_id: id.as_str().to_owned(),
         identity: Arc::clone(who),
+        provider: Some("anthropic".into()),
         model: Some(MODEL.into()),
         response_model: Some(MODEL.into()),
         status: Some(StatusCode::OK),

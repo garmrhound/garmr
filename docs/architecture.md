@@ -67,12 +67,13 @@ flowchart TB
     config["config<br/>TOML + env → Config,<br/>[[providers]]"]
     provider["provider<br/>WireFormat, Upstream,<br/>Providers registry"]
     anthropic["provider::anthropic<br/>facts, header allowlists,<br/>JSON + SSE usage parser"]
+    openai["provider::openai<br/>facts, rewrite, allowlists,<br/>error body, usage parsers"]
     reqid["request_id<br/>ID per request"]
     auth["auth<br/>key extraction, middleware"]
     identity["identity<br/>Identity, KeyStore"]
     control["control<br/>ControlSnapshot, ControlCache"]
     store["store<br/>PgStore, snapshot load,<br/>Refresher, Outage"]
-    proxy["proxy<br/>/v1/messages handler"]
+    proxy["proxy<br/>/v1/messages, /v1/chat/completions,<br/>shared Exchange core"]
     mybudget["my_budget<br/>GET /garmr/v1/budget"]
     budget["budget<br/>estimate, BudgetGate,<br/>Admission, view, headers"]
     pricing["pricing<br/>catalog, PriceBook,<br/>books per provider"]
@@ -93,22 +94,24 @@ flowchart TB
     auth --> identity & error
     auth -.->|AppState| lib
     proxy -.->|AppState| lib
-    proxy --> metering & record & error & identity & reqid & metrics & anthropic
+    proxy --> metering & record & error & identity & reqid & metrics & anthropic & openai
     mybudget -.->|AppState| lib
     mybudget --> budget & identity & error
     metricsapi --> metrics & store & control
-    metering --> record & usage & anthropic
+    metering --> record & usage & anthropic & openai
     anthropic --> usage & error
+    openai --> usage & error & provider
+    error -.->|OpenAI body| openai
     metrics --> record & budget & pricing
     record --> usage & identity & error & reqid
     record --> budget
     proxy --> budget
-    budget --> pricing & identity & error & anthropic
+    budget --> pricing & identity & error & anthropic & openai
 ```
 
 Accounting modules depend in one direction: `usage ← pricing ← budget ← record ← metering ← proxy` (`record` uses only the `Admission` type from `budget`). `usage` holds the provider-neutral results (`Usage`, `MessageSummary`, `StreamSummary`, `StreamOutcome`) and the pricing dimensions. Each wire format's parsing sits at its provider's edge: Anthropic's is `provider::anthropic`, which imports only `usage`, `model_name` and `error`, and is used by `budget` (the request's facts), `metering` (the usage parsers) and `proxy` (the header rules). It is pure parsing, with no I/O, so it is tested on byte fixtures alone. `proxy` and `metering` reach it through a `match` on the provider's `WireFormat`.
 
-The dotted edges are the two deliberate cycles. `lib.rs` defines `AppState` and builds the router from `auth` and `proxy`, while those two modules take `AppState` as their axum state. `config` validates `[[providers]]` with `provider`'s enums (`WireFormat`, `StreamUsage`, `Quirks`, `UpstreamAuth`) and its cleartext rule, while the registry is built from `config`'s validated `UpstreamConfig` and `ProviderConfig`. Cycles between modules inside one crate are normal in Rust. `keygen`'s tests also use `auth` and the seed parser, and `main` also uses `admin::seed` and `admin_api` (the admin listener's router, over `admin`, `control` and `pricing`); those edges, and the `admin`, `admin_api`, `money`, `period` and `policy` modules, are not shown.
+The dotted edges are the deliberate cycles. `error` renders OpenAI's body through `provider::openai::error`, which reads `GatewayError`. `lib.rs` defines `AppState` and builds the router from `auth` and `proxy`, while those two modules take `AppState` as their axum state. `config` validates `[[providers]]` with `provider`'s enums (`WireFormat`, `StreamUsage`, `Quirks`, `UpstreamAuth`) and its cleartext rule, while the registry is built from `config`'s validated `UpstreamConfig` and `ProviderConfig`. Cycles between modules inside one crate are normal in Rust. `keygen`'s tests also use `auth` and the seed parser, and `main` also uses `admin::seed` and `admin_api` (the admin listener's router, over `admin`, `control` and `pricing`); those edges, and the `admin`, `admin_api`, `money`, `period` and `policy` modules, are not shown.
 
 | Module | Responsibility |
 |---|---|
@@ -117,8 +120,8 @@ The dotted edges are the two deliberate cycles. `lib.rs` defines `AppState` and 
 | `control` | `ControlSnapshot`: every usable key, indexed by SHA-256, with its expiry checked on each lookup. `ControlCache` holds the current snapshot, swaps in a new one whole, and is the gateway's `KeyStore`. |
 | `store` | `PgStore`: pool, migrations, `load_snapshot` (keys and each org's budgets, policies and every provider's price overrides, built into a price book per provider that has a catalog), the `Refresher` that keeps the cache current, and `PgBudgetGate`, which checks the spend counters (strict: reserve in one transaction; loose: one read). |
 | `provider` | Providers as configuration: `WireFormat` (Anthropic Messages, OpenAI Chat), `Upstream` (one client per provider: fixed endpoint, key as a sensitive header, no redirects or proxy) and `Providers`, the registry in `AppState` (`anthropic()`, `get(slug)`, `route(format, model)`). Prices, overrides and spend are keyed by provider. `provider::anthropic` is the Messages edge: `facts.rs` (`RequestFacts`), `headers.rs` (the allowlists both ways and the `request-id` rule), and the usage parsers for JSON bodies (`parse.rs`, `message_summary`) and SSE streams (`sse.rs`, `SseUsageParser`), with lenient wire values in `wire.rs`. |
-| `auth` | Strict key extraction rules and the `require_identity` middleware. Rejected requests get a throttled warning. |
-| `proxy` | The `POST /v1/messages` handler: reads the body's facts, asks the budget gate to admit the request, then forwards it with the provider's header allowlists to the `anthropic` provider's fixed endpoint, and maps statuses. Keeps Anthropic's `request-id` for the record. The Anthropic rules come from `provider::anthropic`, chosen by a `match` on the provider's `WireFormat`. |
+| `auth` | Strict key extraction rules and the middleware, in two shapes: `require_identity` (Anthropic's errors) and `require_identity_openai` (OpenAI's, on `/v1/chat/completions`). Rejected requests get a throttled warning. |
+| `proxy` | `POST /v1/messages` (always `anthropic`) and `POST /v1/chat/completions` (`proxy/chat.rs`: routed by the exact model name, 404 `model_not_found` otherwise; the body rewrite after admission, whose failure releases the hold). Both read the body's facts and then run one core, `Exchange`: admission in its own task, the send with the provider's header allowlists and key, the status mapping, metering and the budget headers. The format's rules (allowlists, request-ID header) come from `provider::anthropic` or `provider::openai`, chosen by a `match` on the provider's `WireFormat`. |
 | `budget` | Admission before send: `RequestFacts` (one parse of `model`, `max_tokens`, tool `max_uses`; parsed in `provider::anthropic::facts`, re-exported here), the estimate and its price, the `BudgetGate` trait and the `Admission` ticket (strict holds the estimate; loose holds nothing). `rules` works out the limits and policies in force from the snapshot. `view` is what the caller has left, own and team budgets only, and `headers` turns it into the `x-garmr-budget-*` headers. `AllowAll` admits everything (tests). |
 | `my_budget` | `GET /garmr/v1/budget`: the caller's view as JSON, from the same `BudgetGate::remaining` read, sent `Cache-Control: no-store`. At most a quarter of the database pool reads at once (four at most); more get a retryable 503. |
 | `metrics` | Counters and gauges Garmr keeps while it runs (`registry`), the sink that counts finished requests (`sink`, wrapping the usage sink), and the Prometheus text format (`exposition`). Bounded label sets. Served only when `[metrics]` is configured. |
@@ -129,7 +132,7 @@ The dotted edges are the two deliberate cycles. `lib.rs` defines `AppState` and 
 | `pricing` | The versioned price catalog and `PriceBook` (ADR 0001): costs from reported usage (matching on its `UsageDetail`), reservations at the dearest rates, org overrides. `Catalogs` (each provider's base catalog) and `PriceBooks` (one org's book per provider, in `OrgRules`). A provider without a book is refused, and unpriced requests are flagged, never free. |
 | `model_name` | Cleans model names (requested and reported) into safe labels. |
 | `request_id` | Gives every response an `x-garmr-request-id` and opens a tracing span with it. |
-| `error` | `GatewayError`: static messages rendered in Anthropic's error shape. |
+| `error` | `GatewayError`: static messages, rendered in an `ErrorShape`: Anthropic's by default, OpenAI's (`provider::openai::error`) on `/v1/chat/completions`. The retry headers are the same in both. |
 | `cli`, `keygen`, `logging` | Command-line parsing, key generation, and a log filter that always keeps usage records. |
 
 ## Router and middleware stack
@@ -143,6 +146,9 @@ flowchart TB
     rid --> route{"Route?"}
     route -- "GET /healthz" --> health["healthz → 200 ok<br/>(no key needed)"]
     route -- "POST /v1/messages" --> authmw
+    route -- "POST /v1/chat/completions" --> openaiauth
+    openaiauth["auth::require_identity_openai<br/>same rules, OpenAI's error shape"] --> openailimit["DefaultBodyLimit<br/>32 MiB"]
+    openailimit --> chathandler["proxy::chat_completions<br/>owns the UsageRecorder"]
     route -- "GET /garmr/v1/budget" --> budgetauth
     route -- "other" --> notfound["404 / 405"]
     authmw["auth::require_identity<br/>(route layer on /v1 and /garmr/v1)<br/>401 / 400 / 503 on failure"]

@@ -623,6 +623,7 @@ mod tests {
             record: UsageRecord {
                 request_id: "req_garmr_1".into(),
                 identity: Arc::new(alice()),
+                provider: Some("anthropic".into()),
                 model: Some("claude-sonnet-5-5".into()),
                 response_model: Some("claude-sonnet-5-5".into()),
                 status: Some(StatusCode::OK),

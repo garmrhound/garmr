@@ -165,8 +165,9 @@ impl ChatRewrite {
     }
 
     /// Rewrites `body`, on a blocking thread above
-    /// [`INLINE_PARSE_MAX_BYTES`] (as the facts were read). The body size
-    /// limit has already been applied.
+    /// [`INLINE_PARSE_MAX_BYTES`]. The body size limit has already been
+    /// applied. Not bounded: the proxy runs [`Self::apply_now`] under its
+    /// own bound on large bodies (`proxy::LargeBodies`) instead.
     ///
     /// # Errors
     /// As [`Self::apply_now`]; [`RewriteError::Internal`] if the blocking

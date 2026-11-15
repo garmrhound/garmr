@@ -1,5 +1,6 @@
-//! The usage record: one per authenticated `/v1/messages` request, written
-//! exactly once whatever happens to the request.
+//! The usage record: one per authenticated `/v1/messages` or
+//! `/v1/chat/completions` request, written exactly once whatever happens to
+//! the request.
 //!
 //! [`UsageRecorder`] is a guard owned by the request handler:
 //! - on an error response, [`UsageRecorder::fail`] writes the record;
@@ -19,14 +20,11 @@ use std::{
     time::{Duration, Instant},
 };
 
-use axum::{
-    http::StatusCode,
-    response::{IntoResponse, Response},
-};
+use axum::{http::StatusCode, response::Response};
 
 use crate::{
     budget::Admission,
-    error::GatewayError,
+    error::{ErrorShape, GatewayError},
     identity::Identity,
     request_id::RequestId,
     usage::{StreamOutcome, Usage},
@@ -92,6 +90,9 @@ impl BodyReport {
 pub struct UsageRecord {
     pub request_id: String,
     pub identity: Arc<Identity>,
+    /// The slug of the provider the request was routed to; `None` if it
+    /// never got that far (an unreadable body, an unrouted model).
+    pub provider: Option<String>,
     /// Model named in the request body (client-supplied, at most 128 bytes).
     pub model: Option<String>,
     /// Model Anthropic reports in its response; the one that is priced.
@@ -147,6 +148,7 @@ macro_rules! log_usage_record {
             developer = record.identity.developer.as_str(),
             key_id = %record.identity.key_id,
             key_label = record.identity.key_label.as_str(),
+            provider = record.provider.as_deref(),
             model = record.model.as_deref(),
             response_model = record.response_model.as_deref(),
             status = record.status.map(|status| status.as_u16()),
@@ -196,7 +198,10 @@ struct Draft {
     sink: Arc<dyn UsageSink>,
     request_id: RequestId,
     identity: Arc<Identity>,
+    provider: Option<String>,
     model: Option<String>,
+    /// How [`UsageRecorder::fail`] renders its error.
+    shape: ErrorShape,
     start: Instant,
     /// The request has been handed to Anthropic, so tokens may be spent.
     sent_upstream: bool,
@@ -212,13 +217,33 @@ impl UsageRecorder {
                 sink,
                 request_id,
                 identity,
+                provider: None,
                 model: None,
+                shape: ErrorShape::Anthropic,
                 start: Instant::now(),
                 sent_upstream: false,
                 admission: None,
                 upstream_request_id: None,
             }),
         }
+    }
+
+    /// Errors from [`Self::fail`] in `shape` (Anthropic's by default).
+    #[must_use]
+    pub fn with_error_shape(mut self, shape: ErrorShape) -> Self {
+        if let Some(draft) = self.draft.as_mut() {
+            draft.shape = shape;
+        }
+        self
+    }
+
+    /// The provider the request was routed to.
+    #[must_use]
+    pub fn with_provider(mut self, slug: &str) -> Self {
+        if let Some(draft) = self.draft.as_mut() {
+            draft.provider = Some(slug.to_owned());
+        }
+        self
     }
 
     #[must_use]
@@ -258,19 +283,29 @@ impl UsageRecorder {
     }
 
     /// Writes the record for a request that ends in `error`, and returns the
-    /// error response. `upstream_status` is set if Anthropic answered;
-    /// `usage_uncertain` when Anthropic may have spent tokens anyway (the
-    /// request was delivered but no answer came back).
+    /// error response, in the recorder's [`ErrorShape`]. `upstream_status`
+    /// is set if the provider answered; `usage_uncertain` when it may have
+    /// spent tokens anyway (the request was delivered but no answer came
+    /// back).
     pub fn fail(
         mut self,
         error: GatewayError,
         upstream_status: Option<StatusCode>,
         usage_uncertain: bool,
     ) -> Response {
+        let shape = self.shape();
         if let Some(draft) = self.draft.take() {
             draft.write(Some(error.status()), upstream_status, None, usage_uncertain);
         }
-        error.into_response()
+        error.into_response_as(shape)
+    }
+
+    /// How errors are rendered for this request.
+    #[must_use]
+    pub fn shape(&self) -> ErrorShape {
+        self.draft
+            .as_ref()
+            .map_or_else(ErrorShape::default, |draft| draft.shape)
     }
 
     /// The request ID, for log lines written outside the request span.
@@ -314,6 +349,7 @@ impl Draft {
         let record = UsageRecord {
             request_id: self.request_id.as_str().to_string(),
             identity: self.identity,
+            provider: self.provider,
             model: self.model,
             status,
             upstream_status,
@@ -389,6 +425,29 @@ mod tests {
         assert_eq!(records[0].body_end, Some(BodyEnd::ClientGone));
         assert!(records[0].usage_uncertain);
         assert_eq!(records[0].model.as_deref(), Some("m"));
+    }
+
+    #[tokio::test]
+    async fn the_provider_reaches_the_record_and_errors_take_the_recorder_s_shape() {
+        // Arrange
+        let sink = Arc::new(Recorder::default());
+
+        // Act
+        let response = recorder_into(&sink)
+            .with_error_shape(ErrorShape::OpenAi)
+            .with_provider("ollama")
+            .fail(GatewayError::ModelNotFound, None, false);
+
+        // Assert
+        assert_eq!(response.status(), StatusCode::NOT_FOUND);
+        let bytes = http_body_util::BodyExt::collect(response.into_body())
+            .await
+            .unwrap()
+            .to_bytes();
+        let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(body["error"]["code"], "model_not_found");
+        let records = sink.0.lock().unwrap();
+        assert_eq!(records[0].provider.as_deref(), Some("ollama"));
     }
 
     #[test]
@@ -479,6 +538,7 @@ mod tests {
         UsageRecord {
             request_id: "req_garmr_1".to_string(),
             identity: alice(),
+            provider: Some("anthropic".to_string()),
             model: Some("claude-sonnet-5-5".to_string()),
             response_model: Some("claude-sonnet-5-5-20261001".to_string()),
             status: Some(StatusCode::OK),
@@ -525,6 +585,7 @@ mod tests {
                 serde_json::json!("00000000-0000-0000-0000-0000000000a1"),
             ),
             ("key_label", serde_json::json!("laptop")),
+            ("provider", serde_json::json!("anthropic")),
             ("model", serde_json::json!("claude-sonnet-5-5")),
             ("status", serde_json::json!(200)),
             ("stream", serde_json::json!(true)),
