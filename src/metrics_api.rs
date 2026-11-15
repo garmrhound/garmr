@@ -1,7 +1,9 @@
 //! The metrics listener: `GET /metrics`, in the Prometheus text format, on
 //! its own port (`[metrics] listen_addr`), never the gateway's or the admin
-//! API's. It reads only memory (counters, the outage state, the snapshot's
-//! age) and never the database, so a scrape works while Postgres is down.
+//! API's unless `server.single_port` mounts it on the gateway's
+//! (`single_port`). It reads only memory (counters, the outage state, the
+//! snapshot's age) and never the database, so a scrape works while
+//! Postgres is down.
 //!
 //! With `GARMR_METRICS_TOKEN` set, a scrape needs it as a bearer token,
 //! compared as a SHA-256 digest in constant time; without it, scrapes need
@@ -56,7 +58,8 @@ impl MetricsState {
     }
 }
 
-/// Builds the metrics router. `main` serves it on `[metrics] listen_addr`.
+/// Builds the metrics router. `main` serves it on `[metrics] listen_addr`,
+/// or mounts it on the gateway's listener in single-port mode.
 pub fn build_metrics_app(state: MetricsState) -> Router {
     Router::new()
         .route("/metrics", get(scrape))

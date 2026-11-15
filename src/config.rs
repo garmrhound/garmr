@@ -170,6 +170,10 @@ pub struct Config {
     pub admin: Option<AdminConfig>,
     /// Prometheus metrics; `None` when the file has no `[metrics]` section.
     pub metrics: Option<MetricsConfig>,
+    /// `server.single_port`: the admin API and metrics are served on the
+    /// gateway's listener (their `listen_addr` is then the gateway's), each
+    /// behind its own token. Off by default.
+    pub single_port: bool,
 }
 
 /// Where keys, budgets and spend live, chosen by whether `DATABASE_URL` is
@@ -278,6 +282,8 @@ enum Origin {
 /// The metrics listener: `GET /metrics`, from memory only.
 #[derive(Debug, Clone)]
 pub struct MetricsConfig {
+    /// Where it is served: its own address, or the gateway's in single-port
+    /// mode.
     pub listen_addr: SocketAddr,
     /// Adds a `developer` label to requests and spend: one series per
     /// developer, so off by default.
@@ -289,6 +295,8 @@ pub struct MetricsConfig {
 /// The admin API's own listener and bearer token.
 #[derive(Debug, Clone)]
 pub struct AdminConfig {
+    /// Where it is served: its own address, or the gateway's in single-port
+    /// mode.
     pub listen_addr: SocketAddr,
     pub token: Secret,
 }
@@ -389,7 +397,8 @@ struct FileConfig {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct FileServer {
-    listen_addr: SocketAddr,
+    listen_addr: Option<SocketAddr>,
+    single_port: Option<bool>,
 }
 
 #[derive(Deserialize, Default)]
@@ -479,7 +488,11 @@ impl Config {
             return Err(ConfigError::Invalid(EXTENSIONS_PLANNED.to_string()));
         }
         let (upstream, providers) = providers::validate(file.upstream, file.providers, &env)?;
-        let listen_addr = listen_addr(file.server.map(|server| server.listen_addr), &env)?;
+        let single_port = file
+            .server
+            .as_ref()
+            .is_some_and(|server| server.single_port.unwrap_or(false));
+        let listen_addr = listen_addr(file.server.and_then(|server| server.listen_addr), &env)?;
         let store = validate_store(file.database, origin, &env)?;
         if file.admin.is_some() && matches!(store, StoreConfig::Ephemeral) {
             return Err(ConfigError::Invalid(format!(
@@ -489,12 +502,12 @@ impl Config {
         }
         let admin = file
             .admin
-            .map(|admin| validate_admin(admin, listen_addr, &env))
+            .map(|admin| validate_admin(admin, listen_addr, single_port, &env))
             .transpose()?;
         let admin_addr = admin.as_ref().map(|admin| admin.listen_addr);
         let metrics = file
             .metrics
-            .map(|metrics| validate_metrics(metrics, listen_addr, admin_addr, &env))
+            .map(|metrics| validate_metrics(metrics, listen_addr, admin_addr, single_port, &env))
             .transpose()?;
 
         Ok(Self {
@@ -513,6 +526,7 @@ impl Config {
             },
             admin,
             metrics,
+            single_port,
         })
     }
 }
@@ -622,13 +636,42 @@ fn ephemeral_allowed(env: &impl Fn(&str) -> Option<String>) -> Result<bool, Conf
     }
 }
 
+/// Where a section with its own listener is served: the gateway's address
+/// in single-port mode, which then refuses one of its own; else its own
+/// `listen_addr`, or `default`.
+fn served_at(
+    section: &str,
+    what: &str,
+    own: Option<SocketAddr>,
+    default: SocketAddr,
+    gateway: SocketAddr,
+    single_port: bool,
+) -> Result<SocketAddr, ConfigError> {
+    match (single_port, own) {
+        (true, Some(_)) => Err(ConfigError::Invalid(format!(
+            "{section}.listen_addr can't be set with server.single_port = true: {what} served on \
+             the gateway's listener (remove one of them)"
+        ))),
+        (true, None) => Ok(gateway),
+        (false, own) => Ok(own.unwrap_or(default)),
+    }
+}
+
 fn validate_admin(
     raw: FileAdmin,
     gateway: SocketAddr,
+    single_port: bool,
     env: &impl Fn(&str) -> Option<String>,
 ) -> Result<AdminConfig, ConfigError> {
-    let listen_addr = raw.listen_addr.unwrap_or(DEFAULT_ADMIN_LISTEN_ADDR);
-    if overlaps(listen_addr, gateway) {
+    let listen_addr = served_at(
+        "admin",
+        "the admin API is",
+        raw.listen_addr,
+        DEFAULT_ADMIN_LISTEN_ADDR,
+        gateway,
+        single_port,
+    )?;
+    if !single_port && overlaps(listen_addr, gateway) {
         return Err(ConfigError::Invalid(
             "admin.listen_addr must differ from server.listen_addr".to_string(),
         ));
@@ -646,10 +689,21 @@ fn validate_metrics(
     raw: FileMetrics,
     gateway: SocketAddr,
     admin: Option<SocketAddr>,
+    single_port: bool,
     env: &impl Fn(&str) -> Option<String>,
 ) -> Result<MetricsConfig, ConfigError> {
-    let listen_addr = raw.listen_addr.unwrap_or(DEFAULT_METRICS_LISTEN_ADDR);
-    if overlaps(listen_addr, gateway) || admin.is_some_and(|admin| overlaps(listen_addr, admin)) {
+    let listen_addr = served_at(
+        "metrics",
+        "metrics are",
+        raw.listen_addr,
+        DEFAULT_METRICS_LISTEN_ADDR,
+        gateway,
+        single_port,
+    )?;
+    if !single_port
+        && (overlaps(listen_addr, gateway)
+            || admin.is_some_and(|admin| overlaps(listen_addr, admin)))
+    {
         return Err(ConfigError::Invalid(
             "metrics.listen_addr must differ from server.listen_addr and admin.listen_addr"
                 .to_string(),
@@ -922,3 +976,7 @@ mod tests;
 #[cfg(test)]
 #[path = "config/mode_tests.rs"]
 mod mode_tests;
+
+#[cfg(test)]
+#[path = "config/single_port_tests.rs"]
+mod single_port_tests;

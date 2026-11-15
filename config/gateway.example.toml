@@ -6,6 +6,10 @@
 # Plain HTTP. Keep it on loopback, or put a TLS-terminating proxy in front.
 # In a container, use "0.0.0.0:8080" and publish the port, still behind TLS.
 listen_addr = "127.0.0.1:8080"
+# Serve the admin API (/admin/v1/...) and metrics (/metrics) on this port
+# instead of their own, for platforms that route one port. Each keeps its own
+# token; [admin] and [metrics] may then not set listen_addr.
+# single_port = false
 
 [upstream]
 # All optional; these are the defaults.

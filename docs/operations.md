@@ -40,7 +40,7 @@ Revocation is permanent: the database refuses to un-revoke a key. Prefer the adm
 
 ## Admin API
 
-Off unless the config has an `[admin]` section. It listens on its own port (`[admin] listen_addr`, default `127.0.0.1:8081`), never the gateway's, and every request needs the bootstrap admin token or an admin key (see [admin keys](admin-api.md#use-an-admin-key-instead-of-the-bootstrap-token)):
+Off unless the config has an `[admin]` section. It listens on its own port (`[admin] listen_addr`, default `127.0.0.1:8081`), never the gateway's unless [single-port mode](#single-port-mode) is on, and every request needs the bootstrap admin token or an admin key (see [admin keys](admin-api.md#use-an-admin-key-instead-of-the-bootstrap-token)):
 
 ```sh
 export GARMR_ADMIN_TOKEN="$(openssl rand -hex 32)"   # set it for Garmr too
@@ -107,7 +107,12 @@ sequenceDiagram
         M->>M: otherwise the dev key: GARMR_DEV_KEY, or a new one<br/>printed once to stderr (never to the log on stdout)
         M->>M: warn "ephemeral mode"<br/>MemoryBudgetGate and MemorySink over counters in memory
     end
-    M->>N: bind listen_addr, [admin] listen_addr and [metrics] listen_addr if set<br/>(warn if the admin or metrics address isn't loopback)
+    alt server.single_port = true
+        M->>N: bind listen_addr only
+        M->>M: single_port::mount: the admin router under /admin/ and the metrics router<br/>at /metrics, in front of build_app(state), each with its own token<br/>(warn if beyond loopback)
+    else separate listeners (default)
+        M->>N: bind listen_addr, [admin] listen_addr and [metrics] listen_addr if set<br/>(warn if the admin or metrics address isn't loopback)
+    end
     M->>M: info "admin API listening", "metrics listening", "gateway listening" with the key count
     M->>S: serve build_app(state), build_admin_app(admin state) and<br/>build_metrics_app(metrics state), with peer addresses
 ```
@@ -236,7 +241,7 @@ flowchart LR
 Points to know:
 
 - Run **one instance** for now. Keys are shared through Postgres, and every instance picks up changes within a second, and several instances share budgets through Postgres (see [running more than one instance](#running-more-than-one-instance)); leases and tested scale-out come in milestone 7.
-- **The metrics port** is a third listener, off by default. Keep it on a private network or set a token; see [metrics](#metrics).
+- **The metrics port** is a third listener, off by default. Keep it on a private network or set a token; see [metrics](#metrics). On a platform that routes only one port, use [single-port mode](#single-port-mode).
 - **Postgres outages:** a running gateway keeps accepting the keys it last loaded and logs a warning with the snapshot's age on every failed reload. The age is also `garmr_snapshot_age_seconds` on the metrics listener. Budgets follow each org's `on_store_unavailable` policy (see [budget store outages](#budget-store-outages)). It can't start without the database.
 - **Behind a load balancer, the logged peer IP is the balancer's.** `X-Forwarded-For` is deliberately ignored.
 - Garmr has **no rate limiting yet**, and a key passed in the environment is visible through `docker inspect`. The README's "Not there yet" list covers both.
@@ -429,9 +434,28 @@ stateDiagram-v2
 - **The in-memory counters aren't re-read from Postgres** after startup. A settlement lost (and logged) or a hand-made change to the counters leaves them off until the next restart.
 - **Keys keep working throughout:** authentication reads the in-memory key snapshot, never the database.
 
+## Single-port mode
+
+Some platforms (Cloud Run, Heroku-style hosts, a single published port) route one port to a container. With `server.single_port = true` (off by default), the admin API and metrics are served on the gateway's listener:
+
+```toml
+[server]
+single_port = true
+
+[admin]     # no listen_addr: served at /admin/v1/… on the gateway's port
+
+[metrics]   # no listen_addr: served at /metrics on the gateway's port
+```
+
+- **Each keeps its own token.** `/admin/v1/…` needs the bootstrap admin token or an admin key, `/metrics` needs `GARMR_METRICS_TOKEN` when it is set, and `/v1/*` and `/garmr/v1/*` need a gateway key. No credential opens another's routes: a gateway key gets `401` from the admin API and metrics, and the admin token, an admin key or the metrics token gets `401` from the gateway. Each router keeps its own limits, error shape and request ID.
+- **A separate address is refused.** With `single_port = true`, an `[admin]` or `[metrics]` section that sets `listen_addr` is a config error, even one equal to the gateway's.
+- **The gateway's address counts as theirs.** Metrics on a gateway beyond loopback (such as `0.0.0.0:8080` in the image) need `GARMR_METRICS_TOKEN`, or `allow_unauthenticated = true`, as on a listener of their own. Garmr warns at startup when the admin API, or metrics without a token, are beyond loopback. Plain HTTP: put TLS in front, and keep the admin API off the public internet (a proxy rule that blocks `/admin/` from outside, for instance).
+- **Without a section, its paths stay the gateway's.** With no `[admin]` (always so in ephemeral mode), `/admin/v1/…` is the gateway's `404`. Off by default, the gateway's listener serves no `/admin` or `/metrics` path at all.
+- **Paths are matched as sent.** Everything under `/admin/` goes to the admin API (an unknown one gets its `404`), exactly `/metrics` to metrics, and anything else to the gateway.
+
 ## Metrics
 
-Off unless the config has a `[metrics]` section. Then Garmr serves `GET /metrics` on its own listener, in the Prometheus text format (0.0.4). It is a third port, with the same shutdown as the others. It may not share a port with the gateway or the admin API.
+Off unless the config has a `[metrics]` section. Then Garmr serves `GET /metrics` on its own listener, in the Prometheus text format (0.0.4). It is a third port, with the same shutdown as the others. It may not share a port with the gateway or the admin API, unless [single-port mode](#single-port-mode) puts it on the gateway's.
 
 ```toml
 [metrics]

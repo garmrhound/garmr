@@ -147,6 +147,7 @@ Settings come from a TOML file. Its path is `GARMR_CONFIG`, defaulting to `confi
 | Setting | Default | Meaning |
 |---|---|---|
 | `server.listen_addr` | `127.0.0.1:8080` | Address and port to listen on. `GARMR_LISTEN_ADDR` replaces it, and `PORT` replaces its port. |
+| `server.single_port` | `false` | Serves the admin API (`/admin/v1/…`) and metrics (`/metrics`) on the gateway's listener, for platforms that route one port to a container. Each keeps its own token: a gateway key never opens them, and their tokens never open `/v1/*`. When it is on, `admin.listen_addr` and `metrics.listen_addr` are refused. See [single-port mode](docs/operations.md#single-port-mode). |
 | `upstream.base_url` | `https://api.anthropic.com` | Where requests go. A path prefix is kept; a query or fragment is rejected. |
 | `upstream.connect_timeout_secs` | `10` | Time allowed to connect to upstream. |
 | `upstream.read_timeout_secs` | `600` | The longest silence allowed from upstream. This is not a total limit, so a stream that keeps sending can run as long as it needs. Both timeouts must be above 0, and the connect timeout must not exceed the read timeout. |
@@ -158,8 +159,8 @@ Settings come from a TOML file. Its path is `GARMR_CONFIG`, defaulting to `confi
 | `database.settle_queue_entries` | `16384` | Settlements (finished requests' real cost) waiting to be written, 64 to 1000000. Requests in flight count against it too: past three quarters, new requests get `503`. |
 | `database.outage_buffer_entries` | `50000` | Ledger writes buffered while Postgres is down (under `on_store_unavailable = allow`), 2 to 200000, about 1–2 KB each. When full, requests get `503` until it drains. |
 | `database.migrate_on_start` | `true` | Create or update the tables at startup. Turn off if migrations run separately, with a more privileged role. |
-| `admin.listen_addr` | `127.0.0.1:8081` | The admin API's own address. The API is off unless the file has an `[admin]` section. It may not share the gateway's port; anything but loopback logs a warning. |
-| `metrics.listen_addr` | `127.0.0.1:9464` | Prometheus metrics: `GET /metrics` only, from memory. The listener is off unless the file has a `[metrics]` section. It may not share a port with the gateway or the admin API; anything but loopback logs a warning. See [metrics](docs/operations.md#metrics). |
+| `admin.listen_addr` | `127.0.0.1:8081` | The admin API's own address. The API is off unless the file has an `[admin]` section. It may not share the gateway's port (use `server.single_port` for that); anything but loopback logs a warning. |
+| `metrics.listen_addr` | `127.0.0.1:9464` | Prometheus metrics: `GET /metrics` only, from memory. The listener is off unless the file has a `[metrics]` section. It may not share a port with the gateway or the admin API (use `server.single_port` for that); anything but loopback logs a warning. See [metrics](docs/operations.md#metrics). |
 | `metrics.per_developer` | `false` | Adds a `developer` label to the request and spend metrics: one series per developer. |
 | `[[providers]]` | none | Other providers (OpenAI, vLLM, Ollama and others): slug, base URL, key variable, models and prices, and whether unlisted models are forwarded to one. See [providers](docs/operations.md#providers). |
 | `database.seed_file` | none | A seed file ([`config/seed.example.toml`](config/seed.example.toml)) applied at startup while the database has no orgs: orgs, teams, developers, memberships, keys (by hash), budgets, policies and price overrides. Checked in full before anything is written, then applied in one transaction. |
@@ -262,8 +263,8 @@ Records never contain prompts, responses or keys. Requests with a bad gateway ke
 | `GET /garmr/v1/budget` | gateway key | The caller's own and team budgets: what is left, in dollars and tokens, and the tightest of each. Never the org's. Bounded to a quarter of the database pool (four at most) per gateway. See [connecting clients](docs/clients.md#seeing-what-is-left). |
 | `GET /healthz` | none | Returns `ok`. |
 | anything else | none | `404 not_found_error` (Anthropic's shape). Logged as "no such route" with the method and path (never the query; a segment that looks like a key, or is over 32 bytes, is `<redacted>`), at most one line a second, so you can see what clients ask for. |
-| `GET /metrics` | none, or `GARMR_METRICS_TOKEN` | Only on the metrics listener (`[metrics] listen_addr`, default `127.0.0.1:9464`, off unless configured). Prometheus text format, from memory, so it works while Postgres is down. See [metrics](docs/operations.md#metrics). |
-| `/admin/v1/…` | admin token or admin key | Only on the admin listener (`[admin] listen_addr`). Orgs, teams, developers, memberships, keys, admin keys, budgets, policies and price overrides; current spend, the price catalog and the audit log. Described in [`docs/admin-api.openapi.yaml`](docs/admin-api.openapi.yaml); see [operations](docs/operations.md#admin-api). |
+| `GET /metrics` | none, or `GARMR_METRICS_TOKEN` | Only on the metrics listener (`[metrics] listen_addr`, default `127.0.0.1:9464`, off unless configured), or on the gateway's with `server.single_port`. Prometheus text format, from memory, so it works while Postgres is down. See [metrics](docs/operations.md#metrics). |
+| `/admin/v1/…` | admin token or admin key | Only on the admin listener (`[admin] listen_addr`), or on the gateway's with `server.single_port`. Orgs, teams, developers, memberships, keys, admin keys, budgets, policies and price overrides; current spend, the price catalog and the audit log. Described in [`docs/admin-api.openapi.yaml`](docs/admin-api.openapi.yaml); see [operations](docs/operations.md#admin-api). |
 
 Admin API routes (`/admin/v1`, on the admin listener only; each needs the bootstrap token or an admin key, see [admin API](docs/admin-api.md)):
 
