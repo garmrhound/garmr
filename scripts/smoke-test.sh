@@ -85,7 +85,10 @@ uuid() { # $1 = what it is, $2 = the value: a UUID, or the run stops
 }
 
 echo "== setting up org $RUN through the admin API"
-org="$(uuid org "$(admin POST /orgs "{\"slug\":\"$RUN\",\"name\":\"Smoke\"}" | jq -r .id)")"
+# JSON bodies go in variables first: bash 3.2 brace-expands a "{a,b}"
+# nested inside "$( ... )", splitting it in two.
+request="{\"slug\":\"$RUN\",\"name\":\"Smoke\"}"
+org="$(uuid org "$(admin POST /orgs "$request" | jq -r .id)")"
 team="$(uuid team "$(admin POST "/orgs/$org/teams" '{"slug":"smoke","name":"Smoke"}' | jq -r .id)")"
 dev="$(uuid developer "$(admin POST "/orgs/$org/developers" '{"slug":"smoke","display_name":"Smoke"}' | jq -r .id)")"
 membership="$(uuid membership "$(admin POST "/teams/$team/memberships" "{\"developer_id\":\"$dev\"}" | jq -r .id)")"
