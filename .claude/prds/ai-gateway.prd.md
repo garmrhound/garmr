@@ -154,6 +154,41 @@ Re-prioritised and confirmed 2026-11-06. Order: budgets stay trustworthy first, 
 | 13 | Back-pricing unpriced usage | When prices for a previously unpriced model become available (a catalog update or a price override), re-price the ledger's settle entries flagged `unpriced` (forwarded models recorded at $0, milestone 4), move the dollar spend counters by the difference, write one audited adjustment entry per request (append-only, never editing the settle entry), and report what changed. | pending | — |
 | Parked | SSO and roles for humans [was 2b, 7]; `garmr admin` CLI; MCP server; developer-side identity (OIDC) | Not on the path to multi-provider budgets. Revisit when there are real users who need them. API keys are the security model until then. | parked | — |
 
+## To check later (as of 2026-11-15)
+
+Open items when this session ended. Start the next session here.
+
+**Milestone 4: still to do before it is complete**
+- **Task 12 has not started.** It covers:
+  - a milestone-wide Rust review and security review of `069dff2..HEAD`, with every CRITICAL or HIGH finding verified adversarially, then fixed, and the rest recorded;
+  - full validation, plus `scripts/check-diagrams.sh` and `PROVIDER=all scripts/live-openai-compatible.sh`;
+  - closing the PRD row and the plan.
+- **Anthropic smoke test (run by the user, a few tokens):** `ANTHROPIC_API_KEY=... scripts/smoke-test.sh`. Tasks 2, 3 and 8 refactored the `/v1/messages` path. The test suite is green, but nothing has been checked against the real Anthropic API since milestone 3.
+- **OpenAI live pass (run by the user, a few tokens):** `OPENAI_API_KEY=... scripts/live-openai-compatible.sh`.
+  - It checks `gpt-6-luna`, and a forwarded `gpt-5.4-nano` recorded at $0 and flagged `unpriced`.
+  - It hasn't run yet: the account returns `credit_balance_exhausted`, even for a direct call to OpenAI. Check the organisation, the project limits and data sharing (for the free daily tokens).
+  - Until it runs, the OpenAI path has been tested only against fakes, though the prices were checked against OpenAI's pages.
+
+**Housekeeping for the user**
+- Revoke both OpenAI keys pasted into the 2026-11-15 session (the first was already invalid). Set keys in your own shell from now on.
+- vLLM on port 8000 was restarted by an agent as a background process of that session after it ran out of GPU memory. Restart it from your own terminal if it isn't running.
+- `scripts/smoke-test.sh` may break one admin request under macOS's built-in bash 3.2: an inline JSON body inside a nested `$( … )`. The live script was fixed for this. The smoke test passed for the user before, so their `bash` is likely newer. Unverified.
+
+**Deferred from milestone 4** (details in the plan's Review follow-ups)
+- Dollar budgets don't cap forwarded unpriced models until milestone 13. Token budgets do.
+- The seed file and the admin service still accept rate overrides for OpenAI Chat providers. They are ignored with a warning, so spend is never undercounted.
+- The estimate's bytes ÷ 3 can under-count dense input (CJK, base64). Settlement is exact.
+- OpenAI's 10% regional-processing uplift isn't priced.
+- Re-check on Ollama upgrades that `num_predict` doesn't override `max_tokens`. Check `n_predict` before enabling any llama.cpp-style provider.
+- A request too large for what is left of a budget is refused as "budget exhausted" even when the budget isn't used up. This is existing wording.
+- `AppState::new` should take `Upstream` by value.
+
+**Carried over from earlier milestones**
+- Two loose `settle_pg` tests are intermittent under full parallel load. The hypothesis is that the Docker VM clock is ahead of the host's; this is unconfirmed.
+- Move `LogThrottle` out of `auth`.
+- Per-key endpoint limiting (milestone 7).
+- The CLAUDE.md wording "`Outage::stats` (one lock)" is slightly inaccurate.
+
 ## Open Questions
 - [x] **One company per deployment, or many?** Decided: one company per deployment, with an organisation level in the data model.
 - [x] **License**: Decided: Apache-2.0. Paid enterprise features may later ship separately under another license (open core).
@@ -186,4 +221,4 @@ Re-prioritised and confirmed 2026-11-06. Order: budgets stay trustworthy first, 
 | Solo-maintainer bandwidth | High | Medium | Narrow scope; recruit contributors after the OSS release |
 
 ---
-*Status: DRAFT. Milestones 1, 2a, 2b and 3 complete. Milestone 4 (a second provider: OpenAI-compatible upstreams) is in progress: Tasks 1 to 11 are done, and its review (Task 12) is pending. Design decisions are in `docs/adr/`; milestone 4 is planned in `.claude/plans/ai-gateway-m4-openai-compatible.plan.md`.*
+*Status: DRAFT. Milestones 1, 2a, 2b and 3 complete. Milestone 4 (a second provider: OpenAI-compatible upstreams) is in progress: Tasks 1 to 11 and 8b are done, and vLLM and Ollama are checked live. Task 12 (the final review), the Anthropic smoke test and the OpenAI live pass are pending; see "To check later". Design decisions are in `docs/adr/`; milestone 4 is planned in `.claude/plans/ai-gateway-m4-openai-compatible.plan.md`.*
