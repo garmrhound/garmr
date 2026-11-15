@@ -1,0 +1,274 @@
+#!/usr/bin/env bash
+# The gateway-overhead benchmark (docs/benchmarks.md): a fixed load against
+# Garmr in front of scripts/stub-upstream.py, compared with the same load
+# straight to the stub. No real provider, no real key, no cost.
+#
+#   scripts/bench/run.sh                 # durable mode, strict and loose
+#   BENCH_STRATEGIES=loose scripts/bench/run.sh
+#
+# Needs python3, psql, curl and cargo, and the compose Postgres (or any
+# Postgres whose user may create databases) at DATABASE_URL (default: the
+# one in .cargo/config.toml). Each run creates a throwaway database per
+# strategy (garmr_bench_<strategy>_<pid>) and drops it afterwards.
+#
+# Settings (environment):
+#   BENCH_MODES       durable (ephemeral: see the TODO below)   [durable]
+#   BENCH_STRATEGIES  strict and/or loose, the seed's org policy [strict loose]
+#   BENCH_FORMATS     messages and/or chat                       [messages chat]
+#   BENCH_REQUESTS    timed requests per side and format         [3000]
+#   BENCH_CONCURRENCY client threads, one connection each        [4]
+#   BENCH_WARMUP      untimed requests per side first            [300]
+#   BENCH_ROUNDS      alternating direct/gateway rounds          [3]
+#   BENCH_DELAY_MS    the stub's delay before each answer        [0]
+#   BENCH_OUT         where the JSON lines go [target/bench/results-<time>.jsonl]
+#                     (each run's gateway log is kept beside it)
+#
+# Exit 0 if every run met its target, 2 if one missed, 1 on any failure.
+set -euo pipefail
+umask 077
+
+cd "$(dirname "$0")/../.."
+root="$(pwd)"
+
+for tool in python3 psql curl cargo; do
+  command -v "$tool" >/dev/null || { echo "FAIL: $tool is needed" >&2; exit 1; }
+done
+
+DATABASE_URL="${DATABASE_URL:-postgres://garmr:garmr-dev-only@127.0.0.1:5432/garmr}"
+MODES="${BENCH_MODES:-durable}"
+STRATEGIES="${BENCH_STRATEGIES:-strict loose}"
+FORMATS="${BENCH_FORMATS:-messages chat}"
+REQUESTS="${BENCH_REQUESTS:-3000}"
+CONCURRENCY="${BENCH_CONCURRENCY:-4}"
+WARMUP="${BENCH_WARMUP:-300}"
+ROUNDS="${BENCH_ROUNDS:-3}"
+DELAY_MS="${BENCH_DELAY_MS:-0}"
+mkdir -p target/bench
+OUT="${BENCH_OUT:-target/bench/results-$(date +%Y%m%dT%H%M%S).jsonl}"
+: >"$OUT"
+
+work="$(mktemp -d)"
+stub_pid=""
+gateway_pid=""
+database=""
+
+stop() { # $1 = pid; SIGTERM, then wait for it
+  [[ -n "$1" ]] || return 0
+  kill -TERM "$1" 2>/dev/null || true
+  wait "$1" 2>/dev/null || true
+}
+
+drop_database() {
+  [[ -n "$database" ]] || return 0
+  psql -q "$DATABASE_URL" -c "DROP DATABASE IF EXISTS $database WITH (FORCE)" >/dev/null 2>&1 \
+    || echo "WARN: could not drop database $database" >&2
+  database=""
+}
+
+cleanup() {
+  stop "$gateway_pid"
+  stop "$stub_pid"
+  drop_database
+  rm -r -- "$work"
+}
+trap cleanup EXIT
+
+fail() {
+  echo "FAIL: $*" >&2
+  if [[ -f "$work/gateway.log" ]]; then
+    echo "-- gateway warnings and errors:" >&2
+    grep -E '"level":"(WARN|ERROR)"' "$work/gateway.log" >&2 || true
+  fi
+  exit 1
+}
+
+database_url() { # $1 = database: DATABASE_URL's server, its query kept
+  local base="${DATABASE_URL%%\?*}" query=""
+  if [[ "$DATABASE_URL" == *\?* ]]; then query="?${DATABASE_URL#*\?}"; fi
+  printf '%s/%s%s' "${base%/*}" "$1" "$query"
+}
+
+free_port() {
+  python3 -c 'import socket; s = socket.socket(); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1])'
+}
+
+wait_for() { # $1 = URL; up to 30 s
+  for _ in $(seq 150); do
+    curl -sf --noproxy '*' -o /dev/null "$1" && return 0
+    sleep 0.2
+  done
+  return 1
+}
+
+machine() { # the hardware the numbers came from
+  if command -v sysctl >/dev/null && sysctl -n machdep.cpu.brand_string >/dev/null 2>&1; then
+    echo "cpu: $(sysctl -n machdep.cpu.brand_string), $(sysctl -n hw.ncpu) cores," \
+      "$(($(sysctl -n hw.memsize) / 1073741824)) GiB, $(uname -sr)"
+  else
+    echo "cpu: $(grep -m1 'model name' /proc/cpuinfo 2>/dev/null | cut -d: -f2-)," \
+      "$(getconf _NPROCESSORS_ONLN) cores, $(uname -sr)"
+  fi
+}
+
+load_averages() {
+  uptime | sed 's/.*load average[s]*: //'
+}
+
+echo "== building garmr (release)"
+cargo build --release --locked --bin garmr >/dev/null 2>&1 || fail "cargo build --release failed"
+garmr="$root/target/release/garmr"
+
+echo "== starting the stub upstream"
+python3 scripts/stub-upstream.py --port 0 --delay-ms "$DELAY_MS" >"$work/stub.out" 2>"$work/stub.err" &
+stub_pid=$!
+stub_port=""
+for _ in $(seq 100); do
+  stub_port="$(sed -n 's/^stub-upstream listening on 127\.0\.0\.1:\([0-9]*\)$/\1/p' "$work/stub.out")"
+  [[ -n "$stub_port" ]] && break
+  sleep 0.1
+done
+[[ -n "$stub_port" ]] || fail "the stub did not start: $(cat "$work/stub.err")"
+stub="http://127.0.0.1:$stub_port"
+load_before="$(load_averages)"
+
+# A throwaway gateway key for this run, kept in a file (never in argv).
+python3 - "$work/key" "$work/key.sha256" <<'PY'
+import hashlib, secrets, sys
+key = "sk-garmr-" + secrets.token_hex(32)
+open(sys.argv[1], "w").write(key)
+open(sys.argv[2], "w").write(hashlib.sha256(key.encode()).hexdigest())
+PY
+
+write_seed() { # $1 = enforcement
+  cat >"$work/seed.toml" <<EOF
+[[orgs]]
+slug = "bench"
+name = "Bench"
+
+[[teams]]
+org = "bench"
+slug = "load"
+name = "Load"
+
+[[developers]]
+org = "bench"
+slug = "runner"
+display_name = "Runner"
+
+[[memberships]]
+org = "bench"
+team = "load"
+developer = "runner"
+
+[[keys]]
+org = "bench"
+team = "load"
+developer = "runner"
+label = "bench"
+key_sha256 = "$(cat "$work/key.sha256")"
+
+# Generous limits: the run must never be refused, but every budget level
+# (org, team, developer) is checked and counted, as in production.
+[[budgets]]
+org = "bench"
+scope = "org"
+period = "monthly"
+limit_usd = "1000000.00"
+
+[[budgets]]
+org = "bench"
+scope = "team"
+team = "load"
+period = "daily"
+limit_usd = "100000.00"
+
+[[budgets]]
+org = "bench"
+scope = "developer"
+team = "load"
+developer = "runner"
+period = "daily"
+limit_usd = "100000.00"
+
+[[policies]]
+org = "bench"
+enforcement = "$1"
+EOF
+}
+
+write_config() { # $1 = gateway port
+  cat >"$work/garmr.toml" <<EOF
+[server]
+listen_addr = "127.0.0.1:$1"
+
+[[providers]]
+slug = "anthropic"
+format = "anthropic_messages"
+base_url = "$stub"
+catalog = "anthropic"
+
+[[providers]]
+slug = "openai"
+format = "openai_chat"
+base_url = "$stub/v1"
+catalog = "openai"
+
+[database]
+seed_file = "$work/seed.toml"
+EOF
+}
+
+start_durable() { # $1 = strategy; sets gateway_pid and gateway_port
+  database="garmr_bench_${1}_$$"
+  psql -q "$DATABASE_URL" -c "CREATE DATABASE $database" >/dev/null \
+    || fail "cannot create database $database (is Postgres up, may the user create databases?)"
+  write_seed "$1"
+  gateway_port="$(free_port)"
+  write_config "$gateway_port"
+  # Only what Garmr needs: never a real provider key from this shell.
+  env -i PATH="$PATH" GARMR_CONFIG="$work/garmr.toml" \
+    DATABASE_URL="$(database_url "$database")" \
+    ANTHROPIC_API_KEY="sk-ant-stub-not-a-real-key" RUST_LOG=info \
+    "$garmr" >"$work/gateway.log" 2>&1 &
+  gateway_pid=$!
+  wait_for "http://127.0.0.1:$gateway_port/healthz" || fail "the gateway did not start"
+}
+
+start_ephemeral() { # $1 = strategy
+  # TODO(m4b Task 2): ephemeral mode (no DATABASE_URL, the dev key or a seed
+  # with GARMR_ALLOW_EPHEMERAL=1). Start the gateway with env -i and no
+  # DATABASE_URL, set gateway_pid and gateway_port as start_durable does,
+  # and drop this refusal. The strategy then comes from the seed as here.
+  fail "ephemeral mode is not built yet (m4b Task 2); use BENCH_MODES=durable"
+}
+
+for mode in $MODES; do
+  for strategy in $STRATEGIES; do
+    case "$strategy" in strict | loose) ;; *) fail "unknown strategy $strategy" ;; esac
+    echo "== $mode, $strategy"
+    case "$mode" in
+      durable) start_durable "$strategy" ;;
+      ephemeral) start_ephemeral "$strategy" ;;
+      *) fail "unknown mode $mode" ;;
+    esac
+    for format in $FORMATS; do
+      python3 scripts/bench/load.py measure --stub "$stub" \
+        --gateway "http://127.0.0.1:$gateway_port" --format "$format" \
+        --key-file "$work/key" --requests "$REQUESTS" --concurrency "$CONCURRENCY" \
+        --warmup "$WARMUP" --rounds "$ROUNDS" --label "$mode/$strategy" >>"$OUT" \
+        || fail "the $format load against $mode/$strategy failed"
+    done
+    stop "$gateway_pid"
+    gateway_pid=""
+    # Garmr's log holds no keys or prompts; kept for a run that failed.
+    cp "$work/gateway.log" "${OUT%.jsonl}.$mode-$strategy.gateway.log"
+    drop_database
+  done
+done
+
+echo "== machine"
+machine
+echo "load averages before: $load_before"
+echo "load averages after:  $(load_averages)"
+echo "== results ($OUT)"
+python3 scripts/bench/load.py report "$OUT"

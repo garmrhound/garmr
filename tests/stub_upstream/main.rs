@@ -1,0 +1,354 @@
+//! `scripts/stub-upstream.py`, the stdlib-only fake Anthropic and OpenAI
+//! that the first-run check and the benchmark put behind Garmr: the real
+//! binary, in durable mode with a seed, meters what the stub reports for
+//! both wire formats, streamed and not.
+//!
+//! Skipped, with a message, where `python3` is missing. Each
+//! `#[sqlx::test]` gets a fresh database (migrations applied), which the
+//! spawned gateway then uses. Needs the compose Postgres.
+
+mod harness;
+
+use std::time::{Duration, Instant};
+
+use garmr::keygen::GeneratedKey;
+use harness::{
+    database_url, free_port, python3_available, scratch_dir, spawn_gateway, spawn_stub,
+    wait_healthy, write_config,
+};
+use serde_json::{Value, json};
+use sqlx::PgPool;
+
+/// The stub's fixed counts (see the script's header).
+const ANTHROPIC_INPUT: i64 = 12;
+const ANTHROPIC_OUTPUT: i64 = 7;
+const CHAT_INPUT: i64 = 11;
+const CHAT_OUTPUT: i64 = 5;
+const SETTLE_TIMEOUT: Duration = Duration::from_secs(15);
+/// Written into a prompt so a test can check no log carries it.
+const PROMPT_MARKER: &str = "prompt-marker-7f3c9a";
+
+fn seed(key: &GeneratedKey) -> String {
+    format!(
+        r#"
+[[orgs]]
+slug = "stubco"
+name = "Stub Co"
+
+[[teams]]
+org = "stubco"
+slug = "core"
+name = "Core"
+
+[[developers]]
+org = "stubco"
+slug = "dana"
+display_name = "Dana"
+
+[[memberships]]
+org = "stubco"
+team = "core"
+developer = "dana"
+
+[[keys]]
+org = "stubco"
+team = "core"
+developer = "dana"
+label = "laptop"
+key_sha256 = "{hash}"
+
+[[budgets]]
+org = "stubco"
+scope = "org"
+period = "daily"
+limit_usd = "100.00"
+
+[[policies]]
+org = "stubco"
+enforcement = "strict"
+"#,
+        hash = key.sha256_hex()
+    )
+}
+
+async fn send_messages(client: &reqwest::Client, port: u16, key: &str, stream: bool) -> String {
+    let response = client
+        .post(format!("http://127.0.0.1:{port}/v1/messages"))
+        .header("x-api-key", key)
+        .header("anthropic-version", "2023-06-01")
+        .json(&json!({
+            "model": "claude-opus-5-5",
+            "max_tokens": 64,
+            "stream": stream,
+            "messages": [{"role": "user", "content": PROMPT_MARKER}],
+        }))
+        .send()
+        .await
+        .expect("gateway answers");
+    assert_eq!(response.status(), 200, "messages stream={stream}");
+    response.text().await.expect("body")
+}
+
+async fn send_chat(client: &reqwest::Client, port: u16, key: &str, stream: bool) -> String {
+    let response = client
+        .post(format!("http://127.0.0.1:{port}/v1/chat/completions"))
+        .bearer_auth(key)
+        .json(&json!({
+            "model": "gpt-6-astra",
+            "max_completion_tokens": 64,
+            "stream": stream,
+            "messages": [{"role": "user", "content": PROMPT_MARKER}],
+        }))
+        .send()
+        .await
+        .expect("gateway answers");
+    assert_eq!(response.status(), 200, "chat stream={stream}");
+    response.text().await.expect("body")
+}
+
+#[derive(Debug, PartialEq, Eq, sqlx::FromRow)]
+struct Settle {
+    provider: String,
+    input_tokens: i64,
+    output_tokens: i64,
+    outcome: String,
+    flags: Vec<String>,
+    priced: bool,
+}
+
+/// Waits until `count` settles are written, then returns them.
+async fn settles(pool: &PgPool, count: usize) -> Vec<Settle> {
+    let deadline = Instant::now() + SETTLE_TIMEOUT;
+    loop {
+        let rows: Vec<Settle> = sqlx::query_as(
+            "SELECT provider, input_tokens, output_tokens, outcome, flags,
+                    amount_micros > 0 AS priced
+             FROM ledger_entries WHERE kind = 'settle'
+             ORDER BY provider, at",
+        )
+        .fetch_all(pool)
+        .await
+        .expect("ledger readable");
+        if rows.len() >= count || Instant::now() >= deadline {
+            return rows;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
+fn metered(provider: &str, input_tokens: i64, output_tokens: i64) -> Settle {
+    Settle {
+        provider: provider.to_string(),
+        input_tokens,
+        output_tokens,
+        outcome: "completed".to_string(),
+        flags: Vec::new(),
+        priced: true,
+    }
+}
+
+#[sqlx::test]
+async fn durable_gateway_meters_the_stubs_usage_for_both_formats_streamed_and_not(pool: PgPool) {
+    if !python3_available() {
+        return;
+    }
+    // Arrange
+    let dir = scratch_dir();
+    let (stub, stub_port) = spawn_stub(&dir.join("stub.log"), &[]);
+    let key = GeneratedKey::generate().expect("key");
+    let gateway_port = free_port();
+    let config = write_config(&dir, stub_port, gateway_port, &seed(&key));
+    let database: String = sqlx::query_scalar("SELECT current_database()")
+        .fetch_one(&pool)
+        .await
+        .expect("database name");
+    let gateway_log = dir.join("gateway.log");
+    let gateway = spawn_gateway(&config, &database_url(&database), &gateway_log);
+    let client = reqwest::Client::new();
+    wait_healthy(&client, gateway_port, &gateway_log).await;
+
+    // Act
+    let messages = send_messages(&client, gateway_port, key.key(), false).await;
+    let messages_stream = send_messages(&client, gateway_port, key.key(), true).await;
+    let chat = send_chat(&client, gateway_port, key.key(), false).await;
+    let chat_stream = send_chat(&client, gateway_port, key.key(), true).await;
+    let rows = settles(&pool, 4).await;
+    let gateway_exit = gateway.terminate();
+    let stub_exit = stub.terminate();
+
+    // Assert: the stub answered in each format's shape...
+    let messages: Value = serde_json::from_str(&messages).expect("messages JSON");
+    assert_eq!(messages["usage"]["input_tokens"], ANTHROPIC_INPUT);
+    assert!(messages_stream.contains("event: message_delta"));
+    let chat: Value = serde_json::from_str(&chat).expect("chat JSON");
+    assert_eq!(chat["usage"]["completion_tokens"], CHAT_OUTPUT);
+    assert!(chat_stream.trim_end().ends_with("data: [DONE]"));
+    // ...the gateway metered all four, exactly and priced...
+    assert_eq!(
+        rows,
+        vec![
+            metered("anthropic", ANTHROPIC_INPUT, ANTHROPIC_OUTPUT),
+            metered("anthropic", ANTHROPIC_INPUT, ANTHROPIC_OUTPUT),
+            metered("openai", CHAT_INPUT, CHAT_OUTPUT),
+            metered("openai", CHAT_INPUT, CHAT_OUTPUT),
+        ]
+    );
+    // ...and both stopped cleanly on SIGTERM, logging no prompt.
+    assert!(gateway_exit.success(), "gateway exit: {gateway_exit:?}");
+    assert!(stub_exit.success(), "stub exit: {stub_exit:?}");
+    for log in ["gateway.log", "stub.log"] {
+        let text = std::fs::read_to_string(dir.join(log)).expect("log");
+        assert!(!text.contains(PROMPT_MARKER), "{log} carries a prompt");
+        assert!(!text.contains(key.key()), "{log} carries the key");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn stub_sends_a_chat_usage_chunk_only_when_include_usage_is_true() {
+    if !python3_available() {
+        return;
+    }
+    // Arrange
+    let dir = scratch_dir();
+    let (stub, port) = spawn_stub(&dir.join("stub.log"), &[]);
+    let client = reqwest::Client::new();
+    let url = format!("http://127.0.0.1:{port}/v1/chat/completions");
+    let body = |include_usage: bool| {
+        json!({
+            "model": "gpt-6-astra",
+            "stream": true,
+            "stream_options": {"include_usage": include_usage},
+            "messages": [{"role": "user", "content": "hi"}],
+        })
+    };
+
+    // Act
+    let with_usage = client.post(&url).json(&body(true)).send().await.unwrap();
+    let with_usage_type = with_usage.headers()["content-type"].clone();
+    let with_usage = with_usage.text().await.unwrap();
+    let without = client.post(&url).json(&body(false)).send().await.unwrap();
+    let without = without.text().await.unwrap();
+    stub.terminate();
+
+    // Assert
+    assert!(
+        with_usage_type
+            .to_str()
+            .unwrap()
+            .starts_with("text/event-stream")
+    );
+    assert!(with_usage.contains(r#""completion_tokens": 5"#));
+    assert!(with_usage.trim_end().ends_with("data: [DONE]"));
+    assert!(!without.contains("completion_tokens"));
+    assert!(without.trim_end().ends_with("data: [DONE]"));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn stub_sends_anthropic_usage_in_message_start_and_message_delta() {
+    if !python3_available() {
+        return;
+    }
+    // Arrange
+    let dir = scratch_dir();
+    let (stub, port) = spawn_stub(&dir.join("stub.log"), &[]);
+    let client = reqwest::Client::new();
+
+    // Act
+    let text = client
+        .post(format!("http://127.0.0.1:{port}/v1/messages"))
+        .json(&json!({
+            "model": "claude-opus-5-5",
+            "max_tokens": 64,
+            "stream": true,
+            "messages": [{"role": "user", "content": "hi"}],
+        }))
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    stub.terminate();
+
+    // Assert
+    let events: Vec<Value> = text
+        .lines()
+        .filter_map(|line| line.strip_prefix("data: "))
+        .map(|data| serde_json::from_str(data).expect("event JSON"))
+        .collect();
+    let start = events.first().expect("events");
+    assert_eq!(start["type"], "message_start");
+    assert_eq!(start["message"]["model"], "claude-opus-5-5");
+    assert_eq!(start["message"]["usage"]["input_tokens"], ANTHROPIC_INPUT);
+    assert_eq!(start["message"]["usage"]["output_tokens"], 1);
+    let delta = events
+        .iter()
+        .find(|event| event["type"] == "message_delta")
+        .expect("message_delta");
+    assert_eq!(delta["usage"]["output_tokens"], ANTHROPIC_OUTPUT);
+    assert_eq!(events.last().unwrap()["type"], "message_stop");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn stub_waits_delay_ms_before_answering() {
+    if !python3_available() {
+        return;
+    }
+    // Arrange
+    let dir = scratch_dir();
+    let (stub, port) = spawn_stub(&dir.join("stub.log"), &["--delay-ms", "200"]);
+    let client = reqwest::Client::new();
+    let started = Instant::now();
+
+    // Act
+    let status = client
+        .post(format!("http://127.0.0.1:{port}/v1/messages"))
+        .json(&json!({"model": "claude-opus-5-5", "max_tokens": 8, "messages": []}))
+        .send()
+        .await
+        .unwrap()
+        .status();
+    let elapsed = started.elapsed();
+    stub.terminate();
+
+    // Assert
+    assert_eq!(status, 200);
+    assert!(elapsed >= Duration::from_millis(200), "took {elapsed:?}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn stub_refuses_a_body_that_is_not_json_and_an_unknown_path() {
+    if !python3_available() {
+        return;
+    }
+    // Arrange
+    let dir = scratch_dir();
+    let (stub, port) = spawn_stub(&dir.join("stub.log"), &[]);
+    let client = reqwest::Client::new();
+
+    // Act
+    let bad_body = client
+        .post(format!("http://127.0.0.1:{port}/v1/messages"))
+        .body("not json")
+        .send()
+        .await
+        .unwrap()
+        .status();
+    let unknown = client
+        .post(format!("http://127.0.0.1:{port}/v1/embeddings"))
+        .body("{}")
+        .send()
+        .await
+        .unwrap()
+        .status();
+    stub.terminate();
+
+    // Assert
+    assert_eq!(bad_body, 400);
+    assert_eq!(unknown, 404);
+    let _ = std::fs::remove_dir_all(&dir);
+}
