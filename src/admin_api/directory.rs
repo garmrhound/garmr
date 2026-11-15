@@ -8,10 +8,11 @@ use super::{
     Actor, AdminState, change,
     error::ApiError,
     extract::{Body, Id, Listed, PageParams, Params, nullable},
+    views::MembershipView,
 };
 use crate::{
     admin::{
-        self, Developer, DeveloperUpdate, Membership, NameUpdate, NewDeveloper, Org, Team,
+        self, Developer, DeveloperUpdate, NameUpdate, NewDeveloper, Org, Team,
         lookup::{self, EntityRef},
         queries,
     },
@@ -203,26 +204,25 @@ pub async fn add_membership(
     Extension(actor): Extension<Actor>,
     Id(team): Id<EntityRef>,
     Body(new): Body<NewMembership>,
-) -> Result<Created<Membership>, ApiError> {
+) -> Result<Created<MembershipView>, ApiError> {
     let mut conn = state.conn().await?;
     let team_id = lookup::team_id(&mut conn, &team).await?;
     let membership =
         admin::add_membership(&mut conn, &change(&actor, &id), team_id, new.developer_id).await?;
-    Ok((StatusCode::CREATED, Json(membership)))
+    Ok((StatusCode::CREATED, Json(membership.into())))
 }
 
 pub async fn list_memberships(
     State(state): State<AdminState>,
     Id(team): Id<EntityRef>,
     Params(params): Params<PageParams<Uuid>>,
-) -> Result<Json<Listed<Membership, Uuid>>, ApiError> {
+) -> Result<Json<Listed<MembershipView, Uuid>>, ApiError> {
     let page = params.page()?;
     let mut conn = state.conn().await?;
     let team_id = lookup::team_id(&mut conn, &team).await?;
     let memberships = queries::list_memberships(&mut conn, team_id, page).await?;
-    Ok(Json(Listed::new(memberships, page, |membership| {
-        membership.id
-    })))
+    let memberships = memberships.into_iter().map(MembershipView::from).collect();
+    Ok(Json(Listed::new(memberships, page, MembershipView::id)))
 }
 
 /// Soft: the row stays, marked removed, and its keys are revoked.
@@ -231,9 +231,9 @@ pub async fn remove_membership(
     Extension(id): Extension<RequestId>,
     Extension(actor): Extension<Actor>,
     Id(membership_id): Id<Uuid>,
-) -> Result<Json<Membership>, ApiError> {
+) -> Result<Json<MembershipView>, ApiError> {
     let mut conn = state.conn().await?;
     let membership =
         admin::remove_membership(&mut conn, &change(&actor, &id), membership_id).await?;
-    Ok(Json(membership))
+    Ok(Json(membership.into()))
 }

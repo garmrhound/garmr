@@ -1,4 +1,4 @@
-//! Path parameters take a UUID or a name (an org, team or developer slug, a
+//! Path parameters take a UUID or a name (an org, team or member slug, a
 //! key label, an admin key name), and money in responses comes as decimal
 //! `*_usd` strings next to the micros.
 
@@ -38,6 +38,8 @@ async fn every_org_route_takes_the_slug_or_the_id(pool: PgPool) {
         // Act + Assert: reads and writes under the org, by either name.
         for path in [
             "teams",
+            "members",
+            // The old path, an alias of `members` until Garmr 1.0.
             "developers",
             "budgets",
             "policies",
@@ -79,15 +81,12 @@ async fn every_org_route_takes_the_slug_or_the_id(pool: PgPool) {
 }
 
 #[sqlx::test]
-async fn teams_and_developers_take_the_slug_or_the_id(pool: PgPool) {
+async fn teams_and_members_take_the_slug_or_the_id(pool: PgPool) {
     // Arrange
     let app = admin(&pool);
     let tenant = tenant(&app).await;
-    let developers = call(&app, "GET", &format!("{V1}/orgs/acme/developers"), None).await;
-    let developer = developers.body["data"][0]["id"]
-        .as_str()
-        .unwrap()
-        .to_owned();
+    let members = call(&app, "GET", &format!("{V1}/orgs/acme/members"), None).await;
+    let member = members.body["data"][0]["id"].as_str().unwrap().to_owned();
 
     for team in ["payments", tenant.team.as_str()] {
         // Act
@@ -109,19 +108,22 @@ async fn teams_and_developers_take_the_slug_or_the_id(pool: PgPool) {
         ok(&renamed);
         assert_eq!(renamed.body["id"], tenant.team.as_str());
     }
-    for name in ["alice", developer.as_str()] {
-        // Act
-        let renamed = call(
-            &app,
-            "PATCH",
-            &format!("{V1}/developers/{name}"),
-            Some(json!({"display_name": format!("Alice via {name}")})),
-        )
-        .await;
+    // The member route and its alias resolve a slug or an id the same way.
+    for route in ["members", "developers"] {
+        for name in ["alice", member.as_str()] {
+            // Act
+            let renamed = call(
+                &app,
+                "PATCH",
+                &format!("{V1}/{route}/{name}"),
+                Some(json!({"display_name": format!("Alice via {route} {name}")})),
+            )
+            .await;
 
-        // Assert
-        ok(&renamed);
-        assert_eq!(renamed.body["id"], developer.as_str());
+            // Assert
+            ok(&renamed);
+            assert_eq!(renamed.body["id"], member.as_str(), "{route} {name}");
+        }
     }
 }
 
@@ -194,6 +196,11 @@ async fn a_name_that_matches_nothing_is_a_404(pool: PgPool) {
         ("GET", format!("{V1}/orgs/globex/policy"), None),
         ("GET", format!("{V1}/teams/search/memberships"), None),
         ("GET", format!("{V1}/teams/search/policy"), None),
+        (
+            "PATCH",
+            format!("{V1}/members/bob"),
+            Some(json!({"display_name": "B"})),
+        ),
         (
             "PATCH",
             format!("{V1}/developers/bob"),

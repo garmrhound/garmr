@@ -1,36 +1,11 @@
 //! Logs never hold the admin token, a key or the database URL, at any level.
 
-use std::sync::{Arc, Mutex};
-
 use axum::http::StatusCode;
 use serde_json::json;
 use sqlx::{PgPool, postgres::PgPoolOptions};
 use tracing::instrument::WithSubscriber;
-use tracing_subscriber::fmt::MakeWriter;
 
-use crate::fixtures::{TOKEN, admin, call, request, send, tenant};
-
-#[derive(Clone, Default)]
-struct Captured(Arc<Mutex<Vec<u8>>>);
-
-impl std::io::Write for Captured {
-    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-        self.0.lock().unwrap().extend_from_slice(bytes);
-        Ok(bytes.len())
-    }
-
-    fn flush(&mut self) -> std::io::Result<()> {
-        Ok(())
-    }
-}
-
-impl<'a> MakeWriter<'a> for Captured {
-    type Writer = Self;
-
-    fn make_writer(&'a self) -> Self::Writer {
-        self.clone()
-    }
-}
+use crate::fixtures::{Captured, TOKEN, admin, call, request, send, tenant};
 
 #[sqlx::test]
 async fn logs_never_hold_the_admin_token_a_key_or_the_database_url(pool: PgPool) {
@@ -81,7 +56,7 @@ async fn logs_never_hold_the_admin_token_a_key_or_the_database_url(pool: PgPool)
     .await;
 
     // Assert
-    let logs = String::from_utf8(captured.0.lock().unwrap().clone()).unwrap();
+    let logs = captured.text();
     assert!(
         logs.contains("admin request failed in the database"),
         "{logs}"
@@ -148,7 +123,7 @@ async fn logs_never_hold_an_admin_key_or_its_hash(pool: PgPool) {
     .await;
 
     // Assert
-    let logs = String::from_utf8(captured.0.lock().unwrap().clone()).unwrap();
+    let logs = captured.text();
     assert!(
         logs.contains("admin request failed in the database"),
         "{logs}"

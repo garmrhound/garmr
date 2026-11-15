@@ -134,9 +134,14 @@ async fn a_budget_target_must_match_its_scope(pool: PgPool) {
     )
     .await;
 
-    // Assert
+    // Assert: the message names the scopes by their public names.
     assert_eq!(reply.status, StatusCode::BAD_REQUEST);
     assert_eq!(reply.kind(), "invalid_request");
+    assert_eq!(
+        reply.message(),
+        "scope org takes no ids; team and team_default_member take team_id; \
+         member takes membership_id"
+    );
 }
 
 #[sqlx::test]

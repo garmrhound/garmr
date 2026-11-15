@@ -3,7 +3,10 @@
 
 use std::time::Duration;
 
-use axum::http::{StatusCode, header::CACHE_CONTROL};
+use axum::{
+    Router,
+    http::{StatusCode, header::CACHE_CONTROL},
+};
 use garmr::{identity::KeyStore, request_id::REQUEST_ID_HEADER};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -183,7 +186,8 @@ async fn every_change_writes_one_audit_row_as(pool: PgPool, token: &str, actor: 
         ),
     )
     .await;
-    let developer = audited(
+    // Stored as `developer.create`; the audit log's reads show it as a member's.
+    let member = audited(
         &pool,
         actor,
         "developer.create",
@@ -191,7 +195,7 @@ async fn every_change_writes_one_audit_row_as(pool: PgPool, token: &str, actor: 
             &app,
             token,
             "POST",
-            &format!("{orgs}/developers"),
+            &format!("{orgs}/members"),
             Some(json!({"slug": "alice", "display_name": "Alice", "email": "alice@example.com"})),
         ),
     )
@@ -205,7 +209,7 @@ async fn every_change_writes_one_audit_row_as(pool: PgPool, token: &str, actor: 
             &app,
             token,
             "PATCH",
-            &format!("/admin/v1/developers/{developer}"),
+            &format!("/admin/v1/members/{member}"),
             Some(json!({"email": null})),
         ),
     )
@@ -220,7 +224,7 @@ async fn every_change_writes_one_audit_row_as(pool: PgPool, token: &str, actor: 
             token,
             "POST",
             &format!("/admin/v1/teams/{team}/memberships"),
-            Some(json!({"developer_id": developer})),
+            Some(json!({"developer_id": member})),
         ),
     )
     .await
@@ -356,7 +360,7 @@ async fn reads_change_nothing(pool: PgPool) {
     for path in [
         "/admin/v1/orgs".to_owned(),
         format!("{orgs}/teams"),
-        format!("{orgs}/developers"),
+        format!("{orgs}/members"),
         format!("/admin/v1/teams/{}/memberships", tenant.team),
         format!("/admin/v1/memberships/{}/keys", tenant.membership),
         format!("{orgs}/budgets"),
@@ -376,7 +380,7 @@ async fn reads_change_nothing(pool: PgPool) {
 
 #[sqlx::test]
 async fn the_audit_log_pages_by_id(pool: PgPool) {
-    // Arrange: an org, team, developer and membership: four rows.
+    // Arrange: an org, team, member and membership: four rows.
     let app = admin(&pool);
     tenant(&app).await;
 
@@ -409,7 +413,7 @@ async fn the_audit_log_pages_by_id(pool: PgPool) {
         [
             "org.create",
             "team.create",
-            "developer.create",
+            "member.create",
             "membership.add"
         ]
     );
@@ -505,6 +509,11 @@ async fn the_policy_in_effect_is_the_gateway_s(pool: PgPool) {
     assert_eq!(org.body["enforcement"], "strict");
     assert_eq!(team.body["on_store_unavailable"], "block");
     assert_eq!(team.body["enforcement"], "strict");
+    // The unpriced-model setting is shown under its public name and value.
+    for policy in [&org, &team] {
+        assert_eq!(policy.body["on_unpriced_model"], "hold_estimate");
+        assert!(policy.body.get("on_unknown_model").is_none(), "{policy:?}");
+    }
 }
 
 #[sqlx::test]
@@ -569,4 +578,147 @@ async fn spend_shows_counted_spend_and_pages_by_subject(pool: PgPool) {
     assert_eq!(membership["periods"][2]["spent_micros"], 1_500_000);
     assert_eq!(membership["periods"][2]["spent_tokens"], 300);
     assert_eq!(membership["periods"][0]["spent_micros"], 0);
+}
+
+/// A $1 daily budget of `scope`, aimed by `target` (`team_id` or `membership_id`).
+async fn daily_budget(app: &Router, orgs: &str, scope: &str, target: Value) -> Reply {
+    let mut body = json!({"scope": scope, "period": "daily", "limit_usd": "1"});
+    body.as_object_mut()
+        .unwrap()
+        .extend(target.as_object().unwrap().clone());
+    call(app, "POST", &format!("{orgs}/budgets"), Some(body)).await
+}
+
+#[sqlx::test]
+async fn responses_speak_of_members_while_the_rows_keep_the_schema_s_words(pool: PgPool) {
+    // Arrange
+    let app = admin(&pool);
+    let tenant = tenant(&app).await;
+    let orgs = format!("/admin/v1/orgs/{}", tenant.org);
+    let bob = call(
+        &app,
+        "POST",
+        &format!("{orgs}/members"),
+        Some(json!({"slug": "bob", "display_name": "Bob"})),
+    )
+    .await
+    .id();
+
+    // Act: a membership, budgets and a policy, then each one listed.
+    let added = call(
+        &app,
+        "POST",
+        &format!("/admin/v1/teams/{}/memberships", tenant.team),
+        Some(json!({"developer_id": bob})),
+    )
+    .await;
+    let member_budget = daily_budget(
+        &app,
+        &orgs,
+        "developer",
+        json!({"membership_id": tenant.membership}),
+    )
+    .await;
+    let default_budget = daily_budget(
+        &app,
+        &orgs,
+        "team_default_developer",
+        json!({"team_id": tenant.team}),
+    )
+    .await;
+    let disabled = call(
+        &app,
+        "POST",
+        &format!("{orgs}/budgets/disable"),
+        Some(json!({"scope": "developer", "membership_id": tenant.membership, "period": "daily"})),
+    )
+    .await;
+    let policy = call(
+        &app,
+        "POST",
+        &format!("{orgs}/policies"),
+        Some(json!({"on_unknown_model": "charge_reservation"})),
+    )
+    .await;
+    let blocking = call(
+        &app,
+        "POST",
+        &format!("{orgs}/policies"),
+        Some(json!({"on_unknown_model": "block"})),
+    )
+    .await;
+    let memberships = call(
+        &app,
+        "GET",
+        &format!("/admin/v1/teams/{}/memberships", tenant.team),
+        None,
+    )
+    .await;
+    let budgets = call(&app, "GET", &format!("{orgs}/budgets"), None).await;
+    let policies = call(&app, "GET", &format!("{orgs}/policies"), None).await;
+    let removed = call(
+        &app,
+        "DELETE",
+        &format!("/admin/v1/memberships/{}", added.id()),
+        None,
+    )
+    .await;
+
+    // Assert: a membership names its member as `member_id`.
+    assert_eq!(added.status, StatusCode::CREATED, "{added:?}");
+    assert_eq!(added.body["member_id"], bob.as_str());
+    assert!(added.body.get("developer_id").is_none(), "{added:?}");
+    assert_eq!(removed.body["member_id"], bob.as_str());
+    assert!(removed.body["removed_at"].is_string(), "{removed:?}");
+    let listed = memberships.body["data"].as_array().unwrap();
+    assert_eq!(listed.len(), 2);
+    assert!(
+        listed
+            .iter()
+            .all(|row| row["member_id"].is_string() && row.get("developer_id").is_none())
+    );
+    // A budget's scope is `member` or `team_default_member`.
+    assert_eq!(member_budget.body["scope"], "member", "{member_budget:?}");
+    assert_eq!(default_budget.body["scope"], "team_default_member");
+    assert_eq!(disabled.body["scope"], "member");
+    let mut scopes: Vec<&str> = budgets.body["data"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|row| row["scope"].as_str().unwrap())
+        .collect();
+    scopes.sort_unstable();
+    assert_eq!(scopes, ["member", "member", "team_default_member"]);
+    // The unpriced-model setting is `on_unpriced_model`, `hold_estimate` or `block`.
+    assert_eq!(
+        policy.body["on_unpriced_model"], "hold_estimate",
+        "{policy:?}"
+    );
+    assert_eq!(blocking.body["on_unpriced_model"], "block");
+    for reply in [&policy, &blocking] {
+        assert!(reply.body.get("on_unknown_model").is_none(), "{reply:?}");
+    }
+    let mut unpriced: Vec<&str> = policies.body["data"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|row| row["on_unpriced_model"].as_str().unwrap())
+        .collect();
+    unpriced.sort_unstable();
+    assert_eq!(unpriced, ["block", "hold_estimate"]);
+    // The stored rows keep the schema's words.
+    let stored_scopes: Vec<String> = sqlx::query_scalar("SELECT scope FROM budgets ORDER BY scope")
+        .fetch_all(&pool)
+        .await
+        .unwrap();
+    assert_eq!(
+        stored_scopes,
+        ["developer", "developer", "team_default_developer"]
+    );
+    let stored_policies: Vec<String> =
+        sqlx::query_scalar("SELECT on_unknown_model FROM policies ORDER BY on_unknown_model")
+            .fetch_all(&pool)
+            .await
+            .unwrap();
+    assert_eq!(stored_policies, ["block", "charge_reservation"]);
 }

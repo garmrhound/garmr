@@ -14,8 +14,12 @@
 //!   never echoed.
 //! - **Lists:** `{"data": [...], "next_after": <cursor or null>}`, paged
 //!   with `after` and `limit` (1 to 500, default 100).
-//! - **Paths:** an id or a name (`admin::lookup`): an org, team or developer
-//!   slug, a key label, an admin key name; a membership by id only.
+//! - **Paths:** an id or a name (`admin::lookup`): an org, team or member
+//!   slug, a key label, an admin key name; a membership by id only. The old
+//!   `/developers` paths are aliases of the `/members` ones until Garmr 1.0
+//!   (`deprecated`).
+//! - **Names out:** responses and the audit log use the public vocabulary
+//!   (`views`); the stored rows keep the schema's.
 //! - **Money out:** every `*_micros` field has a decimal `*_usd` twin
 //!   (`money`).
 //!
@@ -25,6 +29,7 @@
 mod admin_keys;
 mod auth;
 mod catalog;
+mod deprecated;
 mod directory;
 mod error;
 mod extract;
@@ -32,6 +37,7 @@ mod keys;
 mod limits;
 mod money;
 mod reads;
+mod views;
 
 use std::{sync::Arc, time::Duration};
 
@@ -51,11 +57,13 @@ pub use error::ApiError;
 
 use crate::{
     admin::ChangeContext,
+    alias::{MEMBER_PATH, ORG_MEMBERS_PATH, Rename},
     config::Secret,
     control::ControlCache,
     pricing::Catalogs,
     request_id::{RequestId, assign_request_id},
 };
+use deprecated::alias_route;
 
 /// Where every admin route lives.
 pub const ADMIN_PREFIX: &str = "/admin/v1";
@@ -144,17 +152,17 @@ fn table() -> Vec<(Method, &'static str, MethodRouter<AdminState>)> {
         (Method::PATCH, "/teams/{id}", patch(directory::update_team)),
         (
             Method::GET,
-            "/orgs/{id}/developers",
+            "/orgs/{id}/members",
             get(directory::list_developers),
         ),
         (
             Method::POST,
-            "/orgs/{id}/developers",
+            "/orgs/{id}/members",
             post(directory::create_developer),
         ),
         (
             Method::PATCH,
-            "/developers/{id}",
+            "/members/{id}",
             patch(directory::update_developer),
         ),
         (
@@ -230,12 +238,53 @@ fn table() -> Vec<(Method, &'static str, MethodRouter<AdminState>)> {
     ]
 }
 
-/// Every admin route as (method, full path), for checking the OpenAPI spec.
+/// The renamed routes' old paths, served until Garmr 1.0: method, path under
+/// [`ADMIN_PREFIX`], the same handler as the new route, and the rename (whose
+/// `old` is the full path). Each is wrapped by `deprecated::alias_route`.
+fn aliases() -> Vec<(Method, &'static str, MethodRouter<AdminState>, Rename)> {
+    vec![
+        (
+            Method::GET,
+            "/orgs/{id}/developers",
+            get(directory::list_developers),
+            ORG_MEMBERS_PATH,
+        ),
+        (
+            Method::POST,
+            "/orgs/{id}/developers",
+            post(directory::create_developer),
+            ORG_MEMBERS_PATH,
+        ),
+        (
+            Method::PATCH,
+            "/developers/{id}",
+            patch(directory::update_developer),
+            MEMBER_PATH,
+        ),
+    ]
+}
+
+fn full_path(path: &str) -> String {
+    format!("{ADMIN_PREFIX}{path}")
+}
+
+/// Every admin route as (method, full path), old paths included, for
+/// checking the OpenAPI spec.
 #[must_use]
 pub fn routes() -> Vec<(Method, String)> {
-    table()
+    let canonical = table()
         .into_iter()
-        .map(|(method, path, _)| (method, format!("{ADMIN_PREFIX}{path}")))
+        .map(|(method, path, _)| (method, full_path(path)));
+    canonical.chain(deprecated_routes()).collect()
+}
+
+/// The routes that are only aliases of another, as (method, full path): the
+/// spec marks exactly these deprecated.
+#[must_use]
+pub fn deprecated_routes() -> Vec<(Method, String)> {
+    aliases()
+        .into_iter()
+        .map(|(method, path, _, _)| (method, full_path(path)))
         .collect()
 }
 
@@ -243,10 +292,15 @@ pub fn routes() -> Vec<(Method, String)> {
 /// mounts it on the gateway's listener in single-port mode.
 pub fn build_admin_app(state: AdminState) -> Router {
     let token = from_fn_with_state(state.clone(), auth::require_admin);
-    let api = table()
+    let canonical = table()
         .into_iter()
         .fold(Router::new(), |router, (_, path, handler)| {
             router.route(path, handler)
+        });
+    let api = aliases()
+        .into_iter()
+        .fold(canonical, |router, (_, path, handler, rename)| {
+            router.route(path, alias_route(handler, rename))
         })
         .method_not_allowed_fallback(|| async { ApiError::method_not_allowed() })
         // Only matched routes need the token, so an unknown path is a 404.
@@ -279,5 +333,109 @@ async fn bounded(
             tracing::warn!(timeout = ?ADMIN_REQUEST_TIMEOUT, "admin request timed out");
             ApiError::timed_out().into_response()
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeSet;
+
+    use super::*;
+
+    fn full_paths(routes: Vec<(Method, String)>) -> BTreeSet<(String, String)> {
+        routes
+            .into_iter()
+            .map(|(method, path)| (method.to_string(), path))
+            .collect()
+    }
+
+    #[test]
+    fn every_route_is_listed_once() {
+        // Act
+        let routes = routes();
+
+        // Assert
+        assert_eq!(full_paths(routes.clone()).len(), routes.len());
+    }
+
+    #[test]
+    fn the_old_member_paths_are_aliases_of_the_member_routes() {
+        // Act
+        let deprecated = deprecated_routes();
+
+        // Assert
+        let mut paths: Vec<_> = deprecated
+            .iter()
+            .map(|(method, path)| format!("{method} {path}"))
+            .collect();
+        paths.sort();
+        assert_eq!(
+            paths,
+            [
+                "GET /admin/v1/orgs/{id}/developers",
+                "PATCH /admin/v1/developers/{id}",
+                "POST /admin/v1/orgs/{id}/developers",
+            ]
+        );
+    }
+
+    #[test]
+    fn each_alias_is_its_rename_s_old_path_beside_a_canonical_route() {
+        // Arrange
+        let canonical = full_paths(
+            table()
+                .into_iter()
+                .map(|(method, path, _)| (method, format!("{ADMIN_PREFIX}{path}")))
+                .collect(),
+        );
+
+        for (method, path, _, rename) in aliases() {
+            // Assert
+            assert_eq!(format!("{ADMIN_PREFIX}{path}"), rename.old);
+            assert!(
+                canonical.contains(&(method.to_string(), rename.new.to_owned())),
+                "{method} {}",
+                rename.new
+            );
+            assert!(!canonical.contains(&(method.to_string(), rename.old.to_owned())));
+        }
+    }
+
+    #[test]
+    fn the_canonical_routes_use_the_new_names_only() {
+        // Act
+        let canonical = table();
+
+        // Assert
+        assert!(
+            canonical
+                .iter()
+                .all(|(_, path, _)| !path.contains("developer")),
+            "an old path is canonical"
+        );
+        let members: Vec<_> = canonical
+            .iter()
+            .filter(|(_, path, _)| path.split('/').any(|segment| segment == "members"))
+            .map(|(method, path, _)| format!("{method} {path}"))
+            .collect();
+        assert_eq!(
+            members,
+            [
+                "GET /orgs/{id}/members",
+                "POST /orgs/{id}/members",
+                "PATCH /members/{id}"
+            ]
+        );
+    }
+
+    #[test]
+    fn the_routes_are_the_canonical_ones_then_the_aliases() {
+        // Act
+        let all = full_paths(routes());
+        let deprecated = full_paths(deprecated_routes());
+
+        // Assert
+        assert!(deprecated.is_subset(&all));
+        assert_eq!(all.len(), table().len() + deprecated.len());
     }
 }

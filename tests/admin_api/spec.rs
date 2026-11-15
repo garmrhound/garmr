@@ -1,10 +1,11 @@
-//! `docs/admin-api.openapi.yaml` lists exactly the router's routes, and
-//! every route needs the admin token.
+//! `docs/admin-api.openapi.yaml` lists exactly the router's routes, marks
+//! exactly the alias routes deprecated, and every route needs the admin
+//! token.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use axum::http::StatusCode;
-use garmr::admin_api::routes;
+use garmr::admin_api::{deprecated_routes, routes};
 use sqlx::PgPool;
 
 use crate::fixtures::{admin, request, send};
@@ -12,15 +13,26 @@ use crate::fixtures::{admin, request, send};
 const SPEC: &str = include_str!("../../docs/admin-api.openapi.yaml");
 const METHODS: [&str; 5] = ["get", "post", "put", "patch", "delete"];
 
-/// (METHOD, path) for every operation under `paths:`. Paths sit at two
-/// spaces of indent, their operations at four.
-fn spec_routes() -> BTreeSet<(String, String)> {
-    let mut routes = BTreeSet::new();
+/// One operation under `paths:`: whether it says `deprecated: true`, and
+/// its lines.
+#[derive(Default)]
+struct Operation {
+    deprecated: bool,
+    text: String,
+}
+
+/// (METHOD, path) and the operation, for every operation under `paths:`.
+/// Paths sit at two spaces of indent, their operations at four, an
+/// operation's own keys at six.
+fn spec_operations() -> BTreeMap<(String, String), Operation> {
+    let mut operations: BTreeMap<(String, String), Operation> = BTreeMap::new();
     let mut in_paths = false;
     let mut path: Option<&str> = None;
+    let mut current: Option<(String, String)> = None;
     for line in SPEC.lines() {
         if !line.starts_with(' ') {
             in_paths = line.trim_end() == "paths:";
+            current = None;
             continue;
         }
         if !in_paths {
@@ -28,16 +40,27 @@ fn spec_routes() -> BTreeSet<(String, String)> {
         }
         if let Some(rest) = line.strip_prefix("  /") {
             path = rest.strip_suffix(':').map(|_| &line[2..line.len() - 1]);
+            current = None;
         } else if let Some(method) = line
             .strip_prefix("    ")
             .and_then(|rest| rest.strip_suffix(':'))
             .filter(|method| METHODS.contains(method))
         {
             let path = path.expect("an operation under a path");
-            routes.insert((method.to_uppercase(), path.to_owned()));
+            let key = (method.to_uppercase(), path.to_owned());
+            operations.insert(key.clone(), Operation::default());
+            current = Some(key);
+        } else if let Some(operation) = current.as_ref().and_then(|key| operations.get_mut(key)) {
+            operation.deprecated |= line.trim_end() == "      deprecated: true";
+            operation.text.push_str(line);
+            operation.text.push('\n');
         }
     }
-    routes
+    operations
+}
+
+fn spec_routes() -> BTreeSet<(String, String)> {
+    spec_operations().into_keys().collect()
 }
 
 fn router_routes() -> BTreeSet<(String, String)> {
@@ -62,6 +85,55 @@ fn the_spec_lists_exactly_the_router_s_routes() {
     );
     assert!(extra.is_empty(), "spec routes the router lacks: {extra:?}");
     assert!(router.len() > 20);
+}
+
+fn alias_operations() -> BTreeSet<(String, String)> {
+    deprecated_routes()
+        .into_iter()
+        .map(|(method, path)| (method.to_string(), path))
+        .collect()
+}
+
+#[test]
+fn the_spec_marks_exactly_the_alias_routes_deprecated() {
+    // Arrange
+    let aliases = alias_operations();
+
+    // Act
+    let deprecated: BTreeSet<_> = spec_operations()
+        .into_iter()
+        .filter_map(|(key, operation)| operation.deprecated.then_some(key))
+        .collect();
+
+    // Assert: every alias is marked, and no canonical route is.
+    assert_eq!(aliases.len(), 3, "{aliases:?}");
+    let unmarked: Vec<_> = aliases.difference(&deprecated).collect();
+    let canonical: Vec<_> = deprecated.difference(&aliases).collect();
+    assert!(
+        unmarked.is_empty(),
+        "aliases not marked deprecated: {unmarked:?}"
+    );
+    assert!(
+        canonical.is_empty(),
+        "canonical routes marked deprecated: {canonical:?}"
+    );
+}
+
+#[test]
+fn every_deprecated_operation_documents_its_two_response_headers() {
+    let operations = spec_operations();
+
+    for key in alias_operations() {
+        // Act
+        let text = &operations[&key].text;
+
+        // Assert: on its success response, and through the error response
+        // that carries them too.
+        assert!(text.contains("Deprecation:"), "{key:?}");
+        assert!(text.contains("Link:"), "{key:?}");
+        assert!(text.contains("responses/DeprecatedError"), "{key:?}");
+        assert!(text.contains("Garmr 1.0"), "{key:?}");
+    }
 }
 
 #[sqlx::test]

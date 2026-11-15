@@ -6,10 +6,7 @@
 use serde::Serialize;
 use uuid::Uuid;
 
-use crate::{
-    admin::{Budget, PriceOverrideVersion},
-    money::Micros,
-};
+use crate::{admin::PriceOverrideVersion, money::Micros};
 
 /// `micros` as decimal dollars.
 #[must_use]
@@ -19,30 +16,6 @@ pub fn usd(micros: i64) -> String {
 
 fn optional_usd(micros: Option<i64>) -> Option<String> {
     micros.map(usd)
-}
-
-/// A budget version, with `limit_usd`.
-#[derive(Serialize)]
-pub struct BudgetView {
-    #[serde(flatten)]
-    budget: Budget,
-    limit_usd: Option<String>,
-}
-
-impl BudgetView {
-    #[must_use]
-    pub fn id(&self) -> Uuid {
-        self.budget.id
-    }
-}
-
-impl From<Budget> for BudgetView {
-    fn from(budget: Budget) -> Self {
-        Self {
-            limit_usd: optional_usd(budget.limit_micros),
-            budget,
-        }
-    }
 }
 
 /// A price override version, with each rate in dollars per million tokens.

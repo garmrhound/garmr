@@ -10,12 +10,12 @@ use super::{
     Actor, AdminState, change,
     error::ApiError,
     extract::{Body, Id, Listed, PageParams, Params},
-    money::{BudgetView, PriceOverrideView},
+    money::PriceOverrideView,
+    views::{BudgetView, PolicyView},
 };
 use crate::{
     admin::{
         self, BudgetLimit, BudgetTarget, LimitError, NewBudget, NewPolicy, NewPriceOverride,
-        Policy,
         lookup::{self, EntityRef},
         queries,
     },
@@ -39,7 +39,8 @@ pub enum Scope {
 }
 
 /// Whom a budget applies to: `org` takes no id, `team` and
-/// `team_default_developer` a `team_id`, `developer` a `membership_id`.
+/// `team_default_developer` a `team_id`, `developer` a `membership_id`
+/// (named `team_default_member` and `member` in output and in messages).
 /// (Written out in each body: serde can't deny unknown fields through
 /// `flatten`.)
 fn target(
@@ -55,8 +56,8 @@ fn target(
         }
         (Scope::Developer, None, Some(membership)) => Ok(BudgetTarget::Developer(membership)),
         _ => Err(ApiError::bad_request(
-            "scope org takes no ids; team and team_default_developer take team_id; \
-                 developer takes membership_id",
+            "scope org takes no ids; team and team_default_member take team_id; \
+                 member takes membership_id",
         )),
     }
 }
@@ -173,7 +174,7 @@ pub async fn set_policy(
     Extension(actor): Extension<Actor>,
     Id(org): Id<EntityRef>,
     Body(new): Body<NewPolicyBody>,
-) -> Result<Created<Policy>, ApiError> {
+) -> Result<Created<PolicyView>, ApiError> {
     let mut conn = state.conn().await?;
     let new = NewPolicy {
         org_id: lookup::org_id(&mut conn, &org).await?,
@@ -185,19 +186,20 @@ pub async fn set_policy(
         effective_from: new.effective_from,
     };
     let policy = admin::set_policy(&mut conn, &change(&actor, &id), new).await?;
-    Ok((StatusCode::CREATED, Json(policy)))
+    Ok((StatusCode::CREATED, Json(policy.into())))
 }
 
 pub async fn list_policies(
     State(state): State<AdminState>,
     Id(org): Id<EntityRef>,
     Params(params): Params<PageParams<Uuid>>,
-) -> Result<Json<Listed<Policy, Uuid>>, ApiError> {
+) -> Result<Json<Listed<PolicyView, Uuid>>, ApiError> {
     let page = params.page()?;
     let mut conn = state.conn().await?;
     let org_id = lookup::org_id(&mut conn, &org).await?;
     let policies = queries::list_policies(&mut conn, org_id, page).await?;
-    Ok(Json(Listed::new(policies, page, |policy| policy.id)))
+    let policies = policies.into_iter().map(PolicyView::from).collect();
+    Ok(Json(Listed::new(policies, page, PolicyView::id)))
 }
 
 /// Dollars per million tokens, as decimal strings such as `"4.00"`.

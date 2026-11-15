@@ -7,8 +7,14 @@
 
 use std::{collections::HashMap, path::PathBuf};
 
+mod admin_api;
 mod config;
 mod seed;
+
+/// The admin API's test fixtures, shared with `tests/admin_api`.
+#[path = "../admin_api/fixtures.rs"]
+#[allow(dead_code)] // each user of the fixtures needs a different subset
+mod fixtures;
 
 /// Names renamed in the vocabulary freeze, as a scan for "output uses an old
 /// name" looks for them.

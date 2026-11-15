@@ -129,6 +129,14 @@ impl Deprecation {
     }
 }
 
+/// The notice for a rename used outside a document's own parse: a path alias
+/// is deprecated by being called.
+impl From<Rename> for Deprecation {
+    fn from(rename: Rename) -> Self {
+        Self(rename)
+    }
+}
+
 impl fmt::Display for Deprecation {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(
@@ -390,6 +398,16 @@ mod tests {
             "[metrics] per_developer is deprecated: use [metrics] per_member (the old name is \
              read until Garmr 1.0)"
         );
+    }
+
+    #[test]
+    fn a_rename_makes_its_own_notice() {
+        // Act
+        let notice = Deprecation::from(MEMBER_PATH);
+
+        // Assert
+        assert_eq!(notice.rename(), MEMBER_PATH);
+        assert_eq!(notice, Deprecation(MEMBER_PATH));
     }
 
     #[test]

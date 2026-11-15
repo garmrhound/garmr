@@ -87,7 +87,8 @@ impl ChangeContext {
     }
 }
 
-/// The kinds of thing the admin service changes, as named in the audit log.
+/// The kinds of thing the admin service changes, as named in the audit log
+/// (`as_str`) and shown to users (`label`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum EntityKind {
     Org,
@@ -117,11 +118,47 @@ impl EntityKind {
             Self::AdminKey => "admin_key",
         }
     }
+
+    /// The kind stored as `value` in `admin_audit.entity_kind`, the inverse
+    /// of [`Self::as_str`].
+    #[must_use]
+    pub fn from_stored(value: &str) -> Option<Self> {
+        [
+            Self::Org,
+            Self::Team,
+            Self::Developer,
+            Self::Membership,
+            Self::Key,
+            Self::Budget,
+            Self::Policy,
+            Self::PriceOverride,
+            Self::AdminKey,
+        ]
+        .into_iter()
+        .find(|kind| kind.as_str() == value)
+    }
+
+    /// The name users see, in error text and the audit log's output: the
+    /// stored one, except that a developer is a member.
+    #[must_use]
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Developer => "member",
+            Self::Org
+            | Self::Team
+            | Self::Membership
+            | Self::Key
+            | Self::Budget
+            | Self::Policy
+            | Self::PriceOverride
+            | Self::AdminKey => self.as_str(),
+        }
+    }
 }
 
 impl fmt::Display for EntityKind {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(self.as_str())
+        f.write_str(self.label())
     }
 }
 
@@ -199,21 +236,22 @@ impl From<sqlx::Error> for AdminError {
 mod tests {
     use super::*;
 
+    const ALL_KINDS: [EntityKind; 9] = [
+        EntityKind::Org,
+        EntityKind::Team,
+        EntityKind::Developer,
+        EntityKind::Membership,
+        EntityKind::Key,
+        EntityKind::Budget,
+        EntityKind::Policy,
+        EntityKind::PriceOverride,
+        EntityKind::AdminKey,
+    ];
+
     #[test]
     fn entity_kinds_use_the_audit_spelling() {
-        let kinds = [
-            EntityKind::Org,
-            EntityKind::Team,
-            EntityKind::Developer,
-            EntityKind::Membership,
-            EntityKind::Key,
-            EntityKind::Budget,
-            EntityKind::Policy,
-            EntityKind::PriceOverride,
-            EntityKind::AdminKey,
-        ];
         assert_eq!(
-            kinds.map(EntityKind::as_str),
+            ALL_KINDS.map(EntityKind::as_str),
             [
                 "org",
                 "team",
@@ -227,6 +265,54 @@ mod tests {
             ]
         );
         assert_eq!(EntityKind::Key.to_string(), "key");
+    }
+
+    #[test]
+    fn a_developer_is_shown_as_a_member() {
+        // Act
+        let labels = [EntityKind::Developer, EntityKind::Membership].map(EntityKind::label);
+
+        // Assert: only the developer is renamed; the stored name stays.
+        assert_eq!(labels, ["member", "membership"]);
+        assert_eq!(EntityKind::Developer.as_str(), "developer");
+    }
+
+    #[test]
+    fn every_kind_is_shown_as_it_is_stored_except_the_developer() {
+        for kind in ALL_KINDS {
+            // Assert
+            if kind != EntityKind::Developer {
+                assert_eq!(kind.label(), kind.as_str());
+            }
+            assert_eq!(kind.to_string(), kind.label());
+        }
+    }
+
+    #[test]
+    fn a_stored_kind_reads_back_and_a_label_does_not() {
+        for kind in ALL_KINDS {
+            // Assert
+            assert_eq!(EntityKind::from_stored(kind.as_str()), Some(kind));
+        }
+        assert_eq!(EntityKind::from_stored("member"), None);
+        assert_eq!(EntityKind::from_stored(""), None);
+    }
+
+    #[test]
+    fn errors_name_a_developer_as_a_member() {
+        // Act
+        let kind = EntityKind::Developer;
+
+        // Assert
+        assert_eq!(AdminError::NotFound(kind).to_string(), "member not found");
+        assert_eq!(
+            AdminError::Ambiguous(kind).to_string(),
+            "more than one member has this name; use its id"
+        );
+        assert_eq!(
+            AdminError::Inactive(kind).to_string(),
+            "member is archived, removed or revoked"
+        );
     }
 
     #[test]

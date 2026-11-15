@@ -10,6 +10,7 @@ use super::{
     AdminState,
     error::ApiError,
     extract::{Id, Listed, PageParams, Params},
+    views::public_audit_entry,
 };
 use crate::{
     admin::{
@@ -36,7 +37,8 @@ pub async fn org_spend(
     Ok(Json(Listed::new(spend, page, |subject| subject.subject_id)))
 }
 
-/// The audit log, oldest first; page with `after=<last id>`.
+/// The audit log, oldest first; page with `after=<last id>`. Rows are
+/// stored in the schema's words and shown in the public ones.
 pub async fn audit(
     State(state): State<AdminState>,
     Params(params): Params<PageParams<i64>>,
@@ -44,6 +46,7 @@ pub async fn audit(
     let page = params.page()?;
     let mut conn = state.conn().await?;
     let entries = queries::list_audit(&mut conn, page).await?;
+    let entries = entries.into_iter().map(public_audit_entry).collect();
     Ok(Json(Listed::new(entries, page, |entry| entry.id)))
 }
 
@@ -52,7 +55,7 @@ pub async fn audit(
 pub struct PoliciesView {
     on_store_unavailable: &'static str,
     on_budget_exhausted: &'static str,
-    on_unknown_model: &'static str,
+    on_unpriced_model: &'static str,
     enforcement: &'static str,
 }
 
@@ -61,7 +64,7 @@ impl From<Policies> for PoliciesView {
         Self {
             on_store_unavailable: policies.on_store_unavailable.as_str(),
             on_budget_exhausted: policies.on_budget_exhausted.as_str(),
-            on_unknown_model: policies.on_unknown_model.as_str(),
+            on_unpriced_model: policies.on_unknown_model.label(),
             enforcement: policies.enforcement.as_str(),
         }
     }
@@ -102,4 +105,53 @@ pub async fn team_policy(
         .rules(org_id)
         .ok_or(AdminError::NotFound(EntityKind::Org))?;
     Ok(Json(rules.policies(team_id, UtcDateTime::now()).into()))
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::*;
+    use crate::policy::{BudgetExhausted, Enforcement, StoreUnavailable, UnknownModel};
+
+    #[test]
+    fn the_policies_in_effect_name_the_unpriced_model_setting_publicly() {
+        // Arrange
+        let policies = Policies {
+            on_store_unavailable: StoreUnavailable::Block,
+            on_budget_exhausted: BudgetExhausted::Alert,
+            on_unknown_model: UnknownModel::ChargeReservation,
+            enforcement: Enforcement::Loose,
+        };
+
+        // Act
+        let view = serde_json::to_value(PoliciesView::from(policies)).unwrap();
+
+        // Assert
+        assert_eq!(
+            view,
+            json!({
+                "on_store_unavailable": "block",
+                "on_budget_exhausted": "alert",
+                "on_unpriced_model": "hold_estimate",
+                "enforcement": "loose",
+            })
+        );
+    }
+
+    #[test]
+    fn a_blocking_policy_shows_block() {
+        // Arrange
+        let policies = Policies {
+            on_unknown_model: UnknownModel::Block,
+            ..Policies::default()
+        };
+
+        // Act
+        let view = serde_json::to_value(PoliciesView::from(policies)).unwrap();
+
+        // Assert
+        assert_eq!(view["on_unpriced_model"], "block");
+        assert!(view.get("on_unknown_model").is_none());
+    }
 }
