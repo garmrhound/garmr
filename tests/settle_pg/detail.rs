@@ -46,6 +46,7 @@ fn ollama_prices() -> Arc<Catalog> {
             ("big".to_owned(), price("5", "15")),
         ],
         Some(price("0", "0")),
+        garmr::model_name::NameMatch::Exact,
     )
     .expect("configured prices");
     Arc::new(catalog)

@@ -406,6 +406,37 @@ async fn only_the_operator_s_bearer_key_and_allowlisted_headers_go_upstream() {
 }
 
 #[tokio::test]
+async fn the_upstream_gets_json_whatever_content_type_the_client_sent() {
+    // Arrange: the gateway parsed this body as JSON; so must the upstream.
+    let openai = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path(CHAT_PATH))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_raw(fixture("openai_chat_completion.json"), "application/json"),
+        )
+        .expect(1)
+        .mount(&openai)
+        .await;
+    let providers = providers(&openai.uri(), "http://127.0.0.1:9");
+    let (app, _) = app(Arc::clone(&providers), allow_all_for(&providers, "openai"));
+    let request = Request::post(CHAT_PATH)
+        .header(header::AUTHORIZATION, format!("Bearer {ALICE_KEY}"))
+        .header(header::CONTENT_TYPE, "text/plain")
+        .body(Body::from(astra(json!({})).to_string()))
+        .unwrap();
+
+    // Act
+    let response = app.oneshot(request).await.unwrap();
+
+    // Assert
+    assert_eq!(response.status(), StatusCode::OK);
+    let (headers, _) = only_request(&openai).await;
+    let types: Vec<_> = headers.get_all(header::CONTENT_TYPE).iter().collect();
+    assert_eq!(types, ["application/json"]);
+}
+
+#[tokio::test]
 async fn upstream_garmr_headers_are_dropped_and_others_filtered() {
     // Arrange
     let openai = openai_answering(

@@ -102,7 +102,7 @@ fn an_openai_compatible_provider_is_read_with_its_key_models_and_defaults() {
     assert_eq!(openai.upstream.connect_timeout, Duration::from_secs(10));
     assert_eq!(openai.upstream.read_timeout, Duration::from_secs(600));
     assert_eq!(openai.quirks.stream_usage, StreamUsage::Inject);
-    assert!(!openai.quirks.ollama_max_tokens);
+    assert!(!openai.quirks.ollama_names);
     assert_eq!(openai.catalog, None);
     let gpt = &openai.models["gpt-test"];
     assert_eq!(gpt.input_usd_per_mtok, Micros::new(2_500_000));
@@ -128,7 +128,7 @@ fn a_self_hosted_provider_may_have_no_key_free_models_and_the_ollama_quirk() {
     // Assert
     let ollama = &config.providers[0];
     assert!(matches!(ollama.upstream.auth, UpstreamAuth::None));
-    assert!(ollama.quirks.ollama_max_tokens);
+    assert!(ollama.quirks.ollama_names);
     assert_eq!(ollama.quirks.stream_usage, StreamUsage::AlwaysSent);
     let llama = &ollama.models["llama3.1:latest"];
     assert_eq!(llama.input_usd_per_mtok, Micros::ZERO);

@@ -141,6 +141,7 @@ fn ollama() -> PriceBook {
             configured("qwen3", "0.50", "1.50"),
         ],
         None,
+        crate::model_name::NameMatch::Exact,
     )
     .unwrap();
     book_of(catalog, Vec::new())
@@ -693,7 +694,13 @@ fn a_default_model_prices_every_unlisted_model() {
         context_window: 32_768,
         max_output: 4_096,
     };
-    let catalog = Catalog::configured("vllm", [], Some(default)).unwrap();
+    let catalog = Catalog::configured(
+        "vllm",
+        [],
+        Some(default),
+        crate::model_name::NameMatch::Exact,
+    )
+    .unwrap();
     let book = book_of(catalog.clone(), Vec::new());
 
     // Act
@@ -751,10 +758,21 @@ fn invalid_configured_prices_are_rejected() {
     // Act + Assert
     for model in [negative, too_dear, bad_name, invalid_name, bad_limits] {
         let name = model.0.clone();
-        assert!(Catalog::configured("p", [model], None).is_err(), "{name}");
+        assert!(
+            Catalog::configured("p", [model], None, crate::model_name::NameMatch::Exact).is_err(),
+            "{name}"
+        );
     }
-    assert!(Catalog::configured("p", [], None).is_err());
-    assert!(Catalog::configured("Bad", [configured("m", "0", "0")], None).is_err());
+    assert!(Catalog::configured("p", [], None, crate::model_name::NameMatch::Exact).is_err());
+    assert!(
+        Catalog::configured(
+            "Bad",
+            [configured("m", "0", "0")],
+            None,
+            crate::model_name::NameMatch::Exact
+        )
+        .is_err()
+    );
 }
 
 // --- reservation and limits ---
@@ -879,6 +897,7 @@ fn ollama_with_free_default() -> PriceBook {
         "ollama",
         [configured("big", "5", "15")],
         Some(configured("", "0", "0").1),
+        crate::model_name::NameMatch::Exact,
     )
     .unwrap();
     book_of(catalog, Vec::new())
@@ -930,7 +949,13 @@ fn an_unlisted_response_model_with_no_request_to_check_is_unknown() {
 #[test]
 fn a_default_only_book_prices_any_response_model() {
     // Arrange: no listed models, so nothing to fall back from.
-    let catalog = Catalog::configured("vllm", [], Some(configured("", "0.10", "0.20").1)).unwrap();
+    let catalog = Catalog::configured(
+        "vllm",
+        [],
+        Some(configured("", "0.10", "0.20").1),
+        crate::model_name::NameMatch::Exact,
+    )
+    .unwrap();
 
     // Act
     let priced = book_of(catalog, Vec::new()).price(

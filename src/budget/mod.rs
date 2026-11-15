@@ -62,11 +62,16 @@ impl AdmitRequest<'_> {
     ///
     /// A forwarded request for a model the book can't price is
     /// [`estimate::Costed::unpriced`]: the token estimate stands (the
-    /// catalog's largest limits when uncapped), the amount is $0, so it is
-    /// held against token budgets only. The org's `on_unknown_model =
-    /// "block"` still refuses it, as `!model_listed`. Any other unlisted
-    /// model (an unknown Claude model, or a listed one not yet in force)
-    /// keeps its reservation at the dearest rates.
+    /// catalog's largest limits when uncapped) and so does its reservation
+    /// at the book's dearest reachable rates, so a strict hold gates token
+    /// and dollar budgets alike; settlement counts $0 unless the response
+    /// prices it ([`estimate::Costed::estimated_cost`]), which releases the
+    /// dollar hold. Only a hosted (catalog-priced) book gets here: a
+    /// config-priced forwarder has a `default_model`, which prices every
+    /// name. The org's `on_unknown_model = "block"` still refuses it, as
+    /// `!model_listed`. Any other unlisted model (an unknown Claude model,
+    /// or a listed one not yet in force) is reserved the same way and
+    /// counts its reservation when its usage is unknown.
     ///
     /// # Errors
     /// As [`AdmitFacts::cost`].
@@ -78,14 +83,9 @@ impl AdmitRequest<'_> {
         let costed = self
             .facts
             .cost(prices, self.body_len, self.started_at, default_tool_uses)?;
-        Ok(if self.forwarded && !costed.model_listed {
-            estimate::Costed {
-                amount: Micros::ZERO,
-                unpriced: true,
-                ..costed
-            }
-        } else {
-            costed
+        Ok(estimate::Costed {
+            unpriced: self.forwarded && !costed.model_listed,
+            ..costed
         })
     }
 }
@@ -165,9 +165,10 @@ pub struct Admission {
     /// The requested model is in the price catalog.
     pub model_listed: bool,
     /// Nothing prices the model (a forwarded unlisted OpenAI Chat model):
-    /// $0 estimated and held, its tokens held. It settles at its real
-    /// tokens and $0, flagged `unpriced`, unless the response names a model
-    /// the book prices (`budget::settle`).
+    /// `estimated_cost` is $0, but a strict hold is the dearest-rate
+    /// reservation and its tokens. It settles at its real tokens and $0,
+    /// flagged `unpriced` (releasing the dollar hold), unless the response
+    /// names a model the book prices (`budget::settle`).
     pub unpriced: bool,
     /// Admitted past a limit under the `alert` policy; the ledger flags it
     /// `over_limit`.
@@ -367,7 +368,7 @@ impl BudgetGate for AllowAll {
                 enforcement: Enforcement::Loose,
                 started_at: request.started_at,
                 estimate: costed.estimate,
-                estimated_cost: costed.amount,
+                estimated_cost: costed.estimated_cost(),
                 held: Micros::ZERO,
                 held_tokens: 0,
                 model_listed: costed.model_listed,
@@ -591,7 +592,7 @@ mod tests {
     }
 
     #[test]
-    fn a_forwarded_model_nothing_prices_costs_nothing_but_keeps_its_token_estimate() {
+    fn a_forwarded_model_nothing_prices_is_held_at_the_dearest_rates_but_counts_nothing() {
         // Arrange: a forwarded name the OpenAI catalog doesn't list, no cap.
         let prices = openai_book();
         let facts = chat(r#"{"model":"gpt-5.4-nano","n":2}"#);
@@ -599,13 +600,26 @@ mod tests {
 
         // Act
         let costed = costed(&prices, &facts, 3_000, CHAT_AT, true);
+        let not_forwarded = costed_unforwarded(&prices, &facts);
 
-        // Assert: bytes ÷ 3 in, the catalog's largest output per choice.
+        // Assert: bytes ÷ 3 in, the catalog's largest output per choice,
+        // held at the dearest reachable rates; counted at $0 when unknown.
         assert!(costed.unpriced);
         assert!(!costed.model_listed);
-        assert_eq!(costed.amount, Micros::ZERO);
         assert_eq!(costed.estimate.input_tokens, 1_000);
         assert_eq!(costed.estimate.output_tokens, 2 * largest.max_output);
+        assert_eq!(
+            Ok(costed.amount),
+            prices.reservation(None, &costed.estimate, CHAT_AT)
+        );
+        assert!(costed.amount > Micros::ZERO);
+        assert_eq!(costed.amount, not_forwarded.amount);
+        assert_eq!(costed.estimated_cost(), Micros::ZERO);
+        assert_eq!(not_forwarded.estimated_cost(), not_forwarded.amount);
+    }
+
+    fn costed_unforwarded(prices: &PriceBook, facts: &AdmitFacts) -> estimate::Costed {
+        costed(prices, facts, 3_000, CHAT_AT, false)
     }
 
     #[test]

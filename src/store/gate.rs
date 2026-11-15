@@ -200,7 +200,7 @@ impl PgBudgetGate {
                 enforcement,
                 started_at: at,
                 estimate: costed.estimate,
-                estimated_cost: costed.amount,
+                estimated_cost: costed.estimated_cost(),
                 held: charge.micros,
                 held_tokens: charge.tokens,
                 model_listed: costed.model_listed,

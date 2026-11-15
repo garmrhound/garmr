@@ -1,6 +1,9 @@
-//! A forwarded model nothing prices (`unlisted_models = "forward"`): held
-//! against token budgets only, settled at its real tokens and $0, flagged
-//! `unpriced` in the ledger for back-pricing (milestone 13).
+//! A forwarded model nothing prices (`unlisted_models = "forward"`) on a
+//! hosted provider: held at the catalog's dearest reachable rates and its
+//! tokens, so strict dollar and token budgets both gate it, then settled
+//! at its real tokens and $0 (releasing the dollar hold), flagged
+//! `unpriced` in the ledger for back-pricing (milestone 13), unless the
+//! response names a model the catalog prices.
 
 use std::{sync::Arc, time::Duration};
 
@@ -114,7 +117,8 @@ async fn row(pool: &PgPool, id: &RequestId, kind: &str) -> Row {
 async fn a_forwarded_unpriced_model_holds_tokens_and_settles_its_real_tokens_at_nothing(
     pool: PgPool,
 ) {
-    // Arrange: an org with a dollar budget, which this never moves.
+    // Arrange: an org with a dollar budget, which the hold moves only
+    // until settlement.
     let mut conn = conn(&pool).await;
     let t = tenant(&mut conn, "acme", ALICE_KEY).await;
     org_budget(&pool, t.org, Some(1_000_000), None).await;
@@ -147,11 +151,12 @@ async fn a_forwarded_unpriced_model_holds_tokens_and_settles_its_real_tokens_at_
 
     // Assert: the ticket and its hold.
     assert!(ticket.unpriced);
-    assert_eq!(ticket.held, Micros::ZERO);
+    assert!(ticket.held > Micros::ZERO, "the dearest-rate reservation");
+    assert_eq!(ticket.estimated_cost, Micros::ZERO);
     assert_eq!(ticket.held_tokens, held_tokens());
-    assert_eq!(reserve.amount_micros, 0);
+    assert_eq!(reserve.amount_micros, ticket.held.get());
     assert_eq!(reserve.tokens, held_tokens() as i64);
-    assert_eq!(held, Some((0, held_tokens() as i64)));
+    assert_eq!(held, Some((ticket.held.get(), held_tokens() as i64)));
     // The settle row: real tokens, $0, flagged, the models in their columns.
     let settle = row(&pool, &id, "settle").await;
     assert_eq!(settle.amount_micros, 0);
@@ -175,7 +180,7 @@ async fn a_forwarded_unpriced_model_holds_tokens_and_settles_its_real_tokens_at_
             "unpriced": true,
         })
     );
-    // Token counters moved by the real tokens; dollar counters didn't move.
+    // Token counters moved by the real tokens; the dollar hold released.
     assert_eq!(spent_on(&pool, &who, started).await, Some((0, 35)));
 }
 
@@ -232,8 +237,8 @@ async fn strict_refuses_a_forwarded_model_whose_tokens_do_not_fit(pool: PgPool) 
 }
 
 #[sqlx::test]
-async fn a_dollar_budget_does_not_stop_a_forwarded_model_it_cannot_price(pool: PgPool) {
-    // Arrange: one micro-dollar left, which any priced request would pass.
+async fn strict_refuses_a_forwarded_model_whose_dearest_rate_hold_does_not_fit(pool: PgPool) {
+    // Arrange: one micro-dollar, and tokens to spare.
     let mut conn = conn(&pool).await;
     let t = tenant(&mut conn, "acme", ALICE_KEY).await;
     org_budget(&pool, t.org, Some(1), Some(held_tokens())).await;
@@ -241,13 +246,54 @@ async fn a_dollar_budget_does_not_stop_a_forwarded_model_it_cannot_price(pool: P
     let who = identity(&pool, ALICE_KEY).await;
 
     // Act
-    let admitted = admit(&gate, &who, &RequestId::generate()).await;
+    let refused = admit(&gate, &who, &RequestId::generate()).await;
 
-    // Assert
-    let ticket = admitted.expect("admitted on tokens alone");
-    assert_eq!(ticket.held, Micros::ZERO);
+    // Assert: a dollar budget gates it at admission.
     assert_eq!(
-        spent_on(&pool, &who, UtcDateTime::now()).await,
-        Some((0, held_tokens() as i64))
+        refused.err(),
+        Some(AdmitError::Exhausted {
+            scope: BudgetScope::Org,
+            period: Period::Daily,
+        })
     );
+    assert_eq!(count(&pool, "SELECT count(*) FROM ledger_entries").await, 0);
+}
+
+#[sqlx::test]
+async fn a_forwarded_request_whose_response_names_a_listed_model_settles_priced(pool: PgPool) {
+    // Arrange: the server answered as a model the catalog lists (an alias).
+    let mut conn = conn(&pool).await;
+    let t = tenant(&mut conn, "acme", ALICE_KEY).await;
+    org_budget(&pool, t.org, Some(1_000_000), None).await;
+    let gate = openai_gate(&pool).await;
+    let who = identity(&pool, ALICE_KEY).await;
+    let id = RequestId::generate();
+    let started = UtcDateTime::now();
+    let ticket = admit(&gate, &who, &id).await.expect("admitted");
+    let (sink, writer) = ledger(PgStore::from_pool(pool.clone()), 8, fresh_outage());
+    let usage = Usage {
+        input_tokens: 1_000,
+        output_tokens: 1_000,
+        detail: UsageDetail::OpenAi(OpenAiUsage {
+            service_tier: Some(OpenAiServiceTier::Default),
+            ..OpenAiUsage::ZERO
+        }),
+        ..Usage::OPENAI_ZERO
+    };
+
+    // Act
+    sink.record(UsageRecord {
+        provider: Some(OPENAI.into()),
+        model: Some(FORWARDED.into()),
+        response_model: Some("gpt-6-luna".into()),
+        ..completed(&who, &id, ticket.clone(), usage)
+    });
+    writer.finish(Duration::from_secs(5)).await;
+
+    // Assert: Luna's price ($0.10 in, $0.50 out per million), not $0.
+    let settle = row(&pool, &id, "settle").await;
+    assert_eq!(settle.amount_micros, 100 + 500);
+    assert!(settle.flags.is_empty(), "{:?}", settle.flags);
+    assert_eq!(settle.outcome.as_deref(), Some("completed"));
+    assert_eq!(spent_on(&pool, &who, started).await, Some((600, 2_000)));
 }

@@ -28,8 +28,13 @@ fn catalogs() -> Catalogs {
         context_window: 131_072,
         max_output: 8_192,
     };
-    let ollama = Catalog::configured("ollama", [("llama3.1:latest".to_owned(), free)], None)
-        .expect("configured prices");
+    let ollama = Catalog::configured(
+        "ollama",
+        [("llama3.1:latest".to_owned(), free)],
+        None,
+        garmr::model_name::NameMatch::Exact,
+    )
+    .expect("configured prices");
     Catalogs::new([catalog(), Arc::new(openai), Arc::new(ollama)])
 }
 

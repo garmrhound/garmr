@@ -8,7 +8,11 @@ use serde::Deserialize;
 use time::{Date, Month};
 
 use super::chat::{ChatPrices, ConfiguredPrice};
-use crate::{model_name, money::Micros, provider::WireFormat};
+use crate::{
+    model_name::{self, NameMatch},
+    money::Micros,
+    provider::WireFormat,
+};
 
 /// The Anthropic catalog shipped in this release.
 const BUILT_IN: &str = include_str!("../../catalog/anthropic.toml");
@@ -231,8 +235,8 @@ impl Catalog {
     }
 
     /// A self-hosted OpenAI Chat provider's prices, from its config:
-    /// `models` by exact name, and `default_model` for every other name.
-    /// Rates may be $0.
+    /// `models` by name, matched by `names` (exactly, or as Ollama resolves
+    /// names), and `default_model` for every other name. Rates may be $0.
     ///
     /// # Errors
     ///
@@ -242,13 +246,18 @@ impl Catalog {
         provider: &str,
         models: impl IntoIterator<Item = (String, ConfiguredPrice)>,
         default_model: Option<ConfiguredPrice>,
+        names: NameMatch,
     ) -> Result<Self, CatalogError> {
         let version = ChatPrices::configured_version();
         check_header(provider, &version)?;
         Ok(Self {
             provider: provider.to_owned(),
             version,
-            prices: CatalogPrices::OpenAiChat(ChatPrices::configured(models, default_model)?),
+            prices: CatalogPrices::OpenAiChat(ChatPrices::configured(
+                models,
+                default_model,
+                names,
+            )?),
         })
     }
 
@@ -286,6 +295,11 @@ impl Catalog {
 
     /// Whether this catalog can price `model_id` on `day`: it lists the
     /// model, or (for self-hosted prices) has a default for every model.
+    ///
+    /// A `default_model` makes every name listed, so the org's
+    /// `on_unknown_model = "block"` never applies to such a provider: the
+    /// default prices whatever it is sent (and, on a forwarding provider,
+    /// whatever is forwarded to it).
     #[must_use]
     pub fn lists(&self, model_id: &str, day: Date) -> bool {
         match &self.prices {

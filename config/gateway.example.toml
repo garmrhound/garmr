@@ -27,8 +27,9 @@ listen_addr = "127.0.0.1:8080"
 # default). At most one openai_chat provider may set unlisted_models =
 # "forward" to take them instead (never the anthropic entry). The org's
 # on_unknown_model = "block" still refuses a forwarded model nothing
-# prices; otherwise it is held against token budgets only and recorded at
-# $0, flagged unpriced, until back-priced (milestone 13). A self-hosted
+# prices; otherwise it is held at the catalog's dearest rates (so budgets
+# gate it) but recorded at $0, flagged unpriced, until back-priced
+# (milestone 13). A self-hosted
 # provider that forwards needs default_model, which then prices and caps
 # what it forwards.
 # [[providers]]
@@ -36,7 +37,7 @@ listen_addr = "127.0.0.1:8080"
 # format = "openai_chat"                    # or "anthropic_messages" (anthropic only)
 # base_url = "http://127.0.0.1:11434/v1"    # plain http beyond loopback needs allow_cleartext = true
 # api_key_env = "OLLAMA_API_KEY"            # optional: sent as a Bearer token; *_FILE works too
-# quirks = ["ollama"]                       # marks Ollama; every provider priced in its config gets max_tokens
+# quirks = ["ollama"]                       # Ollama: names match as Ollama resolves them (case, library/, :latest)
 # stream_usage = "inject"                   # default for openai_chat; "always_sent" if it reports unasked
 # unlisted_models = "refuse"                # default; "forward" sends models no provider lists here
 # default_model = { input_usd_per_mtok = "0", output_usd_per_mtok = "0", context_window = 8192, max_output_tokens = 2048 }

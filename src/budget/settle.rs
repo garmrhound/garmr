@@ -573,6 +573,7 @@ mod tests {
             "ollama",
             [("big".to_owned(), price("5", "15"))],
             Some(price("0", "0")),
+            crate::model_name::NameMatch::Exact,
         )
         .unwrap();
         let record = UsageRecord {
@@ -611,9 +612,13 @@ mod tests {
             context_window: 8_192,
             max_output: 1_024,
         };
-        let catalog =
-            crate::pricing::Catalog::configured("ollama", [("llama".to_owned(), free)], None)
-                .unwrap();
+        let catalog = crate::pricing::Catalog::configured(
+            "ollama",
+            [("llama".to_owned(), free)],
+            None,
+            crate::model_name::NameMatch::Exact,
+        )
+        .unwrap();
         let ticket = Admission {
             prices: Arc::new(crate::pricing::PriceBook::new(
                 Arc::new(catalog),

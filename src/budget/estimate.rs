@@ -39,10 +39,25 @@ pub struct Costed {
     /// The requested model is in the catalog. If not, the estimate used the
     /// catalog's largest limits and dearest rates.
     pub model_listed: bool,
-    /// Nothing prices the model, so `amount` is $0: an OpenAI Chat model
-    /// no provider lists, forwarded (`unlisted_models = "forward"`).
-    /// Admission holds its tokens only (`AdmitFacts::cost`).
+    /// Nothing prices the model: an OpenAI Chat model no provider lists,
+    /// forwarded (`unlisted_models = "forward"`; `AdmitRequest::cost`).
+    /// `amount` is still its dearest-rate reservation, which a strict hold
+    /// takes, but [`Costed::estimated_cost`] is $0.
     pub unpriced: bool,
+}
+
+impl Costed {
+    /// What settlement counts when the usage isn't known: `amount`, or $0
+    /// for an unpriced request (no price applies; flagged for
+    /// back-pricing instead).
+    #[must_use]
+    pub fn estimated_cost(&self) -> Micros {
+        if self.unpriced {
+            Micros::ZERO
+        } else {
+            self.amount
+        }
+    }
 }
 
 /// Sizes a request from its facts and body length.
@@ -379,6 +394,7 @@ mod tests {
                 ("llama3.1:latest".to_owned(), price("0", "0")),
             ],
             None,
+            crate::model_name::NameMatch::Exact,
         )
         .expect("catalog");
         PriceBook::new(Arc::new(catalog), Vec::new())

@@ -153,10 +153,11 @@ async fn an_unlisted_model_is_forwarded_and_settles_its_real_tokens_at_nothing()
     assert_eq!(record.response_model.as_deref(), Some(SNAPSHOT));
     let ticket = record.admission.as_ref().expect("admitted");
     assert!(ticket.unpriced);
-    assert_eq!(
-        (ticket.held, ticket.estimated_cost),
-        (Micros::ZERO, Micros::ZERO)
+    assert!(
+        ticket.held > Micros::ZERO,
+        "held at the dearest reachable rates"
     );
+    assert_eq!(ticket.estimated_cost, Micros::ZERO, "but never counted");
     assert!(ticket.held_tokens > 16);
     let settled = budget_spend(record).expect("settled");
     assert_eq!(settled.outcome, SettleOutcome::Completed);

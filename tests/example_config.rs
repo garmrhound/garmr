@@ -72,6 +72,6 @@ fn the_example_providers_entry_parses_once_uncommented() {
     assert!(
         matches!(&ollama.upstream.auth, UpstreamAuth::Bearer(key) if key.expose() == "ollama-example")
     );
-    assert!(ollama.quirks.ollama_max_tokens);
+    assert!(ollama.quirks.ollama_names);
     assert!(ollama.models.contains_key("llama3.1:latest"));
 }

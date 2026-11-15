@@ -156,7 +156,7 @@ impl FakeGate {
             enforcement: self.enforcement,
             started_at: request.started_at,
             estimate: costed.estimate,
-            estimated_cost: costed.amount,
+            estimated_cost: costed.estimated_cost(),
             held,
             held_tokens,
             model_listed: costed.model_listed,

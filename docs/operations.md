@@ -265,7 +265,10 @@ max_output_tokens = 8192
 
 ### Quirks
 
-- **`ollama`** marks an Ollama server. Ollama ignores `max_completion_tokens` and generates without limit unless told otherwise, so Garmr sends `max_tokens` for every provider priced in its config, Ollama or not (the cap is the client's, or the model's maximum, and never above what was reserved). Today the quirk adds nothing beyond that. It is kept so existing configs still load, and it is refused with a `catalog`, where no cap is rewritten. Any other quirk name is a config error.
+- **`ollama`** marks an Ollama server, and makes Garmr match model names the way Ollama does. Ollama 0.40.16 serves `llama3.1`, `LLAMA3.1:latest`, `Llama3.1`, `library/llama3.1:latest` and `registry.ollama.ai/library/llama3.1:latest` all as `llama3.1:latest`, even with a URL scheme such as `https://` or `ftp://` in front, and echoes back the name it was sent. So, under the quirk, a requested or reported name matches a listed model when the two agree ignoring ASCII case, any leading `<scheme>://`, a leading `registry.ollama.ai/` then `library/`, and a missing `:latest` tag. Such a name routes to this provider (never forwarded), and is reserved, capped and settled as the listed model. Without the quirk, a provider with a cheap `default_model` would charge a listed model at the default's rates and cap under any of those spellings. The exact name sent stays the label and goes upstream unchanged. Two listed names that are the same Ollama model are refused at startup, on one provider or across two with the quirk. A different tag (`llama3.1:8b`) or namespace is a different model. The metrics label such an alias `model="other"`.
+- Ollama also ignores `max_completion_tokens` and generates without limit unless told otherwise, so Garmr sends `max_tokens` for every provider priced in its config, Ollama or not (the cap is the client's, or the model's maximum, and never above what was reserved). The quirk is refused with a `catalog`. Any other quirk name is a config error.
+- **vLLM matches names exactly** (vLLM 0.33.0, checked 2026-11-15: a case variant, a missing or extra prefix, `:latest` or a trailing `/` of the served name is a 404), so it needs no quirk.
+- A forwarding self-hosted provider whose `default_model` is cheaper on input or output than a model it lists gets a startup warning: a misspelling of a listed model that the server still serves (on a server Garmr doesn't match names for) would be charged the default's rates and capped at its `max_output_tokens`. Set the default no cheaper than the dearest listed model, or don't forward.
 - A **hosted** provider (one with a `catalog`) enforces its own published limits, so Garmr leaves its caps alone.
 
 ### Provider keys
@@ -303,6 +306,12 @@ What a client sees when a provider answers with an error (any status other than 
 
 The self-hosted body is dropped unread, because a server's error text can name internal hosts or paths. Garmr logs the status and provider at `warn`, never the body. Accounting is the same either way: an error answer counts nothing (`upstream_error`).
 
+A hosted provider's error body passes through as written, and it can name **your** account: an OpenAI `429` or quota error, for example, may carry the operator's organisation ID or name and its limits. Every client using that provider through Garmr can see it. That is accepted (the codes and messages tell clients when to retry), but don't route clients you don't trust with that detail to a hosted provider through a shared key.
+
+### Fields Garmr doesn't read
+
+Garmr reads the fields it meters and caps, refuses the few it can't price or bound, and passes every other top-level field through unchanged. A self-hosted server may honour server-specific extras that multiply its compute while its usage counts only the tokens it returns: vLLM's `best_of`, `use_beam_search` or `n` beyond what comes back, for example. On a self-hosted provider that is your own hardware, so it is accepted; the output cap Garmr writes still bounds each returned choice. If you meter a self-hosted server for chargeback, restrict such fields at the server (vLLM can refuse them), or in a proxy in front of it.
+
 ### Metrics labels
 
 The request, spend and token metrics carry `provider` (the slug that served the request, or `none` for a request no provider served). The model label is the exact name for a model that provider lists, else `other`. Series identity changed in milestone 4: every such series now has `provider`, Anthropic's included (`provider="anthropic"`), so counters restart under the new label set at the upgrade. Dashboards and alerts that match the exact old label set need `provider` added, or `sum without (provider)`, for example `sum without (provider) (rate(garmr_requests_total[5m]))`. Queries that already aggregate by `team` or `model` keep working. The unpriced counter is `garmr_unpriced_requests_total{provider}`. See [metrics](#metrics).
@@ -327,10 +336,10 @@ unlisted_models = "forward"
 
 - At most one provider may forward, and never `anthropic`. A self-hosted provider that forwards needs `default_model`, which then prices and caps what it forwards.
 - Each org still decides: `on_unknown_model = "block"` refuses a forwarded model nothing prices (`403 model_not_priced`, nothing held).
-- Otherwise such a request counts against **token budgets only**. It settles at its real tokens and $0, flagged `unpriced` in the ledger, until milestone 13 back-prices it. Dollar budgets don't see it: give a team a token budget if it may use forwarded models.
+- Otherwise, under strict enforcement, such a request is **held like any unlisted model**: its token estimate and its reservation at the catalog's dearest reachable rates, so a dollar or token budget it doesn't fit refuses it. It then **settles at its real tokens and $0**, flagged `unpriced` in the ledger, which releases the dollar hold, until milestone 13 back-prices it. So a dollar budget gates each request but doesn't count what forwarded models spent: give a team a token budget too if it may use them. If the response names a model the catalog prices, it is priced as that model. Loose enforcement holds nothing, as for any request.
 - Find them with `SELECT … FROM ledger_entries WHERE kind = 'settle' AND 'unpriced' = ANY(flags)`, and watch `garmr_unpriced_requests_total{provider}`. Garmr logs a warning at startup while a provider forwards.
 - A dated snapshot of a catalog model (`gpt-6-astra-2026-11-01`) is never unlisted: it is priced as the listed model, forwarding or not.
-- Considered and deferred to milestone 13: refusing forwarded requests from an identity with dollar budgets only. Today such a request is admitted with nothing capping it but token budgets.
+- Considered and deferred to milestone 13: refusing forwarded requests from an identity with dollar budgets only. Today a dollar budget refuses a request whose hold doesn't fit, but spend on forwarded models never accumulates against it.
 
 The full rules are in [usage accounting](usage-accounting.md#forwarded-unlisted-models).
 
@@ -393,7 +402,7 @@ Counters count from the start of the process, and every family is written from t
 | `garmr_requests_total` | counter | `provider`, `team`, `model`, `status`, `developer`* | Authenticated requests that finished (one usage record each). `status` is `none` if no response was sent. Requests with no valid key aren't counted. |
 | `garmr_spend_usd_micros_total` | counter | `provider`, `team`, `model`, `developer`* | Spend counted against budgets, in micro-dollars, as each request finishes. |
 | `garmr_tokens_total` | counter | `provider`, `team`, `model`, `developer`* | Tokens counted against budgets, as above. |
-| `garmr_unpriced_requests_total` | counter | `provider` | Requests settled at $0 flagged `unpriced`: models forwarded by `unlisted_models = "forward"` that nothing prices. They count against token budgets only, until milestone 13 back-prices them ([models no provider lists](#models-no-provider-lists)). |
+| `garmr_unpriced_requests_total` | counter | `provider` | Requests settled at $0 flagged `unpriced`: models forwarded by `unlisted_models = "forward"` that nothing prices. Their dollar hold is released at settlement, so they count against token budgets only, until milestone 13 back-prices them ([models no provider lists](#models-no-provider-lists)). |
 | `garmr_admission_refusals_total` | counter | `reason` | Requests turned away before reaching the provider, by reason (below). |
 | `garmr_admission_duration_seconds` | histogram | | Time to admit or refuse a request, the budget check (buckets from 1 ms to 2.5 s). |
 | `garmr_request_duration_seconds` | histogram | | Time from request to the end of the response, streams included (buckets from 0.1 s to 10 min). |

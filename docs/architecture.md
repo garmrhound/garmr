@@ -89,8 +89,9 @@ flowchart TB
     error["error<br/>GatewayError"]
 
     main --> cli & keygen & logging & config & provider & lib & control & store & metrics & metricsapi
-    provider --> config
+    provider --> config & pricing
     config -.->|WireFormat, UpstreamAuth| provider
+    pricing -.->|WireFormat, is_valid| provider
     keygen --> identity
     control --> identity & metrics
     store --> control & metrics
@@ -115,7 +116,7 @@ flowchart TB
 
 Accounting modules depend in one direction: `usage ← pricing ← budget ← record ← metering ← proxy` (`record` uses only the `Admission` type from `budget`). `usage` holds the provider-neutral results (`Usage`, `MessageSummary`, `StreamSummary`, `StreamOutcome`) and the pricing dimensions. Each wire format's parsing sits at its provider's edge: Anthropic's is `provider::anthropic`, which imports `usage`, `model_name` and the shared `provider` helpers (`sse`, `json`, `headers`), and is used by `budget` (the request's facts), `metering` (the usage parsers) and `proxy` (the header rules). The OpenAI Chat edge, `provider::openai`, is used the same way. It is pure parsing, with no I/O, so it is tested on byte fixtures alone. `proxy` and `metering` reach it through a `match` on the provider's `WireFormat`.
 
-The dotted edges are the deliberate cycles. `error` renders OpenAI's body through `provider::openai::error`, which reads `GatewayError`. `lib.rs` defines `AppState` and builds the router from `auth` and `proxy`, while those two modules take `AppState` as their axum state. `config` validates `[[providers]]` with `provider`'s enums (`WireFormat`, `StreamUsage`, `Quirks`, `UpstreamAuth`) and its cleartext rule, while the registry is built from `config`'s validated `UpstreamConfig` and `ProviderConfig`. Cycles between modules inside one crate are normal in Rust. `keygen`'s tests also use `auth` and the seed parser, and `main` also uses `admin::seed` and `admin_api` (the admin listener's router, over `admin`, `control` and `pricing`); those edges, and the `admin`, `admin_api`, `money`, `period` and `policy` modules, are not shown.
+The dotted edges are the deliberate cycles. `error` renders OpenAI's body through `provider::openai::error`, which reads `GatewayError`. `lib.rs` defines `AppState` and builds the router from `auth` and `proxy`, while those two modules take `AppState` as their axum state. `config` validates `[[providers]]` with `provider`'s enums (`WireFormat`, `StreamUsage`, `Quirks`, `UpstreamAuth`) and its cleartext rule, while the registry is built from `config`'s validated `UpstreamConfig` and `ProviderConfig`. `pricing` and `provider` form another: `pricing::catalog` checks a catalog's format and slug with `provider::WireFormat` and `is_valid`, while the registry builds each provider's `Catalog`. Cycles between modules inside one crate are normal in Rust. `keygen`'s tests also use `auth` and the seed parser, and `main` also uses `admin::seed` and `admin_api` (the admin listener's router, over `admin`, `control` and `pricing`); those edges, and the `admin`, `admin_api`, `money`, `period` and `policy` modules, are not shown.
 
 | Module | Responsibility |
 |---|---|

@@ -2,6 +2,9 @@
 //! response headers come back, and how its `x-request-id` is kept. Both
 //! directions are allowlists, so the gateway key, cookies, proxy headers
 //! and a client's `OpenAI-Organization` or `OpenAI-Project` never cross.
+//! The request's `content-type` is always `application/json`: the facts
+//! parse the body as JSON whatever the client labelled it, so the upstream
+//! must read it the same way.
 //!
 //! `POST /v1/chat/completions` uses them (`proxy`).
 
@@ -12,7 +15,12 @@ use crate::provider::headers as shared;
 const UPSTREAM_REQUEST_ID: HeaderName = HeaderName::from_static("x-request-id");
 
 /// Client headers forwarded to the provider. Everything else is dropped.
-const FORWARDED_REQUEST_HEADERS: [HeaderName; 2] = [header::CONTENT_TYPE, header::ACCEPT];
+/// `content-type` is not among them: the body is always sent as JSON
+/// ([`JSON`]), which is how the gateway read it, whatever the client said.
+const FORWARDED_REQUEST_HEADERS: [HeaderName; 1] = [header::ACCEPT];
+
+/// The one `content-type` sent upstream.
+const JSON: HeaderValue = HeaderValue::from_static("application/json");
 
 /// Provider headers returned to the client, plus any rate-limit header
 /// (`x-ratelimit-*`), which SDKs use for backoff. `content-encoding` is
@@ -39,14 +47,14 @@ pub fn upstream_request_id(headers: &HeaderMap) -> Option<String> {
     shared::upstream_request_id(headers, &UPSTREAM_REQUEST_ID)
 }
 
-/// The allowlisted client headers, plus the operator's key, if the
-/// provider takes one.
+/// The allowlisted client headers, `content-type: application/json`, and
+/// the operator's key, if the provider takes one.
 #[must_use]
 pub fn upstream_request_headers(
     client_headers: &HeaderMap,
     auth: Option<(&HeaderName, &HeaderValue)>,
 ) -> HeaderMap {
-    let mut headers = HeaderMap::new();
+    let mut headers = HeaderMap::from_iter([(header::CONTENT_TYPE, JSON)]);
     for name in &FORWARDED_REQUEST_HEADERS {
         for value in client_headers.get_all(name) {
             headers.append(name, value.clone());
@@ -144,10 +152,33 @@ mod tests {
 
         // Assert
         assert_eq!(forwarded.len(), 3);
+        assert_eq!(forwarded[header::CONTENT_TYPE], "application/json");
         assert_eq!(forwarded[header::AUTHORIZATION], "Bearer sk-operator");
         assert_eq!(forwarded[header::ACCEPT], "text/event-stream");
         assert_eq!(keyless.len(), 2);
         assert!(keyless.get(header::AUTHORIZATION).is_none());
+    }
+
+    #[test]
+    fn the_upstream_always_gets_json_whatever_content_type_the_client_sent() {
+        // Arrange: the facts parse the body as JSON whatever it is called.
+        let cases = [
+            with(&[("content-type", "text/plain")]),
+            with(&[
+                ("content-type", "application/x-www-form-urlencoded"),
+                ("content-type", "multipart/form-data; boundary=x"),
+            ]),
+            HeaderMap::new(),
+        ];
+
+        for client in cases {
+            // Act
+            let sent = upstream_request_headers(&client, None);
+
+            // Assert
+            let types: Vec<_> = sent.get_all(header::CONTENT_TYPE).iter().collect();
+            assert_eq!(types, ["application/json"], "{client:?}");
+        }
     }
 
     #[test]

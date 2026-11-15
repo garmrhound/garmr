@@ -4,10 +4,13 @@
 //! or the defaults) and takes every Anthropic Messages request, whatever the
 //! model, as it always has: an unknown model follows `on_unknown_model`.
 //! OpenAI Chat requests route by exact model name to the one provider that
-//! lists it, in its config or its catalog. A valid name no provider lists
-//! goes to the one provider with `unlisted_models = "forward"`, if any, and
-//! is a 404 otherwise: there is no other fallback. A Claude-looking name is
-//! just another unlisted name here (`/v1/messages` serves Claude).
+//! lists it, in its config or its catalog; under the `ollama` quirk, also by
+//! any name Ollama resolves to a listed model ([`NameMatch::Ollama`]), so a
+//! client can't reach a listed model under a name priced at the default. A
+//! valid name no provider lists goes to the one provider with
+//! `unlisted_models = "forward"`, if any, and is a 404 otherwise: there is
+//! no other fallback. A Claude-looking name is just another unlisted name
+//! here (`/v1/messages` serves Claude).
 //!
 //! Each provider's prices are built here, once: a built-in catalog (under
 //! the provider's own slug), or its configured models and `default_model`.
@@ -24,7 +27,7 @@ use super::{
 };
 use crate::{
     config::{ModelConfig, ProviderConfig, UpstreamConfig},
-    model_name,
+    model_name::{self, NameMatch},
     pricing::{Catalog, CatalogError, Catalogs, ConfiguredPrice},
 };
 
@@ -118,10 +121,32 @@ impl Provider {
         self.unlisted_models
     }
 
-    /// A model listed for this provider in the config.
+    /// A model listed for this provider in the config: by exact name, or
+    /// under the `ollama` quirk by any name Ollama resolves to it.
     #[must_use]
     pub fn model(&self, name: &str) -> Option<&ModelConfig> {
-        self.models.get(name)
+        self.models.get(name).or_else(|| {
+            let names = self.quirks.name_match();
+            if names == NameMatch::Exact {
+                return None;
+            }
+            let key = names.key(name);
+            self.models
+                .iter()
+                .find(|(listed, _)| names.key(listed) == key)
+                .map(|(_, model)| model)
+        })
+    }
+
+    /// Whether a forwarding config-priced provider's `default_model` is
+    /// cheaper on input or output than a model it lists: a misspelling of
+    /// that model (one its server still resolves) would be charged the
+    /// default. `main` warns about it at startup.
+    #[must_use]
+    pub fn default_undercuts_listed(&self) -> bool {
+        self.unlisted_models == UnlistedModels::Forward
+            && self.is_config_priced()
+            && undercuts(&self.models, self.default_model.as_ref())
     }
 
     /// Whether its prices come from its config (`[providers.models]`,
@@ -133,22 +158,23 @@ impl Provider {
     }
 
     /// The configured maximum output of `model`: the listed model's
-    /// `max_output_tokens`, else `default_model`'s. `None` when neither
-    /// covers it (and always for a catalog provider such as `anthropic`).
-    /// The same limit the estimate clamps to for a configured model.
+    /// `max_output_tokens` (matched as [`Provider::model`] does), else
+    /// `default_model`'s. `None` when neither covers it (and always for a
+    /// catalog provider such as `anthropic`). The same limit the estimate
+    /// clamps to for a configured model.
     #[must_use]
     pub fn max_output(&self, model: Option<&str>) -> Option<u64> {
         model
-            .and_then(|name| self.models.get(name))
+            .and_then(|name| self.model(name))
             .or(self.default_model.as_ref())
             .map(|model| model.max_output_tokens)
     }
 
-    /// Whether a non-2xx answer's body goes back to the client as sent
-    /// (decided by the user, 2026-11-15: "pass hosted, replace
-    /// self-hosted"). A hosted (catalog-priced) provider's errors are
-    /// written for API clients; a self-hosted server's may carry hostnames,
-    /// paths or stack traces, so the gateway sends a static body instead.
+    /// Whether a non-2xx answer's body goes back to the client as sent. A
+    /// hosted (catalog-priced) provider's errors are written for API
+    /// clients, and their codes and messages help them retry or fix a
+    /// request; a self-hosted server's may carry hostnames, paths or stack
+    /// traces, so the gateway sends a static body instead.
     #[must_use]
     pub fn passes_upstream_error_bodies(&self) -> bool {
         !self.is_config_priced()
@@ -237,6 +263,7 @@ fn prices_of(
         &config.slug,
         models,
         config.default_model.as_ref().map(price),
+        config.quirks.name_match(),
     )
     .map(Some)
     .map_err(prices_error)
@@ -257,6 +284,9 @@ pub struct Providers {
     others: Vec<Provider>,
     /// OpenAI Chat model name → index in `others`.
     openai_chat: HashMap<String, usize>,
+    /// [`NameMatch::Ollama`] key of each model an `ollama`-quirk provider
+    /// lists → index in `others`.
+    ollama: HashMap<String, usize>,
     /// The index in `others` of the provider that takes unlisted models.
     forward: Option<usize>,
 }
@@ -271,6 +301,7 @@ impl Providers {
             anthropic: anthropic_provider(upstream)?,
             others: Vec::new(),
             openai_chat: HashMap::new(),
+            ollama: HashMap::new(),
             forward: None,
         })
     }
@@ -304,11 +335,13 @@ impl Providers {
             .map(Provider::new)
             .collect::<Result<Vec<_>, _>>()?;
         let openai_chat = openai_chat_routes(&others)?;
+        let ollama = ollama_routes(&others)?;
         let forward = forward_route(&others)?;
         Ok(Self {
             anthropic,
             others,
             openai_chat,
+            ollama,
             forward,
         })
     }
@@ -338,9 +371,10 @@ impl Providers {
     }
 
     /// The provider for an OpenAI Chat request naming `model`, and whether
-    /// it was forwarded. A listed name, or a dated snapshot
-    /// (`<id>-YYYY-MM-DD`) of a model a catalog-priced provider lists, goes
-    /// to that provider and is not forwarded. Any other valid name goes to
+    /// it was forwarded. A listed name, a dated snapshot (`<id>-YYYY-MM-DD`)
+    /// of a model a catalog-priced provider lists, or a name an `ollama`
+    /// provider's server resolves to a model it lists goes to that provider
+    /// and is not forwarded, in that order. Any other valid name goes to
     /// the provider forwarding unlisted models, marked forwarded.
     #[must_use]
     pub fn route_chat(&self, model: &str) -> Option<Routed<'_>> {
@@ -363,7 +397,13 @@ impl Providers {
         if let Some(&index) = snapshot {
             return listed(index);
         }
-        let index = self.forward.filter(|_| is_exact_name(model))?;
+        if !is_exact_name(model) {
+            return None;
+        }
+        if let Some(&index) = self.ollama.get(NameMatch::Ollama.key(model).as_ref()) {
+            return listed(index);
+        }
+        let index = self.forward?;
         self.others.get(index).map(|provider| Routed {
             provider,
             forwarded: true,
@@ -400,6 +440,42 @@ fn anthropic_provider(upstream: Upstream) -> Result<Provider, ProvidersError> {
 /// `RequestedModel::exact` and the configured model names.
 fn is_exact_name(model: &str) -> bool {
     model != model_name::INVALID_MODEL_LABEL && model_name::exact_label(model) == model
+}
+
+/// Whether `default` is cheaper on input or output than any of `models`.
+fn undercuts(models: &BTreeMap<String, ModelConfig>, default: Option<&ModelConfig>) -> bool {
+    default.is_some_and(|default| {
+        models.values().any(|model| {
+            default.input_usd_per_mtok < model.input_usd_per_mtok
+                || default.output_usd_per_mtok < model.output_usd_per_mtok
+        })
+    })
+}
+
+/// The [`NameMatch::Ollama`] key of every model an `ollama`-quirk provider
+/// lists, refusing a key two such providers list (a request could name
+/// either). One provider listing two names for a model is refused by its
+/// prices first.
+fn ollama_routes(others: &[Provider]) -> Result<HashMap<String, usize>, ProvidersError> {
+    let mut routes = HashMap::new();
+    for (index, provider) in others.iter().enumerate() {
+        if provider.quirks.name_match() != NameMatch::Ollama {
+            continue;
+        }
+        for model in provider.models.keys() {
+            let key = NameMatch::Ollama.key(model).into_owned();
+            match routes.insert(key, index) {
+                Some(owner) if owner != index => {
+                    return Err(ProvidersError::Invalid {
+                        slug: provider.slug.clone(),
+                        problem: "a model belongs to another provider",
+                    });
+                }
+                _ => {}
+            }
+        }
+    }
+    Ok(routes)
 }
 
 /// The one provider forwarding unlisted models, if any. Refuses a second,
@@ -459,329 +535,13 @@ fn openai_chat_routes(others: &[Provider]) -> Result<HashMap<String, usize>, Pro
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::{
-        config::{ANTHROPIC_API_KEY_ENV, Config, DATABASE_URL_ENV, Secret},
-        provider::{StreamUsage, UpstreamAuth},
-        proxy::test_support::upstream_config,
-    };
-
-    const LLAMA: &str = "llama3.1:latest";
-
-    /// Anthropic plus a local Ollama serving [`LLAMA`], from config text.
-    fn config() -> Config {
-        let source = format!(
-            "[server]\nlisten_addr = \"127.0.0.1:0\"\n\
-             [[providers]]\nslug = \"ollama\"\nformat = \"openai_chat\"\n\
-             base_url = \"http://127.0.0.1:11434/v1\"\nquirks = [\"ollama\"]\n\
-             [providers.models.\"{LLAMA}\"]\ninput_usd_per_mtok = \"0\"\n\
-             output_usd_per_mtok = \"0.5\"\ncontext_window = 131072\nmax_output_tokens = 8192\n"
-        );
-        Config::parse(&source, |name| match name {
-            ANTHROPIC_API_KEY_ENV => Some("sk-ant-test".to_string()),
-            DATABASE_URL_ENV => Some("postgres://unused/garmr".to_string()),
-            _ => None,
-        })
-        .unwrap()
-    }
-
-    fn providers() -> Providers {
-        let config = config();
-        Providers::from_config(&config.upstream, &config.providers).unwrap()
-    }
-
-    fn slug(provider: Option<&Provider>) -> Option<&str> {
-        provider.map(Provider::slug)
-    }
-
-    #[test]
-    fn every_anthropic_messages_request_routes_to_anthropic() {
-        // Arrange
-        let providers = providers();
-
-        // Act + Assert
-        for model in ["claude-sonnet-5-5", "claude-unknown", LLAMA, ""] {
-            assert_eq!(
-                slug(providers.route(WireFormat::AnthropicMessages, model)),
-                Some(ANTHROPIC),
-                "{model}"
-            );
-        }
-    }
-
-    #[test]
-    fn openai_chat_routes_by_exact_model_name_only() {
-        // Arrange
-        let providers = providers();
-
-        // Act + Assert
-        assert_eq!(
-            slug(providers.route(WireFormat::OpenAiChat, LLAMA)),
-            Some("ollama")
-        );
-        for model in [
-            "llama3.1",
-            "LLAMA3.1:latest",
-            "llama3.1:latest ",
-            "claude-sonnet-5-5",
-        ] {
-            assert!(
-                providers.route(WireFormat::OpenAiChat, model).is_none(),
-                "{model}"
-            );
-        }
-    }
-
-    #[test]
-    fn providers_are_found_by_slug_with_their_settings() {
-        // Arrange
-        let providers = providers();
-
-        // Act
-        let anthropic = providers.get(ANTHROPIC).unwrap();
-        let ollama = providers.get("ollama").unwrap();
-
-        // Assert
-        assert!(providers.get("openai").is_none());
-        assert_eq!(
-            providers.iter().map(Provider::slug).collect::<Vec<_>>(),
-            [ANTHROPIC, "ollama"]
-        );
-        assert_eq!(anthropic.format(), WireFormat::AnthropicMessages);
-        assert_eq!(anthropic.catalog(), Some(ANTHROPIC));
-        assert_eq!(anthropic.quirks().stream_usage, StreamUsage::AlwaysSent);
-        assert!(anthropic.model(LLAMA).is_none());
-        assert_eq!(ollama.format(), WireFormat::OpenAiChat);
-        assert_eq!(ollama.catalog(), None);
-        assert!(ollama.quirks().ollama_max_tokens);
-        assert_eq!(ollama.quirks().stream_usage, StreamUsage::Inject);
-        assert_eq!(ollama.model(LLAMA).unwrap().max_output_tokens, 8192);
-        assert_eq!(
-            ollama.upstream().endpoint().as_str(),
-            "http://127.0.0.1:11434/v1/chat/completions"
-        );
-        assert!(!ollama.is_cleartext_remote());
-    }
-
-    /// [`config`]'s Ollama, plus OpenAI on its catalog (as `openai-eu`) and
-    /// a vLLM with no prices.
-    fn with_openai() -> Config {
-        let source = "[server]\nlisten_addr = \"127.0.0.1:0\"\n\
-             [[providers]]\nslug = \"openai-eu\"\nformat = \"openai_chat\"\n\
-             base_url = \"https://eu.api.openai.com/v1\"\napi_key_env = \"OPENAI_API_KEY\"\n\
-             catalog = \"openai\"\n\
-             [[providers]]\nslug = \"vllm\"\nformat = \"openai_chat\"\n\
-             base_url = \"http://127.0.0.1:8000/v1\"\n";
-        let mut config = Config::parse(source, |name| match name {
-            ANTHROPIC_API_KEY_ENV => Some("sk-ant-test".to_string()),
-            DATABASE_URL_ENV => Some("postgres://unused/garmr".to_string()),
-            "OPENAI_API_KEY" => Some("sk-openai-test".to_string()),
-            _ => None,
-        })
-        .unwrap();
-        config.providers.extend(self::config().providers);
-        config
-    }
-
-    #[test]
-    fn catalog_models_route_to_the_provider_using_the_catalog() {
-        // Arrange
-        let config = with_openai();
-
-        // Act
-        let providers = Providers::from_config(&config.upstream, &config.providers).unwrap();
-
-        // Assert
-        for model in [
-            "gpt-6-astra",
-            "gpt-6-luna",
-            "gpt-6-sol",
-            "gpt-6.1-sol",
-            "gpt-6.1-terra",
-        ] {
-            assert_eq!(
-                slug(providers.route(WireFormat::OpenAiChat, model)),
-                Some("openai-eu"),
-                "{model}"
-            );
-        }
-        assert_eq!(
-            slug(providers.route(WireFormat::OpenAiChat, LLAMA)),
-            Some("ollama")
-        );
-        assert!(
-            providers
-                .route(WireFormat::OpenAiChat, "gpt-5.6-sol")
-                .is_none()
-        );
-    }
-
-    #[test]
-    fn every_provider_with_prices_has_a_catalog_under_its_own_slug() {
-        // Arrange
-        let config = with_openai();
-        let providers = Providers::from_config(&config.upstream, &config.providers).unwrap();
-
-        // Act
-        let catalogs = providers.catalogs();
-
-        // Assert
-        let anthropic = catalogs.get(ANTHROPIC).unwrap();
-        let openai = catalogs.get("openai-eu").unwrap();
-        let ollama = catalogs.get("ollama").unwrap();
-        assert_eq!(anthropic.format(), WireFormat::AnthropicMessages);
-        assert_eq!(openai.provider(), "openai-eu");
-        assert_eq!(openai.version(), "2026-11-07");
-        assert_eq!(
-            ollama.chat().unwrap().source(),
-            crate::pricing::PriceSource::Configured
-        );
-        assert!(ollama.lists(LLAMA, time::macros::date!(2026 - 11 - 07)));
-        assert!(catalogs.get("vllm").is_none(), "no prices, no catalog");
-        assert!(providers.get("vllm").unwrap().prices().is_none());
-    }
-
-    #[test]
-    fn a_catalog_model_also_listed_by_another_provider_is_refused() {
-        // Arrange: the config would refuse this first.
-        let config = with_openai();
-        let openai = config.providers[0].clone();
-        let twice = vec![
-            openai.clone(),
-            ProviderConfig {
-                slug: "openai-us".to_owned(),
-                ..openai.clone()
-            },
-        ];
-        let wrong_format = vec![ProviderConfig {
-            catalog: Some(ANTHROPIC.to_owned()),
-            ..openai
-        }];
-
-        // Act
-        let twice = Providers::from_config(&config.upstream, &twice)
-            .err()
-            .unwrap();
-        let wrong_format = Providers::from_config(&config.upstream, &wrong_format)
-            .err()
-            .unwrap();
-
-        // Assert
-        assert_eq!(
-            twice.to_string(),
-            "provider openai-us: a model belongs to another provider"
-        );
-        assert_eq!(
-            wrong_format.to_string(),
-            "provider openai-eu: its catalog is for another wire format"
-        );
-    }
-
-    #[test]
-    fn a_single_provider_registry_holds_only_anthropic() {
-        // Arrange
-        let upstream = Upstream::new(&upstream_config("http://10.0.0.5:8080")).unwrap();
-
-        // Act
-        let providers = Providers::anthropic_only(upstream).unwrap();
-
-        // Assert
-        assert_eq!(providers.iter().count(), 1);
-        assert_eq!(providers.anthropic().slug(), ANTHROPIC);
-        assert!(providers.anthropic().is_cleartext_remote());
-        assert!(providers.route(WireFormat::OpenAiChat, LLAMA).is_none());
-    }
-
-    #[test]
-    fn a_providers_bad_key_fails_naming_the_provider_not_the_key() {
-        // Arrange
-        let mut config = config();
-        config.providers[0].upstream.auth = UpstreamAuth::Bearer(Secret::new("sk-bad\nkey"));
-
-        // Act
-        let error = Providers::from_config(&config.upstream, &config.providers)
-            .err()
-            .unwrap();
-
-        // Assert
-        let shown = format!("{:#}", anyhow::Error::from(error));
-        assert_eq!(
-            shown,
-            "provider ollama: the API key contains characters that are not allowed in an HTTP \
-             header"
-        );
-    }
-
-    #[test]
-    fn providers_that_clash_are_refused_even_without_the_config_checks() {
-        // Arrange
-        let config = config();
-        let ollama = config.providers[0].clone();
-        let renamed = |slug: &str| ProviderConfig {
-            slug: slug.to_owned(),
-            ..ollama.clone()
-        };
-        let messages = ProviderConfig {
-            slug: "claude-proxy".to_owned(),
-            upstream: upstream_config("https://proxy.internal"),
-            models: BTreeMap::new(),
-            ..ollama.clone()
-        };
-        let cases = [
-            (
-                vec![ollama.clone(), ollama.clone()],
-                "the slug is already used",
-            ),
-            (vec![renamed(ANTHROPIC)], "the slug is already used"),
-            (
-                vec![ollama.clone(), renamed("vllm")],
-                "a model belongs to another provider",
-            ),
-            (vec![messages], "only anthropic uses anthropic_messages"),
-            (
-                vec![renamed("Ollama")],
-                "the slug is not a valid provider name",
-            ),
-        ];
-
-        for (others, problem) in cases {
-            // Act
-            let error = Providers::from_config(&config.upstream, &others)
-                .err()
-                .unwrap();
-
-            // Assert
-            assert!(
-                matches!(&error, ProvidersError::Invalid { problem: found, .. } if *found == problem),
-                "{error}"
-            );
-        }
-    }
-
-    #[test]
-    fn an_anthropic_upstream_in_another_format_is_refused_by_both_constructors() {
-        // Arrange: only a hand-built config can do this.
-        let openai_shaped = UpstreamConfig {
-            format: WireFormat::OpenAiChat,
-            ..upstream_config("https://api.anthropic.com")
-        };
-        let upstream = Upstream::new(&openai_shaped).unwrap();
-
-        // Act
-        let from_config = Providers::from_config(&openai_shaped, &[]).err().unwrap();
-        let only = Providers::anthropic_only(upstream).err().unwrap();
-
-        // Assert
-        for error in [from_config, only] {
-            assert_eq!(
-                error.to_string(),
-                "provider anthropic: the anthropic provider's format must be anthropic_messages"
-            );
-        }
-    }
-}
+#[path = "registry_tests.rs"]
+mod tests;
 
 #[cfg(test)]
 #[path = "forward_tests.rs"]
 mod forward_tests;
+
+#[cfg(test)]
+#[path = "ollama_tests.rs"]
+mod ollama_tests;

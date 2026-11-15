@@ -227,9 +227,18 @@ fn log_providers(providers: &Providers) {
         tracing::warn!(
             provider = forward.slug(),
             "unlisted_models = \"forward\": models no provider lists go to this provider; one \
-             nothing prices counts against token budgets only, never dollar budgets, until \
-             back-priced (see docs/operations.md, \"Models no provider lists\")"
+             nothing prices is held like any request but settled at $0 (flagged unpriced), so \
+             dollar budgets don't count it until back-priced (see docs/operations.md, \"Models \
+             no provider lists\")"
         );
+        if forward.default_undercuts_listed() {
+            tracing::warn!(
+                provider = forward.slug(),
+                "default_model is cheaper on input or output than a model this provider lists: \
+                 a misspelling of a listed model that the server still serves would be charged \
+                 the default's rates and capped at its max_output_tokens"
+            );
+        }
     }
     for provider in providers.iter() {
         tracing::info!(

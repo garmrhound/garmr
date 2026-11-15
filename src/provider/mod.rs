@@ -21,7 +21,7 @@ pub use registry::{Provider, Providers, ProvidersError, Routed};
 pub(crate) use upstream::has_query_or_fragment;
 pub use upstream::{Upstream, UpstreamInitError, is_cleartext_remote};
 
-use crate::config::Secret;
+use crate::{config::Secret, model_name::NameMatch};
 
 /// The provider Garmr has always served, at `[upstream]`.
 pub const ANTHROPIC: &str = "anthropic";
@@ -102,22 +102,33 @@ pub enum StreamUsage {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Quirks {
     pub stream_usage: StreamUsage,
-    /// An Ollama server (`quirks = ["ollama"]`). Ollama ignores
-    /// `max_completion_tokens` and generates without limit by default; the
-    /// cap rewrite every provider priced in its config gets
-    /// (`provider::openai::rewrite`) covers that, so the quirk adds nothing
-    /// more today. It is refused alongside a catalog, whose bodies are never
-    /// capped.
-    pub ollama_max_tokens: bool,
+    /// An Ollama server (`quirks = ["ollama"]`): Ollama resolves model
+    /// names case-insensitively, with `registry.ollama.ai/`, `library/` and
+    /// `:latest` implied, so a requested name matches its listed models as
+    /// Ollama would ([`NameMatch::Ollama`]) in routing, pricing and the cap.
+    /// (Ollama also ignores `max_completion_tokens`; the cap rewrite every
+    /// config-priced provider gets covers that.) Refused alongside a
+    /// catalog: only configured models are matched this way.
+    pub ollama_names: bool,
 }
 
 impl Quirks {
+    /// How a requested name matches this provider's listed models.
+    #[must_use]
+    pub const fn name_match(self) -> NameMatch {
+        if self.ollama_names {
+            NameMatch::Ollama
+        } else {
+            NameMatch::Exact
+        }
+    }
+
     /// None: the format's reference behaviour.
     #[must_use]
     pub const fn none(format: WireFormat) -> Self {
         Self {
             stream_usage: format.default_stream_usage(),
-            ollama_max_tokens: false,
+            ollama_names: false,
         }
     }
 }
@@ -198,7 +209,7 @@ mod tests {
             Quirks::none(WireFormat::AnthropicMessages),
             Quirks {
                 stream_usage: StreamUsage::AlwaysSent,
-                ollama_max_tokens: false
+                ollama_names: false
             }
         );
         assert_eq!(

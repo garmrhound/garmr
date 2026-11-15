@@ -293,7 +293,7 @@ fn validate_other(
         stream_usage: raw
             .stream_usage
             .unwrap_or_else(|| raw.format.default_stream_usage()),
-        ollama_max_tokens: raw.quirks.contains(&FileQuirk::Ollama),
+        ollama_names: raw.quirks.contains(&FileQuirk::Ollama),
     };
     let models = raw
         .models

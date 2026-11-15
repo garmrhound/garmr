@@ -66,9 +66,114 @@ pub fn dated_base(name: &str) -> Option<&str> {
     Some(base)
 }
 
+/// Ollama's default registry host, which a model name may spell out.
+const OLLAMA_REGISTRY: &str = "registry.ollama.ai/";
+/// Ollama's default namespace.
+const OLLAMA_LIBRARY: &str = "library/";
+/// The tag Ollama assumes when a name has none.
+const OLLAMA_DEFAULT_TAG: &str = ":latest";
+
+/// How a provider's listed model names match a requested or reported one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum NameMatch {
+    /// Byte for byte: OpenAI and vLLM (vLLM 0.33.0 answers 404 to a
+    /// case or prefix variant of the served name, checked 2026-11-15).
+    #[default]
+    Exact,
+    /// Ollama's resolution (the `ollama` quirk): Ollama 0.40.16 serves
+    /// `llama3.1`, `LLAMA3.1:latest`, `library/llama3.1:latest` and
+    /// `registry.ollama.ai/library/llama3.1:latest` (even with `https://` or
+    /// `ftp://` in front) as `llama3.1:latest`,
+    /// and echoes the name it was sent. See [`NameMatch::key`].
+    Ollama,
+}
+
+impl NameMatch {
+    /// The key two names share exactly when they name the same model.
+    /// For Ollama: ASCII lowercase, any leading `<scheme>://`, then a leading
+    /// `registry.ollama.ai/` and then `library/` stripped, and `:latest`
+    /// added when the last path segment has no tag (so a registry port is
+    /// not a tag).
+    #[must_use]
+    pub fn key(self, name: &str) -> std::borrow::Cow<'_, str> {
+        match self {
+            Self::Exact => std::borrow::Cow::Borrowed(name),
+            Self::Ollama => std::borrow::Cow::Owned(ollama_key(name)),
+        }
+    }
+
+    /// Whether `a` and `b` name the same model.
+    #[must_use]
+    pub fn same(self, a: &str, b: &str) -> bool {
+        a == b || self.key(a) == self.key(b)
+    }
+}
+
+fn ollama_key(name: &str) -> String {
+    let lower = name.to_ascii_lowercase();
+    let strip = |name: &str, prefix: &str| -> String {
+        match name.strip_prefix(prefix) {
+            Some(rest) if !rest.is_empty() => rest.to_owned(),
+            _ => name.to_owned(),
+        }
+    };
+    let short = strip(
+        &strip(without_scheme(&lower), OLLAMA_REGISTRY),
+        OLLAMA_LIBRARY,
+    );
+    let last_segment = short.rsplit('/').next().unwrap_or(&short);
+    if last_segment.contains(':') {
+        short
+    } else {
+        format!("{short}{OLLAMA_DEFAULT_TAG}")
+    }
+}
+
+/// `name` without a leading URL scheme (`https://`, `ftp://`, any
+/// `<scheme>://`): Ollama ignores one (verified on 0.40.16, even `ftp://`).
+/// A scheme is a letter, then letters, digits, `+`, `-` or `.`.
+fn without_scheme(name: &str) -> &str {
+    let Some((scheme, rest)) = name.split_once("://") else {
+        return name;
+    };
+    let mut chars = scheme.chars();
+    let valid = chars.next().is_some_and(|c| c.is_ascii_alphabetic())
+        && chars.all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.'));
+    if valid && !rest.is_empty() {
+        rest
+    } else {
+        name
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_ollama_key_ignores_any_url_scheme_as_ollama_does() {
+        // Arrange: each was served as llama3.1:latest by Ollama 0.40.16.
+        let names = [
+            "https://registry.ollama.ai/library/llama3.1",
+            "HTTP://registry.ollama.ai/library/llama3.1:latest",
+            "ftp://registry.ollama.ai/library/llama3.1",
+        ];
+
+        // Act + Assert
+        for name in names {
+            assert!(
+                NameMatch::Ollama.same(name, "llama3.1:latest"),
+                "{name} should match llama3.1:latest"
+            );
+        }
+    }
+
+    #[test]
+    fn an_ollama_key_keeps_a_name_whose_scheme_is_not_one() {
+        // Act + Assert: not a scheme, so nothing is stripped.
+        assert!(!NameMatch::Ollama.same("1x://llama3.1", "llama3.1:latest"));
+        assert!(!NameMatch::Ollama.same("://llama3.1", "llama3.1:latest"));
+    }
 
     #[test]
     fn exact_label_keeps_valid_names_up_to_the_limit() {
@@ -109,5 +214,63 @@ mod tests {
         ] {
             assert_eq!(dated_base(name), None, "{name}");
         }
+    }
+
+    #[test]
+    fn ollama_names_that_serve_the_same_model_share_one_key() {
+        // Arrange: every spelling Ollama 0.40.16 served as llama3.1:latest.
+        let aliases = [
+            "llama3.1:latest",
+            "llama3.1",
+            "LLAMA3.1:latest",
+            "Llama3.1",
+            "library/llama3.1:latest",
+            "registry.ollama.ai/library/llama3.1:latest",
+            "Registry.Ollama.AI/Library/Llama3.1",
+        ];
+
+        for alias in aliases {
+            // Act
+            let key = NameMatch::Ollama.key(alias);
+
+            // Assert
+            assert_eq!(key, "llama3.1:latest", "{alias}");
+        }
+    }
+
+    #[test]
+    fn ollama_keys_keep_tags_namespaces_and_other_hosts_apart() {
+        // Act + Assert
+        assert_eq!(NameMatch::Ollama.key("llama3.1:8b"), "llama3.1:8b");
+        assert_eq!(NameMatch::Ollama.key("llama3.1:70B"), "llama3.1:70b");
+        assert_eq!(
+            NameMatch::Ollama.key("acme/llama3.1"),
+            "acme/llama3.1:latest"
+        );
+        assert_eq!(
+            NameMatch::Ollama.key("hf.co/acme/model:q4"),
+            "hf.co/acme/model:q4"
+        );
+        assert_eq!(
+            NameMatch::Ollama.key("localhost:5000/llama3.1"),
+            "localhost:5000/llama3.1:latest",
+            "a port is not a tag"
+        );
+        assert_eq!(NameMatch::Ollama.key("library/"), "library/:latest");
+        assert_ne!(
+            NameMatch::Ollama.key("llama3.1-instruct"),
+            NameMatch::Ollama.key("llama3.1")
+        );
+    }
+
+    #[test]
+    fn exact_matching_keys_a_name_as_itself() {
+        // Act + Assert
+        for name in ["Qwen/Qwen3", "llama3.1", "gpt-6-luna"] {
+            assert_eq!(NameMatch::Exact.key(name), name);
+        }
+        assert!(NameMatch::Exact.same("a", "a"));
+        assert!(!NameMatch::Exact.same("A", "a"));
+        assert!(NameMatch::Ollama.same("Llama3.1", "llama3.1:latest"));
     }
 }

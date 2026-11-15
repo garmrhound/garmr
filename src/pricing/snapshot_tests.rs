@@ -103,7 +103,13 @@ fn configured_prices_take_no_snapshot_rule() {
         context_window: 8_192,
         max_output: 1_024,
     };
-    let catalog = Catalog::configured("vllm", [("qwen3".to_owned(), price)], None).expect("prices");
+    let catalog = Catalog::configured(
+        "vllm",
+        [("qwen3".to_owned(), price)],
+        None,
+        crate::model_name::NameMatch::Exact,
+    )
+    .expect("prices");
 
     // Act + Assert
     assert!(!catalog.lists("qwen3-2026-11-01", AT.date()));
