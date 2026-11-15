@@ -368,6 +368,7 @@ The design inputs for 4b and 5 are already in this PRD: Developer experience, Ar
   - Doing it in Garmr would add spend counters on the hard cap's admission path.
   - Garmr's likely role is to react and to show: treat a provider's quota or credit refusal as provider health for routing strategies (milestone 12), and report spend by provider (the ledger already records it; milestone 13 reconciles it).
   - The open part: what each provider can actually enforce (Anthropic, OpenAI, Vertex AI, Bedrock, Azure): hard dollar caps or alerts only, how fresh the data is, and the error at the limit. GCP budgets are believed to alert rather than cap, and Vertex quotas to limit rate, not dollars: unverified. If a provider Garmr serves can't cap at all, a Garmr-side provider allowance may be justified, as an input to routing, not as a budget.
+  - Decided 2026-11-15: limits on the egress or server side (per provider, location or upstream: spend allowances, quotas, concurrency, traffic shares) belong to routing strategies (milestone 12), never to budgets. Budgets stay client-side.
 - **Routing strategies (milestone 12).** Decide when that milestone starts:
   - **The custom-strategy format:** decided 2026-11-15: custom strategies use the router slot via callout (B) or library (A); no WebAssembly.
   - **The strategy contract:** what a strategy may read (request facts, model, identity, budget remaining, provider health and prices) and what it returns (an ordered list of provider and model choices).
