@@ -12,6 +12,7 @@ cargo test
 cargo llvm-cov --ignore-filename-regex 'src/main\.rs' --fail-under-lines 80
 cargo deny check
 ANTHROPIC_API_KEY=... scripts/smoke-test.sh   # manual, real API, costs tokens; runs the compose stack
+scripts/live-openai-compatible.sh             # manual, needs a local Ollama; free unless OPENAI_API_KEY is set (then a few OpenAI tokens)
 docker compose up -d --build                  # Postgres plus the gateway (needs ANTHROPIC_API_KEY, GARMR_ADMIN_TOKEN)
 docker build -t garmr .                       # ~14 MB distroless image, non-root
 ```

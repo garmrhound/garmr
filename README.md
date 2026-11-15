@@ -252,6 +252,15 @@ ANTHROPIC_API_KEY=sk-ant-... scripts/smoke-test.sh
 
 The script starts the compose stack afresh with a throwaway admin token, sets up a new org, developer, key and $1 budget through the admin API, sends a normal and a streaming request, checks the ledger and the spend endpoint, checks that a bad key gets `401` and a key revoked through the admin API gets `401` a second later, stops the gateway with `SIGTERM`, and verifies that no key or token appears in the logs. The smoke org stays in the compose database (`docker compose down -v` resets it).
 
+To check `POST /v1/chat/completions` against a local [Ollama](https://ollama.com) (free; needs `ollama pull llama3.1:latest`, or set `OLLAMA_MODEL`):
+
+```sh
+scripts/live-openai-compatible.sh
+OPENAI_API_KEY=sk-... scripts/live-openai-compatible.sh   # also OpenAI, on gpt-6-luna: a few tokens
+```
+
+It starts the compose Postgres and runs the gateway itself on ports 18080, 18081 and 19464, with an Ollama provider at $0 and a throwaway admin token. Through the admin API it sets up a new org and a key with a daily budget of $1.00 and 10,000 tokens, then checks a capped request, a stream that asked for no usage, the configured output maximum, the budget endpoint and admin spend, the ledger rows, the metrics labels, the refusals in OpenAI's error shape, and that an Ollama error body never reaches the client. Without `OPENAI_API_KEY` it calls no paid API.
+
 ## Roadmap
 
 Re-prioritised 2026-11-06 around any provider behind one budget model; the full table is in the PRD.

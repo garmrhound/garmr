@@ -296,6 +296,20 @@ Found for later tasks:
   - **Catalog query hint (security LOW 2).** A malformed query on `GET /admin/v1/catalog` now says "use provider=<slug> or nothing" instead of the shared paging hint, never echoing the value (tested). Other routes keep the paging message.
   - **Rust LOW.** `NewOverrideBody.provider`'s doc: a provider configured with prices, defaulting to `anthropic`.
 
+- **Task 10 done** (2026-11-15): `scripts/live-openai-compatible.sh`, manual, never part of `cargo test`. It starts the compose Postgres, builds the gateway and runs `target/debug/garmr` on spare ports (18080, 18081, 19464; it stops if any is taken) with a config it writes: one `ollama` provider (`openai_chat`, `quirks = ["ollama"]`), `${OLLAMA_MODEL:-llama3.1:latest}` at $0 with `max_output_tokens = 200`, and `garmr-live-not-installed:latest`, which Ollama lacks. Secrets: a throwaway admin token through `GARMR_ADMIN_TOKEN_FILE`, a dummy Anthropic key, `DATABASE_URL` overridable. It checks Ollama has the model first, seeds an org, team, developer, membership, key and a daily $1.00 / 10,000-token budget through the admin API, runs checks 1–8 (below), revokes the key, checks no key or token is in the log and that SIGTERM stops the gateway with 0. With `OPENAI_API_KEY` only, it adds `openai` (`catalog = "openai"`) and sends a plain and a streamed request to `${OPENAI_MODEL:-gpt-6-luna}` (the cheapest in `catalog/openai.toml`: $0.10 / $0.50 per Mtok), checking two `openai` settle rows above $0 and printing the cost; it says at the start whether that pass runs.
+  - **Run** (2026-11-15, Ollama 0.40.16, `llama3.1:latest`, no `OPENAI_API_KEY`): PASS in 13 s.
+    1. `max_completion_tokens: 5`: 5 completion tokens, `finish_reason: length`, `x-garmr-budget-remaining-tokens` and `x-garmr-request-id` present.
+    2. Stream with `include_usage: false`: one usage chunk with `"choices": []` (24 tokens), then `[DONE]`.
+    3. No cap: 200 completion tokens.
+    4. `GET /garmr/v1/budget`: 9,724 left = 10,000 − 276, the sum of the three `total_tokens`; admin spend 276 tokens, 0 micros.
+    5. Ledger: 3 `settle` rows, `provider = ollama`, `amount_micros = 0`, `outcome = completed`, each row's tokens equal to its response's `total_tokens` (matched by request ID), `usage_detail.configured_free = true`.
+    6. Metrics: `garmr_requests_total{model="llama3.1:latest",provider="ollama",status="200",…} 3`; no `model="other"` for Ollama.
+    7. `n: 128, max_tokens: 200`: 403 `insufficient_quota`, `x-should-retry: false`; an unknown model and `claude-haiku-5-5`: 404 `model_not_found`; `MAX_TOKENS`: 400, `param: max_tokens`; a bad key: 401 `invalid_api_key`.
+    8. The not-installed model: 404 `upstream_error`, "the upstream provider returned an error", none of Ollama's text.
+    - Revoked key: 401 a second later. No keys or tokens in the log; clean stop.
+  - **No Garmr issue found.** One script fix during the run: macOS's bash 3.2 brace-expands a JSON body written inline inside a nested `"$( … "{a,b}" … )"`, splitting it into two curl calls (400 from the admin API). Every body now goes in a variable first. `smoke-test.sh` has the same pattern on its `POST /orgs` line, so under `/bin/bash` 3.2 it would fail there too (not changed here).
+  - `shellcheck` is not installed on this machine, so it was not run; `bash -n` passes.
+
 ## Review follow-ups
 
 - **Deferred (Rust LOW 9):** `AppState::new` should take `Upstream` by value, not an `Arc` it unwraps with `unwrap_or_clone`. Do it the next time its test call sites change for another reason.

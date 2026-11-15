@@ -1,0 +1,404 @@
+#!/usr/bin/env bash
+# Manual live check of POST /v1/chat/completions against a local Ollama.
+# Free: Ollama's models are priced at $0 in the config this script writes.
+# Needs docker, cargo, curl, jq, openssl and Ollama with the model pulled.
+#
+#   scripts/live-openai-compatible.sh
+#   OLLAMA_MODEL=qwen3-coder:latest scripts/live-openai-compatible.sh
+#   OPENAI_API_KEY=sk-... scripts/live-openai-compatible.sh   # also OpenAI: a few tokens
+#
+# Starts the compose Postgres, builds the gateway and runs it on spare ports
+# (18080 gateway, 18081 admin, 19464 metrics) with a config written for this
+# run, a throwaway admin token and a dummy Anthropic key (never used). Then,
+# through the admin API, it creates an org (new each run), a team, a
+# developer, their membership, a key and a daily budget of $1.00 and 10,000
+# tokens, and checks:
+#   1. max_completion_tokens: 5 stops at 5 tokens (finish_reason length),
+#      with the budget and request ID headers;
+#   2. a stream sent with include_usage: false still ends with a usage chunk
+#      ("choices": []) and [DONE];
+#   3. with no cap, output stops at the configured max_output_tokens (200);
+#   4. GET /garmr/v1/budget and admin spend count the three requests' tokens
+#      at $0;
+#   5. the ledger has one settle per request: provider ollama, $0, completed,
+#      the response's total_tokens, usage_detail.configured_free;
+#   6. the metrics label the requests provider="ollama", model="<model>";
+#   7. refusals in OpenAI's shape: a request too big for the budget (403
+#      insufficient_quota), an unknown and a Claude model (404
+#      model_not_found), MAX_TOKENS (400, param max_tokens), a bad key (401);
+#   8. a configured model Ollama doesn't have: 404 upstream_error, with none
+#      of Ollama's own text;
+# then, with OPENAI_API_KEY set only, one plain and one streamed request to
+# OpenAI (${OPENAI_MODEL:-gpt-6-luna}, the cheapest model in
+# catalog/openai.toml), checking they are metered and priced above $0. Last,
+# it revokes the key, checks no key or token reached the gateway's log, and
+# stops the gateway.
+#
+# The org stays in the compose database (orgs are archived, never deleted);
+# `docker compose down -v` resets it. Postgres keeps running.
+set -euo pipefail
+umask 077
+
+for tool in docker cargo curl jq openssl; do
+  command -v "$tool" >/dev/null || { echo "FAIL: $tool is needed" >&2; exit 1; }
+done
+MODEL="${OLLAMA_MODEL:-llama3.1:latest}"
+MISSING_MODEL="garmr-live-not-installed:latest"
+OPENAI_MODEL="${OPENAI_MODEL:-gpt-6-luna}"
+OLLAMA="${OLLAMA_URL:-http://127.0.0.1:11434}"
+DATABASE_URL="${DATABASE_URL:-postgres://garmr:garmr-dev-only@127.0.0.1:5432/garmr}"
+GATEWAY_PORT=18080
+ADMIN_PORT=18081
+METRICS_PORT=19464
+GATEWAY="http://127.0.0.1:$GATEWAY_PORT"
+ADMIN="http://127.0.0.1:$ADMIN_PORT/admin/v1"
+METRICS="http://127.0.0.1:$METRICS_PORT/metrics"
+# The configured maximum for $MODEL: an uncapped request stops here.
+MAX_OUTPUT=200
+TOKEN_LIMIT=10000
+RUN="live-$(date +%s)"
+# Model names go into TOML and JSON as they are: allow the label characters only.
+MODEL_NAME_RE='^[A-Za-z0-9._:@/-]{1,128}$'
+[[ "$MODEL" =~ $MODEL_NAME_RE ]] || { echo "FAIL: OLLAMA_MODEL is not a plain model name" >&2; exit 1; }
+[[ "$OPENAI_MODEL" =~ $MODEL_NAME_RE ]] || { echo "FAIL: OPENAI_MODEL is not a plain model name" >&2; exit 1; }
+[[ "$OLLAMA" =~ ^http://(127\.0\.0\.1|localhost):[0-9]+$ ]] \
+  || { echo "FAIL: OLLAMA_URL must be http://127.0.0.1:<port>" >&2; exit 1; }
+
+cd "$(dirname "$0")/.."
+work="$(mktemp -d)"
+gateway_pid=""
+cleanup() {
+  if [[ -n "$gateway_pid" ]] && kill -0 "$gateway_pid" 2>/dev/null; then
+    kill -TERM "$gateway_pid" 2>/dev/null || true
+    wait "$gateway_pid" 2>/dev/null || true
+  fi
+  rm -r -- "$work"
+}
+trap cleanup EXIT
+
+fail() {
+  echo "FAIL: $*" >&2
+  # The gateway's warnings and errors say why (they never contain keys).
+  if [[ -f "$work/gateway.log" ]]; then
+    echo "-- gateway warnings and errors:" >&2
+    grep -E '"level":"(WARN|ERROR)"' "$work/gateway.log" >&2 || true
+  fi
+  exit 1
+}
+
+if [[ -n "${OPENAI_API_KEY:-}" ]]; then
+  echo "== OPENAI_API_KEY is set: the OpenAI pass WILL run ($OPENAI_MODEL, a few tokens)"
+else
+  echo "== OPENAI_API_KEY is not set: Ollama only, no paid API is called"
+fi
+
+# Never send requests to some other process that owns the ports. curl exits
+# 7 when nothing listens; anything else means the port is taken.
+for port in "$GATEWAY_PORT" "$ADMIN_PORT" "$METRICS_PORT"; do
+  status=0
+  curl -s --noproxy '*' -o /dev/null --max-time 2 "http://127.0.0.1:$port/" || status=$?
+  [[ "$status" == 7 ]] || fail "something is already listening on port $port"
+done
+
+echo "== checking Ollama at $OLLAMA"
+version="$(curl -sf --noproxy '*' --max-time 5 "$OLLAMA/api/version" | jq -r .version)" \
+  || fail "Ollama does not answer at $OLLAMA (start it with \`ollama serve\`)"
+curl -sf --noproxy '*' --max-time 5 "$OLLAMA/api/tags" \
+  | jq -e --arg m "$MODEL" 'any(.models[]; .name == $m)' >/dev/null \
+  || fail "Ollama $version has no $MODEL (run \`ollama pull $MODEL\`)"
+echo "ok: Ollama $version has $MODEL"
+
+echo "== starting Postgres and building the gateway"
+docker compose up -d --wait postgres >/dev/null 2>&1 || fail "docker compose up postgres failed"
+cargo build --quiet || fail "cargo build failed"
+
+# A token for this run only, kept out of argv: the gateway reads it from a
+# file and curl reads headers from files.
+openssl rand -hex 32 | tr -d '\n' >"$work/admin-token"
+printf 'authorization: Bearer %s\n' "$(cat "$work/admin-token")" >"$work/admin-header"
+
+cat >"$work/gateway.toml" <<EOF
+[server]
+listen_addr = "127.0.0.1:$GATEWAY_PORT"
+
+[admin]
+listen_addr = "127.0.0.1:$ADMIN_PORT"
+
+[metrics]
+listen_addr = "127.0.0.1:$METRICS_PORT"
+
+[database]
+
+[[providers]]
+slug = "ollama"
+format = "openai_chat"
+base_url = "$OLLAMA/v1"
+quirks = ["ollama"]
+
+[providers.models."$MODEL"]
+input_usd_per_mtok = "0"
+output_usd_per_mtok = "0"
+context_window = 131072
+max_output_tokens = $MAX_OUTPUT
+
+# Listed here, but Ollama doesn't have it: its 404 must reach the client
+# with Garmr's fixed body.
+[providers.models."$MISSING_MODEL"]
+input_usd_per_mtok = "0"
+output_usd_per_mtok = "0"
+context_window = 8192
+max_output_tokens = $MAX_OUTPUT
+EOF
+if [[ -n "${OPENAI_API_KEY:-}" ]]; then
+  cat >>"$work/gateway.toml" <<'EOF'
+
+[[providers]]
+slug = "openai"
+format = "openai_chat"
+base_url = "https://api.openai.com/v1"
+api_key_env = "OPENAI_API_KEY"
+catalog = "openai"
+EOF
+fi
+
+echo "== starting the gateway"
+# The Anthropic key is required by the config but never used: no request
+# here goes to /v1/messages.
+GATEWAY_CONFIG="$work/gateway.toml" ANTHROPIC_API_KEY=sk-ant-unused-live-check \
+  GARMR_ADMIN_TOKEN_FILE="$work/admin-token" DATABASE_URL="$DATABASE_URL" \
+  ./target/debug/garmr >"$work/gateway.log" 2>&1 &
+gateway_pid=$!
+for _ in $(seq 100); do
+  grep -q '"gateway listening"' "$work/gateway.log" && break
+  kill -0 "$gateway_pid" 2>/dev/null || fail "the gateway exited at startup"
+  sleep 0.1
+done
+grep -q '"gateway listening"' "$work/gateway.log" || fail "the gateway did not start within 10 s"
+
+admin() { # $1 = method, $2 = path, $3 = JSON body (optional); prints the body
+  local out code body=()
+  [[ -n "${3:-}" ]] && body=(-d "$3")
+  # The odd expansion: an empty array under `set -u` on macOS's bash 3.2.
+  out="$(curl -sS --noproxy '*' -X "$1" "$ADMIN$2" -H @"$work/admin-header" \
+    -H 'content-type: application/json' ${body[@]+"${body[@]}"} -w '\n%{http_code}')"
+  code="$(tail -n1 <<<"$out")"
+  [[ "$code" == 2* ]] || fail "admin $1 $2 returned $code: $(sed '$d' <<<"$out")"
+  sed '$d' <<<"$out"
+}
+
+uuid() { # $1 = what it is, $2 = the value: a UUID, or the run stops
+  [[ "$2" =~ ^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$ ]] \
+    || fail "the admin API returned no $1 ID"
+  printf '%s' "$2"
+}
+
+echo "== setting up org $RUN through the admin API"
+# JSON bodies go in variables first: bash 3.2 brace-expands a "{a,b}"
+# nested inside "$( ... )", splitting it in two.
+request="{\"slug\":\"$RUN\",\"name\":\"Live\"}"
+org="$(uuid org "$(admin POST /orgs "$request" | jq -r .id)")"
+team="$(uuid team "$(admin POST "/orgs/$org/teams" '{"slug":"live","name":"Live"}' | jq -r .id)")"
+dev="$(uuid developer "$(admin POST "/orgs/$org/developers" '{"slug":"live","display_name":"Live"}' | jq -r .id)")"
+membership="$(uuid membership "$(admin POST "/teams/$team/memberships" "{\"developer_id\":\"$dev\"}" | jq -r .id)")"
+admin POST "/memberships/$membership/keys" '{"label":"live-check"}' >"$work/key.json"
+key_id="$(uuid key "$(jq -r .key.id "$work/key.json")")"
+printf 'authorization: Bearer %s\n' "$(jq -r .secret "$work/key.json")" >"$work/key-header"
+admin POST "/orgs/$org/budgets" \
+  "{\"scope\":\"developer\",\"membership_id\":\"$membership\",\"period\":\"daily\",\"limit_usd\":\"1.00\",\"limit_tokens\":$TOKEN_LIMIT}" \
+  >/dev/null
+echo "ok: key $key_id, daily budget \$1.00 and $TOKEN_LIMIT tokens"
+
+# A new key reaches the gateway by change notice. Probe with a body that is
+# not JSON: 401 while the key is unknown, 400 once it is live. Never sent on.
+probe() {
+  curl -s --noproxy '*' -o /dev/null -w '%{http_code}' "$GATEWAY/v1/chat/completions" \
+    -H @"$work/key-header" -H 'content-type: application/json' -d 'x'
+}
+for _ in $(seq 30); do [[ "$(probe)" == 400 ]] && break; sleep 0.1; done
+[[ "$(probe)" == 400 ]] || fail "the new key was not live within 3 s"
+
+chat() { # $1 = name (files land in $work/<name>.{body,headers}), $2 = JSON body,
+         # $3 = key header file (optional); prints the status
+  curl -sS --noproxy '*' --max-time 120 -o "$work/$1.body" -D "$work/$1.headers" \
+    -w '%{http_code}' "$GATEWAY/v1/chat/completions" -H @"${3:-$work/key-header}" \
+    -H 'content-type: application/json' -d "$2"
+}
+
+header() { # $1 = name, $2 = header: prints its value, or nothing
+  grep -i "^$2:" "$work/$1.headers" | head -n1 | cut -d: -f2- | tr -d '\r' | sed 's/^ *//'
+}
+
+expect_status() { # $1 = name, $2 = status seen, $3 = status expected
+  [[ "$2" == "$3" ]] || fail "$1 returned $2, expected $3: $(head -c 400 "$work/$1.body")"
+}
+
+messages() { # $1 = prompt: a messages array
+  jq -cn --arg p "$1" '[{"role":"user","content":$p}]'
+}
+
+echo "== 1. max_completion_tokens: 5"
+request="{\"model\":\"$MODEL\",\"max_completion_tokens\":5,\"messages\":$(messages 'Count from 1 to 50.')}"
+code="$(chat capped "$request")"
+expect_status capped "$code" 200
+jq -e '.usage.completion_tokens == 5 and .choices[0].finish_reason == "length"' \
+  "$work/capped.body" >/dev/null \
+  || fail "capped request: $(jq -c '{usage, finish: .choices[0].finish_reason}' "$work/capped.body")"
+[[ -n "$(header capped x-garmr-budget-remaining-tokens)" ]] || fail "no x-garmr-budget-remaining-tokens header"
+id_capped="$(header capped x-garmr-request-id)"
+[[ "$id_capped" =~ ^req_garmr_[0-9a-f]{32}$ ]] || fail "no x-garmr-request-id header"
+tokens_capped="$(jq .usage.total_tokens "$work/capped.body")"
+echo "ok: 5 tokens, finish_reason length, $(header capped x-garmr-budget-remaining-tokens) tokens left"
+
+echo "== 2. a stream with include_usage: false"
+request="{\"model\":\"$MODEL\",\"max_completion_tokens\":20,\"stream\":true,\"stream_options\":{\"include_usage\":false},\"messages\":$(messages 'Say hi.')}"
+code="$(chat stream "$request")"
+expect_status stream "$code" 200
+id_stream="$(header stream x-garmr-request-id)"
+[[ "$id_stream" =~ ^req_garmr_[0-9a-f]{32}$ ]] || fail "no x-garmr-request-id header on the stream"
+grep '^data: ' "$work/stream.body" | sed 's/^data: //' | tr -d '\r' >"$work/stream.data"
+[[ "$(tail -n1 "$work/stream.data")" == "[DONE]" ]] || fail "the stream did not end with [DONE]"
+sed '$d' "$work/stream.data" | jq -s -e '[.[] | select(.choices == [] and .usage != null)] | length == 1' \
+  >/dev/null || fail "the stream has no single usage chunk with \"choices\": []"
+tokens_stream="$(sed '$d' "$work/stream.data" | jq -s '[.[] | select(.usage != null)][0].usage.total_tokens')"
+echo "ok: usage chunk ($tokens_stream tokens) then [DONE], $(wc -l <"$work/stream.data" | tr -d ' ') data lines"
+
+echo "== 3. no cap: the configured maximum"
+request="{\"model\":\"$MODEL\",\"messages\":$(messages 'Write the numbers from 1 to 1000, separated by commas, and nothing else.')}"
+code="$(chat uncapped "$request")"
+expect_status uncapped "$code" 200
+jq -e --argjson max "$MAX_OUTPUT" '.usage.completion_tokens == $max' "$work/uncapped.body" >/dev/null \
+  || fail "uncapped request: $(jq -c .usage "$work/uncapped.body"), expected $MAX_OUTPUT completion tokens"
+id_uncapped="$(header uncapped x-garmr-request-id)"
+tokens_uncapped="$(jq .usage.total_tokens "$work/uncapped.body")"
+echo "ok: stopped at $MAX_OUTPUT completion tokens"
+
+total=$((tokens_capped + tokens_stream + tokens_uncapped))
+
+echo "== 4. my budget and admin spend"
+remaining() {
+  curl -sS --noproxy '*' "$GATEWAY/garmr/v1/budget" -H @"$work/key-header" \
+    | jq '[.budgets[] | select(.scope == "developer" and .period == "daily") | .remaining_tokens] | first'
+}
+# Settlements are written just after each response.
+for _ in $(seq 50); do [[ "$(remaining)" == $((TOKEN_LIMIT - total)) ]] && break; sleep 0.1; done
+left="$(remaining)"
+[[ "$left" == $((TOKEN_LIMIT - total)) ]] \
+  || fail "the budget endpoint shows $left tokens left, expected $TOKEN_LIMIT - $total"
+spend="$(admin GET "/orgs/$org/spend" | jq -c --arg m "$membership" \
+  '[.data[] | select(.subject_kind == "membership" and .subject_id == $m)
+   | .periods[] | select(.period == "daily")] | first | {spent_micros, spent_tokens}')"
+[[ "$spend" == "{\"spent_micros\":0,\"spent_tokens\":$total}" ]] \
+  || fail "admin spend shows $spend, expected $total tokens at 0 micros"
+echo "ok: $total tokens spent at \$0, $left left"
+
+echo "== 5. ledger"
+psql_q() { docker compose exec -T postgres psql -U garmr -d garmr -qtAF '|' -c "$1"; }
+settles() { # $1 = provider: the settle rows of this membership for it
+  psql_q "SELECT request_id, amount_micros, tokens, outcome,
+                 coalesce(usage_detail->>'configured_free', '-')
+          FROM ledger_entries
+          WHERE membership_id = '$membership' AND kind = 'settle' AND provider = '$1'
+          ORDER BY request_id"
+}
+rows="$(settles ollama)"
+[[ "$(grep -c . <<<"$rows")" == 3 ]] || fail "expected 3 ollama settle rows, found: $rows"
+for pair in "$id_capped:$tokens_capped" "$id_stream:$tokens_stream" "$id_uncapped:$tokens_uncapped"; do
+  grep -qx "${pair%%:*}|0|${pair#*:}|completed|true" <<<"$rows" \
+    || fail "no settle row ${pair%%:*} with \$0, ${pair#*:} tokens, completed, configured_free: $rows"
+done
+echo "ok: 3 settle rows, provider ollama, \$0, completed, configured_free, tokens as reported"
+
+echo "== 6. metrics"
+scrape="$(curl -sS --noproxy '*' "$METRICS")"
+grep '^garmr_requests_total{' <<<"$scrape" \
+  | grep -F "model=\"$MODEL\",provider=\"ollama\",status=\"200\"" | grep -q ' 3$' \
+  || fail "no garmr_requests_total series for provider ollama, model $MODEL, counting 3"
+if grep '^garmr_requests_total{' <<<"$scrape" | grep -qF 'model="other",provider="ollama"'; then
+  fail "the metrics label an Ollama model \"other\""
+fi
+echo "ok: garmr_requests_total{model=\"$MODEL\",provider=\"ollama\",status=\"200\",...} 3"
+
+echo "== 7. refusals"
+request="{\"model\":\"$MODEL\",\"n\":128,\"max_tokens\":$MAX_OUTPUT,\"messages\":$(messages hi)}"
+code="$(chat too-big "$request")"
+expect_status too-big "$code" 403
+jq -e '.error.type == "insufficient_quota"' "$work/too-big.body" >/dev/null \
+  || fail "too big: $(cat "$work/too-big.body")"
+[[ "$(header too-big x-should-retry)" == false ]] || fail "too big: no x-should-retry: false"
+echo "ok: 128 choices of $MAX_OUTPUT tokens: 403 insufficient_quota, x-should-retry: false"
+for model in garmr-live-no-such-model claude-haiku-5-5; do
+  request="{\"model\":\"$model\",\"messages\":$(messages hi)}"
+  code="$(chat unknown "$request")"
+  expect_status "unknown" "$code" 404
+  jq -e '.error.code == "model_not_found"' "$work/unknown.body" >/dev/null \
+    || fail "$model: $(cat "$work/unknown.body")"
+  echo "ok: $model: 404 model_not_found"
+done
+request="{\"model\":\"$MODEL\",\"MAX_TOKENS\":5,\"messages\":$(messages hi)}"
+code="$(chat odd-case "$request")"
+expect_status odd-case "$code" 400
+jq -e '.error.param == "max_tokens"' "$work/odd-case.body" >/dev/null \
+  || fail "MAX_TOKENS: $(cat "$work/odd-case.body")"
+echo "ok: MAX_TOKENS: 400, param max_tokens"
+printf 'authorization: Bearer sk-garmr-nope\n' >"$work/bad-key-header"
+request="{\"model\":\"$MODEL\",\"messages\":$(messages hi)}"
+code="$(chat bad-key "$request" "$work/bad-key-header")"
+expect_status bad-key "$code" 401
+jq -e '.error.code == "invalid_api_key"' "$work/bad-key.body" >/dev/null \
+  || fail "bad key: $(cat "$work/bad-key.body")"
+echo "ok: bad key: 401 invalid_api_key"
+
+echo "== 8. a model Ollama doesn't have"
+request="{\"model\":\"$MISSING_MODEL\",\"messages\":$(messages hi)}"
+code="$(chat missing "$request")"
+expect_status missing "$code" 404
+jq -e '.error.type == "upstream_error"' "$work/missing.body" >/dev/null \
+  || fail "missing model: $(cat "$work/missing.body")"
+if grep -qi 'not found' "$work/missing.body"; then
+  fail "Ollama's own error text reached the client: $(cat "$work/missing.body")"
+fi
+echo "ok: 404 upstream_error, Garmr's fixed body: $(jq -r .error.message "$work/missing.body")"
+
+if [[ -n "${OPENAI_API_KEY:-}" ]]; then
+  echo "== OpenAI: $OPENAI_MODEL (costs a few tokens)"
+  request="{\"model\":\"$OPENAI_MODEL\",\"max_completion_tokens\":16,\"messages\":$(messages 'Say hi.')}"
+  code="$(chat openai "$request")"
+  expect_status openai "$code" 200
+  jq -e '.usage.total_tokens > 0' "$work/openai.body" >/dev/null || fail "OpenAI: no usage"
+  request="{\"model\":\"$OPENAI_MODEL\",\"max_completion_tokens\":16,\"stream\":true,\"messages\":$(messages 'Say hi.')}"
+  code="$(chat openai-stream "$request")"
+  expect_status openai-stream "$code" 200
+  grep -q '^data: \[DONE\]' "$work/openai-stream.body" || fail "OpenAI stream did not end with [DONE]"
+  grep '^data: {' "$work/openai-stream.body" | sed 's/^data: //' \
+    | jq -s -e 'any(.[]; .usage.total_tokens > 0)' >/dev/null || fail "OpenAI stream: no usage chunk"
+  for _ in $(seq 50); do [[ "$(settles openai | grep -c .)" == 2 ]] && break; sleep 0.1; done
+  rows="$(settles openai)"
+  [[ "$(grep -c . <<<"$rows")" == 2 ]] || fail "expected 2 openai settle rows, found: $rows"
+  while IFS='|' read -r _ micros tokens outcome _; do
+    [[ "$micros" -gt 0 && "$tokens" -gt 0 && "$outcome" == completed ]] \
+      || fail "OpenAI settle row: $micros micros, $tokens tokens, $outcome"
+  done <<<"$rows"
+  cost="$(awk -F'|' '{ s += $2 } END { printf "%d", s }' <<<"$rows")"
+  echo "ok: 2 settle rows, provider openai, metered; cost $cost micro-USD (\$$(awk -v m="$cost" 'BEGIN { printf "%.6f", m / 1000000 }'))"
+fi
+
+echo "== revoked key"
+admin POST "/keys/$key_id/revoke" >/dev/null
+sleep 1
+code="$(probe)"
+[[ "$code" == 401 ]] || fail "a revoked key returned $code a second later, expected 401"
+echo "ok: 401"
+
+echo "== gateway log"
+# The secrets go to grep in a file, not its arguments (visible in `ps`).
+{ jq -r .secret "$work/key.json"; cat "$work/admin-token"; echo; } >"$work/secrets"
+if [[ -n "${OPENAI_API_KEY:-}" ]]; then printf '%s\n' "$OPENAI_API_KEY" >>"$work/secrets"; fi
+if grep -qF -f "$work/secrets" "$work/gateway.log"; then
+  fail "a key or token appeared in the gateway log"
+fi
+kill -TERM "$gateway_pid"
+status=0
+wait "$gateway_pid" || status=$?
+gateway_pid=""
+[[ "$status" == 0 ]] || fail "the gateway exited $status on SIGTERM"
+echo "PASS in ${SECONDS}s: no keys or tokens in the log; the gateway stopped cleanly"
