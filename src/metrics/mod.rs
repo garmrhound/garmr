@@ -15,11 +15,15 @@ pub use sink::MetricsSink;
 
 use exposition::{Kind, Value};
 
-/// What a scrape reads live: the store's health, the outage buffer, the
-/// settlement backlog and the snapshot's age. Plain numbers, so this
-/// module doesn't depend on the store.
+use crate::store_mode::StoreMode;
+
+/// What a scrape reads live: the store mode, the store's health, the
+/// outage buffer, the settlement backlog and the snapshot's age. Plain
+/// numbers, so this module doesn't depend on the store.
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
 pub struct Gauges {
+    /// Durable or ephemeral; `None` when the caller didn't say (tests).
+    pub store_mode: Option<StoreMode>,
     /// 0 up, 1 recovering, 2 down; `None` when Garmr has no store.
     pub store_health: Option<u8>,
     /// Seconds the store has been down or recovering; 0 while up.
@@ -39,6 +43,15 @@ pub struct Gauges {
 pub fn render(metrics: &Metrics, gauges: &Gauges) -> String {
     let mut out = Exposition::new();
     metrics.write(&mut out);
+    if let Some(mode) = gauges.store_mode {
+        out.family(
+            "garmr_store_mode",
+            Kind::Gauge,
+            "Where keys, budgets and spend live: 1 for the mode in force (durable: Postgres; \
+             ephemeral: memory, lost on restart).",
+            [(vec![("mode", mode.as_str())], Value::Int(1))],
+        );
+    }
     let gauge = |out: &mut Exposition, name, help, value| {
         out.family(name, Kind::Gauge, help, [(vec![], value)]);
     };
@@ -114,6 +127,7 @@ mod tests {
         // Arrange
         let metrics = Metrics::new(false);
         let gauges = Gauges {
+            store_mode: Some(StoreMode::Durable),
             store_health: Some(2),
             store_unhealthy_seconds: 12.5,
             outage_buffered: 3,
@@ -141,6 +155,7 @@ mod tests {
             "garmr_settle_in_flight 2\n",
             "garmr_settle_high_water 12288\n",
             "garmr_snapshot_age_seconds 4\n",
+            "garmr_store_mode{mode=\"durable\"} 1\n",
             "# TYPE garmr_requests_total counter\n",
         ] {
             assert!(text.contains(line), "missing {line:?} in\n{text}");
@@ -155,6 +170,7 @@ mod tests {
 
         // Assert
         assert!(!text.contains("garmr_store_health"));
+        assert!(!text.contains("garmr_store_mode"));
         assert!(text.contains("garmr_snapshot_age_seconds 0\n"));
     }
 }

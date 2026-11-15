@@ -10,6 +10,7 @@ use garmr::{
     AppState,
     admin::seed::{Seed, SeedOutcome},
     admin_api::{AdminState, build_admin_app},
+    banner::{Banner, KeySource},
     build_app,
     cli::{Command, USAGE, parse_args},
     config::{
@@ -27,8 +28,10 @@ use garmr::{
     metrics_api::{MetricsState, build_metrics_app},
     pricing::Catalogs,
     provider::{ANTHROPIC, Providers},
+    readiness::Readiness,
     record::UsageSink,
     store::{self, Outage, PgBudgetGate, PgStore, PoolSettings, Refresher, ledger, memory_store},
+    store_mode::StoreMode,
 };
 use time::UtcDateTime;
 use tokio::{net::TcpListener, sync::watch};
@@ -189,6 +192,15 @@ async fn run_durable(
         None => None,
     };
     tracing::info!(addr = %config.listen_addr, keys, "gateway listening");
+    announce(&Banner {
+        version: env!("CARGO_PKG_VERSION"),
+        listen_addr: local_addr(&listener, config.listen_addr),
+        store: StoreMode::Durable,
+        providers: Banner::providers_of(&providers),
+        keys: KeySource::Database { keys },
+        admin_addr: config.admin.as_ref().map(|admin| admin.listen_addr),
+        metrics_addr: config.metrics.as_ref().map(|metrics| metrics.listen_addr),
+    });
 
     let (sink, writer) = ledger(
         store.clone(),
@@ -196,7 +208,13 @@ async fn run_durable(
         Arc::clone(&outage),
     );
     let sink = counted(Arc::new(sink), metrics.as_ref(), &providers);
-    let metrics_app = metrics_app(config, metrics.as_ref(), Some(&outage), &cache);
+    let metrics_app = metrics_app(
+        config,
+        metrics.as_ref(),
+        Some(&outage),
+        &cache,
+        StoreMode::Durable,
+    );
     let admin_app = config.admin.as_ref().map(|admin| {
         let state = AdminState::new(
             store.admin_pool(),
@@ -213,12 +231,16 @@ async fn run_durable(
         Some(metrics) => state.with_metrics(metrics),
         None => state,
     };
-    let gateway_app = build_app(state);
+    let readiness = Readiness::starting();
+    let gateway_app = build_app(state.with_readiness(readiness.clone()));
+    // The snapshot is loaded and every listener is bound.
+    readiness.mark_ready();
     let served = serve_until_stopped(
         listener,
         gateway_app,
         admin.zip(admin_app),
         metrics_bound.zip(metrics_app),
+        &readiness,
     )
     .await;
     // The writer stops taking settlements, then drains what is queued.
@@ -234,7 +256,7 @@ async fn run_ephemeral(config: &Config, providers: Arc<Providers>) -> anyhow::Re
     let source = EphemeralSource::from_env(|name| std::env::var(name).ok())
         .context("invalid ephemeral settings")?;
     let catalogs = providers.catalogs();
-    let snapshot = match source {
+    let (snapshot, key_source) = match source {
         EphemeralSource::Dev(settings) => dev_control(settings, &catalogs)?,
         EphemeralSource::Seed(path) => seed_control(&path, &catalogs)?,
     };
@@ -262,28 +284,67 @@ async fn run_ephemeral(config: &Config, providers: Arc<Providers>) -> anyhow::Re
         None => None,
     };
     tracing::info!(addr = %config.listen_addr, keys, store = "ephemeral", "gateway listening");
+    announce(&Banner {
+        version: env!("CARGO_PKG_VERSION"),
+        listen_addr: local_addr(&listener, config.listen_addr),
+        store: StoreMode::Ephemeral,
+        providers: Banner::providers_of(&providers),
+        keys: key_source,
+        admin_addr: None,
+        metrics_addr: config.metrics.as_ref().map(|metrics| metrics.listen_addr),
+    });
 
     let sink = counted(Arc::new(sink), metrics.as_ref(), &providers);
-    let metrics_app = metrics_app(config, metrics.as_ref(), None, &cache);
-    let state = AppState::from_providers(cache, providers, Arc::new(budget)).with_usage_sink(sink);
+    let metrics_app = metrics_app(config, metrics.as_ref(), None, &cache, StoreMode::Ephemeral);
+    let state = AppState::from_providers(cache, providers, Arc::new(budget))
+        .with_usage_sink(sink)
+        .with_store_mode(StoreMode::Ephemeral);
     let state = match metrics {
         Some(metrics) => state.with_metrics(metrics),
         None => state,
     };
+    let readiness = Readiness::starting();
+    let gateway_app = build_app(state.with_readiness(readiness.clone()));
+    // The snapshot is built and every listener is bound.
+    readiness.mark_ready();
     serve_until_stopped(
         listener,
-        build_app(state),
+        gateway_app,
         None,
         metrics_bound.zip(metrics_app),
+        &readiness,
     )
     .await
 }
 
+/// Prints the startup banner to stderr, apart from the JSON log on stdout.
+/// A closed stderr is no reason to stop serving.
+fn announce(banner: &Banner) {
+    let _ = std::io::stderr()
+        .lock()
+        .write_all(banner.render().as_bytes());
+}
+
+/// The address the listener really bound (port 0 resolved), else the
+/// configured one.
+fn local_addr(listener: &TcpListener, configured: SocketAddr) -> SocketAddr {
+    listener.local_addr().unwrap_or(configured)
+}
+
 /// The dev identity's snapshot. A generated key is shown once, on stderr:
 /// never in the JSON log on stdout, never in a tracing event.
-fn dev_control(settings: DevSettings, catalogs: &Catalogs) -> anyhow::Result<ControlSnapshot> {
+fn dev_control(
+    settings: DevSettings,
+    catalogs: &Catalogs,
+) -> anyhow::Result<(ControlSnapshot, KeySource)> {
     let key = DevKey::resolve(settings.key).context("cannot read the system random source")?;
-    if let Some(notice) = key.notice(settings.daily_limit) {
+    let notice = key.notice(settings.daily_limit);
+    let source = if notice.is_some() {
+        KeySource::DevGenerated
+    } else {
+        KeySource::DevPinned
+    };
+    if let Some(notice) = notice {
         std::io::stderr()
             .lock()
             .write_all(notice.as_bytes())
@@ -298,11 +359,14 @@ fn dev_control(settings: DevSettings, catalogs: &Catalogs) -> anyhow::Result<Con
             "dev key read from GARMR_DEV_KEY"
         );
     }
-    Ok(dev_snapshot(key.sha256(), settings.daily_limit, catalogs))
+    Ok((
+        dev_snapshot(key.sha256(), settings.daily_limit, catalogs),
+        source,
+    ))
 }
 
 /// A seed file loaded into memory (`GARMR_SEED_FILE`).
-fn seed_control(path: &Path, catalogs: &Catalogs) -> anyhow::Result<ControlSnapshot> {
+fn seed_control(path: &Path, catalogs: &Catalogs) -> anyhow::Result<(ControlSnapshot, KeySource)> {
     let seed = Seed::load(path).context("failed to load the seed file")?;
     let snapshot = seed
         .snapshot(catalogs, UtcDateTime::now())
@@ -315,7 +379,8 @@ fn seed_control(path: &Path, catalogs: &Catalogs) -> anyhow::Result<ControlSnaps
     if snapshot.key_count() == 0 {
         tracing::warn!("the seed file has no keys: every request will be rejected");
     }
-    Ok(snapshot)
+    let keys = snapshot.key_count();
+    Ok((snapshot, KeySource::SeedFile { keys }))
 }
 
 /// `sink`, counted into `metrics` when the metrics listener is configured.
@@ -341,16 +406,20 @@ fn metrics_app(
     metrics: Option<&Arc<Metrics>>,
     outage: Option<&Arc<Outage>>,
     cache: &Arc<ControlCache>,
+    mode: StoreMode,
 ) -> Option<axum::Router> {
     metrics
         .zip(config.metrics.as_ref())
         .map(|(metrics, settings)| {
-            build_metrics_app(MetricsState::new(
-                Arc::clone(metrics),
-                outage.map(Arc::clone),
-                Arc::clone(cache),
-                settings.token.as_ref(),
-            ))
+            build_metrics_app(
+                MetricsState::new(
+                    Arc::clone(metrics),
+                    outage.map(Arc::clone),
+                    Arc::clone(cache),
+                    settings.token.as_ref(),
+                )
+                .with_store_mode(mode),
+            )
         })
 }
 
@@ -435,6 +504,7 @@ async fn serve_until_stopped(
     gateway: axum::Router,
     admin: Option<(TcpListener, axum::Router)>,
     metrics: Option<(TcpListener, axum::Router)>,
+    readiness: &Readiness,
 ) -> anyhow::Result<()> {
     let (stop, stopping) = watch::channel(false);
     let stopped = |mut stopping: watch::Receiver<bool>| async move {
@@ -477,6 +547,7 @@ async fn serve_until_stopped(
         result = &mut servers => result,
         () = shutdown_signal() => {
             tracing::info!(timeout = ?SHUTDOWN_DRAIN_TIMEOUT, "shutdown signal received, draining");
+            readiness.mark_draining();
             let _ = stop.send(true);
             match tokio::time::timeout(SHUTDOWN_DRAIN_TIMEOUT, &mut servers).await {
                 Ok(result) => result.context("error during shutdown"),

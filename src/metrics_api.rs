@@ -26,6 +26,7 @@ use crate::{
     control::ControlCache,
     metrics::{self, Gauges, Metrics},
     store::{Health, Outage},
+    store_mode::StoreMode,
 };
 
 /// What a scrape reads.
@@ -37,6 +38,8 @@ pub struct MetricsState {
     cache: Arc<ControlCache>,
     /// Kept only as a digest; `None` means no token is needed.
     token: Option<Arc<AdminToken>>,
+    /// Reported as `garmr_store_mode`; `None` leaves the series out.
+    store_mode: Option<StoreMode>,
 }
 
 impl MetricsState {
@@ -52,6 +55,16 @@ impl MetricsState {
             outage,
             cache,
             token: token.map(|token| Arc::new(AdminToken::new(token))),
+            store_mode: None,
+        }
+    }
+
+    /// Reports `mode` as `garmr_store_mode{mode="…"} 1`.
+    #[must_use]
+    pub fn with_store_mode(self, mode: StoreMode) -> Self {
+        Self {
+            store_mode: Some(mode),
+            ..self
         }
     }
 }
@@ -84,6 +97,7 @@ fn gauges(state: &MetricsState) -> Gauges {
     let snapshot_age_seconds = state.cache.snapshot().age().as_secs_f64();
     let Some(outage) = &state.outage else {
         return Gauges {
+            store_mode: state.store_mode,
             snapshot_age_seconds,
             ..Gauges::default()
         };
@@ -91,6 +105,7 @@ fn gauges(state: &MetricsState) -> Gauges {
     let stats = outage.stats();
     let count = |value: usize| u64::try_from(value).unwrap_or(u64::MAX);
     Gauges {
+        store_mode: state.store_mode,
         store_health: Some(match stats.health {
             Health::Up => 0,
             Health::Recovering => 1,

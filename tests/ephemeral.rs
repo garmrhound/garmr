@@ -491,6 +491,51 @@ async fn a_generated_key_is_printed_once_to_stderr_and_never_to_the_log() {
 }
 
 #[tokio::test]
+async fn the_binary_is_ready_says_ephemeral_and_prints_a_banner_to_stderr() {
+    // Arrange
+    let mut gateway = Gateway::start(&[]);
+    gateway.ready().await;
+    let client = reqwest::Client::new();
+
+    // Act
+    let readyz = client
+        .get(gateway.url("/readyz"))
+        .send()
+        .await
+        .expect("answers");
+    let status = readyz.status();
+    let store = readyz
+        .headers()
+        .get("x-garmr-store")
+        .map(|value| value.to_str().unwrap_or_default().to_owned());
+    let (stdout, stderr) = gateway.stop();
+
+    // Assert
+    assert_eq!(status, reqwest::StatusCode::OK);
+    assert_eq!(store.as_deref(), Some("ephemeral"));
+    let banner = &stderr[stderr.find("garmr ").unwrap_or(0)..];
+    for expected in [
+        &format!("http://127.0.0.1:{}", gateway.port),
+        "ephemeral",
+        "lost on restart",
+        "providers",
+        "dev key",
+        "stderr",
+    ] {
+        assert!(banner.contains(expected), "missing {expected:?}: {stderr}");
+    }
+    assert!(
+        !stdout.contains("listening on http"),
+        "the banner never reaches the JSON log: {stdout}"
+    );
+    assert_eq!(
+        keys_in(&stderr).len(),
+        1,
+        "the banner holds no key: {stderr}"
+    );
+}
+
+#[tokio::test]
 async fn the_generated_key_works_with_a_five_dollar_daily_cap() {
     // Arrange: read the key from stderr while the process runs.
     let port = free_port();

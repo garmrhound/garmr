@@ -72,6 +72,11 @@ pub fn gateway_with_gate(
     (app, sink)
 }
 
+/// The state [`gateway_with_gate`] builds, for tests that set more on it.
+pub fn state_with_gate(base_url: &str, budget: Arc<dyn BudgetGate>) -> AppState {
+    state_with(base_url, "", budget)
+}
+
 fn state(base_url: &str, upstream_extra: &str) -> AppState {
     state_with(base_url, upstream_extra, gate::allow_all())
 }
