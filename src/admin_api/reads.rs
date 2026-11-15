@@ -14,6 +14,7 @@ use super::{
 use crate::{
     admin::{
         AdminError, EntityKind,
+        lookup::{self, EntityRef},
         queries::{self, AuditEntry, SubjectSpend},
     },
     budget::rules::Policies,
@@ -24,12 +25,13 @@ use crate::{
 /// weekly and monthly periods (UTC).
 pub async fn org_spend(
     State(state): State<AdminState>,
-    Id(org_id): Id<Uuid>,
+    Id(org): Id<EntityRef>,
     Params(params): Params<PageParams<Uuid>>,
 ) -> Result<Json<Listed<SubjectSpend, Uuid>>, ApiError> {
     let page = params.page()?;
     let starts = PeriodStarts::at(UtcDateTime::now());
     let mut conn = state.conn().await?;
+    let org_id = lookup::org_id(&mut conn, &org).await?;
     let spend = queries::org_spend(&mut conn, org_id, starts, page).await?;
     Ok(Json(Listed::new(spend, page, |subject| subject.subject_id)))
 }
@@ -70,8 +72,13 @@ impl From<Policies> for PoliciesView {
 /// An archived org, or one created a moment ago, is a 404.
 pub async fn org_policy(
     State(state): State<AdminState>,
-    Id(org_id): Id<Uuid>,
+    Id(org): Id<EntityRef>,
 ) -> Result<Json<PoliciesView>, ApiError> {
+    let org_id = match org {
+        // An id needs no database: the policies come from the snapshot.
+        EntityRef::Id(org_id) => org_id,
+        EntityRef::Name(_) => lookup::org_id(&mut *state.conn().await?, &org).await?,
+    };
     let snapshot = state.cache.snapshot();
     let rules = snapshot
         .rules(org_id)
@@ -83,11 +90,12 @@ pub async fn org_policy(
 /// org's and its own.
 pub async fn team_policy(
     State(state): State<AdminState>,
-    Id(team_id): Id<Uuid>,
+    Id(team): Id<EntityRef>,
 ) -> Result<Json<PoliciesView>, ApiError> {
-    let org_id = {
+    let (team_id, org_id) = {
         let mut conn = state.conn().await?;
-        queries::team_org(&mut conn, team_id).await?
+        let team_id = lookup::team_id(&mut conn, &team).await?;
+        (team_id, queries::team_org(&mut conn, team_id).await?)
     };
     let snapshot = state.cache.snapshot();
     let rules = snapshot

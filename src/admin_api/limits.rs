@@ -10,11 +10,14 @@ use super::{
     Actor, AdminState, change,
     error::ApiError,
     extract::{Body, Id, Listed, PageParams, Params},
+    money::{BudgetView, PriceOverrideView},
 };
 use crate::{
     admin::{
-        self, Budget, BudgetLimit, BudgetTarget, LimitError, NewBudget, NewPolicy,
-        NewPriceOverride, Policy, PriceOverrideVersion, queries,
+        self, BudgetLimit, BudgetTarget, LimitError, NewBudget, NewPolicy, NewPriceOverride,
+        Policy,
+        lookup::{self, EntityRef},
+        queries,
     },
     money::Micros,
     period::Period,
@@ -76,9 +79,9 @@ pub async fn create_budget(
     State(state): State<AdminState>,
     Extension(id): Extension<RequestId>,
     Extension(actor): Extension<Actor>,
-    Id(org_id): Id<Uuid>,
+    Id(org): Id<EntityRef>,
     Body(new): Body<NewBudgetBody>,
-) -> Result<Created<Budget>, ApiError> {
+) -> Result<Created<BudgetView>, ApiError> {
     let micros = new
         .limit_usd
         .as_deref()
@@ -90,16 +93,17 @@ pub async fn create_budget(
         LimitError::Dollars => ApiError::bad_field("limit_usd", &error),
         LimitError::Tokens => ApiError::bad_field("limit_tokens", &error),
     })?;
+    let target = target(new.scope, new.team_id, new.membership_id)?;
+    let mut conn = state.conn().await?;
     let new = NewBudget {
-        org_id,
-        target: target(new.scope, new.team_id, new.membership_id)?,
+        org_id: lookup::org_id(&mut conn, &org).await?,
+        target,
         period: new.period,
         limit,
         effective_from: new.effective_from,
     };
-    let mut conn = state.conn().await?;
     let budget = admin::create_budget(&mut conn, &change(&actor, &id), new).await?;
-    Ok((StatusCode::CREATED, Json(budget)))
+    Ok((StatusCode::CREATED, Json(budget.into())))
 }
 
 #[derive(Deserialize)]
@@ -118,11 +122,12 @@ pub async fn disable_budget(
     State(state): State<AdminState>,
     Extension(id): Extension<RequestId>,
     Extension(actor): Extension<Actor>,
-    Id(org_id): Id<Uuid>,
+    Id(org): Id<EntityRef>,
     Body(body): Body<DisableBudgetBody>,
-) -> Result<Created<Budget>, ApiError> {
+) -> Result<Created<BudgetView>, ApiError> {
     let target = target(body.scope, body.team_id, body.membership_id)?;
     let mut conn = state.conn().await?;
+    let org_id = lookup::org_id(&mut conn, &org).await?;
     let budget = admin::disable_budget(
         &mut conn,
         &change(&actor, &id),
@@ -132,18 +137,20 @@ pub async fn disable_budget(
         body.effective_from,
     )
     .await?;
-    Ok((StatusCode::CREATED, Json(budget)))
+    Ok((StatusCode::CREATED, Json(budget.into())))
 }
 
 pub async fn list_budgets(
     State(state): State<AdminState>,
-    Id(org_id): Id<Uuid>,
+    Id(org): Id<EntityRef>,
     Params(params): Params<PageParams<Uuid>>,
-) -> Result<Json<Listed<Budget, Uuid>>, ApiError> {
+) -> Result<Json<Listed<BudgetView, Uuid>>, ApiError> {
     let page = params.page()?;
     let mut conn = state.conn().await?;
+    let org_id = lookup::org_id(&mut conn, &org).await?;
     let budgets = queries::list_budgets(&mut conn, org_id, page).await?;
-    Ok(Json(Listed::new(budgets, page, |budget| budget.id)))
+    let budgets = budgets.into_iter().map(BudgetView::from).collect();
+    Ok(Json(Listed::new(budgets, page, BudgetView::id)))
 }
 
 /// A policy version for the org, or for one team (`team_id`). A setting
@@ -164,11 +171,12 @@ pub async fn set_policy(
     State(state): State<AdminState>,
     Extension(id): Extension<RequestId>,
     Extension(actor): Extension<Actor>,
-    Id(org_id): Id<Uuid>,
+    Id(org): Id<EntityRef>,
     Body(new): Body<NewPolicyBody>,
 ) -> Result<Created<Policy>, ApiError> {
+    let mut conn = state.conn().await?;
     let new = NewPolicy {
-        org_id,
+        org_id: lookup::org_id(&mut conn, &org).await?,
         team_id: new.team_id,
         on_store_unavailable: new.on_store_unavailable,
         on_budget_exhausted: new.on_budget_exhausted,
@@ -176,18 +184,18 @@ pub async fn set_policy(
         enforcement: new.enforcement,
         effective_from: new.effective_from,
     };
-    let mut conn = state.conn().await?;
     let policy = admin::set_policy(&mut conn, &change(&actor, &id), new).await?;
     Ok((StatusCode::CREATED, Json(policy)))
 }
 
 pub async fn list_policies(
     State(state): State<AdminState>,
-    Id(org_id): Id<Uuid>,
+    Id(org): Id<EntityRef>,
     Params(params): Params<PageParams<Uuid>>,
 ) -> Result<Json<Listed<Policy, Uuid>>, ApiError> {
     let page = params.page()?;
     let mut conn = state.conn().await?;
+    let org_id = lookup::org_id(&mut conn, &org).await?;
     let policies = queries::list_policies(&mut conn, org_id, page).await?;
     Ok(Json(Listed::new(policies, page, |policy| policy.id)))
 }
@@ -238,9 +246,9 @@ pub async fn create_price_override(
     State(state): State<AdminState>,
     Extension(id): Extension<RequestId>,
     Extension(actor): Extension<Actor>,
-    Id(org_id): Id<Uuid>,
+    Id(org): Id<EntityRef>,
     Body(new): Body<NewOverrideBody>,
-) -> Result<Created<PriceOverrideVersion>, ApiError> {
+) -> Result<Created<PriceOverrideView>, ApiError> {
     let provider = new
         .provider
         .unwrap_or_else(|| provider::ANTHROPIC.to_owned());
@@ -255,17 +263,17 @@ pub async fn create_price_override(
         .as_ref()
         .map(RatesBody::parse)
         .transpose()?;
+    let mut conn = state.conn().await?;
     let new = NewPriceOverride {
-        org_id,
+        org_id: lookup::org_id(&mut conn, &org).await?,
         provider,
         model: new.model,
         effective_from: new.effective_from,
         rates,
         discount_ppm: new.discount_ppm,
     };
-    let mut conn = state.conn().await?;
     let version = admin::create_price_override(&mut conn, &change(&actor, &id), new).await?;
-    Ok((StatusCode::CREATED, Json(version)))
+    Ok((StatusCode::CREATED, Json(version.into())))
 }
 
 /// An override must name a provider this gateway prices, and may carry
@@ -290,11 +298,13 @@ fn check_override_provider(
 
 pub async fn list_price_overrides(
     State(state): State<AdminState>,
-    Id(org_id): Id<Uuid>,
+    Id(org): Id<EntityRef>,
     Params(params): Params<PageParams<Uuid>>,
-) -> Result<Json<Listed<PriceOverrideVersion, Uuid>>, ApiError> {
+) -> Result<Json<Listed<PriceOverrideView, Uuid>>, ApiError> {
     let page = params.page()?;
     let mut conn = state.conn().await?;
+    let org_id = lookup::org_id(&mut conn, &org).await?;
     let versions = queries::list_price_overrides(&mut conn, org_id, page).await?;
-    Ok(Json(Listed::new(versions, page, |version| version.id)))
+    let versions = versions.into_iter().map(PriceOverrideView::from).collect();
+    Ok(Json(Listed::new(versions, page, PriceOverrideView::id)))
 }

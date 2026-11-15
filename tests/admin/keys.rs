@@ -300,3 +300,22 @@ async fn issuing_keys_and_setting_budgets_together_never_deadlocks(pool: PgPool)
 async fn conn_of(pool: &PgPool) -> sqlx::pool::PoolConnection<sqlx::Postgres> {
     pool.acquire().await.expect("connection")
 }
+
+#[sqlx::test]
+async fn a_uuid_shaped_label_is_refused_for_imports_too(pool: PgPool) {
+    // Arrange: the seed imports keys this way.
+    let mut conn = conn(&pool).await;
+    let t = tenant(&mut conn, "acme").await;
+    let label = "0f8e2a1c-1111-4222-8333-444455556666";
+
+    // Act
+    let refused = admin::import_key(&mut conn, &ctx(), t.membership, label, hash_key("sk-x")).await;
+
+    // Assert
+    assert!(
+        matches!(&refused, Err(AdminError::Invalid { constraint }) if constraint == "keys_label_not_uuid"),
+        "{refused:?}"
+    );
+    let rows = audit_rows(&mut conn).await;
+    assert!(rows.iter().all(|row| row.entity_kind != "key"));
+}

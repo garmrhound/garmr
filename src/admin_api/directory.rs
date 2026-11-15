@@ -11,7 +11,9 @@ use super::{
 };
 use crate::{
     admin::{
-        self, Developer, DeveloperUpdate, Membership, NameUpdate, NewDeveloper, Org, Team, queries,
+        self, Developer, DeveloperUpdate, Membership, NameUpdate, NewDeveloper, Org, Team,
+        lookup::{self, EntityRef},
+        queries,
     },
     request_id::RequestId,
 };
@@ -66,10 +68,11 @@ pub async fn update_org(
     State(state): State<AdminState>,
     Extension(id): Extension<RequestId>,
     Extension(actor): Extension<Actor>,
-    Id(org_id): Id<Uuid>,
+    Id(org): Id<EntityRef>,
     Body(update): Body<NameChange>,
 ) -> Result<Json<Org>, ApiError> {
     let mut conn = state.conn().await?;
+    let org_id = lookup::org_id(&mut conn, &org).await?;
     let org = admin::update_org(&mut conn, &change(&actor, &id), org_id, update.into()).await?;
     Ok(Json(org))
 }
@@ -78,10 +81,11 @@ pub async fn create_team(
     State(state): State<AdminState>,
     Extension(id): Extension<RequestId>,
     Extension(actor): Extension<Actor>,
-    Id(org_id): Id<Uuid>,
+    Id(org): Id<EntityRef>,
     Body(new): Body<NewNamed>,
 ) -> Result<Created<Team>, ApiError> {
     let mut conn = state.conn().await?;
+    let org_id = lookup::org_id(&mut conn, &org).await?;
     let team = admin::create_team(
         &mut conn,
         &change(&actor, &id),
@@ -95,11 +99,12 @@ pub async fn create_team(
 
 pub async fn list_teams(
     State(state): State<AdminState>,
-    Id(org_id): Id<Uuid>,
+    Id(org): Id<EntityRef>,
     Params(params): Params<PageParams<Uuid>>,
 ) -> Result<Json<Listed<Team, Uuid>>, ApiError> {
     let page = params.page()?;
     let mut conn = state.conn().await?;
+    let org_id = lookup::org_id(&mut conn, &org).await?;
     let teams = queries::list_teams(&mut conn, org_id, page).await?;
     Ok(Json(Listed::new(teams, page, |team| team.id)))
 }
@@ -108,10 +113,11 @@ pub async fn update_team(
     State(state): State<AdminState>,
     Extension(id): Extension<RequestId>,
     Extension(actor): Extension<Actor>,
-    Id(team_id): Id<Uuid>,
+    Id(team): Id<EntityRef>,
     Body(update): Body<NameChange>,
 ) -> Result<Json<Team>, ApiError> {
     let mut conn = state.conn().await?;
+    let team_id = lookup::team_id(&mut conn, &team).await?;
     let team = admin::update_team(&mut conn, &change(&actor, &id), team_id, update.into()).await?;
     Ok(Json(team))
 }
@@ -138,7 +144,7 @@ pub async fn create_developer(
     State(state): State<AdminState>,
     Extension(id): Extension<RequestId>,
     Extension(actor): Extension<Actor>,
-    Id(org_id): Id<Uuid>,
+    Id(org): Id<EntityRef>,
     Body(new): Body<NewDeveloperBody>,
 ) -> Result<Created<Developer>, ApiError> {
     let new = NewDeveloper {
@@ -147,17 +153,19 @@ pub async fn create_developer(
         email: new.email,
     };
     let mut conn = state.conn().await?;
+    let org_id = lookup::org_id(&mut conn, &org).await?;
     let developer = admin::create_developer(&mut conn, &change(&actor, &id), org_id, new).await?;
     Ok((StatusCode::CREATED, Json(developer)))
 }
 
 pub async fn list_developers(
     State(state): State<AdminState>,
-    Id(org_id): Id<Uuid>,
+    Id(org): Id<EntityRef>,
     Params(params): Params<PageParams<Uuid>>,
 ) -> Result<Json<Listed<Developer, Uuid>>, ApiError> {
     let page = params.page()?;
     let mut conn = state.conn().await?;
+    let org_id = lookup::org_id(&mut conn, &org).await?;
     let developers = queries::list_developers(&mut conn, org_id, page).await?;
     Ok(Json(Listed::new(developers, page, |developer| {
         developer.id
@@ -168,7 +176,7 @@ pub async fn update_developer(
     State(state): State<AdminState>,
     Extension(id): Extension<RequestId>,
     Extension(actor): Extension<Actor>,
-    Id(developer_id): Id<Uuid>,
+    Id(developer): Id<EntityRef>,
     Body(update): Body<DeveloperChange>,
 ) -> Result<Json<Developer>, ApiError> {
     let update = DeveloperUpdate {
@@ -177,6 +185,7 @@ pub async fn update_developer(
         archived: update.archived,
     };
     let mut conn = state.conn().await?;
+    let developer_id = lookup::developer_id(&mut conn, &developer).await?;
     let developer =
         admin::update_developer(&mut conn, &change(&actor, &id), developer_id, update).await?;
     Ok(Json(developer))
@@ -192,10 +201,11 @@ pub async fn add_membership(
     State(state): State<AdminState>,
     Extension(id): Extension<RequestId>,
     Extension(actor): Extension<Actor>,
-    Id(team_id): Id<Uuid>,
+    Id(team): Id<EntityRef>,
     Body(new): Body<NewMembership>,
 ) -> Result<Created<Membership>, ApiError> {
     let mut conn = state.conn().await?;
+    let team_id = lookup::team_id(&mut conn, &team).await?;
     let membership =
         admin::add_membership(&mut conn, &change(&actor, &id), team_id, new.developer_id).await?;
     Ok((StatusCode::CREATED, Json(membership)))
@@ -203,11 +213,12 @@ pub async fn add_membership(
 
 pub async fn list_memberships(
     State(state): State<AdminState>,
-    Id(team_id): Id<Uuid>,
+    Id(team): Id<EntityRef>,
     Params(params): Params<PageParams<Uuid>>,
 ) -> Result<Json<Listed<Membership, Uuid>>, ApiError> {
     let page = params.page()?;
     let mut conn = state.conn().await?;
+    let team_id = lookup::team_id(&mut conn, &team).await?;
     let memberships = queries::list_memberships(&mut conn, team_id, page).await?;
     Ok(Json(Listed::new(memberships, page, |membership| {
         membership.id

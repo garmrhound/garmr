@@ -13,6 +13,7 @@ use time::{Date, OffsetDateTime};
 
 use super::{AdminState, error::ApiError};
 use crate::{
+    money::Micros,
     pricing::{
         Catalog, ChatModel, ChatPrices, ChatRates, ChatTier, ModelPrice, PriceSource, Rates,
     },
@@ -89,7 +90,8 @@ struct ModelView {
     effective_from: String,
     context_window: u64,
     max_output: u64,
-    rates_micros_per_mtok: RatesView,
+    rates_micros_per_mtok: RatesView<i64>,
+    rates_usd_per_mtok: RatesView<String>,
     long_prompt: Option<LongPromptView>,
     us_multiplier_ppm: Option<i64>,
     fast_multiplier_ppm: Option<i64>,
@@ -98,28 +100,38 @@ struct ModelView {
 #[derive(Serialize)]
 struct LongPromptView {
     above_tokens: u64,
-    rates_micros_per_mtok: RatesView,
+    rates_micros_per_mtok: RatesView<i64>,
+    rates_usd_per_mtok: RatesView<String>,
 }
 
+/// Rates in micros (`i64`) or as decimal dollars (`String`).
 #[derive(Serialize)]
-struct RatesView {
-    input: i64,
-    output: i64,
-    cache_write_5m: i64,
-    cache_write_1h: i64,
-    cache_read: i64,
+struct RatesView<T> {
+    input: T,
+    output: T,
+    cache_write_5m: T,
+    cache_write_1h: T,
+    cache_read: T,
 }
 
-impl From<Rates> for RatesView {
-    fn from(rates: Rates) -> Self {
+impl<T> RatesView<T> {
+    fn of(rates: Rates, shown: fn(Micros) -> T) -> Self {
         Self {
-            input: rates.input.get(),
-            output: rates.output.get(),
-            cache_write_5m: rates.cache_write_5m.get(),
-            cache_write_1h: rates.cache_write_1h.get(),
-            cache_read: rates.cache_read.get(),
+            input: shown(rates.input),
+            output: shown(rates.output),
+            cache_write_5m: shown(rates.cache_write_5m),
+            cache_write_1h: shown(rates.cache_write_1h),
+            cache_read: shown(rates.cache_read),
         }
     }
+}
+
+fn micros(amount: Micros) -> i64 {
+    amount.get()
+}
+
+fn usd(amount: Micros) -> String {
+    amount.to_string()
 }
 
 impl From<&ModelPrice> for ModelView {
@@ -130,10 +142,12 @@ impl From<&ModelPrice> for ModelView {
             effective_from: model.effective_from().to_string(),
             context_window: model.context_window(),
             max_output: model.max_output(),
-            rates_micros_per_mtok: model.rates().into(),
+            rates_micros_per_mtok: RatesView::of(model.rates(), micros),
+            rates_usd_per_mtok: RatesView::of(model.rates(), usd),
             long_prompt: model.long_prompt.map(|long| LongPromptView {
                 above_tokens: long.above_tokens,
-                rates_micros_per_mtok: long.rates.into(),
+                rates_micros_per_mtok: RatesView::of(long.rates, micros),
+                rates_usd_per_mtok: RatesView::of(long.rates, usd),
             }),
             us_multiplier_ppm: model.us_multiplier_ppm(),
             fast_multiplier_ppm: model.fast_multiplier_ppm(),
@@ -204,36 +218,44 @@ impl From<&ChatModel> for ChatModelView {
 struct ChatTierView {
     /// Whether a Chat Completions request can get this tier.
     chat_completions: bool,
-    rates_micros_per_mtok: ChatRatesView,
-    long_context: Option<ChatRatesView>,
+    rates_micros_per_mtok: ChatRatesView<i64>,
+    rates_usd_per_mtok: ChatRatesView<String>,
+    /// Micros, as `rates_micros_per_mtok`.
+    long_context: Option<ChatRatesView<i64>>,
+    long_context_usd_per_mtok: Option<ChatRatesView<String>>,
 }
 
 impl From<&ChatTier> for ChatTierView {
     fn from(tier: &ChatTier) -> Self {
         Self {
             chat_completions: tier.chat_completions,
-            rates_micros_per_mtok: tier.rates.into(),
-            long_context: tier.long_context.map(ChatRatesView::from),
+            rates_micros_per_mtok: ChatRatesView::of(tier.rates, micros),
+            rates_usd_per_mtok: ChatRatesView::of(tier.rates, usd),
+            long_context: tier
+                .long_context
+                .map(|rates| ChatRatesView::of(rates, micros)),
+            long_context_usd_per_mtok: tier.long_context.map(|rates| ChatRatesView::of(rates, usd)),
         }
     }
 }
 
+/// Rates in micros (`i64`) or as decimal dollars (`String`).
 #[derive(Serialize)]
-struct ChatRatesView {
-    input: i64,
-    cached_input: i64,
+struct ChatRatesView<T> {
+    input: T,
+    cached_input: T,
     /// `null`: cache writes cost the input rate.
-    cache_write: Option<i64>,
-    output: i64,
+    cache_write: Option<T>,
+    output: T,
 }
 
-impl From<ChatRates> for ChatRatesView {
-    fn from(rates: ChatRates) -> Self {
+impl<T> ChatRatesView<T> {
+    fn of(rates: ChatRates, shown: fn(Micros) -> T) -> Self {
         Self {
-            input: rates.input.get(),
-            cached_input: rates.cached_input.get(),
-            cache_write: rates.cache_write.map(|rate| rate.get()),
-            output: rates.output.get(),
+            input: shown(rates.input),
+            cached_input: shown(rates.cached_input),
+            cache_write: rates.cache_write.map(shown),
+            output: shown(rates.output),
         }
     }
 }

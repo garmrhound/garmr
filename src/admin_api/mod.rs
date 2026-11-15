@@ -12,6 +12,10 @@
 //!   never echoed.
 //! - **Lists:** `{"data": [...], "next_after": <cursor or null>}`, paged
 //!   with `after` and `limit` (1 to 500, default 100).
+//! - **Paths:** an id or a name (`admin::lookup`): an org, team or developer
+//!   slug, a key label, an admin key name; a membership by id only.
+//! - **Money out:** every `*_micros` field has a decimal `*_usd` twin
+//!   (`money`).
 //!
 //! Every route is in `docs/admin-api.openapi.yaml`; a test keeps the two in
 //! step through [`routes`].
@@ -24,6 +28,7 @@ mod error;
 mod extract;
 mod keys;
 mod limits;
+mod money;
 mod reads;
 
 use std::{sync::Arc, time::Duration};

@@ -144,7 +144,7 @@ async fn a_bad_id_or_page_is_a_400(pool: PgPool) {
     // Arrange
     let app = admin(&pool);
     let paths = [
-        "/admin/v1/orgs/not-a-uuid/teams",
+        "/admin/v1/memberships/not-a-uuid/keys",
         "/admin/v1/orgs?limit=0",
         "/admin/v1/orgs?limit=501",
         "/admin/v1/orgs?after=nope",

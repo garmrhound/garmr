@@ -19,7 +19,10 @@ use super::{
         org_columns, policy_columns, price_override_columns, team_columns,
     },
 };
-use crate::period::{Period, PeriodStarts};
+use crate::{
+    money::Micros,
+    period::{Period, PeriodStarts},
+};
 
 /// Largest page any list returns.
 pub const MAX_PAGE: u32 = 500;
@@ -281,6 +284,8 @@ pub struct PeriodSpend {
     /// `YYYY-MM-DD`, UTC.
     pub period_start: String,
     pub spent_micros: i64,
+    /// `spent_micros` in decimal dollars, exactly.
+    pub spent_usd: String,
     pub spent_tokens: i64,
 }
 
@@ -360,6 +365,7 @@ fn group_spend(rows: Vec<SpendRow>) -> Vec<SubjectSpend> {
             period: period.as_str(),
             period_start: start.to_string(),
             spent_micros,
+            spent_usd: Micros::new(spent_micros).to_string(),
             spent_tokens,
         };
         match subjects.last_mut() {

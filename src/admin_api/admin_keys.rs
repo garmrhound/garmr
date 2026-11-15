@@ -18,7 +18,11 @@ use super::{
     extract::{Body, Id, Listed, PageParams, Params},
 };
 use crate::{
-    admin::{self, AdminKey, queries},
+    admin::{
+        self, AdminKey,
+        lookup::{self, EntityRef},
+        queries,
+    },
     request_id::RequestId,
 };
 
@@ -80,9 +84,10 @@ pub async fn revoke_admin_key(
     State(state): State<AdminState>,
     Extension(id): Extension<RequestId>,
     Extension(actor): Extension<Actor>,
-    Id(key_id): Id<Uuid>,
+    Id(key): Id<EntityRef>,
 ) -> Result<Json<AdminKey>, ApiError> {
     let mut conn = state.conn().await?;
+    let key_id = lookup::admin_key_id(&mut conn, &key).await?;
     let key = admin::revoke_admin_key(&mut conn, &change(&actor, &id), key_id).await?;
     Ok(Json(key))
 }

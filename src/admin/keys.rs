@@ -8,6 +8,7 @@ use super::{
     AdminError, ChangeContext, EntityKind,
     audit::{self, Change},
     directory::require_active_membership,
+    lookup,
     model::{Key, key_columns},
 };
 use crate::keygen::GeneratedKey;
@@ -26,7 +27,9 @@ const KEY_ISSUE_LOCK_CLASS: i32 = 0x6b69_7373;
 /// # Errors
 /// [`AdminError::NotFound`] or [`AdminError::Inactive`] for the membership
 /// (or its team, developer or org); [`AdminError::Conflict`] if the label is
-/// taken for the membership.
+/// taken for the membership; [`AdminError::Invalid`]
+/// (`keys_label_not_uuid`) for a label shaped like a UUID, which a path
+/// would read as an id (`lookup`).
 pub async fn create_key(
     conn: &mut PgConnection,
     ctx: &ChangeContext,
@@ -69,6 +72,7 @@ async fn insert(
     key_sha256: [u8; 32],
     action: &'static str,
 ) -> Result<Key, AdminError> {
+    lookup::refuse_uuid_shaped(label, "keys_label_not_uuid")?;
     let mut tx = conn.begin().await?;
     // Issuers for one membership take turns, so the count below can't race.
     // An advisory lock, not a row lock: nothing else takes it, so it can't

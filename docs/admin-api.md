@@ -37,13 +37,32 @@ If a key leaks, anyone with another admin key (or the bootstrap token) can revok
 The demo seed has one org (`acme`), two teams (`payments`, `search`), a developer (`alice`) in `payments`, budgets, a policy and a 10% price override. Lists are paged by ID (`?limit=` up to 500, `?after=` the previous page's `next_after`).
 
 ```sh
-org=$(admin GET /orgs | jq -r '.data[] | select(.slug == "acme") | .id')
+org=acme   # in a path, a slug works wherever an id does (see below)
+membership=$(admin GET /teams/payments/memberships | jq -r '.data[0].id')
+# Bodies still take ids (`team_id` in a budget, say):
 team=$(admin GET "/orgs/$org/teams" | jq -r '.data[] | select(.slug == "payments") | .id')
-membership=$(admin GET "/teams/$team/memberships" | jq -r '.data[0].id')
-admin GET "/orgs/$org/budgets" | jq '.data[] | {scope, period, limit_micros}'
+admin GET "/orgs/$org/budgets" | jq '.data[] | {scope, period, limit_usd}'
 ```
 
-Money goes in as dollar strings (`"12.50"`) and comes out as integer micro-dollars (`12500000`).
+Money goes in as dollar strings (`"12.50"`) and comes out twice: as integer micro-dollars (`limit_micros: 12500000`) and, beside it, as the same amount in dollars (`limit_usd: "12.50"`, exactly the micros ÷ 10⁶). Every `*_micros` field in a response has its `*_usd` twin, and the catalog has `rates_usd_per_mtok` beside `rates_micros_per_mtok`. The audit log's `before` and `after` keep the stored rows, in micros only.
+
+### Naming things in a path
+
+A path takes an id or a name, whichever you have:
+
+| Path | Name |
+|---|---|
+| `/orgs/{id}` | the org's slug (unique) |
+| `/teams/{id}` | the team's slug |
+| `/developers/{id}` | the developer's slug |
+| `/keys/{id}` | the key's label |
+| `/admin-keys/{id}` | the admin key's name (unique) |
+| `/memberships/{id}` | none: a membership is always its id |
+
+- A segment in a UUID's hyphenated form (36 characters, any case) is always an id. Slugs can't take that form, and a key label or admin key name of that form is refused at creation (`keys_label_not_uuid`, `admin_keys_name_not_uuid`), so a name is never read as an id.
+- A name nothing has is `404 not_found`.
+- Team and developer slugs are unique only in their org, and key labels only in their membership. A name more than one shares (`payments` in two orgs, say) is `409 ambiguous`: use the id.
+- Ids in request bodies (`developer_id`, `team_id`, `membership_id`) are still ids.
 
 ## Give a developer a key
 
@@ -70,7 +89,7 @@ membership=$(admin POST "/teams/$team/memberships" "{\"developer_id\":\"$dev\"}"
 
 An agent is registered the same way: a developer (say `invoice-agent`) with its own membership, key and budget, so it is counted and capped on its own. See [connecting clients](clients.md).
 
-Slugs are lowercase letters, digits and inner hyphens, unique in their org.
+Slugs are lowercase letters, digits and inner hyphens, unique in their org (an org's slug is unique outright).
 
 ## Set budgets
 
@@ -129,7 +148,7 @@ admin GET "/catalog?provider=openai" | jq '.models[0].tiers.default'
 
 ```sh
 admin GET "/orgs/$org/spend" \
-  | jq '.data[] | {subject_kind, today: (.periods[] | select(.period == "daily") | .spent_micros)}'
+  | jq '.data[] | {subject_kind, today: (.periods[] | select(.period == "daily") | .spent_usd)}'
 ```
 
 Spend is read from the counters in one consistent snapshot: for the org, each team and each membership, for the current day, week and month. The counters always equal the ledger. Bill from these numbers, not the gateway's logs.
