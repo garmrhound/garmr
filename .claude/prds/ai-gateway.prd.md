@@ -315,6 +315,8 @@ Open items when this session ended. Start the next session here.
 2. **The vocabulary freeze:** renames with aliases, slugs in the admin API, one provider declaration, `[[extensions]]`.
 3. **Open-source readiness:** CI, signed multi-arch releases, SBOM, the community and security files, the README rewrite, `docs/limitations.md`, the platform-gotchas page, and the 5-minute fresh-clone check. Git history: decided 2026-11-15, no rewrite unless the pre-publication scan finds a real secret (see the plan's Decision 8).
 
+**Queued right after Task 9: the hardening branch** (`.claude/plans/ai-gateway-m4b-hardening.plan.md`, approved 2026-11-16), from a senior review of the dependency and build-vs-buy decisions. It fixes an SSE metering bug that overcharges streams carrying an ignored event over 64 KiB (H1); documents that there is no header-read timeout, body deadline or connection cap yet, and that every listener accepts cleartext HTTP/2 (H2, checked); enables tokio's `sync` feature (H3); bans `openssl`, `native-tls` and `ring` in `deny.toml` (H4); and refuses a remote `DATABASE_URL` without verified TLS unless `[database] allow_insecure_tls = true` (H5, a breaking change for the CHANGELOG). Its before-1.0 items (Garmr's own accept loop, a body deadline, an in-flight cap, fuzzing) go into the 4b plan's Review follow-ups.
+
 The design inputs for 4b and 5 are already in this PRD: Developer experience, Architecture, Deployment modes, Glossary, Open source commitments, and Evidence. The research and persona reviews behind them are summarised in the Evidence section and in commit `ee89560`.
 
 **Milestone 4: complete (2026-11-15). One live check is left**
