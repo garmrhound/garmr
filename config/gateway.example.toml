@@ -97,9 +97,14 @@ catalog = "anthropic"
 # Postgres holds the keys, budgets and ledger. The connection URL is a
 # secret, so it is never in this file: set DATABASE_URL (or DATABASE_URL_FILE,
 # naming a file that holds it). For a non-local server, add
-# ?sslmode=verify-full to the URL; Garmr warns unless the certificate is
-# verified.
+# ?sslmode=verify-full (or verify-ca) to the URL: without it Garmr refuses to
+# start, because the password and every query would cross the network
+# unprotected.
 # All optional; these are the defaults.
+# Starts anyway, with a warning, against a non-local server whose certificate
+# isn't verified. Only for a private network you control; this is a setting
+# of this file, with no environment variable.
+# allow_insecure_tls = false
 # max_connections = 16          # 4 to 1000, plus one for the change listener
 # connect_timeout_secs = 5
 # How often keys are reloaded even without a change notice (1 to 300): the

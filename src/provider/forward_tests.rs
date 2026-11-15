@@ -19,7 +19,7 @@ fn providers(openai_extra: &str) -> Providers {
     );
     let config = Config::parse(&source, |name| match name {
         ANTHROPIC_API_KEY_ENV => Some("sk-ant-test".to_string()),
-        DATABASE_URL_ENV => Some("postgres://unused/garmr".to_string()),
+        DATABASE_URL_ENV => Some("postgres://localhost/unused".to_string()),
         _ => None,
     })
     .unwrap();
@@ -100,7 +100,7 @@ fn the_registry_refuses_forwarding_the_config_would_refuse() {
                   unlisted_models = \"forward\"\n";
     let config = Config::parse(source, |name| match name {
         ANTHROPIC_API_KEY_ENV => Some("sk-ant-test".to_string()),
-        DATABASE_URL_ENV => Some("postgres://unused/garmr".to_string()),
+        DATABASE_URL_ENV => Some("postgres://localhost/unused".to_string()),
         _ => None,
     })
     .unwrap();

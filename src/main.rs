@@ -32,7 +32,7 @@ use garmr::{
     readiness::Readiness,
     record::UsageSink,
     single_port,
-    store::{self, Outage, PgBudgetGate, PgStore, PoolSettings, Refresher, ledger, memory_store},
+    store::{Outage, PgBudgetGate, PgStore, PoolSettings, Refresher, ledger, memory_store},
     store_mode::StoreMode,
 };
 use time::UtcDateTime;
@@ -708,9 +708,12 @@ async fn metrics_listener(metrics: &MetricsConfig) -> anyhow::Result<TcpListener
 /// Connects, migrates (unless turned off) and applies the seed file, if any.
 async fn open_store(database: &DatabaseConfig) -> anyhow::Result<PgStore> {
     let url = database.url.expose();
-    if store::is_cleartext_remote(url) {
+    // Config load refused this unless [database] allow_insecure_tls is set.
+    if database.is_cleartext_remote() {
         tracing::warn!(
-            "DATABASE_URL reaches a non-local server without requiring TLS: add sslmode=verify-full"
+            "DATABASE_URL reaches a non-local server without verified TLS (allow_insecure_tls is \
+             set): the password and all data cross the network unprotected; use \
+             sslmode=verify-full"
         );
     }
     let settings = PoolSettings {

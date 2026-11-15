@@ -15,7 +15,8 @@ use garmr::{
 };
 
 const ANTHROPIC_KEY: &str = "sk-ant-integration-secret";
-const DATABASE_URL: &str = "postgres://garmr:integration-secret@db.internal/garmr";
+const DATABASE_URL: &str =
+    "postgres://garmr:integration-secret@db.internal/garmr?sslmode=verify-full";
 
 /// A fresh, empty directory for one test.
 fn scratch() -> PathBuf {
@@ -133,6 +134,57 @@ fn check_exits_1_when_a_named_key_is_missing() {
     assert_eq!(output.status.code(), Some(1));
     assert!(stderr.contains(ANTHROPIC_API_KEY_ENV), "{stderr}");
     assert!(!stderr.contains("integration-secret"), "{stderr}");
+}
+
+#[test]
+fn check_exits_1_for_a_remote_database_without_verified_tls_and_echoes_no_part_of_it() {
+    // Arrange: DATABASE_URL alone (no file) reaches a remote server in plain text.
+    let dir = scratch();
+    let url = "postgres://garmr:integration-secret@pg.recognisable-host.example/garmr";
+
+    // Act
+    let output = garmr(&dir, &["check"], &[(DATABASE_URL_ENV, url)]);
+
+    // Assert
+    let stderr = text(&output.stderr);
+    assert_eq!(output.status.code(), Some(1));
+    assert!(
+        stderr.starts_with("garmr check: invalid configuration"),
+        "{stderr}"
+    );
+    assert!(stderr.contains("verified TLS"), "{stderr}");
+    assert!(stderr.contains("allow_insecure_tls"), "{stderr}");
+    for part in ["integration-secret", "recognisable-host"] {
+        assert!(!stderr.contains(part), "{stderr}");
+    }
+    assert!(output.stdout.is_empty());
+}
+
+#[test]
+fn check_passes_with_the_opt_out_in_the_file_and_warns() {
+    // Arrange
+    let dir = scratch();
+    std::fs::write(
+        dir.join("garmr.toml"),
+        "[database]\nallow_insecure_tls = true\n",
+    )
+    .unwrap();
+    let url = "postgres://garmr:integration-secret@pg.recognisable-host.example/garmr";
+
+    // Act
+    let output = garmr(
+        &dir,
+        &["check", "--config", "garmr.toml"],
+        &[(DATABASE_URL_ENV, url)],
+    );
+
+    // Assert
+    let report = text(&output.stdout);
+    assert!(output.status.success(), "{}", text(&output.stderr));
+    assert!(report.contains("verified TLS"), "{report}");
+    for part in ["integration-secret", "recognisable-host"] {
+        assert!(!report.contains(part), "{report}");
+    }
 }
 
 #[test]

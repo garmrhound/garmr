@@ -16,7 +16,7 @@ use garmr::{
 use super::{empty_dir, env, logged_notices, old_name_in, temp_file};
 
 const ANTHROPIC_KEY: &str = "sk-ant-alias-secret";
-const DATABASE_URL: &str = "postgres://garmr:alias-secret@db.internal/garmr";
+const DATABASE_URL: &str = "postgres://garmr:alias-secret@db.internal/garmr?sslmode=verify-full";
 
 fn config_toml(extra: &str) -> String {
     format!("[server]\nlisten_addr = \"127.0.0.1:8080\"\n{extra}")

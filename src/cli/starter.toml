@@ -54,7 +54,8 @@ catalog = "anthropic"
 
 # Where keys, budgets and spend live.
 # - DATABASE_URL set: Postgres (durable). Add [database] only to change its
-#   defaults (docs/operations.md).
+#   defaults (docs/operations.md). A server that isn't local needs
+#   ?sslmode=verify-full in the URL, or allow_insecure_tls = true here.
 # - DATABASE_URL unset: in memory, lost on restart. A config file runs that
 #   way only with GARMR_ALLOW_EPHEMERAL=1, so a deployment that lost its
 #   URL never starts in memory by accident.

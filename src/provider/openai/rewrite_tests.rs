@@ -618,7 +618,7 @@ fn providers(default: bool) -> Providers {
     let config = Config::parse(&source, |name| match name {
         ANTHROPIC_API_KEY_ENV => Some("sk-ant-test".to_string()),
         "OPENAI_API_KEY" => Some("sk-openai-test".to_string()),
-        DATABASE_URL_ENV => Some("postgres://unused/garmr".to_string()),
+        DATABASE_URL_ENV => Some("postgres://localhost/unused".to_string()),
         _ => None,
     })
     .unwrap();

@@ -18,12 +18,12 @@ mod snapshot;
 mod spend;
 mod writer;
 
-use std::{net::IpAddr, str::FromStr, time::Duration};
+use std::{str::FromStr, time::Duration};
 
 use sqlx::{
     Connection, PgConnection, PgPool,
     migrate::{MigrateError, Migrator},
-    postgres::{PgConnectOptions, PgPoolOptions, PgSslMode},
+    postgres::{PgConnectOptions, PgPoolOptions},
 };
 
 pub use gate::PgBudgetGate;
@@ -275,32 +275,6 @@ async fn set_timeouts(conn: &mut PgConnection, timeout: &str) -> Result<(), sqlx
     Ok(())
 }
 
-/// Whether `url` lets the connection to a non-local server go unprotected:
-/// `sslmode` is `disable`, `allow` or `prefer` (the default, which silently
-/// falls back to plain text), or `require`, which encrypts but doesn't check
-/// the server's certificate, so anyone on the path can pose as the server.
-/// Only `verify-ca` and `verify-full` pass. A malformed URL answers `false`;
-/// connecting reports it.
-#[must_use]
-pub fn is_cleartext_remote(url: &str) -> bool {
-    let Ok(options) = PgConnectOptions::from_str(url) else {
-        return false;
-    };
-    let host = options.get_host();
-    let local = options.get_socket().is_some()
-        || host.starts_with('/')
-        || host.eq_ignore_ascii_case("localhost")
-        || host
-            .trim_matches(['[', ']'])
-            .parse::<IpAddr>()
-            .is_ok_and(|ip| ip.is_loopback());
-    let verified = matches!(
-        options.get_ssl_mode(),
-        PgSslMode::VerifyCa | PgSslMode::VerifyFull
-    );
-    !local && !verified
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -333,30 +307,6 @@ mod tests {
                 *expected != Fault::Other,
                 "{error:?}"
             );
-        }
-    }
-
-    #[test]
-    fn only_a_remote_server_without_verified_tls_is_cleartext() {
-        let cases = [
-            ("postgres://u:p@db.internal/garmr", true),
-            ("postgres://u:p@db.internal/garmr?sslmode=prefer", true),
-            ("postgres://u:p@10.0.0.5/garmr?sslmode=disable", true),
-            ("postgres://u:p@db.internal/garmr?sslmode=require", true),
-            ("postgres://u:p@db.internal/garmr?sslmode=verify-ca", false),
-            (
-                "postgres://u:p@db.internal/garmr?sslmode=verify-full",
-                false,
-            ),
-            ("postgres://u:p@localhost/garmr", false),
-            ("postgres://u:p@127.0.0.1/garmr", false),
-            ("postgres://u:p@[::1]/garmr", false),
-            ("postgres://u:p@%2Fvar%2Frun%2Fpostgresql/garmr", false),
-            ("not a url", false),
-        ];
-
-        for (url, expected) in cases {
-            assert_eq!(is_cleartext_remote(url), expected, "{url}");
         }
     }
 }

@@ -68,7 +68,7 @@ max_output_tokens = {OLLAMA_MAX_OUTPUT}
     let config = Config::parse(&source, |name| match name {
         ANTHROPIC_API_KEY_ENV => Some("sk-ant-unused".to_string()),
         OPENAI_KEY_ENV => Some(OPENAI_KEY.to_string()),
-        DATABASE_URL_ENV => Some("postgres://unused/garmr".to_string()),
+        DATABASE_URL_ENV => Some("postgres://localhost/unused".to_string()),
         _ => None,
     })
     .expect("test config is valid");

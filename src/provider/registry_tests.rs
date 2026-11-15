@@ -21,7 +21,7 @@ fn config() -> Config {
     );
     Config::parse(&source, |name| match name {
         ANTHROPIC_API_KEY_ENV => Some("sk-ant-test".to_string()),
-        DATABASE_URL_ENV => Some("postgres://unused/garmr".to_string()),
+        DATABASE_URL_ENV => Some("postgres://localhost/unused".to_string()),
         _ => None,
     })
     .unwrap()
@@ -122,7 +122,7 @@ fn with_openai() -> Config {
          base_url = \"http://127.0.0.1:8000/v1\"\n";
     let mut config = Config::parse(source, |name| match name {
         ANTHROPIC_API_KEY_ENV => Some("sk-ant-test".to_string()),
-        DATABASE_URL_ENV => Some("postgres://unused/garmr".to_string()),
+        DATABASE_URL_ENV => Some("postgres://localhost/unused".to_string()),
         "OPENAI_API_KEY" => Some("sk-openai-test".to_string()),
         _ => None,
     })

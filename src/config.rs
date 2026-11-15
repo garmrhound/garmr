@@ -19,6 +19,7 @@ use crate::{
     toml_error::RedactedParseError,
 };
 
+mod database_tls;
 mod providers;
 
 /// Names the config file.
@@ -372,6 +373,18 @@ pub struct DatabaseConfig {
     pub outage_buffer_entries: usize,
     /// Applied at startup while the database has no orgs.
     pub seed_file: Option<PathBuf>,
+    /// `[database] allow_insecure_tls`: the URL may reach a non-local
+    /// server without `sslmode=verify-full` or `verify-ca`.
+    pub allow_insecure_tls: bool,
+}
+
+impl DatabaseConfig {
+    /// Whether the URL reaches a non-local server without verified TLS:
+    /// only possible with [`Self::allow_insecure_tls`], and worth a warning.
+    #[must_use]
+    pub fn is_cleartext_remote(&self) -> bool {
+        database_tls::is_cleartext_remote(self.url.expose())
+    }
 }
 
 // ---- Raw file shape (before validation) ----
@@ -448,6 +461,7 @@ struct FileDatabase {
     settle_queue_entries: Option<usize>,
     outage_buffer_entries: Option<usize>,
     seed_file: Option<PathBuf>,
+    allow_insecure_tls: Option<bool>,
 }
 
 impl Config {
@@ -962,6 +976,8 @@ fn validate_database(raw: FileDatabase, url: Secret) -> Result<DatabaseConfig, C
             "database.seed_file must not be empty".to_string(),
         ));
     }
+    let allow_insecure_tls = raw.allow_insecure_tls.unwrap_or(false);
+    database_tls::require_verified_tls(url.expose(), allow_insecure_tls)?;
     Ok(DatabaseConfig {
         url,
         max_connections,
@@ -986,6 +1002,7 @@ fn validate_database(raw: FileDatabase, url: Secret) -> Result<DatabaseConfig, C
             OUTAGE_BUFFER_ENTRIES,
         )?,
         seed_file: raw.seed_file,
+        allow_insecure_tls,
     })
 }
 
@@ -1016,3 +1033,7 @@ mod mode_tests;
 #[cfg(test)]
 #[path = "config/single_port_tests.rs"]
 mod single_port_tests;
+
+#[cfg(test)]
+#[path = "config/database_tests.rs"]
+mod database_tests;

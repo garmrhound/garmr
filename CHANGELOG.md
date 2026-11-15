@@ -1,0 +1,9 @@
+# Changelog
+
+All notable changes to Garmr are listed here. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
+
+## [Unreleased]
+
+### Changed
+
+- **Breaking:** a remote `DATABASE_URL` without `sslmode=verify-full` or `verify-ca` is now refused at startup, and by `garmr check` (exit 1), with a message that never repeats the URL. Set `[database] allow_insecure_tls = true` in the config file to keep the old behaviour: Garmr then starts and warns once, as before. Remote means anything but a loopback address, `localhost` or a Unix socket, so a local Postgres or the Cloud SQL Auth Proxy on loopback needs nothing. There is no environment variable for the opt-out, because configuration from the environment alone is for ephemeral mode. A durable setup that is only `DATABASE_URL`, with no config file, and reaches a remote server without verified TLS must now add a config file with the opt-out, or use `sslmode=verify-full`. The bundled `config/gateway.compose.toml` sets the opt-out for the compose Postgres, which has no TLS; never copy that line to a deployment. See [database TLS](docs/operations.md#database-tls).

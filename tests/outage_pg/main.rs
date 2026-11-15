@@ -474,7 +474,7 @@ async fn keys_keep_working_through_an_outage(pool: PgPool) {
     );
     let config = Config::parse(&source, |name| match name {
         ANTHROPIC_API_KEY_ENV => Some("sk-ant-test".into()),
-        DATABASE_URL_ENV => Some("postgres://unused/garmr".into()),
+        DATABASE_URL_ENV => Some("postgres://localhost/unused".into()),
         _ => None,
     })
     .expect("config");

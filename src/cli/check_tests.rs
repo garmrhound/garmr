@@ -5,7 +5,8 @@ use crate::config::{ALLOW_EPHEMERAL_ENV, ANTHROPIC_API_KEY_ENV};
 
 const ANTHROPIC_KEY: &str = "sk-ant-secret-value-1";
 const OLLAMA_KEY: &str = "ollama-secret-value-2";
-const DATABASE_URL: &str = "postgres://garmr:db-secret-value-3@db.internal/garmr";
+const DATABASE_URL: &str =
+    "postgres://garmr:db-secret-value-3@db.internal/garmr?sslmode=verify-full";
 const PINNED_DEV_KEY: &str =
     "sk-garmr-00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff";
 
@@ -359,6 +360,79 @@ fn ephemeral_settings_are_refused_in_durable_mode() {
         format!("{error:#}").contains("GARMR_DEV_DAILY_USD"),
         "{error:#}"
     );
+}
+
+const UNVERIFIED_DATABASE_URL: &str = "postgres://garmr:db-secret-value-4@db.internal/garmr";
+const DATABASE_OPT_OUT: &str = "[database]\nallow_insecure_tls = true\n";
+
+fn tls_warnings(report: &CheckReport) -> Vec<&str> {
+    report
+        .warnings
+        .iter()
+        .map(String::as_str)
+        .filter(|warning| warning.contains("verified TLS"))
+        .collect()
+}
+
+#[test]
+fn a_remote_database_without_verified_tls_is_an_error_that_echoes_no_part_of_the_url() {
+    // Arrange
+    let path = file("");
+    let env = env(&[(DATABASE_URL_ENV, UNVERIFIED_DATABASE_URL)]);
+
+    // Act
+    let error = check(Some(&path), env, no_default_file).unwrap_err();
+
+    // Assert
+    let message = format!("{error:#}");
+    assert!(message.contains("invalid configuration"), "{message}");
+    assert!(message.contains("verified TLS"), "{message}");
+    assert!(message.contains("allow_insecure_tls"), "{message}");
+    for part in ["db-secret-value-4", "db.internal"] {
+        assert!(!message.contains(part), "{message}");
+    }
+}
+
+#[test]
+fn the_opt_out_lets_the_check_pass_and_warns_that_the_database_link_is_unprotected() {
+    // Arrange
+    let path = file(DATABASE_OPT_OUT);
+    let env = env(&[(DATABASE_URL_ENV, UNVERIFIED_DATABASE_URL)]);
+
+    // Act
+    let report = check(Some(&path), env, no_default_file).unwrap();
+
+    // Assert
+    let warnings = tls_warnings(&report);
+    assert_eq!(warnings.len(), 1, "{:?}", report.warnings);
+    assert!(warnings[0].contains("allow_insecure_tls"), "{warnings:?}");
+    let text = report.to_string();
+    for part in ["db-secret-value-4", "db.internal"] {
+        assert!(!text.contains(part), "{text}");
+    }
+}
+
+#[test]
+fn a_verified_or_local_database_gets_no_tls_warning_even_with_the_opt_out() {
+    for (extra, url) in [
+        ("", DATABASE_URL),
+        (DATABASE_OPT_OUT, DATABASE_URL),
+        (DATABASE_OPT_OUT, "postgres://garmr@127.0.0.1/garmr"),
+    ] {
+        // Arrange
+        let path = file(extra);
+
+        // Act
+        let report = check(
+            Some(&path),
+            env(&[(DATABASE_URL_ENV, url)]),
+            no_default_file,
+        )
+        .unwrap();
+
+        // Assert
+        assert!(tls_warnings(&report).is_empty(), "{:?}", report.warnings);
+    }
 }
 
 #[test]

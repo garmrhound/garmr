@@ -1,6 +1,6 @@
 use super::*;
 
-pub(super) const DB_URL: &str = "postgres://garmr:pw@db.internal/garmr";
+pub(super) const DB_URL: &str = "postgres://garmr:pw@db.internal/garmr?sslmode=verify-full";
 
 /// Both required secrets, set directly.
 pub(super) fn env_with_secrets(name: &str) -> Option<String> {
@@ -257,7 +257,10 @@ fn secret_from_env_is_trimmed() {
 fn secrets_can_come_from_files() {
     // Arrange
     let api_key = TempFile::with("api-key", b"sk-ant-from-file\n");
-    let database_url = TempFile::with("db-url", b"postgres://from-file/garmr\n");
+    let database_url = TempFile::with(
+        "db-url",
+        b"postgres://from-file/garmr?sslmode=verify-full\n",
+    );
     let env = |name: &str| match name {
         "ANTHROPIC_API_KEY_FILE" => Some(api_key.path()),
         "DATABASE_URL_FILE" => Some(database_url.path()),
@@ -274,7 +277,7 @@ fn secrets_can_come_from_files() {
     );
     assert_eq!(
         config.database().unwrap().url.expose(),
-        "postgres://from-file/garmr"
+        "postgres://from-file/garmr?sslmode=verify-full"
     );
 }
 
