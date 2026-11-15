@@ -170,7 +170,12 @@ fn ephemeral_only_variables_are_refused_in_durable_mode() {
     // Arrange
     let none = refuse_in_durable_mode(env(&[]));
 
-    for name in [SEED_FILE_ENV, DEV_KEY_ENV, DEV_DAILY_USD_ENV] {
+    for name in [
+        SEED_FILE_ENV,
+        DEV_KEY_ENV,
+        DEV_DAILY_USD_ENV,
+        ALLOW_EPHEMERAL_ENV,
+    ] {
         // Act
         let message = refuse_in_durable_mode(env(&[(name, PINNED)]))
             .expect_err("refused")

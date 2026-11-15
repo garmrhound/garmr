@@ -336,7 +336,7 @@ The design inputs for 4b and 5 are already in this PRD: Developer experience, Ar
 
 **Before the repo goes public** (m4b Tasks 15 and 21)
 - Enable GitHub private vulnerability reporting (Settings > Security).
-- Fill in the conduct contact placeholder in `CODE_OF_CONDUCT.md` and the organisation placeholder in `MAINTAINERS.md`.
+- Fill in the conduct contact placeholder in `CODE_OF_CONDUCT.md`. (`MAINTAINERS.md` says "Independent", decided 2026-11-15.)
 - Open a test PR with an unsigned commit to confirm the DCO job fails.
 - Scorecard's SARIF upload needs code scanning, which a private repo gets only with GitHub Advanced Security: until the repo is public that step fails.
 

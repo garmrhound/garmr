@@ -6,7 +6,7 @@ Maintainers review and merge changes, cut releases and handle security reports. 
 
 | GitHub | Role | Areas | Organisation |
 |---|---|---|---|
-| [garmrhound](https://github.com/garmrhound) | Lead maintainer | Everything | **[PLACEHOLDER: the maintainer fills this in, or writes "Independent"]** |
+| [garmrhound](https://github.com/garmrhound) | Lead maintainer | Everything | Independent |
 
 Garmr has one maintainer. The goal is maintainers from at least two organisations (see GOVERNANCE.md).
 

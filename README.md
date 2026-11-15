@@ -64,7 +64,7 @@ read -rs ANTHROPIC_API_KEY && export ANTHROPIC_API_KEY
 ./target/release/garmr
 ```
 
-At startup Garmr makes one dev key (org, team, developer and key all named `dev`) with a $5 daily hard cap, and prints the key once to **stderr**, never to the JSON log on stdout. `GARMR_DEV_KEY` pins a key instead (it must have `garmr keygen`'s shape), and `GARMR_DEV_DAILY_USD` changes the cap (`0` refuses everything). To load your own orgs, keys and budgets into memory instead, set `GARMR_SEED_FILE` to a seed file and `GARMR_ALLOW_EPHEMERAL=1`. A config file without a database also needs `GARMR_ALLOW_EPHEMERAL=1`, so a deployment that lost its `DATABASE_URL` never starts in memory by accident.
+At startup Garmr makes one dev key (org, team, developer and key all named `dev`) with a $5 daily hard cap, and prints the key once to **stderr**, never to the JSON log on stdout. Container runtimes (`docker logs`, Kubernetes pod logs) keep stderr with stdout, so anyone who can read the container's logs can read that key: beyond a local trial, set `GARMR_DEV_KEY` yourself. `GARMR_DEV_KEY` pins a key instead (it must have `garmr keygen`'s shape), and `GARMR_DEV_DAILY_USD` changes the cap (`0` refuses everything). To load your own orgs, keys and budgets into memory instead, set `GARMR_SEED_FILE` to a seed file and `GARMR_ALLOW_EPHEMERAL=1`. A config file without a database also needs `GARMR_ALLOW_EPHEMERAL=1`, so a deployment that lost its `DATABASE_URL` never starts in memory by accident.
 
 What ephemeral mode can't do:
 
@@ -179,7 +179,7 @@ Gateway keys are no longer listed in this file. A config that still has a `[[key
 | `GARMR_ALLOW_EPHEMERAL` | Ephemeral mode only. `1` (exactly) to run a config file, or `GARMR_SEED_FILE`, without a database. Any other value is an error. |
 | `GARMR_DEV_KEY` | Ephemeral mode only. Pins the dev key, which must have `garmr keygen`'s shape (`sk-garmr-` and 64 hex digits). Unset, a key is generated at startup and printed once to stderr. Never logged. |
 | `GARMR_DEV_DAILY_USD` | Ephemeral mode only. The dev key's daily hard cap in dollars, exact (default `5`; `0` allowed). |
-| `GARMR_SEED_FILE` | Ephemeral mode only. A seed file loaded into memory in place of the dev key; needs `GARMR_ALLOW_EPHEMERAL=1`, and is refused alongside `GARMR_DEV_KEY` or `GARMR_DEV_DAILY_USD`. With a database, use `database.seed_file`: Garmr refuses to start if this or either dev variable is set in durable mode. |
+| `GARMR_SEED_FILE` | Ephemeral mode only. A seed file loaded into memory in place of the dev key; needs `GARMR_ALLOW_EPHEMERAL=1`, and is refused alongside `GARMR_DEV_KEY` or `GARMR_DEV_DAILY_USD`. With a database, use `database.seed_file`: Garmr refuses to start if this, either dev variable or `GARMR_ALLOW_EPHEMERAL` is set in durable mode. |
 | `GARMR_CONFIG` | Path to the config file. `GATEWAY_CONFIG` is the deprecated name, still read with a warning until 1.0; setting both to different files is an error. |
 | `GARMR_LISTEN_ADDR` | Optional. Replaces `server.listen_addr`, such as `0.0.0.0:8080`. |
 | `PORT` | Optional. The listen port, as container platforms set it. It replaces only the port of the address (`GARMR_LISTEN_ADDR`, else `server.listen_addr`, else `127.0.0.1`), so it never widens the bind. |

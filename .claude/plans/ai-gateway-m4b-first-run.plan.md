@@ -49,6 +49,13 @@ Today a first request needs Postgres, a config file, a seed file and an Anthropi
      - a pass edits wording meant only for the maintainer, never deleting history;
      - `.gitignore` covers `.claude/settings.local.json` and any local session or memory files.
 
+9. **After Wave 1** (decided by the user, 2026-11-15):
+   - `MAINTAINERS.md` lists the maintainer as "Independent".
+   - The ephemeral-only variables are refused in durable mode, never warned about and ignored: `GARMR_DEV_KEY` (and `_FILE`), `GARMR_DEV_DAILY_USD`, `GARMR_SEED_FILE` and `GARMR_ALLOW_EPHEMERAL`.
+   - The generated dev key keeps going to stderr. The docs say container runtimes store stderr with stdout, and recommend `GARMR_DEV_KEY` beyond a local trial.
+   - The CI and release workflows merge before the repo is public. The Scorecard upload, and possibly the arm64 release jobs, fail until it is.
+   - Still open: what `GARMR_DEV_DAILY_USD=0` should mean for free models, and how the PRD's strict latency target is defined.
+
 ## Design
 
 ### Store modes
@@ -486,7 +493,7 @@ Eight branches built in parallel worktrees: Tasks 2, 6, 8, 11 with 12 (first par
   - **CONTRIBUTING asks outside contributors** to record deferred findings in the pull request description; only the maintainer edits the plan's Review follow-ups.
   - **`CODE_OF_CONDUCT.md`'s contact slot** holds a marked placeholder plus an interim route through GitHub's "Report a vulnerability": GitHub has no separate private channel for conduct reports.
 - **Not yet run:** "the DCO check fails on an unsigned commit in a test PR". The repository is private and nothing was pushed; equivalent local tests pass, including against real unsigned history.
-- **For the maintainer, before going public** (also in the PRD): enable private vulnerability reporting in Settings > Security; fill in the `CODE_OF_CONDUCT.md` contact and the `MAINTAINERS.md` organisation placeholders.
+- **For the maintainer, before going public** (also in the PRD): enable private vulnerability reporting in Settings > Security; fill in the `CODE_OF_CONDUCT.md` contact placeholder (`MAINTAINERS.md` says "Independent", decided 2026-11-15).
 - **For Task 16:** `SECURITY.md` and `CONTRIBUTING.md` point at the README's "Not there yet". If those caveats move to `docs/limitations.md`, update both links.
 
 ### Tasks 17a and 18a (2026-11-15): stub upstream and benchmark

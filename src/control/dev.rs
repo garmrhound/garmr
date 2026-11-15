@@ -153,16 +153,22 @@ fn daily_limit(text: &str) -> Result<Micros, DevError> {
 }
 
 /// Refuses the ephemeral-only variables in durable mode, where they would
-/// be silently ignored.
+/// be silently ignored: the dev key, its cap, the seed path and the
+/// ephemeral opt-in.
 ///
 /// # Errors
 /// [`DevError::DurableMode`] naming the first one set.
 pub fn refuse_in_durable_mode(env: impl Fn(&str) -> Option<String>) -> Result<(), DevError> {
     let dev_key_file = format!("{DEV_KEY_ENV}_FILE");
-    let set = [SEED_FILE_ENV, DEV_KEY_ENV, DEV_DAILY_USD_ENV]
-        .into_iter()
-        .find(|name| env(name).is_some())
-        .or_else(|| env(&dev_key_file).is_some().then_some(DEV_KEY_ENV));
+    let set = [
+        SEED_FILE_ENV,
+        DEV_KEY_ENV,
+        DEV_DAILY_USD_ENV,
+        ALLOW_EPHEMERAL_ENV,
+    ]
+    .into_iter()
+    .find(|name| env(name).is_some())
+    .or_else(|| env(&dev_key_file).is_some().then_some(DEV_KEY_ENV));
     match set {
         Some(name) => Err(DevError::DurableMode(name)),
         None => Ok(()),
