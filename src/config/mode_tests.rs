@@ -499,7 +499,7 @@ fn without_a_file_both_keys_add_both_providers() {
 
 #[test]
 fn without_a_file_the_openai_key_may_come_from_its_file_variable() {
-    let key = TempFile::with("openai-key", b"sk-openai-from-file\n");
+    let key = TempFile::with("zero-config-openai-key", b"sk-openai-from-file\n");
     let path = key.path();
     let env = move |name: &str| (name == "OPENAI_API_KEY_FILE").then(|| path.clone());
 
