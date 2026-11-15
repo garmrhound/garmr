@@ -99,6 +99,10 @@ const KEYS_MOVED: &str = "[[keys]] is no longer read from the gateway config: ke
      the database. Move each entry to the seed file ([database] seed_file; see \
      config/seed.example.toml), giving it a label and naming its org, team and developer";
 
+const EXTENSIONS_PLANNED: &str = "[[extensions]] is not read yet: extensions are planned for \
+     milestone 5 (the draft config shape is in docs/adr/0005-extensions-config.md). Remove the \
+     [[extensions]] entries to start";
+
 /// Underlying causes are exposed via `source()`, not repeated in the message,
 /// so printing the chain with `{:#}` shows each cause once.
 #[derive(Debug, thiserror::Error)]
@@ -377,6 +381,9 @@ struct FileConfig {
     metrics: Option<FileMetrics>,
     /// Only so an old config gets a helpful error instead of "unknown field".
     keys: Option<toml::Value>,
+    /// Only so a config written from the ADR 0005 draft gets a pointer to
+    /// milestone 5 instead of "unknown field". Never read.
+    extensions: Option<toml::Value>,
 }
 
 #[derive(Deserialize)]
@@ -467,6 +474,9 @@ impl Config {
         })?;
         if file.keys.is_some() {
             return Err(ConfigError::Invalid(KEYS_MOVED.to_string()));
+        }
+        if file.extensions.is_some() {
+            return Err(ConfigError::Invalid(EXTENSIONS_PLANNED.to_string()));
         }
         let (upstream, providers) = providers::validate(file.upstream, file.providers, &env)?;
         let listen_addr = listen_addr(file.server.map(|server| server.listen_addr), &env)?;

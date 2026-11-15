@@ -175,6 +175,30 @@ fn keys_in_the_config_file_get_a_pointer_to_the_seed_file() {
 }
 
 #[test]
+fn extensions_in_the_config_file_are_refused_as_planned_for_milestone_5() {
+    let source = config_toml(
+        "[[extensions]]\nslot = \"guardrail\"\nurl = \"http://10.0.0.7:9000/secret-path\"\n\
+         timeout_ms = 50\non_failure = \"deny\"\ncapabilities = [\"read_prompt\"]\n",
+    );
+
+    let message = assert_invalid(&source);
+
+    assert!(message.contains("[[extensions]]"), "{message}");
+    assert!(message.contains("milestone 5"), "{message}");
+    assert!(message.contains("docs/adr/0005"), "{message}");
+    assert!(!message.contains("secret-path"), "{message}");
+}
+
+#[test]
+fn an_empty_extensions_table_is_refused_too() {
+    let source = format!("extensions = []\n{}", config_toml(""));
+
+    let message = assert_invalid(&source);
+
+    assert!(message.contains("milestone 5"), "{message}");
+}
+
+#[test]
 fn upstream_settings_override_defaults() {
     let source = config_toml(
         "[upstream]\nbase_url = \"http://localhost:9999\"\n\
