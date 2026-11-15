@@ -61,7 +61,7 @@ Garmr logs each path it doesn't serve as "no such route" (method and path; at mo
 |---|---|
 | `POST /v1/messages?beta=true` | Proxied and metered. The query isn't forwarded (Garmr's upstream URL is fixed); betas travel in the `anthropic-beta` header, which is. |
 | `POST /v1/messages/count_tokens` | `404`. Optional: Claude Code falls back to an estimate, so `/context` shows approximate counts. |
-| `GET /v1/models` | Only with `CLAUDE_CODE_ENABLE_GATEWAY_MODEL_DISCOVERY=1`; `404`, so leave it off. |
+| `GET /v1/models` | Served (gateway key). With `anthropic-version`, as Claude Code sends it, the reply is Anthropic's list of the models `/v1/messages` serves (`anthropic`'s built-in catalog). So `CLAUDE_CODE_ENABLE_GATEWAY_MODEL_DISCOVERY=1` can be turned on. `limit`, `after_id` and `before_id` are ignored: one page, `has_more` false. See [listing models](#listing-models). |
 | `HEAD /api/hello` | `404`; a connection warmer, harmless to refuse. Once per session. |
 
 Seen in practice (November 2026): a session sends only `POST /v1/messages?beta=true` and `HEAD /api/hello`. Many of its requests are small non-streaming calls to the fast model (titles, summaries), besides the conversation itself.
@@ -149,6 +149,17 @@ A stream that ends without that chunk is charged its estimate, and its record is
 | Provider unreachable, timed out, or its key rejected (401/403) | 502 or 504 | `server_error` | the provider's key is never named |
 | Hosted provider's own error (OpenAI) | as sent | as sent | passed through |
 | Self-hosted provider's error (vLLM, Ollama) | as sent | `upstream_error` / `rate_limit_exceeded`, `client_error` or `server_error` | the provider's text is never shown |
+
+## Listing models
+
+`GET /v1/models` takes a gateway key, like every `/v1` route. The shape follows the client:
+
+- **With an `anthropic-version` header** (every Anthropic SDK sends one), the body is Anthropic's list: `data` entries with `type: "model"`, `id`, `display_name` and `created_at`, plus `has_more` (always `false`), `first_id` and `last_id`. It lists the models `/v1/messages` serves, which are the `anthropic` provider's catalog models, and none when `anthropic` isn't configured. Errors are in Anthropic's shape.
+- **Without that header**, the body is OpenAI's list: `object: "list"`, each entry with `id`, `object: "model"`, `created: 0` and `owned_by` set to the provider's slug. It lists every model `/v1/chat/completions` routes by name: each OpenAI Chat provider's configured and catalog models. Errors are in OpenAI's shape (`401 invalid_api_key`).
+
+Release dates are unknown, so `created` is `0` and `created_at` is `1970-01-01T00:00:00Z`. Only listed names appear. A provider with `unlisted_models = "forward"` shows only its listed models, though it also accepts any other valid name. Dated snapshots (`<model>-YYYY-MM-DD`) and Ollama spellings also route but are not listed. Everything comes in one page: `limit`, `after_id` and `before_id` are ignored, and `GET /v1/models/{id}` is not served (`404`).
+
+The list comes from configuration alone: no provider is called, nothing is recorded or held, and no base URL or key appears.
 
 ## Reason codes
 
@@ -251,4 +262,4 @@ An agent on a managed platform that calls Claude through the Anthropic SDK works
 - **Providers beyond the launch set** (OpenAI, vLLM, Ollama). DeepSeek is next; the rest follow one at a time ([operations](operations.md#providers)).
 - **Tools that send requests from their vendor's cloud**, not from the developer's machine: they can't reach a Garmr on a private network.
 - **Claude through Vertex AI or Bedrock** (milestone 8).
-- **Endpoints other than `POST /v1/messages`, `POST /v1/chat/completions` and `GET /garmr/v1/budget`**: token counting, the model list, the Responses API, embeddings, Message Batches and Files get `404`.
+- **Endpoints other than `POST /v1/messages`, `POST /v1/chat/completions`, `GET /v1/models` and `GET /garmr/v1/budget`**: token counting, a single model (`GET /v1/models/{id}`), the Responses API, embeddings, Message Batches and Files get `404`.

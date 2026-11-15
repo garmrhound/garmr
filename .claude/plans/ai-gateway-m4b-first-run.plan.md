@@ -3,7 +3,7 @@
 **Source PRD**: `.claude/prds/ai-gateway.prd.md`
 **Selected Milestone**: 4b. First run and developer experience
 **Complexity**: Large. Postgres becomes optional, which touches config, startup and every store-backed trait. A new CLI surface and two new response surfaces (`/v1/models`, the cost header). The user-facing vocabulary is renamed with aliases, and the release and community engineering starts from nothing (there is no `.github/` yet).
-**Status**: IN PROGRESS. Confirmed by the user on 2026-11-15, with Decision 8 as recommended. Task 1 next.
+**Status**: IN PROGRESS. Confirmed by the user on 2026-11-15, with Decision 8 as recommended. Task 1 and Wave 1 done (see Progress); Wave 2 next: Tasks 3, 4, 5, 7, 9 and 10.
 
 ## Summary
 
@@ -55,9 +55,9 @@ Today a first request needs Postgres, a config file, a seed file and an Anthropi
 
 | | Ephemeral (`DATABASE_URL` unset) | Durable (`DATABASE_URL` set) |
 |---|---|---|
-| `KeyStore` | `ControlCache` over a `ControlSnapshot` built in memory: the dev key, or a seed (needs `GARMR_ALLOW_EPHEMERAL=1`) | as today |
+| `KeyStore` | `ControlCache` over a `ControlSnapshot` built in memory: the dev key, or a seed from `GARMR_SEED_FILE` (needs `GARMR_ALLOW_EPHEMERAL=1`) | as today |
 | `BudgetGate` | `MemoryBudgetGate`: the same `store::check` rule over in-memory counters (the ones `Outage` keeps today, extracted) | `PgBudgetGate` |
-| `UsageSink` | logs plus metrics (`MetricsSink` over a log-only sink) | ledger, logs plus metrics |
+| `UsageSink` | logs plus metrics (`MetricsSink` over `MemorySink`, which logs and settles into the memory counters) | ledger, logs plus metrics |
 | Admin API | `[admin]` refused at config load | as today |
 | Signals | startup banner, `garmr_store_mode{mode="ephemeral"}`, `x-garmr-store: ephemeral` on every response | `garmr_store_mode{mode="durable"}` |
 
@@ -153,8 +153,8 @@ Each task is test-first (RED, then GREEN) with Arrange-Act-Assert tests. 🔒 ma
   - Extract the in-memory spend counters from `Outage` into a shared type.
   - Write `MemoryBudgetGate`, which admits and settles with `store::check`.
   - Build the dev identity and snapshot (`GARMR_DEV_KEY` or a generated key, the daily cap from Decision 2).
-  - Add a log-only `UsageSink`.
-  - A seed file loads into a memory snapshot only with `GARMR_ALLOW_EPHEMERAL=1`.
+  - Add an ephemeral `UsageSink` (built as `MemorySink`: it logs and also settles into the memory counters, so strict holds are released; see Progress).
+  - A seed file (`GARMR_SEED_FILE`) loads into a memory snapshot only with `GARMR_ALLOW_EPHEMERAL=1`.
 - **Mirror**: `PgBudgetGate`'s outage path, `tests/common/gate.rs` `FakeGate`.
 - **Validate**:
   - unit tests: hold, settle and release are exact; a refusal holds nothing; strict refuses at the cap; daily reset at UTC midnight;
@@ -190,7 +190,7 @@ Each task is test-first (RED, then GREEN) with Arrange-Act-Assert tests. 🔒 ma
   - `check` exits 1 on an invalid config.
 
 #### Task 6: `GET /v1/models` 🔒
-- **Action**: Gateway-key auth. Lists the models the caller can route: configured models and catalog models per provider. A forwarding provider shows as one entry with a note in the docs. The shape depends on the request:
+- **Action**: Gateway-key auth. Lists the models the caller can route: configured models and catalog models per provider. A forwarding provider shows only its listed models (what it forwards is open-ended), as `docs/clients.md` says. The shape depends on the request:
   - with an `anthropic-version` header, Anthropic's (`data[].type = "model"`, `has_more`, `first_id`, `last_id`);
   - otherwise, OpenAI's (`object: "list"`, `data[].owned_by` = provider slug).
 - **Validate**:
@@ -253,9 +253,9 @@ Each task is test-first (RED, then GREEN) with Arrange-Act-Assert tests. 🔒 ma
 #### Task 12: Code hygiene for release
 - **Action**:
   - Add `#![forbid(unsafe_code)]` to `lib.rs` and `main.rs`; there is no `unsafe` today.
-  - The MSRV policy is latest stable minus two. Today that means `rust-version = "1.97"` (stable 1.99.1), from the 1.94 now in `Cargo.toml`.
+  - The MSRV policy is latest stable minus two. Today that means `rust-version = "1.98"` (stable 1.100.0, released 2026-11-09), from the 1.94 that was in `Cargo.toml`.
   - Add `CHANGELOG.md` (Keep a Changelog). It starts at 0.1.0 and sums up milestones 1 to 4b.
-- **Validate**: `cargo +1.97 check --all-targets` passes; the full validation passes.
+- **Validate**: `cargo +1.98 check --all-targets` passes; the full validation passes.
 
 #### Task 13: CI on every PR
 - **Action**:
@@ -263,6 +263,7 @@ Each task is test-first (RED, then GREEN) with Arrange-Act-Assert tests. 🔒 ma
   - `scorecard.yml`: the OpenSSF Scorecard.
   - `dependabot.yml`: Cargo, GitHub Actions and Docker.
   - Actions pinned by commit SHA, with least-privilege `permissions:`.
+  - Once Task 17 lands, uncomment the `first-run` job in `ci.yml` and add `first-run` to the `ci` job's `needs`.
 - **Validate**: a PR on a branch goes green. Scorecard's results are reviewed, and the real issues are fixed or recorded here.
 
 #### Task 14: Signed multi-arch releases 🔒
@@ -346,7 +347,7 @@ cargo clippy --all-targets -- -D warnings
 cargo test
 cargo llvm-cov --ignore-filename-regex 'src/main\.rs' --fail-under-lines 80
 cargo deny check
-cargo +1.97 check --all-targets                       # MSRV
+cargo +1.98 check --all-targets                       # MSRV
 scripts/check-diagrams.sh
 scripts/first-run.sh                                  # fresh clone to first request, stub upstream
 ANTHROPIC_API_KEY=... scripts/smoke-test.sh           # durable mode unchanged (run by the user)
@@ -410,8 +411,112 @@ Two parts:
 **Left as is (LOW):**
 - `PORT=+8080` is accepted (`u16::from_str`); it's harmless.
 - A non-UTF-8 `GARMR_CONFIG` counts as unset.
-- The README and `garmr help` still say `DATABASE_URL` is required. That stays true until Task 2 wires ephemeral mode, which updates them.
+- The README and `garmr help` still say `DATABASE_URL` is required. That stays true until Task 2 wires ephemeral mode, which updates them. **Fixed:** `garmr help` in Task 2, the README in the Wave 1 merge's docs pass.
+
+### Wave 1 (2026-11-15)
+Eight branches built in parallel worktrees: Tasks 2, 6, 8, 11 with 12 (first part), 13 and 14, 15, 17a and 18a, and two Task 19 items. Each agent recorded the CLAUDE.md, README and plan changes it needed; they were applied after the merge.
+
+### Task 2 (2026-11-15): done
+- **Built:**
+  - `store/spend.rs`: `SpendCounters`, the in-memory counters moved out of `Outage`, shared by the outage path and ephemeral mode.
+  - `store/memory.rs`: `MemoryBudgetGate` (the same `gate::plan`, `check_for` and `check` rule as `PgBudgetGate`, against `SpendCounters`) and `MemorySink`, from `memory_store(cache, default_tool_uses)`.
+  - `control/dev.rs`: `EphemeralSource::from_env`, `DevKey` (pinned or generated), `dev_snapshot`, `refuse_in_durable_mode`.
+  - `Seed::snapshot` (`admin/seed/memory.rs`): a validated seed into a `ControlSnapshot`, no audit, versions without `effective_from` starting at load time.
+  - `main.rs`: `run_durable` and `run_ephemeral` (no admin API, `Refresher` or writer); `config::read_optional_secret`; `garmr help` lists the ephemeral variables and no longer says `DATABASE_URL` is required.
+- **Choices made while building:**
+  - **The seed path is `GARMR_SEED_FILE`**, because ephemeral mode forbids `[database]`, where `seed_file` lives. It needs `GARMR_ALLOW_EPHEMERAL=1`, and `GARMR_DEV_KEY` or `GARMR_DEV_DAILY_USD` alongside it are refused.
+  - **Durable mode refuses the ephemeral variables** (`GARMR_SEED_FILE`, `GARMR_DEV_KEY` or its `_FILE`, `GARMR_DEV_DAILY_USD`) at startup, so they are never silently ignored. Durable startup changes only when one of them is set.
+  - **The settings are read in `control::dev`**, not added to `StoreConfig`: `StoreConfig::Ephemeral` keeps its unit shape, so Tasks 3 and 5, which match on it, merge cleanly.
+  - **The sink is `MemorySink`, not log-only.** It logs through `LogUsageSink` and settles into the memory counters by `Pending::delta`; without that, strict holds would never be released. `MetricsSink` wraps it when `[metrics]` is set.
+  - **A pinned key must have `garmr keygen`'s shape** (`sk-garmr-` and 64 hex digits); a hand-chosen one is refused. The cap allows $0.
+  - **The dev identity** uses fixed UUIDs and the slug `dev` for org, team, developer and key label.
+  - **Task 3 still owns** the banner, `garmr_store_mode` and `x-garmr-store`. Task 2 logs only a `warn` line ("ephemeral mode: … lost on restart"), an `info` line saying where the dev key went, and `store = "ephemeral"` on the "gateway listening" line.
+- **Test-first, mostly.** The dev settings, the seed in memory, the `cli` usage and the binary tests were each written first and seen failing. The memory gate was written alongside its unit tests, which were never seen failing; a parity test then confirmed its decisions equal `PgBudgetGate`'s.
+- **Validation:** unit tests beside `memory.rs`, `dev.rs` and `seed/memory.rs`; `tests/ephemeral.rs` against a fake Anthropic and a fake OpenAI (the dev key works, a wrong key is refused in each route's shape, the cap refuses before any provider is called), then the real binary: a generated key goes once to stderr and never to the stdout log, a pinned key is never printed, a seed without the opt-in is refused with a pointer.
+- **Found on the way:** `#[sqlx::test]` databases collide across worktrees running the same test at once, and the `overshoot` fleet test is load-sensitive (both in the PRD's "To check later").
+
+### Task 6 (2026-11-15): done
+- **Built:** `src/models.rs`, `GET /v1/models`, behind the new `auth::require_identity_by_client`; `ErrorShape::of_client` and the `ANTHROPIC_VERSION` header constant in `error.rs`; `Catalog::display_name`. The router gains an either-shaped layer.
+- **Choices made while building:**
+  - **Each shape lists what its route serves.** Anthropic's list holds the models `/v1/messages` serves (`anthropic`'s catalog); OpenAI's holds those `/v1/chat/completions` routes by name (OpenAI Chat providers). A combined list would show unusable models: `/v1/messages` always goes to Anthropic, and chat completions answers 404 for a Claude model.
+  - **A forwarding provider shows only its listed models**, with no placeholder entry (the plan said one entry; the task text was followed, and the plan is corrected above).
+  - **Pagination parameters are accepted and ignored**: one page, `has_more` false. `GET /v1/models/{id}` is not served and stays a 404.
+  - `tests/not_found.rs` checked that `GET /v1/models?limit=1000` was a 404; it now checks `GET /v1/models/claude-fable-5-1` as the unserved path.
+- **Validation:** `tests/models.rs` (each shape by header, sorted and stable, 401 in the matching shape, no unconfigured provider's models, a forwarding provider's listed models only, nothing recorded or held), unit tests in `models.rs`; the shapes follow the two APIs' documented list responses.
+
+### Task 8 (2026-11-15): done
+- **Built:** `error/reason.rs`, `ReasonCode` (18 codes); the `garmr` object and `x-garmr-reason` in both shapes; `resets_at` from `Period::next_start` of the request's start; the request ID from a task-local (`request_id::current()` and `scope()`).
+- **Choices made while building:**
+  - **`AdmitError` gained one method**, `into_gateway_error(started_at)`, and nothing else, so Task 2's construction sites needed no edits. For `Exhausted` it sets `resets_at`; every other variant converts as `From` does. `From<AdmitError>` stays; an exhausted budget converted that way has no `resets_at`. The proxy's refusal path calls the method.
+  - **`GatewayError::BudgetExhausted` is now a struct variant**, `{ message, resets_at }` (it was a tuple variant). Only `error.rs`, `openai/error.rs` and `budget/mod.rs` built or matched it.
+  - **A new variant, `ProviderNotPriced`**, so `AdmitError::NoPriceBook` gets its own reason. It renders exactly as `ModelNotPriced` does (status, message, both shapes' types and codes, retry headers); only the reason differs.
+  - **One `budget_exhausted` reason**, not one per scope: the message already says whose budget it is, `x-garmr-budget-exhausted` names a team or developer budget, and a per-scope code would have frozen `developer` just before Task 9 renames it to `member`.
+  - **Not covered:** hosted providers' passed-through error bodies (OpenAI, Anthropic) carry no `garmr` object and no `x-garmr-reason`, and `docs/clients.md` says the absence means the error came from the provider. Axum's own responses (a 405 from method routing) aren't `GatewayError`s and carry none either.
+  - **Not strictly test-first:** the unit tests and the implementation were written together, and the integration tests run only once the implementation compiled. There was no separate RED run.
+- **Validation:** `tests/reason_codes.rs`: one test per reason per shape (34 generated), router-level budget refusals in both shapes with `resets_at` for each period, an unknown route, an invalid key in OpenAI's shape, static text, and the replaced upstream error; unit tests for each period's reset. The reason-code table is in `docs/clients.md`. The Acceptance item's reason-code half is met for every error Garmr writes; its cost-header half waits for Task 7.
+
+### Task 11 (2026-11-15): done
+- **Built:** `docs/adr/0005-extensions-config.md` (Proposed), listed in `docs/adr/README.md`. Config refuses any `extensions` key with a pointer to milestone 5 and the ADR (`EXTENSIONS_PLANNED`); 2 config tests.
+- **Left as is:** `src/config.rs` was already 899 lines, over the 800-line soft ceiling, and is now about 910. Splitting it was outside this task.
+
+### Task 12, first part (2026-11-15): done
+- **Built:** `#![forbid(unsafe_code)]` in `lib.rs` and `main.rs`; `rust-version = "1.98"`.
+- **The MSRV is 1.98, not 1.97** as the plan first said: stable is now 1.100.0 (2026-11-09), not 1.99.1, so latest minus two is 1.98. The task text above is corrected. `cargo +1.98 check --all-targets` passes.
+- No test for `forbid(unsafe_code)`: the compiler enforces it.
+- **Still to do:** `CHANGELOG.md`.
+
+### Tasks 13 and 14 (2026-11-15): written, not yet run on GitHub
+- **Built:** `.github/workflows/ci.yml`, `scorecard.yml`, `release.yml` and `.github/dependabot.yml`. CI runs fmt, clippy, test, llvm-cov, deny, the MSRV check (the version read from `Cargo.toml`) and `check-diagrams.sh`; the `first-run` job is commented out until Task 17.
+- **Choices made while building:**
+  - **Images build natively per architecture** (`ubuntu-24.04` and `ubuntu-24.04-arm`), pushed by digest and joined with `buildx imagetools create`: Docker's documented multi-runner pattern, the same Dockerfile, and no slow LTO build under emulation (amd64 under QEMU took 468 s locally). `setup-qemu-action` is not used. The musl binaries are also built natively on the arm runner, not cross-compiled.
+  - **The GitHub release uses the preinstalled `gh release create`**, not a third-party action.
+  - **`slsa-github-generator` is called by exact tag `@v2.1.0`**, its SHA in a comment: the generator refuses SHA refs. This is the one exception to SHA pinning, documented in the file and suppressed for zizmor.
+  - **`files-provenance` grants `contents: write`.** `upload-assets` is false, but the generic generator's release-upload job declares it, and a reusable workflow fails at start-up if the caller grants less.
+  - **The release compiler is pinned by the Dockerfile's `FROM` line** (1.99.1 today), not the floating stable channel, for both the binaries and the image.
+  - **Two SPDX SBOMs:** the image's, attested with cosign and attached to the release, and the source tree's, attached, signed and covered by `SHA256SUMS` and the provenance. The image SBOM is made from the manifest list, so syft scans the runner's platform (amd64); both arches come from the same `Cargo.lock`.
+  - **CI installs the toolchain with plain `rustup toolchain install stable`** plus `rust-toolchain.toml`'s components, not a third-party toolchain action.
+  - **Dependabot also covers docker-compose** (`compose.yaml`'s Postgres), with a note to bump `ci.yml`'s service image in the same PR, and a 7-day cooldown on every ecosystem. Scorecard also has `workflow_dispatch` (experimental per its README).
+- **Validation:** actionlint 1.7.12, zizmor 1.32.0 (no findings), PyYAML and check-jsonschema; a local buildx build for linux/amd64 and linux/arm64 succeeded; a static aarch64 musl build succeeded in `rust:1.99.1-slim-trixie` with musl-gcc.
+- **Still to do:** a PR going green, Scorecard's results reviewed, and the `v0.1.0-rc.1` pre-release with `cosign verify` and `slsa-verifier` (Task 14's Validate).
+
+### Task 15 (2026-11-15): done (`9b62fb8`), GitHub-side check pending
+- **Built:** `SECURITY.md`, `CONTRIBUTING.md`, `CODE_OF_CONDUCT.md`, `GOVERNANCE.md`, `MAINTAINERS.md`, `docs/ai-assistance.md`, and `.github/workflows/dco.yml` (job "Sign-off on every commit" in workflow "DCO").
+- **Choices made while building:**
+  - **The DCO check is a script**, `scripts/check-dco.sh` with its test `scripts/check-dco-test.sh`: testable locally, runnable before a push, and the workflow runs both. It uses GitHub's own `actions/checkout`, pinned by SHA, and no third-party action. In CI the base branch's copy of the script runs.
+  - **CONTRIBUTING asks outside contributors** to record deferred findings in the pull request description; only the maintainer edits the plan's Review follow-ups.
+  - **`CODE_OF_CONDUCT.md`'s contact slot** holds a marked placeholder plus an interim route through GitHub's "Report a vulnerability": GitHub has no separate private channel for conduct reports.
+- **Not yet run:** "the DCO check fails on an unsigned commit in a test PR". The repository is private and nothing was pushed; equivalent local tests pass, including against real unsigned history.
+- **For the maintainer, before going public** (also in the PRD): enable private vulnerability reporting in Settings > Security; fill in the `CODE_OF_CONDUCT.md` contact and the `MAINTAINERS.md` organisation placeholders.
+- **For Task 16:** `SECURITY.md` and `CONTRIBUTING.md` point at the README's "Not there yet". If those caveats move to `docs/limitations.md`, update both links.
+
+### Tasks 17a and 18a (2026-11-15): stub upstream and benchmark
+- **Built:** `scripts/stub-upstream.py` (stdlib-only fake Anthropic and OpenAI, fixed usage), `tests/stub_upstream` (5 tests: the real binary, durable and seeded, against the stub; skipped with a message without `python3`), and `scripts/bench/run.sh` with `scripts/bench/load.py`. `docs/benchmarks.md` holds the method and one set of results.
+- **Choices made while building:**
+  - **One small Python client** (`load.py`) everywhere, not `oha` when installed: `oha` isn't installed here, so that path couldn't be tested, and one client keeps machines comparable. Its cost cancels out, since the direct baseline uses the same client.
+  - **Default concurrency 4.** With one key under strict, concurrency mostly measures queueing on the same counter rows, and at 8 threads on the busy machine some reservations exceeded the 250 ms `reserve_timeout`. `BENCH_CONCURRENCY` changes it.
+  - **Non-streamed requests from a single key only**; both limits are under "What it does not measure".
+  - **The bench needs `psql`** to create and drop its throwaway databases.
+- **The numbers were taken under heavy machine load** (other builds and test suites running alongside, load averages about 14 to 38 on 10 cores), and the doc doesn't present them as a clean baseline. Loose meets its 5 ms p99 target. Strict meets 20 ms p99 at 1 thread, not at 4 threads on one key (p99 22 to 42 ms, mostly row-lock queueing). Runs A and B agree on p50 and loose p99, not on strict p99.
+- **Still to do:** `scripts/first-run.sh` (Task 17), the ephemeral bench mode (hook `start_ephemeral` into `run.sh`, now that Task 2 is in), and a rerun on an idle machine.
+
+### Task 19, two items (2026-11-15)
+- **`scripts/smoke-test.sh` under bash 3.2: fixed** (`c77bddd`). The org body is in a variable; only that line was affected, checked under `/bin/bash` 3.2.57. A manual smoke-test run under `/bin/bash` is still to do.
+- **The loose `settle_pg` flakes: cause found** (`04a7466`). The two tests (`loose_spend_accumulates_and_then_refuses`, `loose_settlements_queued_together_write_their_reserves_and_counts`) started their policy and budget at Postgres's `clock_timestamp()` but admitted at the host's clock. A database clock about 20 to 60 ms ahead leaves the policy not yet in force (`Strict`), which reproduces the recorded failure exactly. They now start an hour ago by the host's clock (`already_in_force()`). The same latent dependency in `tests/settle_pg/unpriced.rs` (`org_budget` and the block policy, which fail under a lead of 100 ms or more) is fixed too.
+  - **How sure:** measured over 10 minutes, the Docker Desktop VM clock wandered 0.7 to 12 ms behind the host and never ahead, so the lead was inferred, not observed. Repeated runs did not reproduce the flake on the old code. The cause is confirmed by elimination plus a simulation.
+  - **The RED step was a temporary simulated clock lead** in the fixture's `effective_from`, not a committed regression test: the database clock can't be shifted from a test, and the fix takes it out of these tests, so a committed test would have nothing to check.
+  - **Other suites** write `effective_from: None` and admit at the host's clock too (`tests/budget_pg`, `tests/outage_pg`, `tests/overshoot/tenants.rs`, `tests/admin`, `tests/control/snapshot.rs`). Check them if they flake.
+- **Still open in Task 19:** `LogThrottle` out of `auth`, `AppState::new` taking `Upstream` by value, the `Outage::stats` wording.
+
+### Wave 1 merge (2026-11-15)
+- All eight branches merged into `m4b/wave-1` with no conflicts. A follow-up commit (`7bcb091`) closed the cross-branch review findings: the DCO job skips Dependabot's pull requests, a release refuses a tag whose commit isn't on `main`, the bench passes the database password in `PGPASSWORD`, and a doc comment split by the merge is restored.
+- **On a quiet machine:** fmt, clippy, `cargo test` (1251 passed, 0 failed, 5 ignored, 30 binaries), coverage 96.95% of lines, `cargo deny` and all 28 diagrams passed.
+- **A manual end-to-end run** of the binary in ephemeral mode against `scripts/stub-upstream.py` passed: a request served, the budget headers, `/v1/models` in both shapes, a $0 cap refused with `budget_exhausted` and `resets_at` at the next UTC midnight, and the dev key never on stdout or stderr.
+- The documentation the eight agents asked for (CLAUDE.md, the README, the PRD, `docs/README.md`, `docs/clients.md`, this plan) was applied after the merge.
 
 ## Review follow-ups
 
-None yet.
+- **The Dockerfile's `# syntax=docker/dockerfile:1` frontend is unpinned.** Consider pinning it by digest (Task 20).
+- **arm64 runners while the repo is private.** If `ubuntu-24.04-arm` runners aren't available to the private repo, switch `release.yml`'s arm64 matrix entries to QEMU or a cross build until it is public.
+- **Scorecard's SARIF upload needs code scanning,** which a private repo gets only with GitHub Advanced Security. Until then that step fails: make the repo public first, or accept the failure.
+- **Other suites with the same clock pattern** (`tests/budget_pg`, `tests/outage_pg`, `tests/overshoot/tenants.rs`, `tests/admin`, `tests/control/snapshot.rs`) write `effective_from: None` and admit at the host's clock. Give them an explicit start in the past if they flake.
+- **Rerun the benchmark on an idle machine** (ideally Postgres outside Docker Desktop), replace the loaded results in `docs/benchmarks.md`, and decide whether the strict target is per single key or under concurrent load on one member or team.

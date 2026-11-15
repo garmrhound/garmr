@@ -310,7 +310,7 @@ Re-prioritised and confirmed 2026-11-06, and re-prioritised again on 2026-11-15 
 
 Open items when this session ended. Start the next session here.
 
-**Next step: confirm, then build, milestone 4b** (first run and developer experience). Planned 2026-11-15 in `.claude/plans/ai-gateway-m4b-first-run.plan.md`: 21 tasks in the three phases below; the plan's "Decisions" were confirmed the same day (no history rewrite unless the scan finds something; `.claude/` stays tracked, curated). Continue from the first task not marked done in the plan's tasks. Phases:
+**Next step: milestone 4b, Wave 2** (first run and developer experience). Planned and confirmed 2026-11-15 in `.claude/plans/ai-gateway-m4b-first-run.plan.md`: 21 tasks in the three phases below (no history rewrite unless the scan finds something; `.claude/` stays tracked, curated). Task 1 is done. **Wave 1 is done** and merged into `m4b/wave-1` (2026-11-15; see the plan's Progress): Tasks 2, 6, 8, 11, the first part of 12, 15, the stub upstream and benchmark halves of 17 and 18, and two Task 19 items; Tasks 13 and 14 are written but not yet run on GitHub. **Wave 2 next:** Tasks 3, 4, 5, 7, 9 and 10. After it: the CHANGELOG (12), the README rewrite (16), `scripts/first-run.sh` (17), the ephemeral bench (18), the rest of 19, then 20 and 21. Phases:
 1. **Zero to first request:** ephemeral mode, the container contract, `init`/`check`/`version`, `/v1/models`, the cost header, refusal reason codes.
 2. **The vocabulary freeze:** renames with aliases, slugs in the admin API, one provider declaration, `[[extensions]]`.
 3. **Open-source readiness:** CI, signed multi-arch releases, SBOM, the community and security files, the README rewrite, `docs/limitations.md`, the platform-gotchas page, and the 5-minute fresh-clone check. Git history: decided 2026-11-15, no rewrite unless the pre-publication scan finds a real secret (see the plan's Decision 8).
@@ -325,7 +325,7 @@ The design inputs for 4b and 5 are already in this PRD: Developer experience, Ar
   - Until it runs, the OpenAI path has been tested only against fakes, though the prices were checked against OpenAI's pages.
 
 **Deferred from milestone 4** (details in the plan's Review follow-ups)
-- `scripts/smoke-test.sh` may break one admin request under macOS's built-in bash 3.2 (an inline JSON body inside a nested `$( … )`); the live script was fixed for this. Unverified for the smoke test.
+- [x] `scripts/smoke-test.sh` under macOS's built-in bash 3.2 (an inline JSON body inside a nested `$( … )`): fixed in m4b Task 19 (`c77bddd`; the org body is in a variable, checked under `/bin/bash` 3.2.57). A manual smoke-test run under `/bin/bash` is still to do.
 - Dollar budgets don't cap forwarded unpriced models until milestone 16. Token budgets do.
 - The seed file and the admin service still accept rate overrides for OpenAI Chat providers. They are ignored with a warning, so spend is never undercounted.
 - The estimate's bytes ÷ 3 can under-count dense input (CJK, base64). Settlement is exact.
@@ -334,8 +334,22 @@ The design inputs for 4b and 5 are already in this PRD: Developer experience, Ar
 - A request too large for what is left of a budget is refused as "budget exhausted" even when the budget isn't used up. This is existing wording.
 - `AppState::new` should take `Upstream` by value.
 
+**Before the repo goes public** (m4b Tasks 15 and 21)
+- Enable GitHub private vulnerability reporting (Settings > Security).
+- Fill in the conduct contact placeholder in `CODE_OF_CONDUCT.md` and the organisation placeholder in `MAINTAINERS.md`.
+- Open a test PR with an unsigned commit to confirm the DCO job fails.
+- Scorecard's SARIF upload needs code scanning, which a private repo gets only with GitHub Advanced Security: until the repo is public that step fails.
+
+**Benchmark** (m4b Task 18)
+- Rerun `scripts/bench/run.sh` on an idle machine (ideally Postgres outside Docker Desktop) and replace the loaded results in `docs/benchmarks.md`.
+- Decide whether the strict target (under 20 ms p99) is per single key at concurrency 1 or under concurrent load on one member or team: strict serialises a member's, team's and org's requests on the same counter rows, and at 4 threads on one key p99 was 22 to 42 ms.
+
+**Test infrastructure**
+- `#[sqlx::test]` names its databases after the test path, so several worktrees running `cargo test` against one Postgres collide: sqlx's cleanup at test-binary start drops other runs' `_sqlx_test` databases (SQLSTATE 55006, or 23505), failing `settle_pg` and others at setup. Give each worktree its own master database (CLAUDE.md, Commands), or run one at a time. CI is unaffected (one run per job).
+- `overshoot` `fleet::a_strict_fleet_is_admitted_settled_and_accounted_for` fails under heavy machine load: an outage is declared and buffered writes are lost at shutdown. It passed on a quiet machine.
+
 **Carried over from earlier milestones**
-- Two loose `settle_pg` tests are intermittent under full parallel load. The hypothesis is that the Docker VM clock is ahead of the host's; this is unconfirmed.
+- [x] Done (m4b Task 19): the two loose `settle_pg` tests (`loose_spend_accumulates_and_then_refuses`, `loose_settlements_queued_together_write_their_reserves_and_counts`) started their policy and budget at Postgres's `clock_timestamp()` but admitted at the host's clock. A database clock about 20 to 60 ms ahead makes the policy not yet in force (`Strict`), which reproduces the recorded failure exactly. The tests now start them an hour ago by the host's clock (`already_in_force()`). Measured over 10 minutes: the Docker Desktop VM clock wandered 0.7 to 12 ms behind the host and never ahead, so the lead was inferred, not observed. Other suites write `effective_from: None` then admit at the host clock too (`tests/budget_pg`, `tests/outage_pg`, `tests/overshoot/tenants.rs`, `tests/admin`, `tests/control/snapshot.rs`); check them if they flake.
 - Move `LogThrottle` out of `auth`.
 - Per-key endpoint limiting (milestone 5b).
 - The CLAUDE.md wording "`Outage::stats` (one lock)" is slightly inaccurate.
@@ -386,4 +400,4 @@ The design inputs for 4b and 5 are already in this PRD: Developer experience, Ar
 | Single maintainer: a stall or departure leaves users without fixes or releases | High | High | Release engineering in 4b (semver, changelog, signed images, SBOM, `SECURITY.md`, CI) and documentation, so others can run and ship Garmr |
 
 ---
-*Status: DRAFT. Milestones 1 to 4 are complete (milestone 4 on 2026-11-15, after the Anthropic smoke test; the OpenAI live pass waits for account credit, see "To check later"). The roadmap was re-prioritised on 2026-11-15 after persona reviews, and milestone 4b (first run and developer experience) is planned in `.claude/plans/ai-gateway-m4b-first-run.plan.md`. Design decisions are in `docs/adr/`; milestone 4 is planned in `.claude/plans/ai-gateway-m4-openai-compatible.plan.md`.*
+*Status: DRAFT. Milestones 1 to 4 are complete (milestone 4 on 2026-11-15, after the Anthropic smoke test; the OpenAI live pass waits for account credit, see "To check later"). The roadmap was re-prioritised on 2026-11-15 after persona reviews, and milestone 4b (first run and developer experience) is in progress in `.claude/plans/ai-gateway-m4b-first-run.plan.md` (Task 1 and Wave 1 done; Wave 2 next). Design decisions are in `docs/adr/`; milestone 4 is planned in `.claude/plans/ai-gateway-m4-openai-compatible.plan.md`.*

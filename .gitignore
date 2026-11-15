@@ -10,3 +10,6 @@
 /.claude/private/
 # Editor swap files.
 *.swp
+
+# Coverage data from cargo llvm-cov
+*.profraw

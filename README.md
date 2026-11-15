@@ -4,7 +4,7 @@ A lean LLM gateway, written in Rust, that enforces **dollar and token budgets pe
 
 Garmr sits between your developers and their LLM providers: Anthropic, and OpenAI-compatible servers such as OpenAI, vLLM and Ollama. Each developer gets their own gateway key. Garmr checks the key, forwards the request with the provider's own key, streams the response back untouched, and writes one usage record per request saying who spent what.
 
-> **Status: milestones 1 to 4 complete (budgets, admin keys, developer visibility, OpenAI-compatible providers). Milestone 4b (first run and developer experience) is next.** Garmr authenticates, proxies and meters `POST /v1/messages` (Anthropic) and `POST /v1/chat/completions` (OpenAI Chat: OpenAI, vLLM and Ollama), streaming included. Keys, orgs, teams, developers, budgets and policies live in Postgres, and a revoked key normally stops working within a second (at most `refresh_interval_secs`, 30 s by default, while Postgres is reachable). Requests are checked against budgets before they are sent, under the hard cap (formerly `strict`) or the soft cap (formerly `loose`) per org (a team can only tighten its org's settings), and each response's real cost is counted against them afterwards.
+> **Status: milestones 1 to 4 complete (budgets, admin keys, developer visibility, OpenAI-compatible providers). Milestone 4b (first run and developer experience) is in progress.** Garmr authenticates, proxies and meters `POST /v1/messages` (Anthropic) and `POST /v1/chat/completions` (OpenAI Chat: OpenAI, vLLM and Ollama), streaming included. Keys, orgs, teams, developers, budgets and policies live in Postgres (or, for a quick try, in memory: see [ephemeral mode](#without-a-database-ephemeral-mode)), and a revoked key normally stops working within a second (at most `refresh_interval_secs`, 30 s by default, while Postgres is reachable). Requests are checked against budgets before they are sent, under the hard cap (formerly `strict`) or the soft cap (formerly `loose`) per org (a team can only tighten its org's settings), and each response's real cost is counted against them afterwards.
 
 ## Quick start with Docker Compose
 
@@ -53,6 +53,29 @@ export DATABASE_URL=postgres://garmr:garmr-dev-only@127.0.0.1:5432/garmr
 ```
 
 On its first start Garmr creates its tables, applies the seed file (only while the database has no orgs), and loads the keys. It refuses to start if any of that fails.
+
+## Without a database (ephemeral mode)
+
+With no `DATABASE_URL`, Garmr runs **ephemeral**: keys, budgets and spend live in memory. With no config file either, a provider key is all it needs:
+
+```sh
+cargo build --release
+read -rs ANTHROPIC_API_KEY && export ANTHROPIC_API_KEY
+./target/release/garmr
+```
+
+At startup Garmr makes one dev key (org, team, developer and key all named `dev`) with a $5 daily hard cap, and prints the key once to **stderr**, never to the JSON log on stdout. `GARMR_DEV_KEY` pins a key instead (it must have `garmr keygen`'s shape), and `GARMR_DEV_DAILY_USD` changes the cap (`0` refuses everything). To load your own orgs, keys and budgets into memory instead, set `GARMR_SEED_FILE` to a seed file and `GARMR_ALLOW_EPHEMERAL=1`. A config file without a database also needs `GARMR_ALLOW_EPHEMERAL=1`, so a deployment that lost its `DATABASE_URL` never starts in memory by accident.
+
+What ephemeral mode can't do:
+
+- **Spend is lost on restart**, and so is a generated dev key (pin one with `GARMR_DEV_KEY`). A seed file is loaded afresh at each start.
+- **One instance only.** Each instance enforces the whole cap on its own counters, so two instances allow twice the budget.
+- **No admin API.** `[admin]` is refused without a database; keys and budgets come from the dev settings or the seed file, fixed until restart.
+- **No ledger.** Usage records are still logged, and metrics work when `[metrics]` is set.
+
+The container image still expects a mounted config file (`GARMR_CONFIG=/etc/garmr/gateway.toml`), so in Docker ephemeral mode needs that file and `GARMR_ALLOW_EPHEMERAL=1` for now.
+
+## Calling the gateway
 
 Developers then change only the base URL and the key:
 
@@ -148,11 +171,15 @@ Gateway keys are no longer listed in this file. A config that still has a `[[key
 | Environment variable | Meaning |
 |---|---|
 | `ANTHROPIC_API_KEY` | Configures the `anthropic` provider (with its defaults, unless `[upstream]` or an `anthropic` `[[providers]]` entry sets them, which then require it). Without it, `POST /v1/messages` is refused with 404 and Garmr warns at startup. No provider is required. |
-| `DATABASE_URL` | Required. The Postgres connection URL (Postgres 15 or later). It is never logged. For a server that isn't local, add `?sslmode=verify-full`; Garmr warns unless the server's certificate is verified (`verify-ca` or `verify-full`). |
+| `DATABASE_URL` | The Postgres connection URL (Postgres 15 or later): durable mode. Unset, Garmr runs [ephemeral](#without-a-database-ephemeral-mode), in memory. It is never logged. For a server that isn't local, add `?sslmode=verify-full`; Garmr warns unless the server's certificate is verified (`verify-ca` or `verify-full`). |
 | `GARMR_ADMIN_TOKEN` | Required when `[admin]` is set. The admin API's bearer token, at least 32 bytes (`openssl rand -hex 32`). Never logged. |
 | `GARMR_METRICS_TOKEN` | Optional, when `[metrics]` is set. A bearer token for `GET /metrics`, at least 32 bytes. Without it, scrapes need no token: Garmr then refuses a listener beyond loopback unless `[metrics] allow_unauthenticated = true` says it is on a private network. Never logged. |
-| `ANTHROPIC_API_KEY_FILE`, `DATABASE_URL_FILE`, `GARMR_ADMIN_TOKEN_FILE`, `GARMR_METRICS_TOKEN_FILE` | Instead of the variable itself, the path of a file holding the value (trailing newline ignored). Setting both forms is an error. |
+| `ANTHROPIC_API_KEY_FILE`, `DATABASE_URL_FILE`, `GARMR_ADMIN_TOKEN_FILE`, `GARMR_METRICS_TOKEN_FILE`, `GARMR_DEV_KEY_FILE` | Instead of the variable itself, the path of a file holding the value (trailing newline ignored). Setting both forms is an error. |
 | A provider's `api_key_env`, such as `OPENAI_API_KEY` | Optional. Only for a `[[providers]]` entry that names it: that provider's key, read like the others (or from its `_FILE` form). Never shared between providers. See [provider keys](docs/operations.md#provider-keys). |
+| `GARMR_ALLOW_EPHEMERAL` | Ephemeral mode only. `1` (exactly) to run a config file, or `GARMR_SEED_FILE`, without a database. Any other value is an error. |
+| `GARMR_DEV_KEY` | Ephemeral mode only. Pins the dev key, which must have `garmr keygen`'s shape (`sk-garmr-` and 64 hex digits). Unset, a key is generated at startup and printed once to stderr. Never logged. |
+| `GARMR_DEV_DAILY_USD` | Ephemeral mode only. The dev key's daily hard cap in dollars, exact (default `5`; `0` allowed). |
+| `GARMR_SEED_FILE` | Ephemeral mode only. A seed file loaded into memory in place of the dev key; needs `GARMR_ALLOW_EPHEMERAL=1`, and is refused alongside `GARMR_DEV_KEY` or `GARMR_DEV_DAILY_USD`. With a database, use `database.seed_file`: Garmr refuses to start if this or either dev variable is set in durable mode. |
 | `GARMR_CONFIG` | Path to the config file. `GATEWAY_CONFIG` is the deprecated name, still read with a warning until 1.0; setting both to different files is an error. |
 | `GARMR_LISTEN_ADDR` | Optional. Replaces `server.listen_addr`, such as `0.0.0.0:8080`. |
 | `PORT` | Optional. The listen port, as container platforms set it. It replaces only the port of the address (`GARMR_LISTEN_ADDR`, else `server.listen_addr`, else `127.0.0.1`), so it never widens the bind. |
@@ -198,6 +225,7 @@ Records never contain prompts, responses or keys. Requests with a bad gateway ke
 
 ### Not there yet (know these before deploying)
 
+- **Ephemeral mode is for trying Garmr, not for production.** Without `DATABASE_URL`, spend is lost on restart, each instance enforces the whole cap on its own counters, and there is no admin API or ledger. See [ephemeral mode](#without-a-database-ephemeral-mode).
 - **Spend is counted after the response, off the request path.** Settlements wait in a bounded queue (`database.settle_queue_entries`, 16,384), and one writer writes up to 100 of them per transaction. While Postgres is up, the queue can't overflow: once queued settlements plus requests in flight reach three quarters of it, new requests get a retryable `503` until the writer catches up. That also caps one gateway at about 12,000 requests in flight by default. If a write fails, a hard-cap request stays counted at its estimate (an overcount) and a soft-cap request's spend is lost (an undercount); both are logged as errors with every field needed to apply the settlement by hand. Settlements still queued 2 seconds into shutdown are lost the same way, and logged. While Postgres is down, settlements are buffered and replayed instead (see below).
 - **Whether Anthropic bills errored requests isn't documented.** Garmr counts nothing for a request Anthropic answers with an error status (flagged `upstream_error`), and the estimate for one cut short mid-stream. The reconciliation job planned for milestone 13 will check this against Anthropic's own reports.
 - **A crash between a hard-cap request's admission and its settlement leaves its hold counted at the estimate.** A cleanup job is planned.
@@ -230,6 +258,7 @@ Records never contain prompts, responses or keys. Requests with a bad gateway ke
 |---|---|---|
 | `POST /v1/messages` | gateway key | Anthropic Messages API, streaming and non-streaming. Always the `anthropic` provider. |
 | `POST /v1/chat/completions` | gateway key | OpenAI Chat Completions, streaming and non-streaming, passed through to the `openai_chat` provider that lists the requested model (exact name; under the `ollama` quirk, any name Ollama resolves to a listed model, such as `Llama3.1` for `llama3.1:latest`, which is then priced and capped as that model). A model no provider lists, a Claude model included, is `404 model_not_found` (translation is milestone 8), unless one provider sets `unlisted_models = "forward"`: then it goes there (see "Not there yet"). A dated snapshot of a catalog model (`gpt-6-astra-2026-11-01`) routes and is priced as that model. Garmr changes two things in the body: `stream_options.include_usage` is forced on for streams, and a self-hosted (config-priced) provider gets `max_tokens` capped at what was reserved, in place of `max_completion_tokens`. Errors, authentication's included, are in OpenAI's shape. A provider's own error answer is passed through from a hosted (catalog-priced) provider such as OpenAI; from a self-hosted (config-priced) one such as vLLM or Ollama, only its status, `retry-after`, `x-ratelimit-*` and `x-request-id` come back, with a static `upstream_error` body, since its text may name internal hosts. |
+| `GET /v1/models` | gateway key | The models the caller can route, in the client's shape: with `anthropic-version`, Anthropic's list of the models `/v1/messages` serves; otherwise OpenAI's list of the models `/v1/chat/completions` routes by name, each `owned_by` its provider. Listed names only (a forwarding provider shows its listed models), one page, from configuration alone. See [listing models](docs/clients.md#listing-models). |
 | `GET /garmr/v1/budget` | gateway key | The caller's own and team budgets: what is left, in dollars and tokens, and the tightest of each. Never the org's. Bounded to a quarter of the database pool (four at most) per gateway. See [connecting clients](docs/clients.md#seeing-what-is-left). |
 | `GET /healthz` | none | Returns `ok`. |
 | anything else | none | `404 not_found_error` (Anthropic's shape). Logged as "no such route" with the method and path (never the query; a segment that looks like a key, or is over 32 bytes, is `<redacted>`), at most one line a second, so you can see what clients ask for. |
@@ -262,7 +291,7 @@ Admin API routes (`/admin/v1`, on the admin listener only; each needs the bootst
 | `GET`, `POST` | `/admin-keys` |
 | `POST` | `/admin-keys/{id}/revoke` |
 
-Errors use Anthropic's error shape (`{"type":"error","error":{"type":…,"message":…}}`), so SDKs handle them as usual; on `/v1/chat/completions` they use OpenAI's (`{"error":{"message","type","param","code"}}`: `invalid_api_key` for a bad key, `model_not_found`, a 400 naming its `param`, and `insufficient_quota` with status 403 for a budget refusal). Every response carries `x-garmr-request-id`, and the provider's own request ID header (`request-id`, or OpenAI's `x-request-id`) is passed through. An admitted response also carries `x-garmr-budget-remaining-usd` and related headers for the caller's tightest own or team budget. A budget refusal sends `x-should-retry: false`; a briefly unavailable store sends `x-should-retry: true` with `retry-after: 1`.
+Errors use Anthropic's error shape (`{"type":"error","error":{"type":…,"message":…,"garmr":{…}}}`), so SDKs handle them as usual; on `/v1/chat/completions` they use OpenAI's, and on `GET /v1/models` the client's (Anthropic's with `anthropic-version`, else OpenAI's) (`{"error":{"message","type","param","code"}}`: `invalid_api_key` for a bad key, `model_not_found`, a 400 naming its `param`, and `insufficient_quota` with status 403 for a budget refusal). Every error Garmr writes also carries Garmr's `garmr` object inside `error` (`reason`, a stable code; `request_id`; and for a budget refusal `resets_at`, when the budget resets) and an `x-garmr-reason` header; see [reason codes](docs/clients.md#reason-codes). A hosted provider's own error, passed through, has neither. Every response carries `x-garmr-request-id`, and the provider's own request ID header (`request-id`, or OpenAI's `x-request-id`) is passed through. An admitted response also carries `x-garmr-budget-remaining-usd` and related headers for the caller's tightest own or team budget. A budget refusal sends `x-should-retry: false`; a briefly unavailable store sends `x-should-retry: true` with `retry-after: 1`.
 
 ## How it works
 
@@ -270,7 +299,7 @@ Architecture and sequence diagrams are in [`docs/`](docs/README.md): the request
 
 ## Development
 
-Some tests need Postgres. Start the local one first (Docker required); `.cargo/config.toml` points `cargo test` and `cargo run` at it, unless `DATABASE_URL` is already set:
+The minimum supported Rust version is 1.98 (`rust-version` in `Cargo.toml`; the policy is latest stable minus two). Some tests need Postgres. Start the local one first (Docker required); `.cargo/config.toml` points `cargo test` and `cargo run` at it, unless `DATABASE_URL` is already set:
 
 ```sh
 docker compose up -d --wait postgres
@@ -309,7 +338,7 @@ Re-prioritised 2026-11-15 after persona reviews; the full table is in the PRD.
 2. Dollar and token budgets per developer and team *(done: 2a budgets, 2b admin service keys)*
 3. Developer visibility: remaining budget in headers and an endpoint, metrics *(done)*
 4. A second provider: OpenAI-compatible upstreams (OpenAI, vLLM and Ollama) *(done)*
-4b. First run and developer experience: an ephemeral mode with no database, a container contract (`$PORT`, readiness, SIGTERM), releases, `garmr init`, `garmr check`, `GET /v1/models`, stable refusal codes, and a rewritten README *(next)*
+4b. First run and developer experience: an ephemeral mode with no database, a container contract (`$PORT`, readiness, SIGTERM), releases, `garmr init`, `garmr check`, `GET /v1/models`, stable refusal codes, and a rewritten README *(in progress: ephemeral mode, `GET /v1/models` and the refusal codes are in)*
 5. Modular architecture: a request kernel, policies (budgets and rate limits per key) and callouts for your own code
 6. Identity and attribution: verified end users (JWT), SSO for people, and RBAC with cost centres
 7. Production hardening: TLS and mTLS, egress proxies, multi-instance with leases, a Helm chart
@@ -325,6 +354,10 @@ Re-prioritised 2026-11-15 after persona reviews; the full table is in the PRD.
 17. MCP gateway
 
 Parked: semantic caching, prompt management, ID-JAG, A2A proxying, and the CLI beyond `init`, `check`, `version` and `callout test`.
+
+## Contributing
+
+Contributions are welcome under the DCO (sign off each commit with `git commit -s`); see [CONTRIBUTING.md](CONTRIBUTING.md) and the [code of conduct](CODE_OF_CONDUCT.md). Report vulnerabilities privately, as [SECURITY.md](SECURITY.md) says. Governance and maintainers: [GOVERNANCE.md](GOVERNANCE.md), [MAINTAINERS.md](MAINTAINERS.md). AI-assisted contributions: [docs/ai-assistance.md](docs/ai-assistance.md). Design decisions are in [`docs/adr/`](docs/adr/README.md), including the proposed `[[extensions]]` draft (ADR 0005).
 
 ## License
 
