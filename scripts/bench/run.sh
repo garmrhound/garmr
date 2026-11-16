@@ -3,16 +3,17 @@
 # Garmr in front of scripts/stub-upstream.py, compared with the same load
 # straight to the stub. No real provider, no real key, no cost.
 #
-#   scripts/bench/run.sh                 # durable mode, strict and loose
-#   BENCH_STRATEGIES=loose scripts/bench/run.sh
+#   scripts/bench/run.sh                 # durable and ephemeral, strict and loose
+#   BENCH_MODES=ephemeral BENCH_STRATEGIES=loose scripts/bench/run.sh
 #
-# Needs python3, psql, curl and cargo, and the compose Postgres (or any
-# Postgres whose user may create databases) at DATABASE_URL (default: the
-# one in .cargo/config.toml). Each run creates a throwaway database per
-# strategy (garmr_bench_<strategy>_<pid>) and drops it afterwards.
+# Needs python3, psql, curl and cargo, and for durable mode the compose
+# Postgres (or any Postgres whose user may create databases) at DATABASE_URL
+# (default: the one in .cargo/config.toml). Each durable run creates a
+# throwaway database per strategy (garmr_bench_<strategy>_<pid>) and drops it
+# afterwards. Ephemeral mode loads the same seed into memory instead.
 #
 # Settings (environment):
-#   BENCH_MODES       durable (ephemeral: see the TODO below)   [durable]
+#   BENCH_MODES       durable and/or ephemeral                   [durable ephemeral]
 #   BENCH_STRATEGIES  strict and/or loose, the seed's org policy [strict loose]
 #   BENCH_FORMATS     messages and/or chat                       [messages chat]
 #   BENCH_REQUESTS    timed requests per side and format         [3000]
@@ -35,7 +36,7 @@ for tool in python3 psql curl cargo; do
 done
 
 DATABASE_URL="${DATABASE_URL:-postgres://garmr:garmr-dev-only@127.0.0.1:5432/garmr}"
-MODES="${BENCH_MODES:-durable}"
+MODES="${BENCH_MODES:-durable ephemeral}"
 STRATEGIES="${BENCH_STRATEGIES:-strict loose}"
 FORMATS="${BENCH_FORMATS:-messages chat}"
 REQUESTS="${BENCH_REQUESTS:-3000}"
@@ -209,7 +210,7 @@ enforcement = "$1"
 EOF
 }
 
-write_config() { # $1 = gateway port
+write_config() { # $1 = gateway port, $2 = mode
   cat >"$work/garmr.toml" <<EOF
 [server]
 listen_addr = "127.0.0.1:$1"
@@ -225,45 +226,41 @@ slug = "openai"
 format = "openai_chat"
 base_url = "$stub/v1"
 catalog = "openai"
-
-[database]
-seed_file = "$work/seed.toml"
 EOF
+  # Durable mode reads the seed from the config, ephemeral from GARMR_SEED_FILE.
+  if [[ "$2" == durable ]]; then
+    printf '\n[database]\nseed_file = "%s"\n' "$work/seed.toml" >>"$work/garmr.toml"
+  fi
 }
 
-start_durable() { # $1 = strategy; sets gateway_pid and gateway_port
-  database="garmr_bench_${1}_$$"
-  psql_admin -c "CREATE DATABASE $database" >/dev/null \
-    || fail "cannot create database $database (is Postgres up, may the user create databases?)"
-  write_seed "$1"
+start_gateway() { # $1 = mode, $2 = strategy; sets gateway_pid and gateway_port
+  local store
+  write_seed "$2"
   gateway_port="$(free_port)"
-  write_config "$gateway_port"
+  write_config "$gateway_port" "$1"
+  if [[ "$1" == durable ]]; then
+    database="garmr_bench_${2}_$$"
+    psql_admin -c "CREATE DATABASE $database" >/dev/null \
+      || fail "cannot create database $database (is Postgres up, may the user create databases?)"
+    store=("DATABASE_URL=$(database_url "$database")")
+  else
+    # No DATABASE_URL: the seed's keys, budgets and policy, held in memory.
+    store=(GARMR_ALLOW_EPHEMERAL=1 "GARMR_SEED_FILE=$work/seed.toml")
+  fi
   # Only what Garmr needs: never a real provider key from this shell.
-  env -i PATH="$PATH" GARMR_CONFIG="$work/garmr.toml" \
-    DATABASE_URL="$(database_url "$database")" \
+  env -i PATH="$PATH" GARMR_CONFIG="$work/garmr.toml" "${store[@]}" \
     ANTHROPIC_API_KEY="sk-ant-stub-not-a-real-key" RUST_LOG=info \
     "$garmr" >"$work/gateway.log" 2>&1 &
   gateway_pid=$!
   wait_for "http://127.0.0.1:$gateway_port/healthz" || fail "the gateway did not start"
 }
 
-start_ephemeral() { # $1 = strategy
-  # TODO(m4b Task 2): ephemeral mode (no DATABASE_URL, the dev key or a seed
-  # with GARMR_ALLOW_EPHEMERAL=1). Start the gateway with env -i and no
-  # DATABASE_URL, set gateway_pid and gateway_port as start_durable does,
-  # and drop this refusal. The strategy then comes from the seed as here.
-  fail "ephemeral mode is not built yet (m4b Task 2); use BENCH_MODES=durable"
-}
-
 for mode in $MODES; do
   for strategy in $STRATEGIES; do
     case "$strategy" in strict | loose) ;; *) fail "unknown strategy $strategy" ;; esac
     echo "== $mode, $strategy"
-    case "$mode" in
-      durable) start_durable "$strategy" ;;
-      ephemeral) start_ephemeral "$strategy" ;;
-      *) fail "unknown mode $mode" ;;
-    esac
+    case "$mode" in durable | ephemeral) ;; *) fail "unknown mode $mode" ;; esac
+    start_gateway "$mode" "$strategy"
     for format in $FORMATS; do
       python3 scripts/bench/load.py measure --stub "$stub" \
         --gateway "http://127.0.0.1:$gateway_port" --format "$format" \
