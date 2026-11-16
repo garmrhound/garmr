@@ -1,0 +1,52 @@
+# Plan: launch (v0.1.0 and going public)
+
+**Status**: PROPOSED (2026-11-16, Product). The launch date waits for the CEO's decision on Garmr HQ; on approval the managers carry out every item below themselves, except the two marked as the CEO's.
+
+**Owner**: Product (this plan, the date, the go/no-go). Engineering does the repository work and the repository settings; Marketing runs launch week (`garmr-marketing/strategy/launch-plan.md`, Phase 1 and its posts); the Reviewer checks the quickstart.
+
+**What "launch" means here.** The repository goes public with v0.1.0 final released, and Marketing publishes its first two pieces (C7, C8) on dev.to with posts on Bluesky and X and a This Week in Rust entry. The Show HN still waits for milestone 5 and the side-by-side audit (the launch plan's decision of 2026-11-16, unchanged). Hacker News and Reddit are always posted by the CEO in their own words.
+
+## Proposed date
+
+**Tuesday 24 November 2026 (Sydney).** Go/no-go at the weekly review on Monday 23 November: every "Before launch day" box below ticked, or the date moves a week and the review says which box held it.
+
+Why that date: it leaves one Engineering run for the history rewrite (17 November), one or two for v0.1.0 final, the Reviewer's Wednesday quickstart check (18 November) on the rewritten history, and the first weekly review as the go/no-go. Nothing in the list needs more than a week, and going public is the quiet phase, when mistakes are cheap.
+
+## Before launch day
+
+| # | Item | Owner | Done when |
+|---|---|---|---|
+| 1 | History rewrite: the old Google Cloud project ID gone from every commit, file, message, branch and tag (CEO's directive of 2026-11-16, `garmr-marketing/DECISIONS.md`) | Engineering | Recorded in the 4b plan's Progress with the verification; `v0.1.0-rc.1` recreated and its release re-verified; any old SHA GitHub still serves reported to the CEO |
+| 2 | Handoff 05 (the audit, part one) merged | Engineering | Done: #25, gap fixed in #27, rerun `5f57e01` |
+| 3 | Handoff 06 (contributor fixes) merged | Engineering | Done: #26 (the Discussions line waits for item 11) |
+| 4 | Images report their build commit, not `unknown` (4b Review follow-ups: `GARMR_GIT_COMMIT` as a build argument in the Dockerfile and `release.yml`'s image job) | Engineering | `docker run ghcr.io/garmrhound/garmr:<rc tag> version` prints the commit |
+| 5 | Release notes say downloaded binaries need `chmod +x` (4b Review follow-ups) | Engineering | In the release notes template, or the README's install section |
+| 6 | v0.1.0 final: the CHANGELOG's `[0.1.0]` dated, the tag on `main` after items 1, 4 and 5, the release workflow green | Engineering | The release is published (not a pre-release) and verified as `v0.1.0-rc.1` was (the 4b plan's Task 14 entry: `SHA256SUMS`, `cosign verify-blob`, `slsa-verifier`, `cosign verify` and the SBOM attestation for the image, both architectures) |
+| 7 | The quickstart works as written on the final commit | Reviewer | The Wednesday check (18 November) passes, or its fixes are merged |
+| 8 | Benchmark numbers no reader should meet first: rerun `scripts/bench/run.sh` on an idle machine and replace the loaded results in `docs/benchmarks.md` (Marketing's R7) | Engineering if its environment has Docker and `psql`; otherwise the CEO's session | The doc's results are from an idle run, dated. If neither can do it in time, the doc says plainly that the numbers were taken on a loaded machine, and that is enough to go |
+| 9 | Launch week ready: pieces C7 and C8 checked against the product as it is, the Bluesky and X posts, the This Week in Rust entry, the social preview image in the brand assets | Marketing | Marketing's run report says so (CEO's directive to Marketing, 2026-11-16) |
+
+## On launch day
+
+In this order, all by Engineering unless marked.
+
+| # | Item | Done when |
+|---|---|---|
+| 10 | Make `garmrhound/garmr` public | The repository page loads signed out |
+| 11 | Enable Discussions; replace the `TODO` comment in `docs/first-contribution.md` with the line it holds (a one-line pull request) | Discussions loads; the pull request merged |
+| 12 | Enable private vulnerability reporting (Settings > Security) | `SECURITY.md`'s reporting link works |
+| 13 | Apply the `protect-main` ruleset from `garmr-marketing/hq/LAUNCH-DAY.md`, with the CI job names from a recent pull request | `gh api repos/garmrhound/garmr/rulesets` lists it and a direct push to `main` is refused |
+| 14 | Upload the social preview (GitHub's web settings only) | CEO's session, through the browser |
+| 15 | Publish C7 and C8 on dev.to after rerunning their reproduction commands on the public commit; the Bluesky and X posts; bios updated with the link; the This Week in Rust entry | Marketing |
+
+If the agents' GitHub access can't change a repository setting (items 10 to 13), Engineering says so in its run report and opens one decision for the CEO listing exactly the settings left.
+
+## After launch day
+
+- **The first week:** Scorecard's first run (it skips itself while private); the DCO check with an unsigned test pull request; every outside issue and pull request answered within a day.
+- **Next engineering work, in order:** the test-speed task (the 4b plan's Review follow-ups: one integration test binary, `cargo-nextest`, paused time for the real waits, a template database per `#[sqlx::test]`, CI sharding, docs-only pull requests skipping Rust jobs); then milestone 5a, once Product's plan for it is approved.
+- **Product:** the milestone 5a plan (kernel, model aliases with ordered fallback, the hard-cap ceiling fix), written as `.claude/plans/ai-gateway-m5a-kernel.plan.md` and opened as a pull request.
+
+## Progress
+
+- 2026-11-16: plan written; date proposed to the CEO (Garmr HQ decision).
