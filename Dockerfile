@@ -33,6 +33,11 @@ COPY src ./src
 COPY migrations ./migrations
 # The built-in price catalog, embedded with `include_str!`.
 COPY catalog ./catalog
+# The commit `garmr version` prints: .dockerignore keeps .git out, so
+# build.rs can't ask git. release.yml passes the tagged commit; locally,
+#   docker build --build-arg GARMR_GIT_COMMIT="$(git rev-parse HEAD)" -t garmr .
+# Unset, the image says `commit unknown`. build.rs checks it is hex.
+ARG GARMR_GIT_COMMIT
 
 # Cache mounts keep the registry and build artefacts between builds;
 # the binary is copied out because cache mounts are not part of the layer.
