@@ -1,6 +1,6 @@
 # Milestone 4b hardening (from the dependency review, 2026-11-16)
 
-*Status: queued. Starts now that Task 9 (renames with aliases) is merged into `main`. Approved by the user on 2026-11-16, the database TLS refusal (H5) included.*
+*Status: done, merged into `main` on 2026-11-16 (results in the 4b plan's Progress). Approved by the user on 2026-11-16, the database TLS refusal (H5) included; H5 counts only `verify-full` as verified (a review finding the user confirmed).*
 
 Source: a senior review of Garmr's dependency and build-vs-buy decisions (three lenses: architecture, the hand-written code, supply chain; plus a fact-check against crates.io, docs.rs and upstream sources). Its report is the appendix below. The user approved this branch ("yes"), the database TLS refusal included. Branch `m4b/hardening` from `main` **after Task 9 is merged**, so every text uses Task 9's vocabulary (member, `on_unpriced_model`, `[[providers]]`; `tests/vocabulary.rs` enforces it). Run the full checks in CLAUDE.md's Commands before committing.
 
