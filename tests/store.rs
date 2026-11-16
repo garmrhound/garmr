@@ -3,10 +3,15 @@
 //! Needs the compose Postgres (`docker compose up -d postgres`). `DATABASE_URL`
 //! comes from `.cargo/config.toml` unless set in the environment.
 
+use std::time::Duration;
+
 use garmr::store::{PgStore, PoolSettings, StoreInitError};
 use sqlx::PgPool;
 
 const PASSWORD: &str = "hunter2-do-not-echo";
+/// How long a connect to a server that refuses connections keeps trying:
+/// sqlx retries until the pool's acquire timeout (5 s by default).
+const GIVE_UP_AFTER: Duration = Duration::from_millis(250);
 
 fn database_url() -> String {
     std::env::var("DATABASE_URL").expect("DATABASE_URL must be set; see CLAUDE.md")
@@ -31,9 +36,13 @@ async fn connect_rejects_a_malformed_url_without_echoing_it() {
 async fn connect_reports_an_unreachable_server_without_echoing_the_password() {
     // Arrange: port 1 on loopback refuses connections.
     let url = format!("postgres://garmr:{PASSWORD}@127.0.0.1:1/garmr");
+    let settings = PoolSettings {
+        acquire_timeout: GIVE_UP_AFTER,
+        ..PoolSettings::default()
+    };
 
     // Act
-    let error = PgStore::connect(&url, PoolSettings::default())
+    let error = PgStore::connect(&url, settings)
         .await
         .expect_err("must fail");
 

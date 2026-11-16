@@ -29,12 +29,13 @@
 //! 503 for that request only.
 //!
 //! **A commit with no answer.** Once a reservation's `COMMIT` is sent,
-//! giving up doesn't undo it. If no answer comes (past [`COMMIT_WAIT`], or
-//! the connection fails), admission asks Postgres on another connection,
-//! from a small pool of its own, whether that transaction committed: if it
-//! did, the request is admitted; if it rolled back, the failure stands as
-//! above. If nobody can say, the hold stays counted in memory, as Postgres
-//! may hold it (over-count, never under), and the failure stands.
+//! giving up doesn't undo it. If no answer comes (past the commit wait in
+//! [`GateTiming`], or the connection fails), admission asks Postgres on
+//! another connection, from a small pool of its own, whether that
+//! transaction committed: if it did, the request is admitted; if it rolled
+//! back, the failure stands as above. If nobody can say, the hold stays
+//! counted in memory, as Postgres may hold it (over-count, never under),
+//! and the failure stands.
 
 use std::{sync::Arc, time::Duration};
 
@@ -49,9 +50,8 @@ use super::{
     check::{Charge, Check, Judged, exhausted},
     counters::{Counters, Spent, SpentBy},
     fault,
-    ledger::WRITE_TIMEOUT,
     outage::{Counted, Health, Outage, OutageHold},
-    set_timeouts,
+    timing::GateTiming,
 };
 use crate::{
     budget::{
@@ -73,39 +73,9 @@ const CLIENT_TIMEOUT_MARGIN: Duration = Duration::from_millis(50);
 /// how a burst is absorbed, so this is longer than the reservation's own
 /// timeout, but shorter than the pool's: past it the request gets a 503.
 const CONNECTION_WAIT: Duration = Duration::from_secs(2);
-/// The least a reservation waits for its `COMMIT`'s answer. Once `COMMIT`
-/// is sent, giving up doesn't undo it: Postgres may commit the hold with
-/// no request left to settle it, while the client, told to retry, holds
-/// again. So the answer gets longer than the reservation's own timeout.
-const COMMIT_WAIT: Duration = Duration::from_secs(2);
-/// The longest admission spends asking, on another connection, whether a
-/// `COMMIT` that got no answer went through: a connection, and the
-/// question asked until the transaction is no longer in progress.
-const RESOLVE_WAIT: Duration = Duration::from_secs(1);
 /// How long to wait before asking again about a transaction still in
 /// progress (its `COMMIT` may yet arrive, or its connection's end).
 const RESOLVE_POLL: Duration = Duration::from_millis(20);
-/// How much longer than the wait for a commit's answer and the lookup
-/// after it Postgres lets a reservation sit idle in its transaction.
-const IDLE_MARGIN: Duration = Duration::from_secs(1);
-
-/// How long a reservation's `COMMIT` waits for its answer: at least
-/// [`COMMIT_WAIT`], or the reservation's own `timeout` if longer.
-fn commit_wait(timeout: Duration) -> Duration {
-    timeout.max(COMMIT_WAIT)
-}
-
-/// How long Postgres lets a reservation sit idle in its transaction before
-/// it ends the session, which rolls the transaction back and releases the
-/// counters' locks. Without it, a `COMMIT` lost on a connection that never
-/// closes (a network that drops packets, a proxy that stalls) would hold
-/// the org's counters until the server's TCP keepalive noticed, turning
-/// every other reservation on them away. Longer than the gateway waits for
-/// the commit and asks about it, so a session is only ended once the
-/// gateway has given up on it.
-fn idle_limit(timeout: Duration) -> Duration {
-    commit_wait(timeout) + RESOLVE_WAIT + IDLE_MARGIN
-}
 
 /// Admits requests against the budgets in Postgres.
 pub struct PgBudgetGate {
@@ -115,12 +85,14 @@ pub struct PgBudgetGate {
     /// The longest a reservation (or loose check) may take on the server.
     timeout: Duration,
     /// `BEGIN` with `timeout` as the statement and lock timeouts, and
-    /// [`idle_limit`] as the idle-in-transaction one: one round trip.
+    /// [`GateTiming::idle_limit`] as the idle-in-transaction one: one
+    /// round trip.
     begin: String,
     outage: Arc<Outage>,
     /// Where admission asks whether a commit that got no answer went
     /// through: never behind admissions queueing for `store`'s pool.
     lookups: PgPool,
+    timing: GateTiming,
 }
 
 impl PgBudgetGate {
@@ -132,14 +104,36 @@ impl PgBudgetGate {
         timeout: Duration,
         outage: Arc<Outage>,
     ) -> Self {
-        Self {
-            lookups: store.lookup_pool(RESOLVE_WAIT),
+        Self::with_timing(
             store,
             cache,
             default_tool_uses,
             timeout,
-            begin: begin_with_timeouts(timeout, idle_limit(timeout)),
             outage,
+            GateTiming::default(),
+        )
+    }
+
+    /// As [`PgBudgetGate::new`], waiting on a `COMMIT` as `timing` says
+    /// (tests shorten it).
+    #[must_use]
+    pub fn with_timing(
+        store: PgStore,
+        cache: Arc<ControlCache>,
+        default_tool_uses: u64,
+        timeout: Duration,
+        outage: Arc<Outage>,
+        timing: GateTiming,
+    ) -> Self {
+        Self {
+            lookups: store.lookup_pool(timing.resolve_wait),
+            store,
+            cache,
+            default_tool_uses,
+            timeout,
+            begin: begin_with_timeouts(timeout, timing.idle_limit(timeout)),
+            outage,
+            timing,
         }
     }
 
@@ -275,10 +269,10 @@ impl PgBudgetGate {
         }
         // Everything up to the commit runs under the timeout; a timeout
         // drops the transaction, which rolls it back. The commit has its
-        // own, longer bound ([`COMMIT_WAIT`]) and is never cut short by the
-        // prepare timeout. The client leaving can't cancel any of this: the
-        // proxy runs admission in its own task, which hands the ticket to
-        // the request's recorder.
+        // own, longer bound ([`GateTiming::commit_wait`]) and is never cut
+        // short by the prepare timeout. The client leaving can't cancel any
+        // of this: the proxy runs admission in its own task, which hands the
+        // ticket to the request's recorder.
         //
         // Waiting for a connection isn't part of that: it is bounded by the
         // pool's own acquire timeout, so a burst queues for connections
@@ -314,7 +308,7 @@ impl PgBudgetGate {
         // it again).
         let (micros, tokens) = (charge.micros.get(), charge.tokens_stored());
         self.outage.counted(&check.counters, micros, tokens);
-        let wait = commit_wait(self.timeout);
+        let wait = self.timing.commit_wait_for(self.timeout);
         let unanswered = match tokio::time::timeout(wait, tx.commit()).await {
             Ok(Ok(())) => return Ok(judged),
             Ok(Err(error)) if rolled_back(&error) => {
@@ -366,9 +360,9 @@ impl PgBudgetGate {
     /// What became of transaction `xact`, whose `COMMIT` got no answer:
     /// asked on another connection (from the lookup pool), again while it
     /// is still in progress (its `COMMIT` may yet arrive), all within
-    /// [`RESOLVE_WAIT`].
+    /// [`GateTiming::resolve_wait`].
     async fn commit_outcome(&self, xact: &str) -> Outcome {
-        let deadline = tokio::time::Instant::now() + RESOLVE_WAIT;
+        let deadline = tokio::time::Instant::now() + self.timing.resolve_wait;
         let mut conn = match tokio::time::timeout_at(deadline, self.lookups.acquire()).await {
             Ok(Ok(conn)) => conn,
             Ok(Err(error)) => {
@@ -823,10 +817,15 @@ async fn hold_and_reserve(
 }
 
 /// Replays a strict hold taken during an outage: its `reserve` entry,
-/// flagged `during_outage`, and its hold on the counters. A hold already
+/// flagged `during_outage`, and its hold on the counters, in a transaction
+/// opened by `begin` (the writer's, with its timeouts). A hold already
 /// written (its reservation committed just as the store went down) adds
 /// nothing.
-pub(super) async fn write_hold(store: &PgStore, hold: &OutageHold) -> Result<(), sqlx::Error> {
+pub(super) async fn write_hold(
+    store: &PgStore,
+    begin: &str,
+    hold: &OutageHold,
+) -> Result<(), sqlx::Error> {
     let admission = &hold.admission;
     let mut flags = vec![DURING_OUTAGE_FLAG];
     if admission.over_limit {
@@ -840,8 +839,7 @@ pub(super) async fn write_hold(store: &PgStore, hold: &OutageHold) -> Result<(),
         flags: &flags,
     };
     let counters = Counters::of(&hold.identity, PeriodStarts::at(admission.started_at));
-    let mut tx = store.pool().begin().await?;
-    set_timeouts(&mut tx, WRITE_TIMEOUT).await?;
+    let mut tx = store.pool().begin_with(AssertSqlSafe(begin)).await?;
     counters.lock(&mut tx).await?;
     if hold_and_reserve(&mut tx, &counters, &reserve)
         .await?

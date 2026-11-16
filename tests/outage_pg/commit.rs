@@ -20,35 +20,50 @@ use sqlx::PgPool;
 use time::UtcDateTime;
 
 use crate::{
-    ALICE_KEY, RECOVERY, Rig, Tenant, completed, conn, ctx, entries, org, org_spent,
-    relay::AtCommit, usage, within, without_flags,
+    ALICE_KEY, GATE_TIMING, RECOVERY, RESERVE_TIMEOUT, Rig, Tenant, completed, conn, ctx, entries,
+    org, org_spent, relay::AtCommit, usage, within, without_flags,
 };
 
-/// Later than the reservation timeout (250 ms), well within the wait for a
+/// The rig's wait for a commit's answer (1 s) and the lookup after it
+/// (500 ms): the faults below are timed from them.
+const COMMIT_WAIT: Duration = GATE_TIMING.commit_wait;
+const RESOLVE_WAIT: Duration = GATE_TIMING.resolve_wait;
+/// Later than the reservation timeout, well within the wait for a
 /// commit's answer.
 const LATE: Duration = Duration::from_millis(600);
-/// Later than the wait for a commit's answer (2 s).
-const AFTER_THE_WAIT: Duration = Duration::from_secs(3);
+/// Later than the wait for a commit's answer.
+const AFTER_THE_WAIT: Duration = COMMIT_WAIT.saturating_add(Duration::from_millis(500));
 /// Far longer than admission spends asking whether a commit went through
-/// (1 s, once the 2 s commit wait is over), so a slow runner's late timers
-/// still find Postgres silent. The tests never wait it out: the relay is
+/// (once the commit wait is over), so a slow runner's late timers still
+/// find Postgres silent. The tests never wait it out: the relay is
 /// unplugged or dropped first.
 const STALL: Duration = Duration::from_secs(10);
 /// A team budget far below the org's, so `remaining` shows it.
 const TEAM_BUDGET: i64 = 1_000_000_000;
-/// Later than the wait for a commit's answer (2 s), and well before the
-/// end of the lookup that follows it (1 s more).
-const SENT_LATE: Duration = Duration::from_millis(2_500);
+/// Later than the wait for a commit's answer, and well before the end of
+/// the lookup that follows it.
+const SENT_LATE: Duration = COMMIT_WAIT.saturating_add(Duration::from_millis(200));
 /// When another caller starts waiting for the gateway's pool: once the
 /// reservation has its connection, well before its commit wait ends.
 const QUEUED_AFTER: Duration = Duration::from_millis(500);
 /// How long that caller keeps the connection it is given: past the
-/// lookup's wait (1 s).
-const KEPT_PAST_THE_LOOKUP: Duration = Duration::from_millis(1_500);
+/// lookup's wait.
+const KEPT_PAST_THE_LOOKUP: Duration = RESOLVE_WAIT.saturating_add(Duration::from_millis(500));
 /// Longer than Postgres lets a reservation sit idle in its transaction
-/// once the gateway has stopped waiting for its commit (2 s, then 1 s of
-/// lookup, then 1 s), counted from the gateway giving up.
-const UNLOCKED_WITHIN: Duration = Duration::from_secs(5);
+/// once the gateway has stopped waiting for its commit (the commit wait,
+/// the lookup, then 500 ms: 2 s), counted from the gateway giving up.
+const UNLOCKED_WITHIN: Duration = Duration::from_secs(3);
+
+// The order the tests rely on, checked when they compile.
+const _: () = {
+    assert!(LATE.as_millis() > RESERVE_TIMEOUT.as_millis());
+    assert!(LATE.as_millis() < COMMIT_WAIT.as_millis());
+    assert!(SENT_LATE.as_millis() > COMMIT_WAIT.as_millis());
+    assert!(SENT_LATE.as_millis() < COMMIT_WAIT.as_millis() + RESOLVE_WAIT.as_millis());
+    assert!(QUEUED_AFTER.as_millis() < COMMIT_WAIT.as_millis());
+    assert!(KEPT_PAST_THE_LOOKUP.as_millis() > RESOLVE_WAIT.as_millis());
+    assert!(STALL.as_millis() > 4 * (COMMIT_WAIT.as_millis() + RESOLVE_WAIT.as_millis()));
+};
 
 /// What one request is estimated to cost, from a throwaway org's admission.
 async fn one_estimate(pool: &PgPool) -> i64 {
