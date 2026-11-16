@@ -905,12 +905,17 @@ def render(header, lines, previous):
         *acceptance(by_kind),
     ]
     if previous is not None:
-        agreed, notes = compare_lines(previous, lines)
+        agreed, notes, under = compare_lines(previous, lines)
         verdict = "met" if agreed else "NOT met"
-        parts.append(f"- **Two runs agree (accuracy exactly, overshoot within one request):** "
-                     f"{verdict}, against the run of {previous[0].get('date', '?')} "
-                     f"(`{previous[0].get('commit', '?')}`).")
+        parts.append(f"- **Two runs agree (accuracy exactly, overshoot past the cap within one "
+                     f"request):** {verdict}, against the run of "
+                     f"{previous[0].get('date', '?')} (`{previous[0].get('commit', '?')}`).")
         parts += [f"  - {note}" for note in notes]
+        if under:
+            parts.append("  - Not overshoot, but it moved by more than one request: how much "
+                         "of the cap a strict burst used, which depends on how many settlements "
+                         "land (releasing holds) while the burst is still being admitted:")
+            parts += [f"    - {note}" for note in under]
         met = met and agreed
     return "\n".join(parts), met
 
@@ -921,12 +926,19 @@ ACCURACY_FIELDS = (
 )
 
 
+def overshoot(line):
+    """How far the burst's spend went past the cap, in micro-dollars."""
+    return max(0, line["spent_micros"] - line["cap_micros"])
+
+
 def compare_lines(previous, lines):
-    """Whether two runs agree, and how they differ."""
+    """Whether two runs agree, how they differ, and how much of the cap
+    strict bursts used (under it, so not overshoot), where that moved by
+    more than one request."""
     _, before = previous
     key = lambda line: (line["kind"], line["scenario"], line["strategy"], line.get("format"))
     old = {key(line): line for line in before}
-    notes = []
+    notes, under = [], []
     for line in lines:
         other = old.get(key(line))
         name = " ".join(str(part) for part in key(line)[1:] if part)
@@ -936,13 +948,15 @@ def compare_lines(previous, lines):
             notes += [f"{name}: {field} {other[field]} then {line[field]}"
                       for field in ACCURACY_FIELDS if other[field] != line[field]]
         elif line["kind"] == "burst":
-            gap = abs(line["spent_micros"] - other["spent_micros"])
             one = max(line["largest_charge_micros"], other["largest_charge_micros"])
-            if gap > one:
-                notes.append(f"{name}: spent {usd(other['spent_micros'])} then "
-                             f"{usd(line['spent_micros'])} ({other['admitted']} then "
-                             f"{line['admitted']} admitted), more than one request apart")
-    return not notes, notes
+            moved = (f"{name}: spent {usd(other['spent_micros'])} then "
+                     f"{usd(line['spent_micros'])} ({other['admitted']} then "
+                     f"{line['admitted']} admitted)")
+            if abs(overshoot(line) - overshoot(other)) > one:
+                notes.append(f"{moved}: overshoot more than one request apart")
+            elif abs(line["spent_micros"] - other["spent_micros"]) > one:
+                under.append(f"{moved}: under the cap both times")
+    return not notes, notes, under
 
 
 def report(args):
@@ -965,10 +979,12 @@ def write_doc(path, text):
 
 
 def compare(args):
-    agreed, notes = compare_lines(load(args.first), load(args.second)[1])
+    agreed, notes, under = compare_lines(load(args.first), load(args.second)[1])
     print("the runs agree" if agreed else "the runs differ:")
     for note in notes:
         print(f"- {note}")
+    for note in under:
+        print(f"- not overshoot: {note}")
     return 0 if agreed else 2
 
 

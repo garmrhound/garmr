@@ -36,7 +36,7 @@ What the results must show:
 - **Hard cap (`strict`), burst:** spent at most 1.05 × the cap, in every scenario. **Soft cap (`loose`):** the multiple is reported, not bounded.
 - **Steady, `cache-heavy`, `reasoning` and `over-estimate`:** recorded ÷ true = 1 exactly, in total and for every request, none flagged. Garmr settles from reported usage at the same rates, so anything else is a bug.
 - **Steady, `no-final-usage`:** every request flagged uncertain and charged at least its true cost.
-- **Two runs on the same machine:** the same accuracy figures exactly, and overshoot within one request (`AUDIT_PREVIOUS`, or `audit.py compare`).
+- **Two runs on the same machine:** the same accuracy figures exactly, and overshoot (spend past the cap) within one request's charge (`AUDIT_PREVIOUS`, or `audit.py compare`). Under strict a burst stays under the cap, but how much of it the burst uses depends on how many settlements land, releasing holds, while the burst is still being admitted; where that moves by more than one request, the report says so separately.
 
 ## Scenarios
 
