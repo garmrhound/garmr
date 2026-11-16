@@ -13,7 +13,7 @@ use garmr::{
     config::{ALLOW_EPHEMERAL_ENV, ANTHROPIC_API_KEY_ENV, Config, ConfigError, DATABASE_URL_ENV},
 };
 
-use super::{empty_dir, env, logged_notices, old_name_in, temp_file};
+use super::{common::coverage, empty_dir, env, logged_notices, old_name_in, temp_file};
 
 const ANTHROPIC_KEY: &str = "sk-ant-alias-secret";
 const DATABASE_URL: &str = "postgres://garmr:alias-secret@db.internal/garmr?sslmode=verify-full";
@@ -211,6 +211,7 @@ fn init_prints_and_writes_no_old_name() {
         .arg("init")
         .current_dir(&dir)
         .env_clear()
+        .envs(coverage::llvm_profile_file())
         .output()
         .unwrap();
 
@@ -237,6 +238,7 @@ fn start_with(config: &str, secrets: &[(&str, &str)]) -> Output {
     let path = temp_file(config);
     Command::new(env!("CARGO_BIN_EXE_garmr"))
         .env_clear()
+        .envs(coverage::llvm_profile_file())
         .env("GARMR_CONFIG", &path)
         .env(ALLOW_EPHEMERAL_ENV, "1")
         .env("GARMR_LISTEN_ADDR", address)
@@ -284,6 +286,7 @@ fn help_describes_member_budgets_and_uses_no_old_name() {
     let output = Command::new(env!("CARGO_BIN_EXE_garmr"))
         .arg("help")
         .env_clear()
+        .envs(coverage::llvm_profile_file())
         .output()
         .unwrap();
 

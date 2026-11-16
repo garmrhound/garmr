@@ -27,7 +27,7 @@ use garmr::{
 use sqlx::PgPool;
 use time::{OffsetDateTime, UtcDateTime, macros::utc_datetime};
 
-use super::{logged_notices, old_name_in, temp_file};
+use super::{common::coverage, logged_notices, old_name_in, temp_file};
 
 const KEY: &str = "sk-garmr-alias-seed-key";
 const NOW: UtcDateTime = utc_datetime!(2026-11-16 12:00);
@@ -553,6 +553,7 @@ fn start_on_a_taken_port(variables: &[(&str, &str)]) -> Output {
     let mut command = Command::new(env!("CARGO_BIN_EXE_garmr"));
     command
         .env_clear()
+        .envs(coverage::llvm_profile_file())
         .env("GARMR_LISTEN_ADDR", address)
         .envs(variables.iter().copied());
     command.output().unwrap()

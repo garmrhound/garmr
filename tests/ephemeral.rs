@@ -42,6 +42,9 @@ use wiremock::{
     matchers::{header as has_header, method, path},
 };
 
+#[path = "common/coverage.rs"]
+mod coverage;
+
 /// A pinned dev key, in `garmr keygen`'s shape.
 const DEV_KEY: &str = "sk-garmr-1111111111111111111111111111111111111111111111111111111111111111";
 const WRONG_KEY: &str = "sk-garmr-2222222222222222222222222222222222222222222222222222222222222222";
@@ -357,6 +360,7 @@ impl Gateway {
         command
             .current_dir(&dir)
             .env_clear()
+            .envs(coverage::llvm_profile_file())
             .env("GARMR_LISTEN_ADDR", format!("127.0.0.1:{port}"))
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
@@ -543,6 +547,7 @@ async fn the_generated_key_works_with_a_five_dollar_daily_cap() {
     let mut child = Command::new(env!("CARGO_BIN_EXE_garmr"))
         .current_dir(&dir)
         .env_clear()
+        .envs(coverage::llvm_profile_file())
         .env("GARMR_LISTEN_ADDR", format!("127.0.0.1:{port}"))
         .stdin(Stdio::null())
         .stdout(Stdio::null())

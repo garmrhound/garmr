@@ -1,5 +1,7 @@
-# Settings for `cargo nextest run` and `cargo llvm-cov nextest` (CI runs the
-# second). `cargo test` ignores this file and runs the same tests.
+# Settings for `cargo nextest run` and `cargo llvm-cov nextest`. CI runs both:
+# the second for every test but the overshoot scenarios, the first for those
+# alone, in a job of their own. `cargo test` ignores this file and runs the
+# same tests.
 
 # The overshoot scenarios each load the machine on their own: 200 requests at
 # once through the gateway, the writer and Postgres, against production
