@@ -63,6 +63,11 @@ const CLIENT_TIMEOUT_MARGIN: Duration = Duration::from_millis(50);
 /// how a burst is absorbed, so this is longer than the reservation's own
 /// timeout, but shorter than the pool's: past it the request gets a 503.
 const CONNECTION_WAIT: Duration = Duration::from_secs(2);
+/// The least a reservation waits for its `COMMIT`'s answer. Once `COMMIT`
+/// is sent, giving up doesn't undo it: Postgres may commit the hold with
+/// no request left to settle it, while the client, told to retry, holds
+/// again. So the answer gets longer than the reservation's own timeout.
+const COMMIT_WAIT: Duration = Duration::from_secs(2);
 
 /// Admits requests against the budgets in Postgres.
 pub struct PgBudgetGate {
@@ -214,10 +219,11 @@ impl PgBudgetGate {
             return Err(Failure::Refused(exhausted(limit)));
         }
         // Everything up to the commit runs under the timeout; a timeout
-        // drops the transaction, which rolls it back. The commit has its own
-        // bound and is never cut short by the prepare timeout. The client
-        // leaving can't cancel any of this: the proxy runs admission in its
-        // own task, which hands the ticket to the request's recorder.
+        // drops the transaction, which rolls it back. The commit has its
+        // own, longer bound ([`COMMIT_WAIT`]) and is never cut short by the
+        // prepare timeout. The client leaving can't cancel any of this: the
+        // proxy runs admission in its own task, which hands the ticket to
+        // the request's recorder.
         //
         // Waiting for a connection isn't part of that: it is bounded by the
         // pool's own acquire timeout, so a burst queues for connections
@@ -249,21 +255,21 @@ impl PgBudgetGate {
         };
         // Counted in memory before the commit, while the rows are locked,
         // so the next request on these counters sees it; undone if the
-        // commit fails or its outcome is unknown (the outage path, if
-        // taken, counts it again).
+        // commit fails (the outage path, if taken, counts it again).
         let (micros, tokens) = (charge.micros.get(), charge.tokens_stored());
         self.outage.counted(&check.counters, micros, tokens);
-        let committed = tokio::time::timeout(self.timeout, tx.commit()).await;
-        if !matches!(committed, Ok(Ok(()))) {
-            self.outage.counted(&check.counters, -micros, -tokens);
-        }
-        match committed {
+        let wait = self.timeout.max(COMMIT_WAIT);
+        match tokio::time::timeout(wait, tx.commit()).await {
             Ok(Ok(())) => Ok(judged),
-            Ok(Err(error)) => Err(Failure::from(error)),
+            Ok(Err(error)) => {
+                self.outage.counted(&check.counters, -micros, -tokens);
+                Err(Failure::from(error))
+            }
             // The outcome is unknown: the hold may have committed with no
             // request to settle it (a planned cleanup job releases such
-            // holds). Over-counting, never under; a hold replayed from the
-            // outage buffer with the same request ID adds nothing twice.
+            // holds), so memory keeps counting it, as Postgres may.
+            // Over-counting, never under; a hold replayed from the outage
+            // buffer with the same request ID adds nothing twice.
             Err(_) => Err(Failure::Busy(
                 "the reservation's commit timed out; the hold may stand".into(),
             )),

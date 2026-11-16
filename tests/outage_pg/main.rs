@@ -11,6 +11,8 @@ mod fixtures;
 #[path = "../common/relay.rs"]
 mod relay;
 
+mod commit;
+
 use std::{net::SocketAddr, sync::Arc, time::Duration};
 
 use axum::{
