@@ -350,6 +350,7 @@ Each task is test-first (RED, then GREEN) with Arrange-Act-Assert tests. 🔒 ma
 
 #### Task 21: Scan, then publish
 - **Noted 2026-11-16:** enable private vulnerability reporting when the repo goes public (SECURITY.md and `.github/ISSUE_TEMPLATE/config.yml` rely on it).
+- **Noted 2026-11-16:** right after the repo goes public, upload the social preview (Settings → General → Social preview → Edit → `assets/brand/garmr-social-preview.png`). GitHub offers it only on public repositories, or private ones that already had an image, so it can't be set before launch.
 - **Noted 2026-11-16:** the Google Cloud project ID of the Vertex probe was removed from the PRD; one older commit (the 2026-11-15 Vertex evidence) still has it in history. The interviewee's name was already removed from history (rewritten 2026-11-16). Decide with the scan whether to rewrite again; commit authorship is clean.
 - **Action**:
   - Curate `.claude/` as Decision 8 says: the README, the wording pass, the `.gitignore` entries.
