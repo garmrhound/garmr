@@ -62,14 +62,15 @@ Every pull request must pass these. The database tests need the local Postgres f
 docker compose up -d --wait postgres          # needed by the database tests
 cargo fmt --check
 cargo clippy --all-targets -- -D warnings
-cargo test
-cargo llvm-cov --ignore-filename-regex 'src/main\.rs' --fail-under-lines 80
+cargo nextest run                             # the fast full run; `cargo test` runs the same tests, only slower
+cargo llvm-cov nextest --ignore-filename-regex 'src/main\.rs' --fail-under-lines 80
 cargo deny check
 scripts/check-dco.sh main HEAD                # every commit signed off
 scripts/first-run.sh                          # the README quickstart from a fresh clone (needs Docker)
 ```
 
-- `cargo llvm-cov` needs `cargo install cargo-llvm-cov`. `cargo deny` needs `cargo install cargo-deny`.
+- `cargo nextest` needs `cargo install --locked cargo-nextest`. `cargo llvm-cov` needs `cargo install cargo-llvm-cov`. `cargo deny` needs `cargo install cargo-deny`.
+- A pull request that changes only documentation (`docs/`, `*.md`, `assets/`, `.claude/`) skips the Rust checks in CI, so run `cargo test --test vocabulary --test deployment_docs` yourself: they scan the docs.
 - `DATABASE_URL` comes from `.cargo/config.toml` for local runs, or from the environment.
 - If you changed a diagram in `docs/`, run `scripts/check-diagrams.sh`. It needs Node, and the first run downloads Chromium. In a sequence diagram, a `;` in message text ends the statement, so use `,`.
 - Changed `scripts/check-dco.sh`? Run `scripts/check-dco-test.sh`.

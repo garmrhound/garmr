@@ -4,6 +4,14 @@
 # its cause. No job here reads a secret, and pull_request (never
 # pull_request_target) runs a fork's code with a read-only token.
 #
+# A pull request that changes nothing but documentation (docs/, *.md,
+# assets/, .claude/) skips the Rust jobs: `changes` decides, and `ci` counts a
+# skipped job as passed. The Mermaid diagrams are checked either way, and a
+# push to main runs everything. Skipped with them: the tests that scan the
+# docs (tests/vocabulary.rs, tests/deployment_docs.rs); they run in the
+# coverage job on main after the merge, so run them locally for a docs change
+# (`cargo test --test vocabulary --test deployment_docs`).
+#
 # Third-party actions are pinned by full commit SHA, the release in a comment;
 # Dependabot (.github/dependabot.yml) proposes the bumps.
 name: CI
@@ -30,8 +38,49 @@ env:
   RUST_COMPONENTS: rustfmt,clippy,llvm-tools-preview
 
 jobs:
+  # Whether the pull request touches anything but documentation. Two commits
+  # are enough: a pull request's checkout is the merge of its head into the
+  # base, and HEAD^1 is the base. Anything it can't classify (a path git
+  # quotes, a file outside the documentation) counts as code, and a failed
+  # diff fails the job, which fails `ci`; neither can skip a Rust job.
+  changes:
+    name: Changed files
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    outputs:
+      rust: ${{ steps.diff.outputs.rust }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+      - name: Decide whether the Rust jobs run
+        id: diff
+        run: |
+          rust=true
+          if [ "$GITHUB_EVENT_NAME" = pull_request ]; then
+            rust=false
+            files="$(git diff --name-only HEAD^1 HEAD)"
+            while IFS= read -r file; do
+              [ -n "$file" ] || continue
+              echo "changed: $file"
+              case "$file" in
+                # tests/admin_api/spec.rs compares the route table with it.
+                docs/admin-api.openapi.yaml) rust=true ;;
+                docs/* | assets/* | .claude/* | *.md) ;;
+                *) rust=true ;;
+              esac
+            done <<< "$files"
+          fi
+          echo "Rust jobs run: $rust"
+          echo "rust=$rust" >> "$GITHUB_OUTPUT"
+
   fmt:
     name: rustfmt
+    needs: changes
+    if: needs.changes.outputs.rust == 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     permissions:
@@ -46,6 +95,8 @@ jobs:
 
   clippy:
     name: clippy
+    needs: changes
+    if: needs.changes.outputs.rust == 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     permissions:
@@ -63,20 +114,21 @@ jobs:
       # sqlx's runtime queries need no database to compile.
       - run: cargo clippy --all-targets --locked -- -D warnings
 
-  # `cargo test`, and the same suite under coverage, each against its own
-  # Postgres: the version and digest compose.yaml pins, and its throwaway
-  # credentials (a database that lives as long as the job, on the runner's
-  # loopback).
-  test:
-    name: ${{ matrix.suite }}
+  # Every test, under coverage, run by nextest (parallel across the test
+  # binaries; .config/nextest.toml keeps the overshoot load scenarios apart),
+  # so there is no separate test job. The crate has no doctests, which nextest
+  # doesn't run: add `cargo test --doc` here with the first one. Against a
+  # Postgres of its own: the version and digest compose.yaml pins, and its
+  # throwaway credentials (a database that lives as long as the job, on the
+  # runner's loopback).
+  coverage:
+    name: coverage
+    needs: changes
+    if: needs.changes.outputs.rust == 'true'
     runs-on: ubuntu-24.04
-    timeout-minutes: 45
+    timeout-minutes: 30
     permissions:
       contents: read
-    strategy:
-      fail-fast: false
-      matrix:
-        suite: [test, coverage]
     services:
       postgres:
         # Keep equal to compose.yaml's postgres image.
@@ -104,22 +156,20 @@ jobs:
         run: rustup toolchain install stable --profile minimal --component "$RUST_COMPONENTS"
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
-          key: ${{ matrix.suite }}
+          key: coverage
           save-if: ${{ github.ref == 'refs/heads/main' }}
-      - name: Install cargo-llvm-cov
-        if: matrix.suite == 'coverage'
+      - name: Install cargo-llvm-cov and cargo-nextest
         uses: taiki-e/install-action@ab49d3c64680143e184118bed66a46419fc15519 # v2.90.5
         with:
-          tool: cargo-llvm-cov@0.9.1
-      - name: cargo test
-        if: matrix.suite == 'test'
-        run: cargo test --locked
-      - name: cargo llvm-cov (at least 80% of lines)
-        if: matrix.suite == 'coverage'
-        run: cargo llvm-cov --locked --ignore-filename-regex 'src/main\.rs' --fail-under-lines 80
+          tool: cargo-llvm-cov@0.9.1,cargo-nextest@0.9.152
+      # --no-fail-fast: one run lists every failing test, not the first.
+      - name: cargo llvm-cov nextest (at least 80% of lines)
+        run: cargo llvm-cov nextest --locked --no-fail-fast --ignore-filename-regex 'src/main\.rs' --fail-under-lines 80
 
   deny:
     name: cargo deny
+    needs: changes
+    if: needs.changes.outputs.rust == 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     permissions:
@@ -139,6 +189,8 @@ jobs:
   # check follows the MSRV policy without editing this file.
   msrv:
     name: MSRV
+    needs: changes
+    if: needs.changes.outputs.rust == 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     permissions:
@@ -202,6 +254,8 @@ jobs:
   # key). The image build is cold here, so it is timed but not counted.
   first-run:
     name: First run
+    needs: changes
+    if: needs.changes.outputs.rust == 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     permissions:
@@ -213,20 +267,26 @@ jobs:
       - run: scripts/first-run.sh
 
   # One status for branch protection to require: green only when every
-  # check above is.
+  # check above is, a skipped one (a documentation-only pull request skips
+  # the Rust jobs) counting as green. `changes` is listed too: if it fails,
+  # every job behind it is skipped, and the failure must still show here.
+  # A failed or cancelled job is never green.
   ci:
     name: CI
     if: always()
-    needs: [fmt, clippy, test, deny, msrv, diagrams, first-run]
+    needs: [changes, fmt, clippy, coverage, deny, msrv, diagrams, first-run]
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     permissions: {}
     steps:
-      - name: Every check passed
+      - name: Every check passed or was skipped
         env:
           RESULTS: ${{ join(needs.*.result, ' ') }}
         run: |
           echo "results: $RESULTS"
           for result in $RESULTS; do
-            [ "$result" = success ] || exit 1
+            case "$result" in
+              success | skipped) ;;
+              *) exit 1 ;;
+            esac
           done

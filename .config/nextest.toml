@@ -1,0 +1,15 @@
+# Settings for `cargo nextest run` and `cargo llvm-cov nextest` (CI runs the
+# second). `cargo test` ignores this file and runs the same tests.
+
+# The overshoot scenarios each load the machine on their own: 200 requests at
+# once through the gateway, the writer and Postgres, against production
+# timeouts (2 s for a connection, 250 ms for a reservation). `cargo test`
+# keeps them apart with `harness::one_at_a_time`, a mutex inside the one
+# process the binary runs in; nextest starts a process per test, where that
+# mutex does nothing. Taking every thread slot makes each scenario run alone,
+# as it does under `cargo test`: two at once, or one beside the rest of the
+# suite, would starve each other on a 2-CPU runner and fail for reasons that
+# say nothing about budgets.
+[[profile.default.overrides]]
+filter = 'binary(overshoot)'
+threads-required = 'num-cpus'
