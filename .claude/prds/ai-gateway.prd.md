@@ -436,6 +436,7 @@ The design inputs for 4b and 5 are already in this PRD: Developer experience, Ar
 - [x] The conduct contact in `CODE_OF_CONDUCT.md` is filled in (houndgarmr@gmail.com, the author's choice, 2026-11-16). (`MAINTAINERS.md` says "Independent", decided 2026-11-15.)
 - Open a test PR with an unsigned commit to confirm the DCO job fails.
 - Scorecard's SARIF upload needs code scanning, which a private repo gets only with GitHub Advanced Security. `scorecard.yml` skips itself while the repo is private (a job condition on the event's `repository.private`); after the repo goes public, check its first run.
+- Enable GitHub Discussions (Settings > General > Features). Then replace the `TODO` comment in `docs/first-contribution.md`'s "How to pick an issue" with the line it holds, which links to Discussions (handoff 06, 2026-11-16).
 
 **Benchmark** (m4b Task 18)
 - Rerun `scripts/bench/run.sh` on an idle machine (ideally Postgres outside Docker Desktop) and replace the loaded results in `docs/benchmarks.md`.

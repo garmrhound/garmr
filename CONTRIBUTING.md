@@ -50,6 +50,8 @@ AI assistance is allowed, and must be disclosed in the pull request. You are res
 4. **Fix** the critical and serious findings. A finding you leave for later goes in the pull request description, with the reason.
 5. **Commit** with a [conventional message](https://www.conventionalcommits.org/): `feat:`, `fix:`, `refactor:`, `docs:`, `test:`, `chore:`, `perf:` or `ci:`, then a short description. Sign off (above).
 
+A maintainer replies to every pull request within three working days, even if only to say when a full review will happen ([what happens next](docs/first-contribution.md#after-you-open-it)).
+
 [`CLAUDE.md`](CLAUDE.md) is the project's working guide. It has the module map and the patterns to follow. Read the "Patterns to follow" section before you change code.
 
 ## Running the checks
