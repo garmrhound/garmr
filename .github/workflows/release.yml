@@ -213,6 +213,9 @@ jobs:
           context: .
           platforms: ${{ matrix.platform }}
           labels: ${{ steps.labels.outputs.labels }}
+          # The Dockerfile's ARG: `garmr version` in the image names the
+          # tagged commit, as the binaries do (.dockerignore keeps .git out).
+          build-args: GARMR_GIT_COMMIT=${{ github.sha }}
           # SLSA provenance and the SBOM are made below, signed; buildx's
           # own unsigned attestations would only add unknown/unknown entries.
           provenance: false
@@ -487,6 +490,15 @@ jobs:
             echo '```'
             echo "$IMAGE:$VERSION"
             echo "$IMAGE@$DIGEST"
+            echo '```'
+            echo
+            echo "## Binaries"
+            echo
+            echo "Static (musl) Linux binaries for x86_64 and aarch64. A download loses the executable bit, so check the file, then set it:"
+            echo
+            echo '```'
+            echo "sha256sum --check --ignore-missing SHA256SUMS"
+            echo "chmod +x garmr-$VERSION-*-linux-musl"
             echo '```'
             echo
             echo "Signed with cosign (keyless), with an SPDX SBOM attestation and SLSA provenance."

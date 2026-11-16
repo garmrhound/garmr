@@ -210,7 +210,7 @@ ANTHROPIC_API_KEY=... DATABASE_URL=... garmr check --config garmr.toml
 garmr version                                    # version, build commit, built-in catalogs, MSRV
 ```
 
-`garmr check` reads the same environment as `serve`: the provider keys a config names, `DATABASE_URL`, and in ephemeral mode the dev key settings or `GARMR_SEED_FILE` (a seed file is loaded and checked too). Without `--config` it checks the file `serve` would read. `garmr serve` is an explicit name for `garmr` with no arguments. The commit `garmr version` prints comes from the build's git checkout, or from `GARMR_GIT_COMMIT` at build time; it is `unknown` otherwise (as in an image built without `.git`).
+`garmr check` reads the same environment as `serve`: the provider keys a config names, `DATABASE_URL`, and in ephemeral mode the dev key settings or `GARMR_SEED_FILE` (a seed file is loaded and checked too). Without `--config` it checks the file `serve` would read. `garmr serve` is an explicit name for `garmr` with no arguments. The commit `garmr version` prints comes from the build's git checkout, or from `GARMR_GIT_COMMIT` at build time; it is `unknown` otherwise. Release images carry their commit; a local `docker build` needs `--build-arg GARMR_GIT_COMMIT="$(git rev-parse HEAD)"`, since the image is built without `.git`.
 
 | Setting | Default | Meaning |
 |---|---|---|

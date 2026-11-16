@@ -28,7 +28,7 @@ The first release. Garmr is a lean LLM gateway in Rust that puts dollar and toke
 - The admin API (`/admin/v1`, with an [OpenAPI spec](docs/admin-api.openapi.yaml)): organisations, teams, members, memberships, keys, budgets, policies, price overrides, spend and the audit log; admin keys; slugs or ids in paths; a seed file applied once. See the [admin API guide](docs/admin-api.md).
 - Prometheus metrics on their own listener, `/healthz` and `/readyz`, a usage log line per request, and `server.single_port` for platforms that route one port.
 - `garmr init` (a starter config), `garmr check` (validates the config, secrets and seed offline and prints the routing table), `garmr version` and `garmr keygen`.
-- A container image (distroless, non-root, about 14 MB, linux/amd64 and linux/arm64), a Docker Compose stack, and static musl binaries for x86_64 and aarch64. Downloaded binaries need `chmod +x`.
+- A container image (distroless, non-root, about 14 MB, linux/amd64 and linux/arm64), a Docker Compose stack, and static musl binaries for x86_64 and aarch64. Downloaded binaries need `chmod +x` (the release notes show it). `garmr version` in a release image names its commit.
 
 **Tools and docs**
 

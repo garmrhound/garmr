@@ -25,7 +25,7 @@ docker compose up -d --build                  # Postgres plus the gateway (needs
 docker build -t garmr .                       # ~14 MB distroless image, non-root; `docker run -p 127.0.0.1:8080:8080 -e ANTHROPIC_API_KEY garmr` starts ephemeral with no config (the image sets GARMR_LISTEN_ADDR=0.0.0.0:8080 and no GARMR_CONFIG; compose sets GARMR_CONFIG for its mount)
 garmr init [--path P]                         # commented starter config (default garmr.toml, not serve's default config/gateway.toml), [[providers]] only; never overwrites
 garmr check [--config P]                      # validate config, secrets and ephemeral settings or seed, no network; prints the routing table; exit 1 if invalid
-garmr version                                 # crate version, build commit (build.rs: GARMR_GIT_COMMIT, else git; `unknown` in images for now), built-in catalogs, MSRV
+garmr version                                 # crate version, build commit (build.rs: GARMR_GIT_COMMIT, else git; the Dockerfile's `ARG GARMR_GIT_COMMIT`, which release.yml passes; `unknown` in a local image built without it), built-in catalogs, MSRV
 ```
 
 Diagrams of the architecture, request flows, usage accounting and operations are in `docs/`. Update them in the same commit as the code they describe. Run `scripts/check-diagrams.sh` after changing one: in a sequence diagram a `;` in message text ends the statement, so use `,`.
