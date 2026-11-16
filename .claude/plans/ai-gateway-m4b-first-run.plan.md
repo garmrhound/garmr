@@ -519,7 +519,7 @@ Eight branches built in parallel worktrees: Tasks 2, 6, 8, 11 with 12 (first par
   - **Non-streamed requests from a single key only**; both limits are under "What it does not measure".
   - **The bench needs `psql`** to create and drop its throwaway databases.
 - **The numbers were taken under heavy machine load** (other builds and test suites running alongside, load averages about 14 to 38 on 10 cores), and the doc doesn't present them as a clean baseline. Loose meets its 5 ms p99 target. Strict meets 20 ms p99 at 1 thread, not at 4 threads on one key (p99 22 to 42 ms, mostly row-lock queueing). Runs A and B agree on p50 and loose p99, not on strict p99.
-- **Still to do:** `scripts/first-run.sh` (Task 17), the ephemeral bench mode (hook `start_ephemeral` into `run.sh`, now that Task 2 is in), and a rerun on an idle machine.
+- **Done 2026-11-16:** `scripts/first-run.sh` (Task 17, `0c64327`) and the ephemeral bench mode (`a97ac36`: one `start_gateway` for both modes, `BENCH_MODES` defaults to both). The measured rerun on an idle machine is in the milestone's last step.
 
 ### Task 19, two items (2026-11-15)
 - **`scripts/smoke-test.sh` under bash 3.2: fixed** (`c77bddd`). The org body is in a variable; only that line was affected, checked under `/bin/bash` 3.2.57. A manual smoke-test run under `/bin/bash` is still to do.
@@ -527,7 +527,7 @@ Eight branches built in parallel worktrees: Tasks 2, 6, 8, 11 with 12 (first par
   - **How sure:** measured over 10 minutes, the Docker Desktop VM clock wandered 0.7 to 12 ms behind the host and never ahead, so the lead was inferred, not observed. Repeated runs did not reproduce the flake on the old code. The cause is confirmed by elimination plus a simulation.
   - **The RED step was a temporary simulated clock lead** in the fixture's `effective_from`, not a committed regression test: the database clock can't be shifted from a test, and the fix takes it out of these tests, so a committed test would have nothing to check.
   - **Other suites** write `effective_from: None` and admit at the host's clock too (`tests/budget_pg`, `tests/outage_pg`, `tests/overshoot/tenants.rs`, `tests/admin`, `tests/control/snapshot.rs`). Check them if they flake.
-- **Still open in Task 19:** `LogThrottle` out of `auth`, `AppState::new` taking `Upstream` by value, the `Outage::stats` wording.
+- **Task 19 housekeeping done** (`ff28be3`): `LogThrottle` lives in `logging.rs`, `AppState::new` takes `Upstream` by value, and CLAUDE.md's `Outage::stats` wording is corrected.
 
 ### Wave 1 merge (2026-11-15)
 - All eight branches merged into `m4b/wave-1` with no conflicts. A follow-up commit (`7bcb091`) closed the cross-branch review findings: the DCO job skips Dependabot's pull requests, a release refuses a tag whose commit isn't on `main`, the bench passes the database password in `PGPASSWORD`, and a doc comment split by the merge is restored.
