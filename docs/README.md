@@ -4,7 +4,7 @@ Diagrams and guides for how Garmr works, drawn from the code as of milestone 4 (
 
 | Document | What it explains |
 |---|---|
-| [Your first contribution](first-contribution.md) | A guide for newcomers: what Garmr is, what you need, running the tests, where things live, how a change gets in, and a worked example of adding a provider. |
+| [Your first contribution](first-contribution.md) | A guide for newcomers: what Garmr is, what you need, running the tests, where things live, how a change gets in, two worked examples (a small CLI fix, and adding a provider), and what happens after you open a pull request. |
 | [Architecture](architecture.md) | System context, modules and their dependencies, the router and middleware stack, core types, and where milestone 2 plugs in. |
 | [Request flow](request-flow.md) | Sequence diagrams for every path a request can take: success, streaming, auth failure, upstream errors, timeouts and client disconnects. |
 | [Usage accounting](usage-accounting.md) | How tokens are counted: choosing a meter, the SSE parser, the exactly-once usage record, and when usage is marked "uncertain". |

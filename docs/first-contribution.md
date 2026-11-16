@@ -146,7 +146,7 @@ The line numbers below were right when this was written. If one is off, search f
    }
    ```
 
-   The last line matters. Help wins over everything else, so `garmr init --help` must never write a file. The issue asks for one more case: a flag after an option, as in `init --path x --help`. Write that unit test yourself, in the same form.
+   The last line matters. Help wins over everything else, so `garmr init --help` must never write a file. The issue asks for one more case: a flag after an option, as in `init --path x --help`. Write that unit test yourself now, in the same form. It fails too until step 6.
 
 5. **Run the tests, and watch them fail.** Neither command needs Postgres.
 
@@ -155,7 +155,7 @@ The line numbers below were right when this was written. If one is off, search f
    cargo test --test init_check
    ```
 
-   The unit test stops at the first command it tries:
+   The first unit test stops at the first command it tries:
 
    ```
    assertion `left == right` failed: garmr serve --help
@@ -163,13 +163,13 @@ The line numbers below were right when this was written. If one is off, search f
     right: Ok(Help)
    ```
 
-   The binary test fails with `left: Some(64)` and `right: Some(0)`: the exit code is 64, not 0. If a new test passes before you change any code, it doesn't test the bug. Look at it again.
+   The binary test first prints the binary's stderr, which is the usage. Then it fails with `left: Some(64)` and `right: Some(0)`: the exit code is 64, not 0. If a new test passes before you change any code, it doesn't test the bug. Look at it again.
 
 6. **Make them pass.** Change `parse_args` only. Between `split_first` (line 79) and the `match` (line 82), look through `rest`. If any argument there is `--help` or `-h`, return `Ok(Command::Help)` straight away. Doing this before the `match` is what makes help win: `no_more` and `path_option` never see the flag, so nothing is checked, started or written. `main` needs no change.
 
    Run the two commands from step 5 again. Both pass now. Then finish what the issue asks:
 
-   - Add the unit test for a flag after an option.
+   - Check that your unit test for a flag after an option passes too.
    - Add a line to `CHANGELOG.md`, under `## [Unreleased]`, in the `### Fixed` group.
    - The issue's last point, that an unknown option still exits 64, is the existing test `a_bad_option_is_a_usage_error`. It must still pass.
 
@@ -334,4 +334,4 @@ The pass costs real money. Before you run it, write the expected cost in the pul
 
 ## After you open it
 
-A maintainer replies to every pull request within three working days, even if only to say when a full review will happen. Checks run in CI on each push; if one fails, the log says which, and you can push a fix to the same branch. Reviews ask questions, and answering them is the normal path to a merge, not a sign something is wrong. If three working days pass with no reply, comment on the pull request to nudge it.
+A maintainer replies to every pull request within three working days, even if only to say when a full review will happen. Checks run in CI on each push (a first pull request may wait for a maintainer to approve the run); if one fails, the log says which, and you can push a fix to the same branch. Reviews ask questions, and answering them is the normal path to a merge, not a sign something is wrong. If three working days pass with no reply, comment on the pull request to nudge it.
