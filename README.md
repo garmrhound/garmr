@@ -340,7 +340,11 @@ cargo llvm-cov --ignore-filename-regex 'src/main\.rs' --fail-under-lines 80
 cargo deny check   # advisories, licences, sources
 ```
 
-The database tests use `#[sqlx::test]`, which creates a fresh, throwaway database for each test. The tests never call the real API. They use `wiremock` and small scripted TCP servers as a fake Anthropic. To check against the real thing (this costs a few tokens, under a cent), on Google Vertex AI by default:
+The database tests use `#[sqlx::test]`, which creates a fresh, throwaway database for each test. The tests never call the real API. They use `wiremock` and small scripted TCP servers as a fake Anthropic.
+
+Two measurements run against a stub provider (`scripts/stub-upstream.py`), with no real API and no cost: the [benchmarks](docs/benchmarks.md) (`scripts/bench/run.sh`), how much latency Garmr adds under each enforcement strategy, and the [gateway audit](docs/audit.md) (`scripts/audit/run.sh`), how far spend goes past a cap under a burst and how close the recorded cost is to the true cost on cache-heavy and reasoning workloads.
+
+To check against the real thing (this costs a few tokens, under a cent), on Google Vertex AI by default:
 
 ```sh
 VERTEX_PROJECT=my-project GOOGLE_APPLICATION_CREDENTIALS=~/sa-key.json scripts/smoke-test.sh   # Gemini 2.5 Flash, /v1/chat/completions

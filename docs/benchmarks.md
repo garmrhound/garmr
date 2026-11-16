@@ -9,6 +9,8 @@ How much latency Garmr adds to a request, measured so anyone can rerun it. The P
 
 This is not a CI gate yet: milestone 5 adds one.
 
+The [gateway audit](audit.md) uses the same setup to measure overshoot at a cap and cost accuracy instead of latency.
+
 ## Method
 
 `scripts/bench/run.sh` runs everything on one machine, with no real provider and no real key:

@@ -32,6 +32,57 @@ pub fn python3_available() -> bool {
     found
 }
 
+/// True if `python3` runs here and has `tomllib` (3.11 or later), which the
+/// stub's `--scenario` needs; the tests skip, saying so, if not.
+pub fn python3_reads_toml() -> bool {
+    if !python3_available() {
+        return false;
+    }
+    let found = Command::new("python3")
+        .args(["-I", "-c", "import tomllib"])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .is_ok_and(|status| status.success());
+    if !found {
+        eprintln!("SKIPPED: python3 has no tomllib (3.11 or later), which --scenario needs");
+    }
+    found
+}
+
+/// Runs the stub with `args`, which must make it refuse to start, and
+/// returns its exit status and stderr. Fails the test if it starts.
+pub fn stub_refusal(args: &[&str]) -> (ExitStatus, String) {
+    let mut child = Command::new("python3")
+        .arg("-I")
+        .arg(STUB_SCRIPT)
+        .args(["--port", "0"])
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("stub starts");
+    let deadline = Instant::now() + EXIT_TIMEOUT;
+    loop {
+        if let Some(status) = child.try_wait().expect("wait") {
+            let mut stderr = String::new();
+            std::io::Read::read_to_string(
+                child.stderr.as_mut().expect("stderr piped"),
+                &mut stderr,
+            )
+            .expect("stderr");
+            return (status, stderr);
+        }
+        if Instant::now() >= deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            panic!("the stub started with {args:?}; it should have refused");
+        }
+        std::thread::sleep(POLL);
+    }
+}
+
 /// A child process killed on drop, so a failing test leaves nothing behind.
 pub struct Running {
     child: Option<Child>,
@@ -82,6 +133,7 @@ impl Drop for Running {
 pub fn spawn_stub(log: &Path, extra_args: &[&str]) -> (Running, u16) {
     let stderr = std::fs::File::create(log).expect("stub log");
     let child = Command::new("python3")
+        .arg("-I")
         .arg(STUB_SCRIPT)
         .args(["--port", "0"])
         .args(extra_args)

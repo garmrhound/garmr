@@ -1,0 +1,118 @@
+# The gateway audit's scenarios (docs/audit.md): what the stub reports
+# (scripts/stub-upstream.py --scenario NAME) and what scripts/audit/run.sh
+# sends in each. Both read this file, so they always agree.
+#
+# Requests (read by the audit). Each table is one wire format's request:
+#   model       a model the built-in catalog lists
+#   body_bytes  the JSON body's size for the first of `variants` requests;
+#               request i is body_bytes + (i mod variants) × step_bytes long
+#   max_tokens  max_tokens (Messages) or max_completion_tokens (Chat)
+#   stream      never, alternate (every other run of `variants` requests)
+#               or always
+#
+# Usage (read by the stub). Counts follow from the request as a provider
+# sees it, so the same request always gets the same answer:
+#   bytes_per_token    prompt tokens = body bytes ÷ this (about 4 for
+#                      English text, which Garmr's bytes ÷ 3 estimate covers)
+#   estimate_percent   or: prompt tokens = this percentage of Garmr's
+#                      estimate, the body's bytes ÷ 3 rounded up
+#   output_percent     output tokens = this percentage of max_tokens (a
+#                      request without one counts as 100)
+#   Anthropic: cache_read_percent, cache_write_5m_percent and
+#     cache_write_1h_percent of the prompt; the rest is input_tokens.
+#   OpenAI Chat: cached_percent (prompt_tokens_details.cached_tokens) and
+#     cache_write_percent (prompt_tokens_details.cache_write_tokens, sent
+#     only when given) of prompt_tokens; reasoning_percent of
+#     completion_tokens (completion_tokens_details.reasoning_tokens).
+#   final_usage = false  streams leave out their final counts: Anthropic's
+#     message_delta comes without usage, OpenAI's stream ends without its
+#     usage chunk. A JSON answer always has its usage.
+# Every count is rounded to a multiple of 10 (prompts up, shares down). The
+# stub refuses a model with a rate at which 10 tokens cost a fraction of a
+# micro-dollar (rates with more than one decimal place), so each request's
+# true cost is a whole number of micro-dollars: any difference from it is
+# Garmr's, never rounding's. Each scenario needs a table for both formats.
+# Anthropic answers report the standard tier, the global region and standard
+# speed; OpenAI's, the default tier.
+
+variants = 10
+step_bytes = 400
+
+# Prompt caching: most of the prompt read from the cache, some written.
+[cache-heavy.anthropic_messages]
+model = "claude-opus-5-5"
+body_bytes = 24_000
+max_tokens = 1_000
+stream = "alternate"
+bytes_per_token = 4
+cache_read_percent = 80
+cache_write_5m_percent = 10
+cache_write_1h_percent = 5
+output_percent = 50
+
+[cache-heavy.openai_chat]
+model = "gpt-6-astra"
+body_bytes = 24_000
+max_tokens = 500
+stream = "alternate"
+bytes_per_token = 4
+cached_percent = 80
+cache_write_percent = 10
+output_percent = 30
+
+# Reasoning: most of OpenAI's output is reasoning; Anthropic's counts are
+# ordinary (its thinking is already inside output_tokens).
+[reasoning.anthropic_messages]
+model = "claude-opus-5-5"
+body_bytes = 8_000
+max_tokens = 1_000
+stream = "alternate"
+bytes_per_token = 4
+output_percent = 50
+
+[reasoning.openai_chat]
+model = "gpt-6-astra"
+body_bytes = 8_000
+max_tokens = 2_000
+stream = "alternate"
+bytes_per_token = 4
+output_percent = 80
+reasoning_percent = 75
+
+# More input than Garmr's estimate allows: 120% of bytes ÷ 3, uncached.
+# Accuracy only: plain input is priced far below a hold's dearest rates, so
+# it can't push a burst past its cap (docs/audit.md).
+[over-estimate.anthropic_messages]
+model = "claude-opus-5-5"
+body_bytes = 8_000
+max_tokens = 1_000
+stream = "alternate"
+estimate_percent = 120
+output_percent = 50
+
+[over-estimate.openai_chat]
+model = "gpt-6-astra"
+body_bytes = 8_000
+max_tokens = 500
+stream = "alternate"
+estimate_percent = 120
+output_percent = 50
+
+# Streams that never say how much they generated.
+[no-final-usage.anthropic_messages]
+model = "claude-opus-5-5"
+body_bytes = 8_000
+max_tokens = 1_000
+stream = "always"
+bytes_per_token = 4
+output_percent = 50
+final_usage = false
+
+[no-final-usage.openai_chat]
+model = "gpt-6-astra"
+body_bytes = 8_000
+max_tokens = 500
+stream = "always"
+bytes_per_token = 4
+output_percent = 50
+final_usage = false
