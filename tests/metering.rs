@@ -9,7 +9,8 @@ use axum::{
     http::{Request, StatusCode, header},
 };
 use common::{
-    ALICE_KEY, Step, gate::FakeGate, gateway_with_gate, gateway_with_sink, scripted_upstream,
+    ALICE_KEY, Step, gate::FakeGate, gateway_with_gate, gateway_with_sink, gateway_with_timeouts,
+    scripted_upstream,
 };
 use garmr::{
     budget::settle::{SettleOutcome, budget_spend},
@@ -36,6 +37,9 @@ const COMPLETE_USAGE: Usage = Usage {
 const PLENTY: Micros = Micros::new(1_000_000_000);
 /// How long a test waits for something that should happen at once.
 const PROMPTLY: Duration = Duration::from_secs(5);
+/// The upstream read timeout in the timeout tests: a fifth of the
+/// shortest the config allows (1 s), so they don't wait seconds.
+const READ_TIMEOUT: Duration = Duration::from_millis(200);
 
 fn messages_request(stream: bool) -> Request<Body> {
     messages_request_capped(stream, 64)
@@ -184,18 +188,18 @@ async fn events_reach_client_before_upstream_finishes_and_disconnect_is_reported
 
 #[tokio::test]
 async fn stream_may_outlast_read_timeout_while_upstream_keeps_sending() {
-    // Total stream time (~1.8s) exceeds the 1s read timeout; no gap does.
+    // The whole stream (eight gaps, each a quarter of the read timeout)
+    // outlasts the read timeout; no gap does.
     let events: Vec<String> = COMPLETE_SSE
         .split_inclusive("\n\n")
         .map(String::from)
         .collect();
     let steps = events
         .into_iter()
-        .flat_map(|event| [Step::Send(event), Step::Pause(Duration::from_millis(250))])
+        .flat_map(|event| [Step::Send(event), Step::Pause(READ_TIMEOUT / 4)])
         .collect();
     let base_url = scripted_upstream(SSE, steps).await;
-    let (app, sink) =
-        gateway_with_sink(&base_url, "connect_timeout_secs = 1\nread_timeout_secs = 1");
+    let (app, sink) = gateway_with_timeouts(&base_url, READ_TIMEOUT);
 
     let response = app.oneshot(messages_request(true)).await.unwrap();
     let relayed = response.into_body().collect().await.unwrap().to_bytes();
@@ -208,8 +212,7 @@ async fn stream_may_outlast_read_timeout_while_upstream_keeps_sending() {
 async fn stalled_stream_is_cut_after_read_timeout_and_reported() {
     let base_url =
         scripted_upstream(SSE, vec![Step::Send(message_start_event()), Step::Hang]).await;
-    let (app, sink) =
-        gateway_with_sink(&base_url, "connect_timeout_secs = 1\nread_timeout_secs = 1");
+    let (app, sink) = gateway_with_timeouts(&base_url, READ_TIMEOUT);
 
     let response = app.oneshot(messages_request(true)).await.unwrap();
     let result = tokio::time::timeout(PROMPTLY, response.into_body().collect())

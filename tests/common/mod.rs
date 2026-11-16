@@ -14,7 +14,7 @@ use garmr::{
     AppState,
     budget::BudgetGate,
     build_app,
-    config::{ANTHROPIC_API_KEY_ENV, Config, DATABASE_URL_ENV},
+    config::{ANTHROPIC_API_KEY_ENV, Config, DATABASE_URL_ENV, UpstreamConfig},
     control::{ControlCache, ControlSnapshot, KeyRecord},
     identity::{Identity, hash_key},
     provider::Upstream,
@@ -41,6 +41,18 @@ pub fn gateway_with_sink(base_url: &str, upstream_extra: &str) -> (Router, Arc<R
     let sink = Arc::new(RecordingSink::default());
     let app = build_app(state(base_url, upstream_extra).with_usage_sink(sink.clone()));
     (app, sink)
+}
+
+/// Like [`gateway_with_sink`], with `timeout` as the upstream's connect
+/// and read timeouts: below the config's whole seconds, so a test of them
+/// needn't wait seconds.
+pub fn gateway_with_timeouts(base_url: &str, timeout: Duration) -> (Router, Arc<RecordingSink>) {
+    let sink = Arc::new(RecordingSink::default());
+    let state = state_tuned(base_url, "", gate::allow_all(), |upstream| {
+        upstream.connect_timeout = timeout;
+        upstream.read_timeout = timeout;
+    });
+    (build_app(state.with_usage_sink(sink.clone())), sink)
 }
 
 /// Like [`gateway_with_gate`], counting into `metrics` as `main` does.
@@ -82,6 +94,16 @@ fn state(base_url: &str, upstream_extra: &str) -> AppState {
 }
 
 fn state_with(base_url: &str, upstream_extra: &str, budget: Arc<dyn BudgetGate>) -> AppState {
+    state_tuned(base_url, upstream_extra, budget, |_| {})
+}
+
+/// As [`state_with`], with `tune` changing the parsed `[upstream]` first.
+fn state_tuned(
+    base_url: &str,
+    upstream_extra: &str,
+    budget: Arc<dyn BudgetGate>,
+    tune: impl FnOnce(&mut UpstreamConfig),
+) -> AppState {
     let source = format!(
         r#"
 [server]
@@ -99,8 +121,10 @@ base_url = "{base_url}"
     })
     .expect("test config is valid");
 
+    let mut upstream = config.upstream.expect("test config has [upstream]");
+    tune(&mut upstream);
     let keys = Arc::new(alice_store());
-    let upstream = Upstream::new(config.upstream.as_ref().unwrap()).expect("upstream builds");
+    let upstream = Upstream::new(&upstream).expect("upstream builds");
     AppState::new(keys, upstream, budget).expect("state builds")
 }
 

@@ -5,7 +5,7 @@ use std::{net::SocketAddr, sync::Arc, time::Duration};
 use garmr::{
     admin,
     control::ControlCache,
-    store::{PgStore, Refresher},
+    store::{PgStore, RefreshTiming, Refresher},
 };
 use sqlx::{PgPool, postgres::PgPoolOptions};
 
@@ -16,12 +16,20 @@ use crate::{
 
 /// Long enough that only a change notice or a reconnect can explain a reload.
 const NO_TIMER: Duration = Duration::from_secs(3600);
+/// The first wait before retrying a failed reload or reconnecting: a tenth
+/// of production's (1 s).
+const QUICK_RETRY: Duration = Duration::from_millis(100);
 
-/// A cache loaded from `store`, kept current by a running refresher.
+/// A cache loaded from `store`, kept current by a refresher reloading
+/// every `interval` and retrying after [`QUICK_RETRY`].
 async fn started(store: PgStore, interval: Duration) -> (Arc<ControlCache>, Refresher) {
     let snapshot = store.load_snapshot(&catalog()).await.expect("initial load");
     let cache = Arc::new(ControlCache::new(snapshot));
-    let refresher = Refresher::spawn(store, Arc::clone(&cache), catalog(), interval);
+    let timing = RefreshTiming {
+        interval,
+        retry_first_wait: QUICK_RETRY,
+    };
+    let refresher = Refresher::spawn_with_timing(store, Arc::clone(&cache), catalog(), timing);
     (cache, refresher)
 }
 
@@ -71,8 +79,9 @@ async fn a_missed_notice_is_caught_by_the_timer(pool: PgPool) {
         .execute(&mut *conn)
         .await
         .expect("disable notices");
+    // The timer first fires well after the check below (about 1.3 s in).
     let (cache, _refresher) =
-        started(PgStore::from_pool(pool.clone()), Duration::from_secs(6)).await;
+        started(PgStore::from_pool(pool.clone()), Duration::from_secs(3)).await;
     listener_pid(&pool).await;
     // Let the reloads that follow starting and subscribing finish, so they
     // can't see the revocation below.
@@ -144,15 +153,18 @@ async fn keys_keep_working_while_the_database_is_down(pool: PgPool) {
         .connect_with((*options).clone().host("127.0.0.1").port(relay.port()))
         .await
         .expect("connect through the relay");
-    let (cache, _refresher) = started(PgStore::from_pool(relayed), Duration::from_secs(1)).await;
+    let (cache, _refresher) =
+        started(PgStore::from_pool(relayed), Duration::from_millis(300)).await;
     listener_pid(&pool).await;
 
-    // Act: the database becomes unreachable, and a key is revoked meanwhile.
+    // Act: the database becomes unreachable, and a key is revoked meanwhile;
+    // the timer and the retries try to reload, and fail, for over three
+    // intervals.
     relay.unplug();
     admin::revoke_key(&mut conn, &ctx(), alice.key)
         .await
         .expect("revoke");
-    tokio::time::sleep(Duration::from_millis(2500)).await;
+    tokio::time::sleep(Duration::from_secs(1)).await;
 
     // Assert: the last snapshot keeps serving; once the database is back,
     // the revocation lands.

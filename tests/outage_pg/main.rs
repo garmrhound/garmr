@@ -34,7 +34,10 @@ use garmr::{
     provider::Upstream,
     record::{BodyEnd, UsageRecord, UsageSink},
     request_id::RequestId,
-    store::{Health, LedgerSink, LedgerWriter, Outage, PgBudgetGate, PgStore, ledger},
+    store::{
+        GateTiming, Health, LedgerSink, LedgerWriter, Outage, PgBudgetGate, PgStore, WriterTiming,
+        ledger_with_timing,
+    },
     usage::{StreamOutcome, Usage},
 };
 use http_body_util::BodyExt;
@@ -69,6 +72,22 @@ const SETTLE_QUEUE: usize = 1_024;
 /// connection, unless a test asks for others.
 const CONNECTIONS: u32 = 4;
 const ACQUIRE_TIMEOUT: Duration = Duration::from_millis(300);
+/// The gate's reservation timeout, production's default.
+const RESERVE_TIMEOUT: Duration = Duration::from_millis(250);
+/// The gate's waits around a `COMMIT`, half production's (2 s, 1 s and
+/// 1 s), in the same order; `commit.rs` times its faults from them.
+const GATE_TIMING: GateTiming = GateTiming {
+    commit_wait: Duration::from_secs(1),
+    resolve_wait: Duration::from_millis(500),
+    idle_margin: Duration::from_millis(500),
+};
+/// The writer probes a down store ten times as often as production's
+/// (once a second), so recoveries are seen sooner, and a write gives up
+/// after 500 ms rather than 2 s (still twice the reservation timeout).
+const WRITER_TIMING: WriterTiming = WriterTiming {
+    write_timeout: Duration::from_millis(500),
+    probe_every: Duration::from_millis(100),
+};
 
 impl Rig {
     async fn start(pool: &PgPool, buffer: usize) -> Self {
@@ -100,16 +119,18 @@ impl Rig {
         let snapshot = store.load_snapshot(&catalog()).await.expect("snapshot");
         let cache = Arc::new(ControlCache::new(snapshot));
         let outage = Outage::load(&store, buffer).await.expect("counters");
-        let gate = PgBudgetGate::new(
+        let gate = PgBudgetGate::with_timing(
             store.clone(),
             Arc::clone(&cache),
             10,
-            Duration::from_millis(250),
+            RESERVE_TIMEOUT,
             Arc::clone(&outage),
+            GATE_TIMING,
         );
         // Room for every test's burst: while the writer probes a down
         // store, settlements queue up, and past 75% admission pushes back.
-        let (sink, writer) = ledger(store, SETTLE_QUEUE, Arc::clone(&outage));
+        let (sink, writer) =
+            ledger_with_timing(store, SETTLE_QUEUE, Arc::clone(&outage), WRITER_TIMING);
         Self {
             relay,
             pool: relayed,
@@ -672,9 +693,10 @@ async fn a_busy_counter_refuses_that_request_but_is_not_an_outage(pool: PgPool) 
     rig.finish().await;
 }
 
-/// Longer than the writer's three tries at a write blocked on a lock (2 s
-/// each, with waits between), its probe, and some room.
-const GIVES_UP_WRITING_DIRECTLY: Duration = Duration::from_secs(15);
+/// Longer than the writer's three tries at a write blocked on a lock
+/// (`WRITER_TIMING`: 500 ms each, with waits between), its probe, and some
+/// room.
+const GIVES_UP_WRITING_DIRECTLY: Duration = Duration::from_secs(8);
 
 #[sqlx::test]
 async fn a_settlement_that_keeps_timing_out_while_the_store_answers_is_written_later(pool: PgPool) {
