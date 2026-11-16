@@ -23,6 +23,8 @@ concurrency:
 jobs:
   analysis:
     name: Scorecard analysis
+    # Runs once the repository is public: Scorecard can't read a private one with the job's token.
+    if: ${{ !github.event.repository.private }}
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     permissions:

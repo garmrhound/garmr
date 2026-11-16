@@ -69,7 +69,6 @@ pub fn next_steps(path: &Path) -> String {
 
 /// `garmr init`: writes the file and says what next (stdout), or why not
 /// (stderr, exit 1).
-#[must_use]
 pub fn run(path: &Path) -> ExitCode {
     match write_starter(path) {
         Ok(()) => crate::cli::print_stdout(&next_steps(path)),

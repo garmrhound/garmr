@@ -657,7 +657,7 @@ From the senior dependency review (`.claude/plans/ai-gateway-m4b-hardening.plan.
 
 - **The Dockerfile's `# syntax=docker/dockerfile:1` frontend is unpinned.** Consider pinning it by digest (Task 20).
 - **arm64 runners while the repo is private.** If `ubuntu-24.04-arm` runners aren't available to the private repo, switch `release.yml`'s arm64 matrix entries to QEMU or a cross build until it is public.
-- **Scorecard's SARIF upload needs code scanning,** which a private repo gets only with GitHub Advanced Security. Until then that step fails: make the repo public first, or accept the failure.
+- **Scorecard's SARIF upload needs code scanning,** which a private repo gets only with GitHub Advanced Security. `scorecard.yml`'s job skips itself while the repo is private (`if: ${{ !github.event.repository.private }}`) and runs once it is public; check its first run then.
 - **Other suites with the same clock pattern** (`tests/budget_pg`, `tests/outage_pg`, `tests/overshoot/tenants.rs`, `tests/admin`, `tests/control/snapshot.rs`) write `effective_from: None` and admit at the host's clock. Give them an explicit start in the past if they flake.
 - **Rerun the benchmark on an idle machine** (ideally Postgres outside Docker Desktop), replace the loaded results in `docs/benchmarks.md`, and decide whether the strict target is per single key or under concurrent load on one member or team.
 - **Task 3: the Docker manual check.** `docker build -t garmr . && docker run --rm -p 127.0.0.1:8080:8080 -e ANTHROPIC_API_KEY garmr`, then `/readyz` and the `x-garmr-store` header. Recheck `docker compose up --build` too, now that compose sets `GARMR_CONFIG` and the image doesn't.
