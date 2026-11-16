@@ -329,6 +329,12 @@ jobs:
       image: ${{ needs.image-merge.outputs.image }}
       digest: ${{ needs.image-merge.outputs.digest }}
       registry-username: ${{ github.actor }}
+      # The repository is private until launch, and the generator refuses to
+      # post a private repository's name to Sigstore's public transparency
+      # log without this (cosign's keyless signatures record it anyway).
+      # The maintainer chose to validate the release before launch
+      # (2026-11-16). Harmless once the repository is public.
+      private-repository: true
     secrets:
       registry-password: ${{ secrets.GITHUB_TOKEN }}
 
@@ -407,6 +413,12 @@ jobs:
       base64-subjects: ${{ needs.files.outputs.subjects }}
       provenance-name: garmr-${{ needs.meta.outputs.version }}.intoto.jsonl
       upload-assets: false
+      # The repository is private until launch, and the generator refuses to
+      # post a private repository's name to Sigstore's public transparency
+      # log without this (cosign's keyless signatures record it anyway).
+      # The maintainer chose to validate the release before launch
+      # (2026-11-16). Harmless once the repository is public.
+      private-repository: true
 
   release:
     name: GitHub release
