@@ -402,7 +402,7 @@ Re-prioritised 2026-11-15 after persona reviews; the full table is in the PRD.
 4. A second provider: OpenAI-compatible upstreams (OpenAI, vLLM and Ollama) *(done)*
 4b. First run and developer experience: an ephemeral mode with no database, a container contract (`$PORT`, readiness, SIGTERM), releases, `garmr init`, `garmr check`, `GET /v1/models`, stable refusal codes, and a rewritten README *(in progress: ephemeral mode, `GET /v1/models` and the refusal codes are in)*
 5. Modular architecture: a request kernel, policies (budgets and rate limits per key) and callouts for your own code
-6. Identity and attribution: IdP token validation, verified end users (JWT) and their budgets, and model allowlists and cost centres from IdP groups
+6. Identity and attribution: verified end users (JWT), SSO for people, and RBAC with cost centres
 7. Production hardening: TLS and mTLS, egress proxies, multi-instance with leases, a Helm chart
 8. Provider reach: Amazon Bedrock, Google Vertex AI, Azure OpenAI and cross-format translation
 9. Audit logging and OpenTelemetry export
@@ -410,7 +410,7 @@ Re-prioritised 2026-11-15 after persona reviews; the full table is in the PRD.
 11. Declarative control plane: `garmr apply` from files, with diffs and two-person approval
 12. Routing strategies, fallback and a cheaper-model action
 13. Provider reconciliation and chargeback export
-14. *Moved out:* a web UI is planned for the commercial add-on (see below)
+14. A web UI for the admin API
 15. Deployment and scale-out: optional separate gateway and admin images, multi-region and data-residency guidance
 16. Back-pricing forwarded usage recorded at $0 (`unpriced`) once its model has a price
 17. MCP gateway
