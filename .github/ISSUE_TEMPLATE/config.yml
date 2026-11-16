@@ -3,7 +3,7 @@
 blank_issues_enabled: false
 contact_links:
   - name: Report a security problem
-    url: https://github.com/garmrhound/garmr/security
+    url: https://github.com/garmrhound/garmr/security/advisories/new
     about: Report it privately, as SECURITY.md describes. Never open a public issue for a vulnerability.
   - name: Your first contribution
     url: https://github.com/garmrhound/garmr/blob/main/docs/first-contribution.md

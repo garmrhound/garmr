@@ -4,20 +4,22 @@ This page is for someone new to Garmr. It covers what you need, how to run the t
 
 ## What Garmr is
 
-Garmr is a gateway, written in Rust, that sits between an org and its LLM providers. Every request carries a gateway key, which Garmr checks before it sends the request on with the provider's own key. Garmr also checks each request against the org's budgets, and it records what each request cost.
+Garmr is a gateway, written in Rust, that sits between an org and its LLM providers. Every request carries a gateway key, which Garmr checks before it sends the request on with the provider's own key. Garmr also checks each request against the org, team and member budgets, and it records what each request cost.
 
 ## What you need
 
-- **The Rust toolchain.** [`rust-toolchain.toml`](../rust-toolchain.toml) asks for the stable channel, with rustfmt, clippy and llvm-tools. The first `cargo` command in the repo installs it with rustup. The `rust-version` in [`Cargo.toml`](../Cargo.toml) is the oldest compiler Garmr supports.
+- **The Rust toolchain.** [`rust-toolchain.toml`](../rust-toolchain.toml) asks for the stable channel, with rustfmt, clippy and llvm-tools. Install rustup from [rustup.rs](https://rustup.rs). The first `cargo` command in the repo then installs that toolchain. The `rust-version` in [`Cargo.toml`](../Cargo.toml) is the oldest compiler Garmr supports.
 - **Docker.** The database tests use a Postgres container, defined in [`compose.yaml`](../compose.yaml).
 - **Python 3 (optional).** Some tests run a fake upstream written in Python. They skip, with a message, when `python3` is missing.
 
-You don't need a provider key. No test calls a real provider.
+You don't need a provider key to contribute, and no test calls a real provider. The one exception is the live check of a new provider (Step 7). If you can't run it, say so in your pull request, and a maintainer runs it before merge.
 
 ## Your first run
 
+Fork [garmrhound/garmr](https://github.com/garmrhound/garmr) on GitHub first. Then clone your fork, and run the tests:
+
 ```sh
-git clone https://github.com/garmrhound/garmr.git
+git clone https://github.com/<you>/garmr.git
 cd garmr
 docker compose up -d --wait postgres
 cargo test
@@ -32,6 +34,14 @@ cargo test
 ## Before you open a pull request
 
 Every pull request must pass the checks in [Running the checks](../CONTRIBUTING.md#running-the-checks). That section is the list to follow. This guide does not copy it.
+
+## Words you will meet
+
+- **Wire format**: the request and response shape a provider speaks. Garmr has two: `anthropic_messages` (Anthropic's Messages API) and `openai_chat` (OpenAI's Chat Completions API).
+- **Catalog**: a provider's built-in price list. It is a file in `catalog/`, compiled into the binary.
+- **Ledger**: the `ledger_entries` table in Postgres, where spend is recorded. Each finished request writes one `settle` row.
+- **Self-hosted**: a provider priced in the config, under `[providers.models."<model>"]`, not in a built-in catalog. Garmr treats it as self-hosted, whoever runs the server.
+- **Loopback**: an address only this machine can reach, such as `127.0.0.1`.
 
 ## Where things live
 
@@ -50,7 +60,7 @@ Ten places cover most of the code.
 
 ## How to pick an issue
 
-Look for issues with the [`good first issue`](https://github.com/garmrhound/garmr/labels/good%20first%20issue) label. Choose one you understand. If a step is unclear, ask on the issue before you start.
+Look for issues with the [`good first issue`](https://github.com/garmrhound/garmr/labels/good%20first%20issue) label. Choose one you understand. Comment on it to say you're taking it, so two people don't do the same work. If a step is unclear, ask on the issue before you start.
 
 If nothing fits, a small fix can go straight to a pull request: a typo, a clear bug, or a missing test. For anything bigger, open an issue first. That way you won't write code that goes in a different direction ([CONTRIBUTING.md](../CONTRIBUTING.md#before-you-start)).
 
@@ -87,6 +97,8 @@ Copy every rate from the provider's pricing page. Never use a number from memory
 Put the page's address and the date you read it in the file's header comment, as `catalog/openai.toml` does.
 
 Each tier key must be one of `default`, `flex`, `priority` or `ultrafast`. Those are OpenAI's service-tier names (`src/usage/dimension.rs`). A provider with one price per model uses only `default`. Every model needs a `default` tier.
+
+A provider whose responses leave out `service_tier` gets the flag `assumed_service_tier` on every settle row. For a catalog with only a `default` tier, that is expected, and the amount is still right. See [OpenAI Chat pricing](usage-accounting.md#openai-chat-pricing).
 
 ### Step 2. Add the catalog file
 
@@ -146,6 +158,8 @@ Then check the file. The check makes no network call. It reads the key variable 
 
 The output lists each model the catalog routes, with its price source, such as `catalog 2026-11-07`. See [checking a config](operations.md#checking-a-config-before-starting).
 
+If `check` says the built-in catalog could not be loaded, it doesn't say which rule broke. Run `cargo test --lib pricing::catalog`. The failure prints the rule, and the model's name when the rule is about one model.
+
 ### Step 5. Write the tests first
 
 Write each test before the code it checks, and watch it fail.
@@ -153,6 +167,9 @@ Write each test before the code it checks, and watch it fail.
 - **The catalog.** A test in `src/pricing/catalog_tests.rs` that loads `<name>` and checks one ID, one rate and one tier. `built_in_catalogs_load_by_name_in_their_own_format` already loads every built-in catalog, so it will cover the new file too. `src/pricing/chat_tests.rs` shows how the OpenAI catalog is used in tests.
 - **The config.** Tests in `src/config/providers_tests.rs`, beside `an_openai_provider_may_use_the_built_in_openai_catalog` and `a_provider_with_a_catalog_takes_no_models_or_default_model`.
 - **Routing.** A test in `src/provider/registry_tests.rs`, beside `catalog_models_route_to_the_provider_using_the_catalog`.
+- **Responses.** Save one plain answer and one streamed answer from your provider as fixtures in `tests/fixtures/`, named `<name>_chat_completion.json` and `<name>_chat_stream.sse`, as the OpenAI ones are. Recording them takes a live call with your key. Remove anything that identifies your account, and keep the key out of the files. If you can't record them, ask on the issue, and a maintainer does.
+- **An end-to-end test.** Add `tests/chat_<name>.rs`, modelled on `tests/chat_completions.rs`. Write your own `providers()` config and request body. Reuse the helpers in `tests/common/openai.rs`: `app`, `strict`, `chat`, `fixture`, `only_request` and `openai_answering`. The test serves your fixture from a fake upstream, then asserts the usage counts, that `usage_uncertain` is false, and the settled cost. `budget_spend(record)` gives the settled amount, as in `tests/chat_completions.rs`.
+- **Uncertain usage.** If the record's `usage_uncertain` is true, stop. Don't change the parser or weaken the assertion to make the test pass. Post the fixture in your issue instead.
 
 Then run `cargo test`.
 
@@ -160,21 +177,36 @@ Then run `cargo test`.
 
 - `docs/operations.md`: the `catalog` row of the providers table names the built-in catalogs. Add `<name>` to it.
 - `docs/usage-accounting.md`, under "OpenAI Chat pricing": the hosted catalog bullet names `catalog/openai.toml`. Add the new file.
-- The README's list of supported providers is for the maintainers to change. Say in your pull request whether you think the list should change.
+- `config/gateway.example.toml`: add a commented block for your provider, beside the commented OpenAI example, in the same form.
+- The README and `CLAUDE.md` are for the maintainers to edit: the README's list of providers and `CLAUDE.md`'s module map. In your pull request, say what you think each should say.
 
 ### Step 7. Run a live check
 
-`scripts/live-openai-compatible.sh` runs the gateway against a real provider and checks the results. A catalog provider can't be the script's main provider (`PROVIDER=`), for two reasons. The config the script writes gives its main provider `"0"` rates, and a provider with a catalog refuses models. The script's ledger check also expects `$0` and `configured_free` on every settle row.
+The live check calls a real provider, so it uses your key and may cost money. If you can't run it, say so in your pull request, and a maintainer runs it before merge.
 
-Copy the OpenAI pass instead. Its config block is written only when `OPENAI_API_KEY` is set, in the block that appends `[[providers]]` for `openai` with `catalog = "openai"`. Its pass sends one plain and one streamed request, then checks each settle row for tokens, a completed outcome and a cost above $0 (the block headed `== OpenAI:`). Do the same for your provider, gated on your key variable.
+`scripts/live-openai-compatible.sh` runs the gateway against a real provider and checks the results. Before you run it, the script needs:
 
-Then:
+- A base provider for its main pass: Ollama on this machine with its default model pulled (`ollama pull llama3.1:latest`), or OpenRouter with a free key. Without one, the script stops early.
+- `docker`, `cargo`, `curl`, `jq` and `openssl`.
+- The compose Postgres running (`docker compose up -d --wait postgres`), and ports 18080, 18081 and 19464 free.
 
-- Add your key to the list the script searches the gateway's log for, which is the block of `printf '%s\n' ... >>"$work/secrets"` lines near the end. The check then covers your key too.
-- The script needs `docker`, `cargo`, `curl`, `jq` and `openssl`, the compose Postgres running, and ports 18080, 18081 and 19464 free.
-- The pass costs real money. Before you run it, write the expected cost in the pull request: the model, the number of requests and the dollars. The OpenAI pass uses the cheapest model in its catalog by default (`gpt-6-luna`), and caps each request at 16 output tokens.
+A catalog provider can't be the main provider (`PROVIDER=`). The config the script writes gives its main provider `"0"` rates, and a provider with a catalog refuses models. The script's ledger check also expects `$0` and `configured_free` on every settle row. So your provider gets a pass of its own, copied from the OpenAI pass:
+
+1. Copy the `openai` block. It is written only when `OPENAI_API_KEY` is set. Write your block the same way, gated on your key variable (`<NAME>_API_KEY`). Put it before the `openai` block. The forwarding step appends `unlisted_models = "forward"` to the file's last table, so a block written after `openai` would receive that line.
+2. Copy the OpenAI pass's checks: one plain and one streamed request. Each settle row must show tokens above zero, the outcome `completed`, and a cost above $0. That pass is the section headed `== OpenAI:` in the output. If your provider doesn't report `service_tier`, each row carries the flag `assumed_service_tier`. That is expected (see Step 1 of this guide).
+3. Copy the cap check too. The script's first check (`== 1. max_completion_tokens: 5`) sends `max_completion_tokens: 5` with the prompt "Count from 1 to 50.", and the answer must use at most 5 completion tokens. That check runs only against the main provider, so it never tests yours. Send the same request to your provider. If the answer has more than 5 completion tokens, stop and post the result in your issue. Garmr leaves a catalog provider's caps alone, so a provider that ignores its cap can cost more than Garmr held. A maintainer decides what happens next.
+4. Add your key to the list the script searches the gateway's log for: the lines near the end that append to `$work/secrets`. The check then covers your key too.
+
+Run the script with the base provider and your key:
+
+```sh
+<NAME>_API_KEY=... OPENROUTER_API_KEY=... PROVIDER=openrouter scripts/live-openai-compatible.sh
+```
+
+The pass costs real money. Before you run it, write the expected cost in the pull request: the model, the number of requests and the dollars. The OpenAI pass uses the cheapest model in its catalog by default (`gpt-6-luna`), and caps each request at 16 output tokens.
 
 ### Step 8. Open the pull request
 
 - Commit with `git commit -s`. Use a message such as `feat: add the <name> built-in catalog`, and put the sources and the date in the body.
+- Push your branch to your fork, then open the pull request against `main` in `garmrhound/garmr`.
 - In the pull request, name any AI tool you used, link the issue, and summarise the test results and the live check. Never paste a key, a token, a prompt or a response.

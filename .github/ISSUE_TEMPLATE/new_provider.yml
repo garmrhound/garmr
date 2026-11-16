@@ -1,7 +1,7 @@
 name: New provider
 description: Add an OpenAI-compatible provider, with its prices and a live check
 title: "[Provider]: "
-labels: ["enhancement", "provider"]
+labels: ["enhancement"]
 body:
   - type: markdown
     attributes:
@@ -63,7 +63,7 @@ body:
     id: live-check
     attributes:
       label: How you will run the live check
-      description: Which model you would use, whether the provider has a free tier, and what one run costs in dollars. Use your own key. State the expected cost before you run anything.
+      description: Which model you would use, whether the provider has a free tier, and what one run costs in dollars. Use your own key. State the expected cost before you run anything. If you can't run it yourself, say so. A maintainer can run it before merge.
     validations:
       required: true
 
