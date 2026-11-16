@@ -302,7 +302,7 @@ Points to know:
 - **Postgres needs verified TLS beyond this host.** `DATABASE_URL` with `sslmode=verify-full`, or `[database] allow_insecure_tls = true` in the config file for a private network you control; see [database TLS](#database-tls).
 - **Postgres outages:** a running gateway keeps accepting the keys it last loaded and logs a warning with the snapshot's age on every failed reload. The age is also `garmr_snapshot_age_seconds` on the metrics listener. Budgets follow each org's `on_store_unavailable` policy (see [budget store outages](#budget-store-outages)). It can't start without the database.
 - **Behind a load balancer, the logged peer IP is the balancer's.** `X-Forwarded-For` is deliberately ignored.
-- Garmr has **no rate limiting yet**, and a key passed in the environment is visible through `docker inspect`. The README's "Not there yet" list covers both.
+- Garmr has **no rate limiting yet**, and a key passed in the environment is visible through `docker inspect`. [Limitations](limitations.md) covers both.
 
 The proxy in front does more than terminate TLS. Garmr has no header-read timeout on any listener, no total deadline on reading a request body on the gateway's (the admin API gives each request 10 s, body included, and handles 8 at once) and no cap on connections, and every listener also accepts cleartext HTTP/2 under hyper's default settings (see the [README's "Not there yet" list](../README.md#not-there-yet-know-these-before-deploying)). Have the proxy or load balancer enforce header and body timeouts and limit connections, and let only it reach Garmr's ports. An accept loop of Garmr's own is planned before 1.0.
 

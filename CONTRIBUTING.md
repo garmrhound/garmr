@@ -117,4 +117,4 @@ The full list is in `CLAUDE.md`. These are the ones reviews catch most often:
 - Secrets live in `Secret` and come only from the environment or a `*_FILE`. Logs and usage records never contain prompts, responses or keys.
 - Never trust the client for accounting. When tokens might have been spent unseen, mark the usage uncertain rather than report zero.
 - When code changes behaviour that a diagram in `docs/` shows, update the diagram in the same commit.
-- If your change closes or opens a known gap, update the README's "Not there yet" list.
+- If your change closes or opens a known gap, update [docs/limitations.md](docs/limitations.md) (and the README's "Not there yet" bullet, if it is the header-read timeout one).

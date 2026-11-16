@@ -150,6 +150,68 @@ A stream that ends without that chunk is charged its estimate, and its record is
 | Hosted provider's own error (OpenAI) | as sent | as sent | passed through |
 | Self-hosted provider's error (vLLM, Ollama) | as sent | `upstream_error` / `rate_limit_exceeded`, `client_error` or `server_error` | the provider's text is never shown |
 
+## Other SDKs and tools
+
+Each takes the same two settings: Garmr's address and a gateway key. Anthropic-format clients take Garmr's root address (except the Vercel AI SDK, which adds only `/messages` and so takes `/v1`); OpenAI-format clients take `/v1`. The names below were checked against each project's documentation on 2026-11-16. `http://127.0.0.1:8080` is the local quick start: use your TLS address in a deployment.
+
+**TypeScript**, with the official SDKs (`@anthropic-ai/sdk`, `openai`):
+
+```ts
+import Anthropic from "@anthropic-ai/sdk";
+import OpenAI from "openai";
+
+const anthropic = new Anthropic({ baseURL: "http://127.0.0.1:8080", apiKey: "sk-garmr-…" });
+const openai = new OpenAI({ baseURL: "http://127.0.0.1:8080/v1", apiKey: "sk-garmr-…" });
+```
+
+Both SDKs, in Python and TypeScript, also read the address and key from the environment: `ANTHROPIC_BASE_URL` and `ANTHROPIC_API_KEY`, or `OPENAI_BASE_URL` and `OPENAI_API_KEY`.
+
+**Vercel AI SDK** (`@ai-sdk/anthropic`, `@ai-sdk/openai`). Its Anthropic provider's default address ends in `/v1`, so Garmr's must too. Its OpenAI provider uses the Responses API by default, which Garmr doesn't serve: use `.chat()` for Chat Completions.
+
+```ts
+import { createAnthropic } from "@ai-sdk/anthropic";
+import { createOpenAI } from "@ai-sdk/openai";
+
+const anthropic = createAnthropic({ baseURL: "http://127.0.0.1:8080/v1", apiKey: "sk-garmr-…" });
+const openai = createOpenAI({ baseURL: "http://127.0.0.1:8080/v1", apiKey: "sk-garmr-…" });
+
+const claude = anthropic("claude-sonnet-5-5");
+const gpt = openai.chat("gpt-6-luna"); // not openai("…"), which uses the Responses API
+```
+
+**LangChain** (Python, `langchain-anthropic`, `langchain-openai`). `ChatOpenAI` switches to the Responses API when you use OpenAI's built-in tools or the `reasoning` parameter, or set `use_responses_api=True`; Garmr serves only Chat Completions.
+
+```python
+from langchain_anthropic import ChatAnthropic
+from langchain_openai import ChatOpenAI
+
+claude = ChatAnthropic(model="claude-sonnet-5-5", base_url="http://127.0.0.1:8080", api_key="sk-garmr-…")
+gpt = ChatOpenAI(model="gpt-6-luna", base_url="http://127.0.0.1:8080/v1", api_key="sk-garmr-…")
+```
+
+**OpenAI Agents SDK** (Python, `openai-agents`). It uses the Responses API by default: switch it to Chat Completions. Its tracing uploads to OpenAI with the client's key, which is a gateway key here, so turn tracing off (or give it an OpenAI key of its own with `set_tracing_export_api_key`).
+
+```python
+from agents import AsyncOpenAI, set_default_openai_api, set_default_openai_client, set_tracing_disabled
+
+set_default_openai_client(AsyncOpenAI(base_url="http://127.0.0.1:8080/v1", api_key="sk-garmr-…"))
+set_default_openai_api("chat_completions")
+set_tracing_disabled(True)
+```
+
+**Claude Agent SDK** (`claude-agent-sdk`, `@anthropic-ai/claude-agent-sdk`). It runs Claude Code underneath, so it takes [Claude Code's variables](#claude-code), from the environment or from the options' `env`:
+
+```python
+from claude_agent_sdk import ClaudeAgentOptions
+
+options = ClaudeAgentOptions(env={
+    "ANTHROPIC_BASE_URL": "http://127.0.0.1:8080",
+    "ANTHROPIC_AUTH_TOKEN": "sk-garmr-…",
+})
+```
+
+**Cursor** (not tested with Garmr). In Cursor's settings, under Models, enter the gateway key as the OpenAI API key and override the OpenAI base URL with Garmr's `/v1` address. Cursor's documentation says requests with your own key are routed through Cursor's servers, so Garmr must be reachable from the internet, behind TLS: a Garmr on a private network or `127.0.0.1` won't work (see [what doesn't work yet](#what-doesnt-work-yet)). Your own key works only for chat models; Tab completion keeps Cursor's models, and its traffic doesn't pass through Garmr.
+
 ## Listing models
 
 `GET /v1/models` takes a gateway key, like every `/v1` route. The shape follows the client:
