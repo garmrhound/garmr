@@ -94,7 +94,7 @@ base_url = "{base_url}"
     );
     let config = Config::parse(&source, |name| match name {
         ANTHROPIC_API_KEY_ENV => Some(REAL_ANTHROPIC_KEY.to_string()),
-        DATABASE_URL_ENV => Some("postgres://unused/garmr".to_string()),
+        DATABASE_URL_ENV => Some("postgres://localhost/unused".to_string()),
         _ => None,
     })
     .expect("test config is valid");

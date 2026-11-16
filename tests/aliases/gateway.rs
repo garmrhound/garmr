@@ -329,7 +329,7 @@ async fn a_config_with_per_member_labels_requests_by_member() {
          [metrics]\nlisten_addr = \"127.0.0.1:9464\"\nper_member = true\n",
         env(&[
             (ANTHROPIC_API_KEY_ENV, ANTHROPIC_KEY),
-            (DATABASE_URL_ENV, "postgres://unused/garmr"),
+            (DATABASE_URL_ENV, "postgres://localhost/unused"),
         ]),
     )
     .expect("valid config");

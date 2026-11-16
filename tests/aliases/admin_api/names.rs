@@ -1,7 +1,7 @@
 //! Responses use the new names, whichever path or body asked, and the audit
 //! log shows rows written under the old ones in the new ones.
 
-use std::time::Duration;
+use std::{collections::BTreeSet, time::Duration};
 
 use axum::http::StatusCode;
 use serde_json::{Value, json};
@@ -10,7 +10,7 @@ use uuid::Uuid;
 
 use super::V1;
 use crate::{
-    fixtures::{Reply, admin, admin_with_refresher, call, tenant, within},
+    fixtures::{Reply, admin, admin_with_refresher, call, call_as, tenant, within},
     old_name_in,
 };
 
@@ -208,6 +208,66 @@ async fn the_audit_log_shows_rows_written_under_the_old_names_in_the_new_ones(po
         stored,
         [("developer.create".to_owned(), "developer".to_owned())]
     );
+}
+
+#[sqlx::test]
+async fn an_audit_entry_names_who_made_the_change_as_changed_by(pool: PgPool) {
+    // Arrange: a row the seed wrote, a change made with the admin token and
+    // one made with an admin key.
+    let app = admin(&pool);
+    insert_audit(&pool, "org.create", "org", None, None).await;
+    let issued = call(
+        &app,
+        "POST",
+        &format!("{V1}/admin-keys"),
+        Some(json!({"name": "ci"})),
+    )
+    .await;
+    let secret = issued.body["secret"].as_str().unwrap().to_owned();
+    let org = json!({"slug": "acme", "name": "Acme"});
+    call(&app, "POST", &format!("{V1}/orgs"), Some(org)).await;
+    let team = json!({"slug": "payments", "name": "Payments"});
+    call_as(
+        &app,
+        &secret,
+        "POST",
+        &format!("{V1}/orgs/acme/teams"),
+        Some(team),
+    )
+    .await;
+
+    // Act
+    let reply = call(&app, "GET", &format!("{V1}/audit"), None).await;
+
+    // Assert: the same values as stored, under the new key, and no `actor`.
+    assert_eq!(reply.status, StatusCode::OK, "{reply:?}");
+    let rows = reply.body["data"].as_array().unwrap();
+    let changed_by: Vec<&str> = rows
+        .iter()
+        .map(|row| row["changed_by"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        changed_by,
+        ["seed", "bootstrap-admin", "bootstrap-admin", "admin-key:ci"]
+    );
+    let keys =
+        |row: &Value| -> BTreeSet<String> { row.as_object().unwrap().keys().cloned().collect() };
+    let expected: BTreeSet<String> = [
+        "id",
+        "at",
+        "changed_by",
+        "action",
+        "entity_kind",
+        "entity_id",
+        "before",
+        "after",
+        "request_id",
+    ]
+    .map(str::to_owned)
+    .into();
+    for row in rows {
+        assert_eq!(keys(row), expected, "{row}");
+    }
 }
 
 /// Keeps `reply`'s body for the scan, and returns it.

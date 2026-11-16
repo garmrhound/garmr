@@ -133,6 +133,7 @@ The schema keeps the names it was created with: migrations are append-only, so a
 | `policies.on_unknown_model` value `charge_reservation` | `hold_estimate` | the value `block` keeps its name |
 | `admin_audit.entity_kind` value `developer` | `member` | shown translated |
 | `admin_audit.action` values `developer.create`, `developer.update` | `member.create`, `member.update` | shown translated |
+| column `admin_audit.actor` (domain `garmr_actor`) | `changed_by` | the entry's key in `GET /admin/v1/audit`; the values are shown as stored. "Actor" is kept for the request's actor type |
 | keys and values inside `admin_audit` documents: `developer_id`, `on_unknown_model`, `charge_reservation`, a budget's `scope` | the public names above | shown translated |
 | constraints `developers_slug_unique`, `developers_email_format`, `developers_org_fk`, `memberships_developer_fk` | not renamed | named in the admin API's `409` and `422` text, the one place a schema word reaches a response |
 | `ledger_entries.flags` value `unknown_model` | not renamed | a response model the price book doesn't list; the public word for the case is "unpriced" |
@@ -186,11 +187,11 @@ These hold whoever writes: the gateway, the admin API, the seed or someone in `p
 | An override version starts once per provider and model | `price_overrides_one_version_per_provider_start` | 23505 |
 | A strategy is `strict` or `loose`; the provider's request ID is short and plain; usage details are one small object; both only on a settle | `policies_enforcement_known`, `ledger_entries_enforcement_known`, `ledger_entries_upstream_request_id_format`, `ledger_entries_usage_detail_shape`, `ledger_entries_settle_only_fields` | 23514 |
 | A key hash is 32 bytes and unique | `keys_sha256_length`, `keys_sha256_unique`, `admin_keys_sha256_length`, `admin_keys_sha256_unique` | 23514, 23505 |
-| An admin key's name is unique and a plain identifier (lowercase letters, digits, `.`, `_`, `-`; at most 100), so its audit actor can't pass for another; its revoke time matches its status; it expires after it was made | `admin_keys_name_unique`, `admin_keys_name_format`, `admin_keys_revoked_at_matches_status`, `admin_keys_expiry_after_creation` | 23505, 23514 |
+| An admin key's name is unique and a plain identifier (lowercase letters, digits, `.`, `_`, `-`; at most 100), so the `admin-key:<name>` it is audited under can't pass for another; its revoke time matches its status; it expires after it was made | `admin_keys_name_unique`, `admin_keys_name_format`, `admin_keys_revoked_at_matches_status`, `admin_keys_expiry_after_creation` | 23505, 23514 |
 | A budget's target matches its scope | `budgets_target_matches_scope` | 23514 |
 | Amounts, token counts and limits are 0 to 10^15; spend never goes negative | Range CHECKs | 23514 |
 | Weekly counters start on a Monday, monthly ones on the 1st | `spend_counters_period_start_aligned` | 23514 |
-| Names, labels and actors are safe to display: no control, invisible, bidi or line-separator characters, no edge spaces | `garmr_is_display_text()` | 23514 |
+| Names, labels and the audit log's callers are safe to display: no control, invisible, bidi or line-separator characters, no edge spaces | `garmr_is_display_text()` | 23514 |
 | Audit documents never contain a key hash and stay under 16 KiB | `admin_audit_no_key_hashes`, `admin_audit_documents_size` | 23514 |
 
 `GR001` is `store::FORBIDDEN_CHANGE_SQLSTATE`. Every constraint is named, so an error says which rule refused.
@@ -203,7 +204,7 @@ A statement-level trigger on each control table runs `pg_notify('garmr_control',
 
 Every change goes through the admin service (`src/admin/`): the admin API and the seed file both call it. Each change runs in one transaction (a savepoint inside a caller's transaction) and writes exactly one `admin_audit` row in it, built from an explicit list of fields, so the audit log can never hold a key hash. The service refuses to create anything under an archived org, team or member or a removed membership, or to restore anything under an archived org. Removing a membership revokes its keys in the same change; adding the member back restores the same membership (its spend carries on), not its keys. A membership holds at most 100 active keys. A key's label and an admin key's name may not be a hyphenated UUID (`keys_label_not_uuid`, `admin_keys_name_not_uuid`, a 400 `invalid_request` from the admin API), so the admin API can read a path segment in that form as an id and anything else as a name; slugs already can't take that form (`garmr_slug_format`). These two are the service's rules, not the schema's: a row written in `psql` can still have such a label, and is then reachable by id only. Version writes (budgets, policies, price overrides) run one at a time per org, and a version without an explicit start begins at the moment it is written.
 
-The seed file ([`config/seed.example.toml`](../config/seed.example.toml)) is checked in full before anything is written, then applied in one transaction, as actor `seed`, only while the database has no orgs. An advisory lock makes gateways that start together seed once.
+The seed file ([`config/seed.example.toml`](../config/seed.example.toml)) is checked in full before anything is written, then applied in one transaction, recorded as changed by `seed`, only while the database has no orgs. An advisory lock makes gateways that start together seed once.
 
 ## Changing the schema
 

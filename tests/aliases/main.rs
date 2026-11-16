@@ -46,14 +46,17 @@ fn watch_log() {
 }
 
 /// Names renamed in the vocabulary freeze, as a scan for "output uses an old
-/// name" looks for them.
-const OLD_NAMES: [&str; 6] = [
+/// name" looks for them. The last is the audit entry's key before
+/// `changed_by`: quoted, so it is found as a JSON key and not as a word
+/// ("actor" stays the request's actor type, milestone 6a).
+const OLD_NAMES: [&str; 7] = [
     "per_developer",
     "on_unknown_model",
     "charge_reservation",
     "team_default_developer",
     "developer",
     "[upstream]",
+    "\"actor\"",
 ];
 
 /// Whether `line` is a deprecation notice: the one output allowed to name an
@@ -128,4 +131,15 @@ fn old_names_are_found_outside_notices_only() {
     // Act + Assert
     assert_eq!(old_name_in(text), Some("per_developer"));
     assert_eq!(old_name_in("a\n[upstream] is deprecated\nb"), None);
+}
+
+#[test]
+fn the_audit_entry_s_old_key_is_an_old_name_but_changed_by_is_not() {
+    // Act + Assert
+    assert_eq!(
+        old_name_in(r#"{"actor":"seed","action":"org.create"}"#),
+        Some("\"actor\"")
+    );
+    assert_eq!(old_name_in(r#"{"changed_by":"seed"}"#), None);
+    assert_eq!(old_name_in("the request's actor type"), None);
 }

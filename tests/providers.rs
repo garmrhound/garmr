@@ -48,7 +48,7 @@ max_output_tokens = 8192
     );
     Config::parse(&source, |name| match name {
         ANTHROPIC_API_KEY_ENV => Some(REAL_ANTHROPIC_KEY.to_string()),
-        DATABASE_URL_ENV => Some("postgres://unused/garmr".to_string()),
+        DATABASE_URL_ENV => Some("postgres://localhost/unused".to_string()),
         _ => None,
     })
     .expect("test config is valid")
@@ -156,7 +156,7 @@ max_output_tokens = 8192
         ollama.uri()
     );
     let config = Config::parse(&source, |name| {
-        (name == DATABASE_URL_ENV).then(|| "postgres://unused/garmr".to_string())
+        (name == DATABASE_URL_ENV).then(|| "postgres://localhost/unused".to_string())
     })
     .expect("test config is valid");
     assert!(config.upstream.is_none());

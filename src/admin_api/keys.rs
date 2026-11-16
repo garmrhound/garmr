@@ -12,7 +12,7 @@ use time::OffsetDateTime;
 use uuid::Uuid;
 
 use super::{
-    Actor, AdminState, change,
+    AdminCaller, AdminState, change,
     error::ApiError,
     extract::{Body, Id, Listed, PageParams, Params},
 };
@@ -62,13 +62,13 @@ fn parse_sha256(text: &str) -> Result<[u8; 32], ApiError> {
 pub async fn create_key(
     State(state): State<AdminState>,
     Extension(id): Extension<RequestId>,
-    Extension(actor): Extension<Actor>,
+    Extension(caller): Extension<AdminCaller>,
     Id(membership_id): Id<Uuid>,
     Body(new): Body<NewKey>,
 ) -> Result<Response, ApiError> {
     let hash = new.key_sha256.as_deref().map(parse_sha256).transpose()?;
     let mut conn = state.conn().await?;
-    let ctx = change(&actor, &id);
+    let ctx = change(&caller, &id);
     let mut response = match hash {
         Some(hash) => {
             let key = admin::import_key(&mut conn, &ctx, membership_id, &new.label, hash).await?;
@@ -105,12 +105,12 @@ pub async fn list_keys(
 pub async fn revoke_key(
     State(state): State<AdminState>,
     Extension(id): Extension<RequestId>,
-    Extension(actor): Extension<Actor>,
+    Extension(caller): Extension<AdminCaller>,
     Id(key): Id<EntityRef>,
 ) -> Result<Json<Key>, ApiError> {
     let mut conn = state.conn().await?;
     let key_id = lookup::key_id(&mut conn, &key).await?;
-    let key = admin::revoke_key(&mut conn, &change(&actor, &id), key_id).await?;
+    let key = admin::revoke_key(&mut conn, &change(&caller, &id), key_id).await?;
     Ok(Json(key))
 }
 
@@ -125,14 +125,14 @@ pub struct KeyChange {
 pub async fn update_key(
     State(state): State<AdminState>,
     Extension(id): Extension<RequestId>,
-    Extension(actor): Extension<Actor>,
+    Extension(caller): Extension<AdminCaller>,
     Id(key): Id<EntityRef>,
     Body(update): Body<KeyChange>,
 ) -> Result<Json<Key>, ApiError> {
     let mut conn = state.conn().await?;
     let key_id = lookup::key_id(&mut conn, &key).await?;
     let key =
-        admin::set_key_expiry(&mut conn, &change(&actor, &id), key_id, update.expires_at).await?;
+        admin::set_key_expiry(&mut conn, &change(&caller, &id), key_id, update.expires_at).await?;
     Ok(Json(key))
 }
 

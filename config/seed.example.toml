@@ -2,9 +2,9 @@
 #
 # Applied once, at startup, only while the database has no orgs. Entries are
 # checked before anything is written, then applied in one transaction through
-# the admin service (each change is in the audit log, actor "seed"). Entries
-# refer to each other by slug. After the first start, change things through
-# the admin API instead.
+# the admin service (each change is in the audit log, changed by "seed").
+# Entries refer to each other by slug. After the first start, change things
+# through the admin API instead.
 
 [[orgs]]
 slug = "acme"                 # lowercase letters, digits and inner hyphens

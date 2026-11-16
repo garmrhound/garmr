@@ -52,7 +52,8 @@ Environment:
   PORT               Listen port, replacing only the address's port
   ANTHROPIC_API_KEY  The Anthropic API key; configures the anthropic provider
   OPENAI_API_KEY     With no config file, configures the openai provider
-  DATABASE_URL       Postgres for keys, budgets and spend (durable mode). Unset:
+  DATABASE_URL       Postgres for keys, budgets and spend (durable mode); a
+                     non-local server needs ?sslmode=verify-full. Unset:
                      ephemeral mode, everything in memory and lost on restart
   GARMR_ADMIN_TOKEN  Bearer token for the admin API (required when [admin] is set)
   RUST_LOG           Log filter (default: info); usage records are always logged

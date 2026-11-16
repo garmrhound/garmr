@@ -8,8 +8,13 @@ use axum::{
     body::Body,
     http::{Request, StatusCode, header},
 };
-use common::{ALICE_KEY, Step, gateway_with_sink, scripted_upstream};
+use common::{
+    ALICE_KEY, Step, gate::FakeGate, gateway_with_gate, gateway_with_sink, scripted_upstream,
+};
 use garmr::{
+    budget::settle::{SettleOutcome, budget_spend},
+    money::Micros,
+    policy::Enforcement,
     record::BodyEnd,
     usage::{StreamOutcome, Usage},
 };
@@ -27,13 +32,19 @@ const COMPLETE_USAGE: Usage = Usage {
     cache_read_tokens: 10,
     ..Usage::ANTHROPIC_ZERO
 };
+/// $1,000: room for any single request.
+const PLENTY: Micros = Micros::new(1_000_000_000);
 /// How long a test waits for something that should happen at once.
 const PROMPTLY: Duration = Duration::from_secs(5);
 
 fn messages_request(stream: bool) -> Request<Body> {
+    messages_request_capped(stream, 64)
+}
+
+fn messages_request_capped(stream: bool, max_tokens: u32) -> Request<Body> {
     let body = json!({
         "model": "claude-sonnet-5-5",
-        "max_tokens": 64,
+        "max_tokens": max_tokens,
         "stream": stream,
         "messages": [{"role": "user", "content": "hi"}],
     });
@@ -98,6 +109,48 @@ async fn stream_is_relayed_byte_for_byte_and_reports_usage() {
     assert!(reports[0].stream);
     assert_eq!(reports[0].usage, Some(COMPLETE_USAGE));
     assert_eq!(reports[0].outcome, Some(StreamOutcome::Completed));
+}
+
+#[tokio::test]
+async fn a_stream_with_an_oversized_ignored_event_settles_at_its_usage_not_its_estimate() {
+    // Arrange: a 200 KiB content_block_start, which carries no usage.
+    let stream = COMPLETE_SSE.replace(
+        r#""text":""}}"#,
+        &format!(r#""text":"{}"}}"#, "x".repeat(200 * 1024)),
+    );
+    assert!(stream.len() > 200 * 1024, "the block was grown");
+    let upstream = MockServer::start().await;
+    Mock::given(method("POST"))
+        .respond_with(ResponseTemplate::new(200).set_body_raw(stream.clone(), SSE))
+        .mount(&upstream)
+        .await;
+    let (app, sink) =
+        gateway_with_gate(&upstream.uri(), FakeGate::new(Enforcement::Strict, PLENTY));
+
+    // Act: max_tokens 1,000 makes the estimate far dearer than the real usage.
+    let response = app
+        .oneshot(messages_request_capped(true, 1_000))
+        .await
+        .unwrap();
+    let relayed = response.into_body().collect().await.unwrap().to_bytes();
+
+    // Assert
+    assert_eq!(relayed, stream.as_bytes(), "relayed byte for byte");
+    let reports = sink.reports();
+    assert_eq!(reports.len(), 1);
+    let record = &reports[0];
+    assert_eq!(record.usage, Some(COMPLETE_USAGE));
+    assert_eq!(record.outcome, Some(StreamOutcome::Completed));
+    assert!(!record.usage_uncertain);
+    let settled = budget_spend(record).expect("settled");
+    // Per million tokens: 25 input at $2, 10 cache reads at $0.10 and 15 output at $10 are
+    // 201 micro-dollars; the stream reports no inference_geo, so the dearer US rate (1.1x)
+    // applies, rounded up.
+    assert_eq!(settled.amount, Micros::new(222));
+    assert_eq!(settled.outcome, SettleOutcome::Completed);
+    assert!(settled.flags.is_empty(), "{:?}", settled.flags);
+    let estimate = record.admission.as_ref().expect("admitted").estimated_cost;
+    assert!(settled.amount < estimate, "not the estimate: {estimate:?}");
 }
 
 #[tokio::test]

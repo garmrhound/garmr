@@ -202,7 +202,7 @@ max_output_tokens = 100
         );
         let config = Config::parse(&source, |name| match name {
             ANTHROPIC_API_KEY_ENV => Some("sk-ant-test".to_string()),
-            DATABASE_URL_ENV => Some("postgres://unused/garmr".to_string()),
+            DATABASE_URL_ENV => Some("postgres://localhost/unused".to_string()),
             _ => None,
         })
         .expect("config");

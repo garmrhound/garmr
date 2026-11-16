@@ -40,9 +40,11 @@ flowchart TB
     chunk(["feed(chunk)"]) --> split["Split on line endings<br/>\n, \r\n or bare \r<br/>(a \r\n split across chunks counts once)"]
     split --> partial["Unfinished tail kept<br/>for the next chunk"]
     split --> line{"Complete line"}
-    line -- "longer than 64 KiB" --> skipline["Skip line<br/>mark event skipped<br/>uncertain = true"]
+    line -- "longer than 64 KiB" --> big{"Event already named<br/>irrelevant?"}
+    big -- "no" --> skipline["Skip line<br/>mark event skipped<br/>uncertain = true"]
+    big -- "yes" --> dropline["Drop line quietly"]
     line -- "event: name" --> relevant{"name is message_start,<br/>message_delta, message_stop<br/>or error?"}
-    relevant -- "no" --> ignore["Ignore this event<br/>(no copy, no JSON parse)"]
+    relevant -- "no" --> ignore["Ignore this event<br/>(data not kept, no JSON parse)"]
     relevant -- "yes" --> next1["keep collecting"]
     line -- "data: …" --> data["Append to event data<br/>(cap 64 KiB, else skip + uncertain)"]
     line -- "blank" --> dispatch["Dispatch event"]
@@ -55,6 +57,8 @@ flowchart TB
     kind -- "message_stop" --> stop["completed = true"]
     kind -- "error" --> err["saw_error = true"]
 ```
+
+An oversized line inside an event already named irrelevant (a large `content_block_start`, say) is dropped quietly, since usage never lives there. A line that passes the cap before its `event:` line has named the event is still reported: the name came too late to know it didn't matter. OpenAI Chat's parser has no irrelevant events, so it reports every oversized line.
 
 Counting rules:
 
@@ -189,7 +193,7 @@ Reading a JSON body first (`MeteredBody::read_whole`) keeps each chunk as it arr
 | Client left mid-stream (SSE) | partial | false, outcome `truncated` | input known, output partial |
 | Client left mid-body (JSON) | none | **true** | can't parse an unfinished body |
 | Compressed, unknown type, or JSON over 8 MiB | none | **true** | unreadable |
-| Unparsable or oversized SSE event, invalid count | partial | **true** | something may be missing |
+| Unparsable SSE event, or an oversized one the parser isn't ignoring, invalid count | partial | **true** | something may be missing |
 | Invalid count in a JSON body | the valid counts | **true** | something may be missing |
 | Usage missing a required count, the model, or the final `message_delta` | the counts seen | **true** | the price could be too low |
 | A pricing dimension or the response model contradicts an earlier event | counts, dimension `unknown` | **true** | the price is unclear |

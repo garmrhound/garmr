@@ -107,6 +107,16 @@ pub fn check(
              {DATABASE_URL_ENV} to keep them in Postgres"
         ));
     }
+    if loaded
+        .database()
+        .is_some_and(DatabaseConfig::is_cleartext_remote)
+    {
+        warnings.push(format!(
+            "{DATABASE_URL_ENV} reaches a non-local server without verified TLS \
+             (allow_insecure_tls is set): the password and all data cross the network \
+             unprotected; use sslmode=verify-full"
+        ));
+    }
     Ok(CheckReport {
         config_file: location.file,
         store,

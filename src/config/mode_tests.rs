@@ -96,7 +96,10 @@ fn database_url_runs_durable() {
 
 #[test]
 fn database_url_from_its_file_runs_durable() {
-    let url = TempFile::with("mode-db-url", b"postgres://from-file/garmr\n");
+    let url = TempFile::with(
+        "mode-db-url",
+        b"postgres://from-file/garmr?sslmode=verify-full\n",
+    );
     let path = url.path();
     let env = move |name: &str| match name {
         "DATABASE_URL_FILE" => Some(path.clone()),

@@ -35,7 +35,7 @@ fn providers(quirks: &str, extra: &str) -> Providers {
     );
     let config = Config::parse(&source, |name| match name {
         ANTHROPIC_API_KEY_ENV => Some("sk-ant-test".to_string()),
-        DATABASE_URL_ENV => Some("postgres://unused/garmr".to_string()),
+        DATABASE_URL_ENV => Some("postgres://localhost/unused".to_string()),
         _ => None,
     })
     .unwrap();
@@ -146,7 +146,7 @@ fn two_ollama_providers_listing_the_same_model_under_aliases_are_refused() {
         );
         Config::parse(&source, |name| match name {
             ANTHROPIC_API_KEY_ENV => Some("sk-ant-test".to_string()),
-            DATABASE_URL_ENV => Some("postgres://unused/garmr".to_string()),
+            DATABASE_URL_ENV => Some("postgres://localhost/unused".to_string()),
             _ => None,
         })
         .unwrap()
@@ -181,7 +181,7 @@ fn a_forwarding_default_cheaper_than_a_listed_model_is_reported() {
              output_usd_per_mtok = \"1\"\ncontext_window = 8192\nmax_output_tokens = 64\n",
             |name| match name {
                 ANTHROPIC_API_KEY_ENV => Some("sk-ant-test".to_string()),
-                DATABASE_URL_ENV => Some("postgres://unused/garmr".to_string()),
+                DATABASE_URL_ENV => Some("postgres://localhost/unused".to_string()),
                 _ => None,
             },
         )

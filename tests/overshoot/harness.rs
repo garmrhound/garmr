@@ -141,7 +141,7 @@ pub fn config_with(upstream: &str, database: &str) -> Config {
     );
     Config::parse(&source, |name| match name {
         ANTHROPIC_API_KEY_ENV => Some("sk-ant-test".into()),
-        DATABASE_URL_ENV => Some("postgres://unused/garmr".into()),
+        DATABASE_URL_ENV => Some("postgres://localhost/unused".into()),
         _ => None,
     })
     .expect("config")

@@ -17,6 +17,11 @@ listen_addr = "0.0.0.0:8081"
 # (config/seed.example.toml, mounted here). It holds no keys: issue them
 # through the admin API (docs/admin-api.md).
 seed_file = "/etc/garmr/seed.toml"
+# The bundled Postgres has no TLS and is reached by its service name over
+# compose's private network, which Garmr would otherwise refuse (a
+# non-local server needs sslmode=verify-full). Never copy this line to a
+# deployment: give DATABASE_URL ?sslmode=verify-full instead.
+allow_insecure_tls = true
 
 [metrics]
 # Published on 127.0.0.1:9464 only, with no token (local demo). Garmr warns

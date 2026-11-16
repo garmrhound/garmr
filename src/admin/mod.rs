@@ -68,20 +68,20 @@ pub use scope::{Scope, ScopeInput};
 /// Who is making a change, for the audit log.
 #[derive(Debug, Clone)]
 pub struct ChangeContext {
-    actor: String,
+    caller: String,
     request_id: Option<String>,
 }
 
 impl ChangeContext {
-    /// The actor the seed file applies as.
-    pub const SEED_ACTOR: &'static str = "seed";
+    /// The caller the seed file applies as.
+    pub const SEED_CALLER: &'static str = "seed";
 
-    /// `actor` is who asked (`bootstrap-admin`, `seed`, later an SSO subject);
+    /// `caller` is who asked (`bootstrap-admin`, `seed`, later an SSO subject);
     /// `request_id` ties the change to an admin API request.
     #[must_use]
-    pub fn new(actor: impl Into<String>, request_id: Option<&RequestId>) -> Self {
+    pub fn new(caller: impl Into<String>, request_id: Option<&RequestId>) -> Self {
         Self {
-            actor: actor.into(),
+            caller: caller.into(),
             request_id: request_id.map(|id| id.as_str().to_owned()),
         }
     }

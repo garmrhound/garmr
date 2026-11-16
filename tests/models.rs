@@ -84,7 +84,7 @@ fn providers_with(tables: &[&str], anthropic_key: Option<&str>) -> Arc<Providers
     let config = Config::parse(&source, |name| match name {
         ANTHROPIC_API_KEY_ENV => anthropic_key.map(str::to_string),
         OPENAI_KEY_ENV => Some(OPENAI_KEY.to_string()),
-        DATABASE_URL_ENV => Some("postgres://unused/garmr".to_string()),
+        DATABASE_URL_ENV => Some("postgres://localhost/unused".to_string()),
         _ => None,
     })
     .expect("test config is valid");

@@ -344,7 +344,7 @@ async fn insert_budget(
     .bind(limit.and_then(|limit| limit.tokens))
     .bind(limit.is_some())
     .bind(version.effective_from)
-    .bind(&ctx.actor)
+    .bind(&ctx.caller)
     .fetch_one(conn)
     .await?;
     Ok(budget)
@@ -409,7 +409,7 @@ pub async fn set_policy(
     .bind(new.on_unknown_model.map(UnknownModel::as_str))
     .bind(new.enforcement.map(Enforcement::as_str))
     .bind(new.effective_from)
-    .bind(&ctx.actor)
+    .bind(&ctx.caller)
     .fetch_one(&mut *tx)
     .await?;
     let change = Change::updated(
@@ -497,7 +497,7 @@ pub async fn create_price_override(
     .bind(rate(|rates| rates.cache_write_1h))
     .bind(rate(|rates| rates.cache_read))
     .bind(new.discount_ppm)
-    .bind(&ctx.actor)
+    .bind(&ctx.caller)
     .bind(&new.provider)
     .fetch_one(&mut *tx)
     .await?;

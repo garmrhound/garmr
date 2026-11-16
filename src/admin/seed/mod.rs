@@ -8,7 +8,7 @@
 //!   advisory lock so gateways starting together seed once. Run it before
 //!   serving traffic: it is one long transaction with a savepoint per change.
 //! - **All or nothing.** One transaction, through the audited admin service
-//!   as actor `seed`.
+//!   as caller `seed`.
 //! - **Keys by hash only.** A seed never holds a key; error messages never
 //!   repeat a hash or any other value from the file.
 
@@ -161,7 +161,7 @@ impl Seed {
             return Ok(SeedOutcome::Skipped);
         }
         let mut created = Created::default();
-        let ctx = ChangeContext::new(ChangeContext::SEED_ACTOR, None);
+        let ctx = ChangeContext::new(ChangeContext::SEED_CALLER, None);
         self.write_directory(&mut tx, &ctx, &mut created).await?;
         self.write_keys(&mut tx, &ctx, &created).await?;
         self.write_budgets(&mut tx, &ctx, &created).await?;

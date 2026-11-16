@@ -21,7 +21,7 @@ async fn audit_rows(pool: &PgPool) -> i64 {
         .unwrap()
 }
 
-/// The newest audit row's actor, action and request ID.
+/// The newest audit row's caller, action and request ID.
 async fn last_audit(pool: &PgPool) -> (String, String, Option<String>) {
     sqlx::query_as("SELECT actor, action, request_id FROM admin_audit ORDER BY id DESC LIMIT 1")
         .fetch_one(pool)
@@ -101,11 +101,11 @@ async fn an_imported_key_is_registered_by_hash_without_a_secret(pool: PgPool) {
     assert_eq!(created.body["key"]["label"], "moved");
 }
 
-/// Sends a change and checks it wrote exactly one audit row, as `actor`,
+/// Sends a change and checks it wrote exactly one audit row, as `caller`,
 /// with the response's request ID.
 async fn audited(
     pool: &PgPool,
-    actor: &str,
+    caller: &str,
     action: &str,
     send: impl std::future::Future<Output = Reply>,
 ) -> Reply {
@@ -113,8 +113,8 @@ async fn audited(
     let reply = send.await;
     assert!(reply.status.is_success(), "{action}: {reply:?}");
     assert_eq!(audit_rows(pool).await, before + 1, "{action}");
-    let (logged_actor, logged, request_id) = last_audit(pool).await;
-    assert_eq!(logged_actor, actor, "{action}");
+    let (logged_caller, logged, request_id) = last_audit(pool).await;
+    assert_eq!(logged_caller, caller, "{action}");
     assert_eq!(logged, action);
     assert_eq!(
         request_id.as_deref(),
@@ -125,13 +125,13 @@ async fn audited(
 }
 
 /// One change of each kind, made with `token`: each writes one audit row
-/// naming `actor`.
-async fn every_change_writes_one_audit_row_as(pool: PgPool, token: &str, actor: &str) {
+/// naming `caller`.
+async fn every_change_writes_one_audit_row_as(pool: PgPool, token: &str, caller: &str) {
     // Arrange
     let app = admin(&pool);
     let org = audited(
         &pool,
-        actor,
+        caller,
         "org.create",
         call_as(
             &app,
@@ -148,7 +148,7 @@ async fn every_change_writes_one_audit_row_as(pool: PgPool, token: &str, actor: 
     // Act + Assert, one change of each kind.
     audited(
         &pool,
-        actor,
+        caller,
         "org.update",
         call_as(
             &app,
@@ -161,7 +161,7 @@ async fn every_change_writes_one_audit_row_as(pool: PgPool, token: &str, actor: 
     .await;
     let team = audited(
         &pool,
-        actor,
+        caller,
         "team.create",
         call_as(
             &app,
@@ -175,7 +175,7 @@ async fn every_change_writes_one_audit_row_as(pool: PgPool, token: &str, actor: 
     .id();
     audited(
         &pool,
-        actor,
+        caller,
         "team.update",
         call_as(
             &app,
@@ -189,7 +189,7 @@ async fn every_change_writes_one_audit_row_as(pool: PgPool, token: &str, actor: 
     // Stored as `developer.create`; the audit log's reads show it as a member's.
     let member = audited(
         &pool,
-        actor,
+        caller,
         "developer.create",
         call_as(
             &app,
@@ -203,7 +203,7 @@ async fn every_change_writes_one_audit_row_as(pool: PgPool, token: &str, actor: 
     .id();
     let updated = audited(
         &pool,
-        actor,
+        caller,
         "developer.update",
         call_as(
             &app,
@@ -217,7 +217,7 @@ async fn every_change_writes_one_audit_row_as(pool: PgPool, token: &str, actor: 
     assert_eq!(updated.body["email"], Value::Null);
     let membership = audited(
         &pool,
-        actor,
+        caller,
         "membership.add",
         call_as(
             &app,
@@ -231,7 +231,7 @@ async fn every_change_writes_one_audit_row_as(pool: PgPool, token: &str, actor: 
     .id();
     let key = audited(
         &pool,
-        actor,
+        caller,
         "key.create",
         call_as(
             &app,
@@ -245,7 +245,7 @@ async fn every_change_writes_one_audit_row_as(pool: PgPool, token: &str, actor: 
     let key = key.body["key"]["id"].as_str().unwrap().to_owned();
     audited(
         &pool,
-        actor,
+        caller,
         "key.set_expiry",
         call_as(
             &app,
@@ -258,7 +258,7 @@ async fn every_change_writes_one_audit_row_as(pool: PgPool, token: &str, actor: 
     .await;
     audited(
         &pool,
-        actor,
+        caller,
         "key.revoke",
         call_as(
             &app,
@@ -269,10 +269,10 @@ async fn every_change_writes_one_audit_row_as(pool: PgPool, token: &str, actor: 
         ),
     )
     .await;
-    audited(&pool, actor, "budget.create", call_as(&app, token, "POST", &format!("{orgs}/budgets"), Some(json!({"scope": "member", "membership_id": membership, "period": "monthly", "limit_usd": "12.50"})))).await;
+    audited(&pool, caller, "budget.create", call_as(&app, token, "POST", &format!("{orgs}/budgets"), Some(json!({"scope": "member", "membership_id": membership, "period": "monthly", "limit_usd": "12.50"})))).await;
     audited(
         &pool,
-        actor,
+        caller,
         "budget.disable",
         call_as(
             &app,
@@ -285,7 +285,7 @@ async fn every_change_writes_one_audit_row_as(pool: PgPool, token: &str, actor: 
     .await;
     audited(
         &pool,
-        actor,
+        caller,
         "policy.set",
         call_as(
             &app,
@@ -300,7 +300,7 @@ async fn every_change_writes_one_audit_row_as(pool: PgPool, token: &str, actor: 
     .await;
     audited(
         &pool,
-        actor,
+        caller,
         "price_override.create",
         call_as(
             &app,
@@ -313,7 +313,7 @@ async fn every_change_writes_one_audit_row_as(pool: PgPool, token: &str, actor: 
     .await;
     audited(
         &pool,
-        actor,
+        caller,
         "membership.remove",
         call_as(
             &app,

@@ -1,4 +1,4 @@
-//! The seed file: applied once, through the admin service, as actor `seed`.
+//! The seed file: applied once, through the admin service, as caller `seed`.
 
 use garmr::admin::seed::{Seed, SeedError, SeedOutcome};
 use sqlx::PgPool;

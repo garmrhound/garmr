@@ -83,10 +83,12 @@ if [[ "$SMOKE_PROVIDER" == vertex ]]; then
     || { echo "FAIL: no Vertex AI token" >&2; exit 1; }
   VERTEX_ACCESS_TOKEN="$(cat "$work/provider-secret")"
   export VERTEX_ACCESS_TOKEN
-  # The compose config plus Vertex as an OpenAI Chat provider, priced here
-  # (Garmr has no Vertex catalog until milestone 8): Gemini 2.5 Flash on
-  # demand, standard tier, from https://cloud.google.com/vertex-ai/generative-ai/pricing
-  # (reasoning is output); the limits from its model page (2026-11-15).
+  # The compose config (its [database] has allow_insecure_tls, as the bundled
+  # Postgres has no TLS: add no second [database] table here) plus Vertex as
+  # an OpenAI Chat provider, priced here (Garmr has no Vertex catalog until
+  # milestone 8): Gemini 2.5 Flash on demand, standard tier, from
+  # https://cloud.google.com/vertex-ai/generative-ai/pricing (reasoning is
+  # output); the limits from its model page (2026-11-15).
   { cat config/gateway.compose.toml; cat <<EOF
 
 [[providers]]
