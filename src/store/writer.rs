@@ -8,9 +8,11 @@
 //!   Transient failures are retried. If they persist, a broken connection
 //!   marks the store down; a busy one (a timeout) is
 //!   probed on a fresh connection, and only a failed probe marks it down.
-//!   Either way the settlement is buffered if the store is down, logged
-//!   as lost if not. A permanent failure is logged at once, so one bad
-//!   settlement can't stall the queue.
+//!   Either way the settlement goes to the buffer: flagged `during_outage`
+//!   if the store is down, unflagged if it answered the probe (the replay
+//!   retries it). Only a full buffer loses it (logged). A permanent
+//!   failure is logged at once, so one bad settlement can't stall the
+//!   queue.
 //! - **Down**: settlements go straight to the buffer; Postgres is probed
 //!   every second.
 //! - **Recovering**: buffered writes are replayed one by one, oldest first,
@@ -384,13 +386,15 @@ impl Writer {
                     self.outage.mark_down(&failure);
                     self.buffer(pending);
                 } else {
-                    tracing::error!(error = %failure, "a settlement timed out repeatedly");
-                    self.outage.release(&pending.admission);
-                    lost(
-                        &self.outage,
-                        &pending,
-                        "the settlement could not be written",
+                    // The store answers, but this write keeps timing out
+                    // (a long lock, say): the replay retries it, so it
+                    // isn't lost.
+                    tracing::warn!(
+                        error = %failure,
+                        "a settlement timed out repeatedly while the store answers; \
+                         retrying it from the buffer"
                     );
+                    self.retry_later(pending);
                 }
             }
         }
@@ -398,6 +402,12 @@ impl Writer {
 
     fn buffer(&self, pending: Box<Pending>) {
         if let Err(pending) = self.outage.buffer(pending) {
+            lost(&self.outage, &pending, "the outage buffer is full");
+        }
+    }
+
+    fn retry_later(&self, pending: Box<Pending>) {
+        if let Err(pending) = self.outage.retry_later(pending) {
             lost(&self.outage, &pending, "the outage buffer is full");
         }
     }

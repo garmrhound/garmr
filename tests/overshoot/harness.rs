@@ -416,6 +416,15 @@ impl Run {
         self.replies.iter().flat_map(|r| &r.busy)
     }
 
+    /// Requests whose first answer was a retryable `503`: what a client
+    /// that doesn't retry would have seen fail.
+    pub fn busy_first_time(&self) -> usize {
+        self.replies
+            .iter()
+            .filter(|r| !r.busy.is_empty() || r.retryable())
+            .count()
+    }
+
     /// Every attempt answered with a `503`, retried or final.
     fn unavailable(&self) -> impl Iterator<Item = &Reply> {
         self.busy().chain(

@@ -82,6 +82,21 @@ impl SpentBy {
     pub(super) fn of(&self, subject: Uuid, period: Period) -> Spent {
         self.0.get(&(subject, period)).copied().unwrap_or_default()
     }
+
+    /// The spend before a charge of `micros` and `tokens` that is already
+    /// counted in every counter, never below zero.
+    pub(super) fn without(&self, micros: i64, tokens: i64) -> Self {
+        self.0
+            .iter()
+            .map(|(&key, spent)| {
+                let before = Spent {
+                    micros: spent.micros.saturating_sub(micros).max(0),
+                    tokens: spent.tokens.saturating_sub(tokens).max(0),
+                };
+                (key, before)
+            })
+            .collect()
+    }
 }
 
 impl Counters {

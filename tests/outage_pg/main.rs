@@ -653,6 +653,68 @@ async fn a_busy_counter_refuses_that_request_but_is_not_an_outage(pool: PgPool) 
     rig.finish().await;
 }
 
+/// Longer than the writer's three tries at a write blocked on a lock (2 s
+/// each, with waits between), its probe, and some room.
+const GIVES_UP_WRITING_DIRECTLY: Duration = Duration::from_secs(15);
+
+#[sqlx::test]
+async fn a_settlement_that_keeps_timing_out_while_the_store_answers_is_written_later(pool: PgPool) {
+    // Arrange: a strict hold taken in Postgres; then another session holds
+    // the org counter's lock past every write attempt, while the store
+    // still answers probes.
+    let acme = org(
+        &pool,
+        "acme",
+        ALICE_KEY,
+        100_000_000,
+        Enforcement::Strict,
+        StoreUnavailable::Allow,
+    )
+    .await;
+    let rig = Rig::start(&pool, 64).await;
+    let metrics = Arc::new(garmr::metrics::Metrics::new(false));
+    rig.outage.attach_metrics(Arc::clone(&metrics));
+    let who = rig.identity(ALICE_KEY);
+    let id = RequestId::generate();
+    let admission = rig.admit(&who, &id).await.expect("held in Postgres");
+    let mut blocker = pool.begin().await.expect("blocker");
+    sqlx::query("SELECT 1 FROM spend_counters WHERE subject_kind = 'org' FOR UPDATE")
+        .execute(&mut *blocker)
+        .await
+        .expect("lock");
+
+    // Act: it settles while the lock is held; the lock goes once the writer
+    // has stopped trying to write it directly.
+    rig.sink
+        .record(completed(&who, &id, admission, usage(40, 12)));
+    let outage = Arc::clone(&rig.outage);
+    let kept = within(GIVES_UP_WRITING_DIRECTLY, || {
+        let outage = Arc::clone(&outage);
+        async move { outage.health() == Health::Recovering }
+    })
+    .await;
+    blocker.rollback().await.expect("release");
+    let up = back_up(&outage).await;
+    rig.finish().await;
+
+    // Assert: kept for a later write and written, not given up; not
+    // flagged as an outage, since there was none.
+    assert!(kept.is_some(), "kept for a later write");
+    assert!(up, "written once the lock went");
+    let text = garmr::metrics::render(&metrics, &garmr::metrics::Gauges::default());
+    assert!(text.contains("garmr_settlements_lost_total 0\n"), "{text}");
+    assert!(text.contains("garmr_store_down_total 0\n"), "{text}");
+    let settles: Vec<(i64, Vec<String>)> = sqlx::query_as(
+        "SELECT tokens, flags FROM ledger_entries WHERE org_id = $1 AND kind = 'settle'",
+    )
+    .bind(acme.org)
+    .fetch_all(&pool)
+    .await
+    .expect("settles");
+    assert_eq!(settles, [(52, Vec::new())]);
+    assert_eq!(org_spent(&pool, acme.org).await.1, 52, "the hold settled");
+}
+
 #[sqlx::test]
 async fn shutdown_while_replaying_stops_in_time_and_accounts_for_every_write(pool: PgPool) {
     // Arrange: a long buffer, and Postgres back.

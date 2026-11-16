@@ -13,8 +13,12 @@
 //! On a small one the gate or the writer can find the pool too slow,
 //! probe, and mark the store down: then requests are admitted from memory,
 //! flagged `during_outage`, and their writes replayed. That is the designed
-//! outage path, so the checks allow it, but still require every admitted
-//! request to settle and the ledger to equal the counters.
+//! outage path, so the checks allow it once per run, but still require
+//! every admitted request to settle and the ledger to equal the counters.
+//! (On CI's 2-CPU runners the loose fleet is marked down once, near its
+//! start: the writer's first connection and then its probe miss their
+//! limits, starved of CPU. A follow-up in the 4b plan.) Unloaded, and in a
+//! burst on one key, a healthy Postgres is never marked down.
 
 use std::time::Duration;
 
@@ -36,6 +40,9 @@ const REQUESTS: usize = 5_000;
 const CONCURRENCY: usize = 64;
 /// Far above the run's spend (5,000 × about $0.06).
 const ORG_CAP: i64 = 10_000 * DOLLAR;
+/// The most times a fleet run may mark a healthy store down: once, as a
+/// starved runner's probe can. More is the store flapping.
+const MAX_STORE_DOWNS: u64 = 1;
 
 fn per_second(count: usize, took: Duration) -> f64 {
     count as f64 / took.as_secs_f64()
@@ -92,6 +99,11 @@ async fn fleet(options: PgPoolOptions, connect: PgConnectOptions, enforcement: E
     );
     assert_eq!(admitted, REQUESTS, "every request admitted, once retried");
     run.assert_busy_is_retryable();
+    assert!(
+        finished.store_downs <= MAX_STORE_DOWNS,
+        "a healthy store marked down {} times",
+        finished.store_downs
+    );
     assert_eq!(finished.settlements_lost, 0, "no settlement given up");
     assert_settled(&pool, &run).await;
     let flagged = scalar(
@@ -150,13 +162,14 @@ async fn unloaded(options: PgPoolOptions, connect: PgConnectOptions, enforcement
     tenants::policy(&pool, org, enforcement, BudgetExhausted::Block).await;
     let gateway = Gateway::start(&pool, &config).await;
 
-    // Act
-    let run = gateway.send(&keys, SEQUENTIAL, 1, Client::LikeAnSdk).await;
+    // Act: first answers only; unloaded, a 503 is itself a finding.
+    let run = gateway.send(&keys, SEQUENTIAL, 1, Client::Once).await;
     let admits = gateway.admits.all();
-    gateway.finish().await;
+    let finished = gateway.finish().await;
 
     // Assert
     assert_eq!(run.count(StatusCode::OK), SEQUENTIAL);
+    assert_eq!(finished.store_downs, 0, "a healthy store never marked down");
     let latencies = run.latencies();
     eprintln!(
         "[latency] {enforcement:?}, one at a time: admit p50 {:.2} ms, p99 {:.2} ms; \
@@ -186,6 +199,9 @@ async fn loose_admission_latency_one_request_at_a_time(
 
 /// Requests sent at once on one key.
 const BURST: usize = 200;
+/// The most of a burst whose first answer may be a retryable `503`. Before
+/// admission queued for connections, about a third were.
+const MAX_BUSY_FIRST_TIME_PERCENT: usize = 10;
 
 #[sqlx::test]
 async fn a_strict_burst_on_one_key_waits_for_a_connection_rather_than_failing(
@@ -202,7 +218,7 @@ async fn a_strict_burst_on_one_key_waits_for_a_connection_rather_than_failing(
 
     // Act
     let run = gateway.send(&keys, BURST, BURST, Client::LikeAnSdk).await;
-    gateway.finish().await;
+    let finished = gateway.finish().await;
 
     // Assert: queued for connections rather than cut off at the 250 ms
     // reservation timeout (before the fix, about a third got 503s). A few
@@ -210,10 +226,20 @@ async fn a_strict_burst_on_one_key_waits_for_a_connection_rather_than_failing(
     // loaded machine, and are retried; the release-build capacity run
     // measures how many.
     let admitted = run.count(StatusCode::OK);
+    let busy_first_time = run.busy_first_time();
     let busy = run.busy().count();
-    eprintln!("[burst] {admitted} of {BURST} admitted, {busy} busy answers retried");
+    eprintln!(
+        "[burst] {admitted} of {BURST} admitted; {busy_first_time} busy the first time, \
+         {busy} busy answers retried; store marked down {} times",
+        finished.store_downs
+    );
+    assert!(
+        busy_first_time * 100 <= BURST * MAX_BUSY_FIRST_TIME_PERCENT,
+        "{busy_first_time} of {BURST} busy the first time: cut off rather than queued"
+    );
     assert_eq!(admitted, BURST, "every request admitted, once retried");
     run.assert_busy_is_retryable();
+    assert_eq!(finished.store_downs, 0, "a healthy store never marked down");
     assert_settled(&pool, &run).await;
     assert_eq!(
         mismatched_counters(&pool).await,
