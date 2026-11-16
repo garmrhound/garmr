@@ -78,6 +78,15 @@ docker compose up -d --build                  # Postgres plus the gateway (needs
 docker build -t garmr .                       # the container image
 ```
 
+### Manual measurements against a stub
+
+Two scripts measure Garmr against `scripts/stub-upstream.py`, with no real API and no cost. They are not part of the test suite or CI. Run them when you change the request path, metering, pricing or settlement, and say what they showed in the pull request.
+
+- `scripts/bench/run.sh` measures the latency Garmr adds ([benchmarks](docs/benchmarks.md)).
+- `scripts/audit/run.sh` measures overshoot at a cap and cost accuracy ([gateway audit](docs/audit.md)). It needs Python 3.11 or later.
+
+Both need the compose Postgres, `python3`, `psql` and `cargo`.
+
 ### Manual checks against real APIs
 
 Two scripts talk to real providers. They are never part of the test suite, and you don't need to run them to contribute. The maintainer runs them before a release. Adding a provider is the exception: its live check (step 7 of the [first-contribution guide](docs/first-contribution.md#step-7-run-a-live-check)) is part of that pull request. If you can't run it, say so in the pull request, and a maintainer runs it before merge.

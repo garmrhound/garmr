@@ -16,6 +16,7 @@ Diagrams and guides for how Garmr works, drawn from the code as of milestone 4 (
 | [Glossary](glossary.md) | The words Garmr uses: org, team, member, membership, key, budget, enforcement, policy, provider, unlisted and unpriced, and the four names reserved for milestone 8. |
 | [Deprecations](deprecations.md) | Every renamed name still read as an alias until Garmr 1.0, how each warns, what was renamed with no alias, and what keeps its old name. |
 | [Benchmarks](benchmarks.md) | How much latency Garmr adds, measured against a stub upstream under strict and loose: the method, how to rerun it, and recorded results with their hardware. |
+| [Gateway audit](audit.md) | How far spend goes past a cap under a burst, and how close the recorded cost is to the true cost on cache-heavy and reasoning workloads, against a stub provider and a fixed price table: the method, the scenarios, how to rerun it, and the latest results. |
 | [Decisions](adr/README.md) | Architecture decision records: pricing, the spend ledger, the control plane, and outage and exhaustion policies (milestone 2), and the `[[extensions]]` draft (proposed, milestone 5). |
 | [AI assistance](ai-assistance.md) | The policy on AI-assisted contributions: allowed, disclosed in the pull request, and the contributor owns, understands and tests every line. |
 | [Logo and brand assets](../assets/brand/README.md) | Logo and brand assets: the logo, mark, avatar, favicons and social preview in `assets/brand/`, with the colours and how to use them. |

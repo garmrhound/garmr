@@ -8,6 +8,7 @@
 //! spawned gateway then uses. Needs the compose Postgres.
 
 mod harness;
+mod scenarios;
 
 use std::time::{Duration, Instant};
 

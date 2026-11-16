@@ -349,6 +349,8 @@ SMOKE_PROVIDER=anthropic ANTHROPIC_API_KEY=sk-ant-... scripts/smoke-test.sh     
 
 The Vertex run needs a service account with `roles/aiplatform.user`, plus `python3` and `gcloud`: the script mints an hour-long token from the key file in a throwaway gcloud profile, so your own gcloud login is untouched. Claude through Vertex comes with milestone 8; until then the Anthropic run is the only live check of `/v1/messages`. Either way, the script starts the compose stack afresh with a throwaway admin token, sets up a new org, member, key and $1 budget through the admin API, sends a normal and a streaming request, checks the ledger and the spend endpoint, checks that a bad key gets `401` and a key revoked through the admin API gets `401` a second later, stops the gateway with `SIGTERM`, and verifies that no key or token appears in the logs. The smoke org stays in the compose database (`docker compose down -v` resets it).
 
+Two measurements run against a stub provider (`scripts/stub-upstream.py`), with no real API and no cost: the [benchmarks](docs/benchmarks.md) (`scripts/bench/run.sh`), how much latency Garmr adds under each enforcement strategy, and the [gateway audit](docs/audit.md) (`scripts/audit/run.sh`), how far spend goes past a cap under a burst and how close the recorded cost is to the true cost on cache-heavy and reasoning workloads.
+
 To check `POST /v1/chat/completions` against a local [Ollama](https://ollama.com) (free; needs `ollama pull llama3.1:latest`, or set `OLLAMA_MODEL`) or a local [vLLM](https://docs.vllm.ai) (free; `VLLM_URL`, default `http://127.0.0.1:8000`, and `VLLM_MODEL`, default the first model it serves):
 
 ```sh

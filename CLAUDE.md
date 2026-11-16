@@ -18,7 +18,8 @@ scripts/live-openai-compatible.sh             # manual, needs a local Ollama (PR
 VERTEX_PROJECT=... GOOGLE_APPLICATION_CREDENTIALS=... python3 -I scripts/live-vertex.py   # manual, real Vertex AI calls (Gemini, gpt-oss, Claude), about a cent; milestone 8 evidence
 scripts/check-diagrams.sh                     # renders every Mermaid diagram in docs/ (needs Node; first run downloads Chromium)
 scripts/bench/run.sh                          # gateway overhead vs the PRD targets, durable mode, strict and loose (needs python3, psql; no real API; docs/benchmarks.md)
-python3 scripts/stub-upstream.py --port 8099  # stdlib fake Anthropic + OpenAI upstream (fixed usage) for the first-run check and the bench
+scripts/audit/run.sh                          # the gateway audit: burst overshoot at a $1.00 cap and recorded vs true cost, per stub scenario, strict and loose (needs python3 3.11+, psql; no real API; rewrites docs/audit.md's results; exit 2 if a criterion is missed)
+python3 scripts/stub-upstream.py --port 8099  # stdlib fake Anthropic + OpenAI upstream (fixed usage) for the first-run check and the bench; --scenario NAME --truth PATH: usage from scripts/audit/scenarios.toml and each answer's true cost (the audit's referee)
 docker compose up -d --build                  # Postgres plus the gateway (needs ANTHROPIC_API_KEY, GARMR_ADMIN_TOKEN)
 docker build -t garmr .                       # ~14 MB distroless image, non-root; `docker run -p 127.0.0.1:8080:8080 -e ANTHROPIC_API_KEY garmr` starts ephemeral with no config (the image sets GARMR_LISTEN_ADDR=0.0.0.0:8080 and no GARMR_CONFIG; compose sets GARMR_CONFIG for its mount)
 garmr init [--path P]                         # commented starter config (default garmr.toml, not serve's default config/gateway.toml), [[providers]] only; never overwrites
