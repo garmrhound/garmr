@@ -399,7 +399,7 @@ PROVIDER=openrouter OPENROUTER_API_KEY=... scripts/live-openai-compatible.sh   #
 - [ ] Every response carries `x-garmr-cost-usd`, and every refusal a stable reason code, request ID and, for budgets, reset time, in both shapes
 - [ ] The frozen vocabulary is in config, the seed, the admin API and the docs, with the old names accepted and warned
 - [ ] CI is green on every PR. A signed multi-arch pre-release with an SBOM and provenance has been verified.
-- [ ] The community and security files are in place. `#![forbid(unsafe_code)]` is set. CHANGELOG and MSRV are done.
+- [x] The community and security files are in place. `#![forbid(unsafe_code)]` is set. CHANGELOG and MSRV are done.
 - [ ] README, `docs/limitations.md` and `docs/platforms.md` are written. CLAUDE.md and the PRD are updated.
 - [ ] Coverage ≥ 80%; `cargo deny` passes; reviews are done; CRITICAL and HIGH fixed
 - [ ] The public-release decisions are made (Task 21)
@@ -485,7 +485,7 @@ Eight branches built in parallel worktrees: Tasks 2, 6, 8, 11 with 12 (first par
 - **Built:** `#![forbid(unsafe_code)]` in `lib.rs` and `main.rs`; `rust-version = "1.98"`.
 - **The MSRV is 1.98, not 1.97** as the plan first said: stable is now 1.100.0 (2026-11-09), not 1.99.1, so latest minus two is 1.98. The task text above is corrected. `cargo +1.98 check --all-targets` passes.
 - No test for `forbid(unsafe_code)`: the compiler enforces it.
-- **Still to do:** `CHANGELOG.md`.
+- **Done 2026-11-16:** `CHANGELOG.md`, Keep a Changelog, one `## [0.1.0] - Unreleased` section summing up milestones 1 to 4b (Added by area, Deprecated, notes for earlier builds, Security; the three earlier entries condensed into it). The release workflow's extraction was checked against it for `0.1.0` and `0.1.0-rc.2`.
 
 ### Tasks 13 and 14 (2026-11-15): written, not yet run on GitHub
 - **Built:** `.github/workflows/ci.yml`, `scorecard.yml`, `release.yml` and `.github/dependabot.yml`. CI runs fmt, clippy, test, llvm-cov, deny, the MSRV check (the version read from `Cargo.toml`) and `check-diagrams.sh`; the `first-run` job is commented out until Task 17.
@@ -707,7 +707,7 @@ From the senior dependency review (`.claude/plans/ai-gateway-m4b-hardening.plan.
 - [x] **Task 3: the Docker manual check** (run 2026-11-16; see Task 3's Progress entry; the compose stack ran in every smoke test). `docker build -t garmr . && docker run --rm -p 127.0.0.1:8080:8080 -e ANTHROPIC_API_KEY garmr`, then `/readyz` and the `x-garmr-store` header. Recheck `docker compose up --build` too, now that compose sets `GARMR_CONFIG` and the image doesn't.
 - **Task 3: `503 starting` is unreachable in the real binary** (deferred MEDIUM, `src/main.rs`). `Readiness::starting()` is made after the snapshot and the listeners, and the port opens only once ready, so a probe gets a refused connection. Answering `starting` means binding and serving `/healthz` and `/readyz` before the snapshot and `Outage::load`, then swapping in the full router: a startup restructuring, not a review fix. A refused connection already reads as not ready; documented in `docs/operations.md`.
 - **Task 3: the drain window is zero** (deferred MEDIUM, `src/main.rs` `serve_until_stopped`). `mark_draining()` is followed at once by `stop.send(true)`, so only connections already open see `503 draining`. A configurable grace period would need a config field and slow every shutdown, tests' included; a preStop sleep gives the same effect and is documented.
-- **Task 3: the image breaks mounted-config users** who don't set `GARMR_CONFIG`. Add the CHANGELOG line (Task 12).
+- **Task 3: the image breaks mounted-config users** who don't set `GARMR_CONFIG`. Add the CHANGELOG line (Task 12). Done 2026-11-16 in the 0.1.0 CHANGELOG.
 - **Task 3 (LOW): flaky binary startups.** `Gateway::ready`'s 20 s wait in `tests/ephemeral.rs` (and the same wait in `tests/single_port.rs`) timed out under load or on a freshly linked binary, then passed on rerun. Raise the wait if CI hits it.
 - **Task 3: `garmr help`** (`src/cli.rs`) doesn't mention `/readyz` or the banner.
 - **Task 4: single-port admin-key lookups before any rate limit** (deferred MEDIUM, `src/admin_api/auth.rs`). An admin-key-shaped token costs one indexed lookup on the admin pool; a flood can fill the 8 admin request slots (503 busy) but not the gateway's connections. A per-client limit or pre-database cache waits for milestone 5b; until then block `/admin/` at the proxy when the gateway is internet-facing (documented, and warned at startup).
@@ -729,7 +729,7 @@ From the senior dependency review (`.claude/plans/ai-gateway-m4b-hardening.plan.
 - **Task 10 (LOW): unindexed name lookups.** Teams, developers and keys have no index on the slug or label alone (theirs lead with `org_id` or `membership_id`), so name lookups scan. Fine at admin volumes.
 - **Task 9 (deferred MEDIUM): `src/config.rs` and `Config::parse_from`** grew past the ceiling and past 50 lines (see the Task 4 item above, which now names the split). Not done in the review-fix pass: it moves private items across modules in the file with the most tests, and the file stays over 800 lines either way until the real split.
 - **Task 9 (LOW): the notice's log fields are written twice.** `alias::warn_deprecated` (config and seed, at load) and `admin_api::deprecated::log_names` (per call, with the request ID) both log `deprecated` and `replacement`. A third caller should share one function.
-- **Task 9: the CHANGELOG (Task 12) must list the renames,** the metrics changes (the `developer` label is now `member`; three refusal reasons renamed; old series go stale, so dashboards and alerts must change) and the usage log field. `docs/deprecations.md` is the source.
+- **Task 9: the CHANGELOG (Task 12) must list the renames,** the metrics changes (the `developer` label is now `member`; three refusal reasons renamed; old series go stale, so dashboards and alerts must change) and the usage log field. `docs/deprecations.md` is the source. Done 2026-11-16 in the 0.1.0 CHANGELOG.
 - **Task 9: at Garmr 1.0, remove the aliases.** `docs/deprecations.md` is the list, and `tests/vocabulary.rs` checks it against `alias::DEPRECATED_SPELLINGS` and `admin_api::deprecated_routes()`, so removing one without the other fails the test.
 - **Task 9 (LOW): the four constraint names** (`developers_slug_unique` and the others) still appear in admin 409/422 text (Decision 3). Map them to public names if a second name for each rule becomes worth it.
 - **Task 9 (LOW): `docs/admin-api.openapi.yaml` is not scanned by `tests/vocabulary.rs`** (its spec test covers routes and the deprecated flags). Add it, with the deprecated operations exempt.

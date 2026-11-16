@@ -1,15 +1,70 @@
 # Changelog
 
-All notable changes to Garmr are listed here. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
+All notable changes to Garmr are listed here. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and versions follow [Semantic Versioning](https://semver.org/).
 
-## [Unreleased]
+<!-- To cut a release: replace "Unreleased" with the date in the release's heading, then add an empty "## [Unreleased]" above it. The release workflow publishes the section whose heading starts "## [<version>]" (a pre-release such as 0.1.0-rc.2 falls back to "## [0.1.0]"). -->
 
-### Changed
+## [0.1.0] - Unreleased
 
-- **Breaking:** a remote `DATABASE_URL` without `sslmode=verify-full` is now refused at startup, and by `garmr check` (exit 1), with a message that never repeats the URL. Set `[database] allow_insecure_tls = true` in the config file to keep the old behaviour: Garmr then starts and warns once, as before. Remote means anything but a loopback address, `localhost` or a Unix socket, so a local Postgres or the Cloud SQL Auth Proxy on loopback needs nothing. There is no environment variable for the opt-out, because configuration from the environment alone is for ephemeral mode. A durable setup that is only `DATABASE_URL`, with no config file, and reaches a remote server without verified TLS must now add a config file with the opt-out, or use `sslmode=verify-full`. A config file does not add the `openai` provider from `OPENAI_API_KEY` the way a file-less setup does (`ANTHROPIC_API_KEY` alone still configures Anthropic), so list it in the new file with a `[[providers]]` entry (`garmr init` writes a commented one) and check the routing table with `garmr check`. `sslmode=verify-ca` is refused too: under Garmr's Postgres client it trusts the public root certificates as well as `sslrootcert` and checks no hostname, so it protects nothing against an attacker with any publicly trusted certificate. A `DATABASE_URL` Garmr can't read as a Postgres URL is refused as well. The bundled `config/gateway.compose.toml` sets the opt-out for the compose Postgres, which has no TLS; never copy that line to a deployment. See [database TLS](docs/operations.md#database-tls).
-- **Breaking:** each entry of `GET /admin/v1/audit` now names who made the change as `changed_by`; the `actor` key is gone. The values (`seed`, `bootstrap-admin`, `admin-key:<name>`) are unchanged, and the stored `admin_audit.actor` column keeps its name. It is output only, so nothing reads `actor` as an alias. "Actor" is kept for the request's actor type (milestone 6a). See [deprecations](docs/deprecations.md).
+The first release. Garmr is a lean LLM gateway in Rust that puts dollar and token budgets on every member and team, admits each request against them before it is sent, and records what the request really cost in a Postgres ledger, settled exactly once. It covers milestones 1 to 4b.
 
-### Fixed
+### Added
 
-- A `/v1/messages` stream with an event over 64 KiB that carries no usage (a large `content_block_start` from a web search or fetch, say) is no longer marked `usage_uncertain`. It used to settle at its admission estimate; it now settles at its real usage. An oversized line in an event that matters, or one that passed the cap before its `event:` line, is still reported as before. OpenAI Chat streams were not affected.
-- A `/v1/messages` stream whose last `message_delta` reports no `output_tokens` (it has no `usage`, a `null` one, or one without the count) is now marked `usage_uncertain` and settles at the larger of its admission estimate and its counts. It used to settle as complete, unflagged, at `message_start`'s counts: the input and a provisional one output token, about half its true cost. Under a hard cap, a burst of such streams could therefore really spend past the cap, since the cap enforces what is counted. Such requests now carry the `usage_uncertain` flag in the ledger and the usage log, and are charged more; never less than before. Anthropic documents usage in every `message_delta`, so no live stream is known to do this: the [gateway audit](docs/audit.md) found it with its stub upstream. OpenAI Chat streams were not affected: one with no usage chunk was already marked `usage_uncertain`.
+**The gateway**
+
+- `POST /v1/messages` (Anthropic Messages) and `POST /v1/chat/completions` (OpenAI Chat Completions), streaming or not, with an allowlist of headers in both directions. `GET /v1/models` in either format's shape. See [connecting clients](docs/clients.md).
+- Providers as configuration (`[[providers]]`): Anthropic and OpenAI with built-in price catalogs, and self-hosted vLLM and Ollama priced in the config (a `$0` rate is allowed). One OpenAI-format provider may take models no provider lists (`unlisted_models = "forward"`); one nothing prices settles at $0, flagged `unpriced`.
+
+**Budgets and accounting**
+
+- Dollar and token budgets per member, team and organisation, by day, ISO week or month; a team can only tighten its organisation's rules.
+- Hard cap (`strict`, the default: a request holds the most it could cost before it is sent) and soft cap (`loose`), with policies for an exhausted budget, an unpriced model (`on_unpriced_model`) and a budget store outage (`on_store_unavailable`).
+- An append-only ledger: every request settles exactly once, from the usage the provider reports. Usage that may have been spent unseen is flagged `usage_uncertain` and charged at least its estimate, never less; a provider's error status settles at $0, flagged `upstream_error`, by decision ([failed calls](docs/usage-accounting.md#failed-calls)). Price overrides per organisation. See [usage accounting](docs/usage-accounting.md).
+- Cost and remaining-budget headers on every proxied response (`x-garmr-cost-usd`, `x-garmr-cost-basis`, `x-garmr-budget-*`), `GET /garmr/v1/budget` for the caller's own budgets, and a stable reason code in the body and `x-garmr-reason` header of every error Garmr returns.
+
+**Running it**
+
+- Durable mode on Postgres (migrations at startup; during an outage, `allow` admits from memory and replays the ledger writes afterwards) and [ephemeral mode](README.md#without-a-database-ephemeral-mode) with no database (a dev key or a seed file, in memory).
+- The admin API (`/admin/v1`, with an [OpenAPI spec](docs/admin-api.openapi.yaml)): organisations, teams, members, memberships, keys, budgets, policies, price overrides, spend and the audit log; admin keys; slugs or ids in paths; a seed file applied once. See the [admin API guide](docs/admin-api.md).
+- Prometheus metrics on their own listener, `/healthz` and `/readyz`, a usage log line per request, and `server.single_port` for platforms that route one port.
+- `garmr init` (a starter config), `garmr check` (validates the config, secrets and seed offline and prints the routing table), `garmr version` and `garmr keygen`.
+- A container image (distroless, non-root, about 14 MB, linux/amd64 and linux/arm64), a Docker Compose stack, and static musl binaries for x86_64 and aarch64. Downloaded binaries need `chmod +x`.
+
+**Tools and docs**
+
+- [The gateway audit](docs/audit.md) (`scripts/audit/run.sh`): rerunnable against a stub provider, it measures hard-cap overshoot and recorded against true cost. [Benchmarks](docs/benchmarks.md) (`scripts/bench/run.sh`) measure the latency Garmr adds.
+- Docs on the architecture, request flows, usage accounting, the data model and operations, a [glossary](docs/glossary.md), and a guide to [your first contribution](docs/first-contribution.md).
+
+### Deprecated
+
+These old names are still read, with a warning, until Garmr 1.0. A file or request body that spells one name both ways is refused. See [deprecations](docs/deprecations.md).
+
+- `GATEWAY_CONFIG`: use `GARMR_CONFIG`.
+- `[upstream]`: use a `[[providers]]` entry with `slug = "anthropic"`.
+- `[metrics] per_developer`: use `per_member`.
+- In the seed file: `[[developers]]` and `developer = "…"`: use `[[members]]` and `member = "…"`.
+- Budget scopes `developer` and `team_default_developer` (seed and admin API): use `member` and `team_default_member`.
+- The policy `on_unknown_model` and its value `charge_reservation` (seed and admin API): use `on_unpriced_model` and `hold_estimate`.
+- Admin API paths `/admin/v1/orgs/{id}/developers` and `/admin/v1/developers/{id}`: use `/members`. Their answers carry `Deprecation` and `Link` headers.
+- The admin API body field `developer_id`: use `member_id`.
+
+### Notes for anyone who ran an earlier build
+
+- **Renamed output, with no alias.** The metrics label `developer` is now `member`; the refusal reasons `exhausted`, `unpriceable` and `no_price_book` are now `budget_exhausted`, `cost_not_estimable` and `provider_not_priced`; the usage log field `developer` is now `member`; budget headers and `/garmr/v1/budget` say `member/daily` where they said `developer/daily`; admin API answers and the audit log use the new names. Prometheus sees new series, so update dashboards and alerts. See [renamed with no alias](docs/deprecations.md#renamed-with-no-alias).
+- **Breaking:** each `GET /admin/v1/audit` entry names who made the change as `changed_by`; the `actor` key is gone. The values are unchanged.
+- **Breaking:** a remote `DATABASE_URL` without `sslmode=verify-full` is refused at startup and by `garmr check`. `verify-ca` is refused too: under Garmr's Postgres client it checks no hostname. To keep the old behaviour, set `[database] allow_insecure_tls = true` in the config file (there is no environment variable; a setup with no config file must add one, listing its `[[providers]]`). Loopback, `localhost`, a Unix socket and the Cloud SQL Auth Proxy need nothing. See [database TLS](docs/operations.md#database-tls).
+- **Container:** the image sets no `GARMR_CONFIG`, so a mounted `/etc/garmr/gateway.toml` needs `-e GARMR_CONFIG=/etc/garmr/gateway.toml`, and the image's `GARMR_LISTEN_ADDR` overrides that file's `server.listen_addr`. See [container](README.md#container).
+- **Accounting fixes** (none charges less than before):
+  - A `/v1/messages` stream whose last `message_delta` reports no `output_tokens` is flagged `usage_uncertain` and charged at least its estimate. It used to settle unflagged at about half its cost, so a burst could pass a hard cap. The [audit](docs/audit.md) found it.
+  - A `/v1/messages` stream with an event over 64 KiB that carries no usage (a large web-fetch block) now settles at its real usage, not its estimate.
+  - A hard-cap reservation whose `COMMIT` gets no answer is looked up in Postgres: committed, the request goes ahead and settles; rolled back, its hold is released; unknown, the hold stays counted, since it may have committed.
+  - A settlement whose writes kept timing out while Postgres answered is replayed instead of lost.
+
+### Security
+
+- Releases are signed with cosign (keyless) and carry SPDX SBOMs and SLSA provenance; `.github/workflows/release.yml` lists the verification commands.
+- Gateway and admin keys are stored only as SHA-256 hashes. Provider keys come only from the environment or files. Logs and usage records never hold prompts, responses or keys.
+- `cargo deny` gates every dependency and bans a second TLS stack (`openssl`, `native-tls`, `ring`); the crate forbids `unsafe` code.
+- Read [what isn't protected yet](README.md#not-there-yet-know-these-before-deploying) before deploying: there is no header-read timeout, request-body deadline or connection cap yet, and every listener accepts cleartext HTTP/2.
+
+[0.1.0]: https://github.com/garmrhound/garmr/releases/tag/v0.1.0
