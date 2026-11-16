@@ -17,5 +17,6 @@ None yet.
 ## Contacting the maintainers
 
 - Questions, bugs and proposals: a public GitHub issue.
+- Pull requests: a maintainer replies to every one within three working days, even if only to say when a full review will happen.
 - Security reports: privately, as [SECURITY.md](SECURITY.md) says.
 - Conduct reports: privately, as the [code of conduct](CODE_OF_CONDUCT.md) says.

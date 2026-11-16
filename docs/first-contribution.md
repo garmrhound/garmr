@@ -1,6 +1,6 @@
 # Your first contribution
 
-This page is for someone new to Garmr. It covers what you need, how to run the tests, how a change gets in, and one worked example. It does not replace [CONTRIBUTING.md](../CONTRIBUTING.md), which has the rules. Read that before you open a pull request.
+This page is for someone new to Garmr. It covers what you need, how to run the tests, how a change gets in, and what happens after you open a pull request. It has two worked examples: a small CLI fix, and a new hosted provider. It does not replace [CONTRIBUTING.md](../CONTRIBUTING.md), which has the rules. Read that before you open a pull request.
 
 ## What Garmr is
 
@@ -62,6 +62,8 @@ Ten places cover most of the code.
 
 Look for issues with the [`good first issue`](https://github.com/garmrhound/garmr/labels/good%20first%20issue) label. Choose one you understand. Comment on it to say you're taking it, so two people don't do the same work. If a step is unclear, ask on the issue before you start.
 
+<!-- TODO: once Discussions is enabled (launch day), add: "For questions that aren't about one issue, use [Discussions](https://github.com/garmrhound/garmr/discussions)." -->
+
 If nothing fits, a small fix can go straight to a pull request: a typo, a clear bug, or a missing test. For anything bigger, open an issue first. That way you won't write code that goes in a different direction ([CONTRIBUTING.md](../CONTRIBUTING.md#before-you-start)).
 
 ## How work is done here
@@ -76,6 +78,125 @@ If nothing fits, a small fix can go straight to a pull request: a typo, a clear 
 ## Garmr's words
 
 Garmr uses a fixed set of words, and some are easy to mix up. A member is a person or an agent that holds keys. An unpriced model is one that nothing prices. Use the current words in code, docs and issues. The [glossary](glossary.md) defines each one. [Deprecations](deprecations.md) lists the older names that the config still reads, and the names that changed in output.
+
+## Worked example: a small CLI fix
+
+Most good first issues are small. This example shows the whole loop at that size, with issue [#8](https://github.com/garmrhound/garmr/issues/8): "Let `garmr <command> --help` print the usage and exit 0". It doesn't give you the finished fix. The issue is left open for a newcomer, and that may be you. If it is closed when you read this, the steps still show the loop.
+
+The line numbers below were right when this was written. If one is off, search for the name instead.
+
+1. **Claim the issue.** Read [#8](https://github.com/garmrhound/garmr/issues/8) in full. It says what to change, how to test it, and when it is done. Then comment on it to say you're taking it. Issues #9 and #11 change the same code, so claim only one of the three at a time.
+
+2. **Make a branch** from the latest `main`. `origin` is your fork, from [your first run](#your-first-run). Add `garmrhound/garmr` as `upstream` once, then bring your `main` up to date and branch from it:
+
+   ```sh
+   git remote add upstream https://github.com/garmrhound/garmr.git   # once per clone
+   git switch main
+   git pull --ff-only upstream main
+   git switch -c fix/command-help
+   ```
+
+3. **Find the code.** First, see the bug:
+
+   ```sh
+   cargo run -- init --help
+   echo $?
+   ```
+
+   It prints ``garmr: unknown option `--help` (expected --path)``, then the usage, and `echo $?` prints `64`. The other commands fail the same way.
+
+   The arguments are read in `src/cli.rs`. `parse_args` (line 77) splits off the first argument, the command (line 79), and matches on it (line 82). Commands that take no options pass the rest to `no_more`, which refuses anything. `init` and `check` pass it to `path_option`, which knows only `--path` or `--config`. Neither knows `--help`. Only `help`, `--help` or `-h` in the command's place gives `Command::Help` (line 92).
+
+   Then look at `main` in `src/main.rs`. For `Command::Help`, it prints `USAGE` to stdout and exits 0 (line 65). For an error, it prints the message and the usage to stderr, and exits 64 (lines 66 to 69). So `main` already does the right thing. The fix belongs in `parse_args` alone.
+
+4. **Write the tests first.** Write two: one for the parsing, and one that runs the real binary.
+
+   The unit test goes in `src/cli.rs`, in `mod tests` at the bottom (line 128), beside `unknown_and_extra_arguments_are_errors`. The module's `parse` helper (line 131) calls `parse_args` with a list of `&str`:
+
+   ```rust
+   #[test]
+   fn a_help_flag_after_any_command_asks_for_help() {
+       for command in ["serve", "init", "check", "version", "keygen", "help"] {
+           for flag in ["--help", "-h"] {
+               // Act
+               let parsed = parse(&[command, flag]);
+
+               // Assert
+               assert_eq!(parsed, Ok(Command::Help), "garmr {command} {flag}");
+           }
+       }
+   }
+   ```
+
+   The binary test goes in `tests/init_check.rs`, beside `a_bad_option_is_a_usage_error`. Use the file's helpers: `scratch()` makes an empty directory, `garmr(dir, args, env)` runs the binary there with only `env` set, and `text()` reads its output as a `String`.
+
+   ```rust
+   #[test]
+   fn init_help_prints_the_usage_and_writes_nothing() {
+       // Arrange
+       let dir = scratch();
+
+       // Act
+       let output = garmr(&dir, &["init", "--help"], &[]);
+
+       // Assert
+       assert_eq!(output.status.code(), Some(0), "{}", text(&output.stderr));
+       assert!(text(&output.stdout).contains("Usage:"));
+       assert!(!dir.join("garmr.toml").exists());
+   }
+   ```
+
+   The last line matters. Help wins over everything else, so `garmr init --help` must never write a file. The issue asks for one more case: a flag after an option, as in `init --path x --help`. Write that unit test yourself, in the same form.
+
+5. **Run the tests, and watch them fail.** Neither command needs Postgres.
+
+   ```sh
+   cargo test --lib cli::tests
+   cargo test --test init_check
+   ```
+
+   The unit test stops at the first command it tries:
+
+   ```
+   assertion `left == right` failed: garmr serve --help
+     left: Err("unexpected argument `--help`")
+    right: Ok(Help)
+   ```
+
+   The binary test fails with `left: Some(64)` and `right: Some(0)`: the exit code is 64, not 0. If a new test passes before you change any code, it doesn't test the bug. Look at it again.
+
+6. **Make them pass.** Change `parse_args` only. Between `split_first` (line 79) and the `match` (line 82), look through `rest`. If any argument there is `--help` or `-h`, return `Ok(Command::Help)` straight away. Doing this before the `match` is what makes help win: `no_more` and `path_option` never see the flag, so nothing is checked, started or written. `main` needs no change.
+
+   Run the two commands from step 5 again. Both pass now. Then finish what the issue asks:
+
+   - Add the unit test for a flag after an option.
+   - Add a line to `CHANGELOG.md`, under `## [Unreleased]`, in the `### Fixed` group.
+   - The issue's last point, that an unknown option still exits 64, is the existing test `a_bad_option_is_a_usage_error`. It must still pass.
+
+7. **Commit, signed off.**
+
+   ```sh
+   git add src/cli.rs tests/init_check.rs CHANGELOG.md
+   git commit -s -m "fix: print the usage for --help after any command"
+   ```
+
+   The type is `fix`, because the issue is a bug. `-s` adds the sign-off for the [Developer Certificate of Origin](../CONTRIBUTING.md#developer-certificate-of-origin).
+
+8. **Run the checks.** Run every command in [Running the checks](../CONTRIBUTING.md#running-the-checks), and fix what they find. Run them after you commit: the last one, `scripts/check-dco.sh main HEAD`, checks your branch's commits, and fails if there are none. If `cargo fmt --check` fails, `cargo fmt` fixes the formatting for you. Commit each fix with `-s` too.
+
+9. **Push the branch to your fork.**
+
+   ```sh
+   git push -u origin fix/command-help
+   ```
+
+10. **Open the pull request** on GitHub, from your branch to `main` in `garmrhound/garmr`. After the push, your fork's page shows a "Compare & pull request" button. In the description:
+
+    - Write `Closes #8`, so the issue closes when the pull request is merged.
+    - Say which checks you ran, and that they passed.
+    - Name any AI tool you used, and which parts it helped with.
+
+    Then read [After you open it](#after-you-open-it).
 
 ## Worked example: a hosted provider with a built-in catalog
 
@@ -210,3 +331,7 @@ The pass costs real money. Before you run it, write the expected cost in the pul
 - Commit with `git commit -s`. Use a message such as `feat: add the <name> built-in catalog`, and put the sources and the date in the body.
 - Push your branch to your fork, then open the pull request against `main` in `garmrhound/garmr`.
 - In the pull request, name any AI tool you used, link the issue, and summarise the test results and the live check. Never paste a key, a token, a prompt or a response.
+
+## After you open it
+
+A maintainer replies to every pull request within three working days, even if only to say when a full review will happen. Checks run in CI on each push; if one fails, the log says which, and you can push a fix to the same branch. Reviews ask questions, and answering them is the normal path to a merge, not a sign something is wrong. If three working days pass with no reply, comment on the pull request to nudge it.
