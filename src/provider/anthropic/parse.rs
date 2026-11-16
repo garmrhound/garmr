@@ -13,7 +13,9 @@
 //!   changes between events is `Unknown` and flagged.
 //! - A response is also flagged if it lacks the input or output count or a
 //!   valid model, if its cache breakdown disagrees with the total, or if a
-//!   billable object holds a count this version doesn't know.
+//!   billable object holds a count this version doesn't know. A completed
+//!   stream is flagged unless its last `message_delta` reports
+//!   `output_tokens`: the count in `message_start` is provisional.
 //! - Events named as irrelevant (`event: content_block_delta`, …) are skipped
 //!   without being copied or parsed, which keeps the hot path cheap.
 
@@ -70,6 +72,15 @@ pub(super) struct RawUsage {
     service_tier: Option<Scalar>,
     inference_geo: Option<Scalar>,
     speed: Option<Scalar>,
+}
+
+impl RawUsage {
+    /// Whether this usage reports an output count at all (`null` is no
+    /// report). A stream's final `message_delta` must, since its
+    /// `message_start` count is not final.
+    pub(super) fn reports_output(&self) -> bool {
+        self.output_tokens.is_some()
+    }
 }
 
 /// Merges one response's wire values (one JSON body, or every event of one
@@ -427,9 +438,10 @@ mod tests {
     #[test]
     fn missing_input_or_output_count_is_flagged() {
         // Arrange: the schema requires both; a 2xx body without one is broken.
-        let cases: [&[u8]; 3] = [
+        let cases: [&[u8]; 4] = [
             br#"{"model":"m","usage":{"output_tokens":3}}"#,
             br#"{"model":"m","usage":{"input_tokens":3}}"#,
+            br#"{"model":"m","usage":{"input_tokens":3,"output_tokens":null}}"#,
             br#"{"model":"m","usage":{}}"#,
         ];
 

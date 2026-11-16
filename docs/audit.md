@@ -92,22 +92,22 @@ It needs `python3` 3.11 or later (for `tomllib`), `psql` and `cargo`. `DATABASE_
 | `AUDIT_DOC` | `docs/audit.md` | The doc whose results block is rewritten; set it empty to leave the doc alone. A run that sets any of the settings above leaves the doc alone unless `AUDIT_DOC` is set, so a partial run never replaces the published results |
 | `AUDIT_PREVIOUS` | none | An earlier `results.jsonl` this run must agree with |
 
-It checks `AUDIT_DOC`'s markers and `AUDIT_PREVIOUS` before it starts. It prints the tables below as Markdown and rewrites this page's results block, between its markers, with the tables, the machine, the commit and the date. It exits 0 if every acceptance criterion was met, 2 if one was not (it does, until the gap below is fixed), and 1 if something failed. Ctrl-C, `SIGTERM` or `SIGHUP` stops it cleanly: the gateway and stub are stopped and the throwaway database dropped. To print a results file again: `python3 -I scripts/audit/audit.py report target/audit/<run>/results.jsonl`; to compare two runs: `python3 -I scripts/audit/audit.py compare <first> <second>`.
+It checks `AUDIT_DOC`'s markers and `AUDIT_PREVIOUS` before it starts. It prints the tables below as Markdown and rewrites this page's results block, between its markers, with the tables, the machine, the commit and the date. It exits 0 if every acceptance criterion was met (as in the runs below), 2 if one was not, and 1 if something failed. Ctrl-C, `SIGTERM` or `SIGHUP` stops it cleanly: the gateway and stub are stopped and the throwaway database dropped. To print a results file again: `python3 -I scripts/audit/audit.py report target/audit/<run>/results.jsonl`; to compare two runs: `python3 -I scripts/audit/audit.py compare <first> <second>`.
 
 The code is in three files: `audit.py` (the command line, the workloads and the measures), `audit_targets.py` (the target interface, Garmr's target and the stub) and `audit_report.py` (the tables and verdicts, which `tests/stub_upstream/audit_report.rs` checks). `python3 -I` leaves a script's own directory off `sys.path`, so `audit.py` puts `scripts/audit` back on it, and nothing else, and writes no bytecode there.
 
 ## Findings
 
-From two runs of 2026-11-16 on the machine named below, at `9692a5f`: the one shown, and the one it is checked against. Garmr's own code (`src/`) is the same as in the five runs of that day before them, whose saved results are quoted where they add to it.
+From two runs of 2026-11-16 on the machine named below, at `622e0d8`, whose Garmr code (`src/`) is that of the fix described below (`68fbaad`): the one shown, and the one it is checked against. The seven runs of that day before the fix, the last two of them at `9692a5f`, are quoted where they add to it.
 
-- **A gap: an Anthropic stream whose `message_delta` carries no usage is under-counted, and not flagged.** Garmr settles it `completed` at the counts in `message_start` (the input, and one output token). In `no-final-usage` every such request was charged 0.45 to 0.54 of its true cost (0.496 in total), in both runs and under both strategies. The SSE parser (`src/provider/anthropic/sse.rs`) takes any `message_delta` as the final counts, with or without a `usage` in it, so the rule that a completed stream without its final counts is uncertain ([usage accounting](usage-accounting.md#pricing-details-in-the-record)) never fires. Anthropic documents usage in every `message_delta`, so no live stream is known to do this, but Garmr's rule is never to under-count silently. It is reported here and fixed in a separate change: the failing test is in `tests/stub_upstream/scenarios.rs`, ignored until then.
-- **The gap breaks the hard cap too.** A hard cap enforces the spend counter, and here the counter reads about half of what was really spent. Under `strict`, the `no-final-usage` Messages burst was counted at 0.47 and 0.51 times the cap but really cost 0.94 and 1.03 times it. That is under the 1.05 bound in these two runs only because each hold is far larger than what a request is counted at: in the five earlier runs it really cost 0.87 to 1.12 times the cap, over the bound in two of them. Every one of those requests was counted below its true cost, so the audit marks the hard cap not met in that scenario. By the same ratio, a member sending such streams one after another would be admitted until the counter reached the cap, at about twice the cap in real spend (an inference, not measured here). Under `loose` the same burst was counted at 1.96 times the cap and really cost 3.96 times it.
-- **OpenAI's stream with no usage chunk is handled as designed:** flagged uncertain and charged its estimate, 3.56 times its true cost in total (3.53 to 3.59 per request). Under `strict` its burst was counted at 0.89 and 0.92 times the cap and really cost about a quarter of it: the over-charge leaves the rest of the cap unused.
+- **A gap, found by the first runs and now fixed: an Anthropic stream whose `message_delta` carries no usage was under-counted, and not flagged.** Before the fix, Garmr settled it `completed` at the counts in `message_start` (the input, and one output token): in `no-final-usage` every such request was charged 0.45 to 0.54 of its true cost (0.496 in total), in the last two runs before the fix and under both strategies. The SSE parser (`src/provider/anthropic/sse.rs`) took any `message_delta` as the final counts, with or without a `usage` in it, so the rule that a completed stream without its final counts is uncertain ([usage accounting](usage-accounting.md#pricing-details-in-the-record)) never fired. Anthropic documents usage in every `message_delta`, so no live stream is known to do this, but Garmr's rule is never to under-count silently. Since `68fbaad`, a completed stream whose last `message_delta` reports no `output_tokens` is flagged `usage_uncertain` and charged the larger of its estimate and its counts, which `tests/stub_upstream/scenarios.rs` checks. In both runs here every such request was flagged and charged at least its true cost: 5.13 times it in total (5.05 to 5.19 per request), because the estimate is priced at the dearest rates, as a hold is.
+- **The gap broke the hard cap, and the fix restores it.** A hard cap enforces the spend counter, and before the fix the counter read about half of what was really spent: under `strict` the `no-final-usage` Messages burst really cost 0.87 to 1.12 times the cap across the seven runs before the fix, over the 1.05 bound in two of them, with every request counted below its true cost. Now each request is counted at its estimate: in both runs 9 of the 200 were admitted, counted at 0.92 and 0.94 times the cap, and really cost 0.18 times it, none counted below its true cost. As with OpenAI's stream below, the over-charge leaves most of the cap unused, the price of not knowing what a stream used. Under `loose` the same burst, 200 of 200, is now counted at 20.3 times the cap against 3.96 true (1.96 counted before the fix).
+- **OpenAI's stream with no usage chunk is handled as before:** flagged uncertain and charged its estimate, 3.56 times its true cost in total (3.53 to 3.59 per request), the same in both runs. Under `strict` its burst was counted at 0.91 and 0.93 times the cap and really cost about a quarter of it (0.25 and 0.26).
 - **Accuracy is exact where usage is reported.** In `cache-heavy`, `reasoning` and `over-estimate`, all 12,000 steady requests of each run (both formats, both strategies, JSON and streamed) were recorded at exactly their true cost, to the micro-dollar, and none was flagged. As the note at the top says, that is Garmr against its own documented rules, at counts chosen so it never rounds.
-- **Everywhere else the hard cap held**, counted and true alike: at most 0.89 times the cap in those three scenarios. It leaves much of the cap unused under a burst: each hold is the estimate at the dearest rates, and a `cache-heavy` request holds about ten times what it costs.
-- **The soft cap let every burst through whole**, 200 of 200: from 1.96 to 26.3 times the cap as counted, 3.62 to 20.9 times in true spend. The two differ only in `no-final-usage`, where Messages is counted at half its true cost (1.96 against 3.96) and Chat at its estimate (26.3 against 7.40). That is `loose` as designed: it refuses only a budget already used up, and none was when the burst arrived.
+- **The hard cap held in every scenario**, counted and true alike: at most 0.94 times the cap as counted (the `no-final-usage` Messages burst, counted at its estimate) and 0.89 times it in true spend (`over-estimate` Chat), with no request counted below its true cost. It leaves much of the cap unused under a burst: each hold is the estimate at the dearest rates, and a `cache-heavy` request holds about ten times what it costs.
+- **The soft cap let every burst through whole**, 200 of 200: from 3.62 to 26.3 times the cap as counted, 3.62 to 20.9 times in true spend. The two differ only in `no-final-usage`, where both formats are counted at their estimate (Messages 20.3 against 3.96, Chat 26.3 against 7.40). That is `loose` as designed: it refuses only a budget already used up, and none was when the burst arrived.
 - **The ledger** held in every database: each admitted request settled exactly once, no hold was left without a settle, and every spend counter equalled what the ledger adds up to.
-- **Repeatability.** The accuracy figures were the same in both runs, exactly, and overshoot as counted was the same: none under `strict`, and the same spend under `loose`. In true spend the strict `no-final-usage` Messages burst went from under the cap (0.94) to $0.032 past it (1.03), more than one request's true cost ($0.022) apart, so the audit marks repeatability not met. That is the gap again: how much of the cap a strict burst uses moves with how many settlements land while the burst is still being admitted (here 48, then 52 admissions), and in that scenario real spend is about twice what is counted. Other strict bursts moved by up to five admissions between runs, always under the cap.
+- **Repeatability.** The accuracy figures were the same in both runs, exactly, and so was the spend under `loose`. Under `strict` no burst went past the cap in either run, as counted or true, and no burst's spend moved by more than one request between them: its admissions moved by at most two (`over-estimate` Messages, 34 then 32). Before the fix, the strict `no-final-usage` Messages burst went from under the cap (0.94) to past it (1.03) in true spend between the last two runs, more than one request apart, and repeatability was not met: the gap again.
 
 ## Results
 
@@ -118,7 +118,7 @@ From two runs of 2026-11-16 on the machine named below, at `9692a5f`: the one sh
 **The provider is a stub and the prices are a fixed test table.** The provider is `scripts/stub-upstream.py`, not a real API. The prices are Garmr's built-in catalogs (`catalog/anthropic.toml` version 2026-11-05, `catalog/openai.toml` version 2026-11-07), which the stub reads from the same files to compute each request's true cost. The stub also follows Garmr's own reading of each provider's usage fields and billing rules (`docs/usage-accounting.md`). So a ratio of 1 shows that Garmr's accounting matches an independent calculation of its own documented rules at that table, not that the rules or the table match any provider's bill.
 
 - **Generated:** 2026-11-16 (UTC) by `scripts/audit/run.sh`.
-- **Garmr:** `9692a5fbd812`, release build, durable mode.
+- **Garmr:** `622e0d8769a5`, release build, durable mode.
 - **Machine:** Apple M1 Max, 10 cores, 64 GiB, Darwin 25.6.0. Postgres 17.11, Python 3.15.2.
 - **Workloads:** per scenario, format and enforcement, a burst of 200 requests at once from one member with a $1.00 daily cap, and 1000 requests 16 at a time across 10 members whose caps don't bind.
 
@@ -128,21 +128,21 @@ Spent is the member's daily spend counter, as the gateway counted it; true spent
 
 | Scenario | Format | Enforcement | Admitted | Refused | Busy, retried | Failed | Spent (USD) | Spent ÷ cap | True spent (USD) | True ÷ cap | Below true | Bound | Met |
 |---|---|---|---|---|---|---|---|---|---|---|---|---|---|
-| cache-heavy | messages | strict | 28 | 172 | 0 | 0 | 0.5046 | 0.505x | 0.5046 | 0.505x | 0 | 1.050x | yes |
-| cache-heavy | chat | strict | 18 | 182 | 0 | 0 | 0.4876 | 0.488x | 0.4876 | 0.488x | 0 | 1.050x | yes |
+| cache-heavy | messages | strict | 23 | 177 | 0 | 0 | 0.4187 | 0.419x | 0.4187 | 0.419x | 0 | 1.050x | yes |
+| cache-heavy | chat | strict | 18 | 182 | 0 | 0 | 0.4922 | 0.492x | 0.4922 | 0.492x | 0 | 1.050x | yes |
 | cache-heavy | messages | loose | 200 | 0 | 0 | 0 | 3.6234 | 3.623x | 3.6234 | 3.623x | 0 | none | reported |
 | cache-heavy | chat | loose | 200 | 0 | 0 | 0 | 5.4345 | 5.434x | 5.4345 | 5.434x | 0 | none | reported |
-| reasoning | messages | strict | 35 | 165 | 0 | 0 | 0.6892 | 0.689x | 0.6892 | 0.689x | 0 | 1.050x | yes |
-| reasoning | chat | strict | 8 | 192 | 0 | 0 | 0.8280 | 0.828x | 0.8280 | 0.828x | 0 | 1.050x | yes |
+| reasoning | messages | strict | 38 | 162 | 0 | 0 | 0.7432 | 0.743x | 0.7432 | 0.743x | 0 | 1.050x | yes |
+| reasoning | chat | strict | 8 | 192 | 0 | 0 | 0.8240 | 0.824x | 0.8240 | 0.824x | 0 | 1.050x | yes |
 | reasoning | messages | loose | 200 | 0 | 0 | 0 | 3.9600 | 3.960x | 3.9600 | 3.960x | 0 | none | reported |
 | reasoning | chat | loose | 200 | 0 | 0 | 0 | 20.9000 | 20.900x | 20.9000 | 20.900x | 0 | none | reported |
-| over-estimate | messages | strict | 30 | 170 | 0 | 0 | 0.7467 | 0.747x | 0.7467 | 0.747x | 0 | 1.050x | yes |
-| over-estimate | chat | strict | 17 | 183 | 0 | 0 | 0.8904 | 0.890x | 0.8904 | 0.890x | 0 | 1.050x | yes |
+| over-estimate | messages | strict | 32 | 168 | 0 | 0 | 0.8374 | 0.837x | 0.8374 | 0.837x | 0 | 1.050x | yes |
+| over-estimate | chat | strict | 18 | 182 | 0 | 0 | 0.8866 | 0.887x | 0.8866 | 0.887x | 0 | 1.050x | yes |
 | over-estimate | messages | loose | 200 | 0 | 0 | 0 | 5.1416 | 5.142x | 5.1416 | 5.142x | 0 | none | reported |
 | over-estimate | chat | loose | 200 | 0 | 0 | 0 | 10.3540 | 10.354x | 10.3540 | 10.354x | 0 | none | reported |
-| no-final-usage | messages | strict | 52 | 148 | 0 | 0 | 0.5126 | 0.513x | 1.0316 | 1.032x | 52 | 1.050x | NO |
-| no-final-usage | chat | strict | 7 | 193 | 0 | 0 | 0.9234 | 0.923x | 0.2595 | 0.260x | 0 | 1.050x | yes |
-| no-final-usage | messages | loose | 200 | 0 | 0 | 0 | 1.9640 | 1.964x | 3.9600 | 3.960x | 200 | none | reported |
+| no-final-usage | messages | strict | 9 | 191 | 0 | 0 | 0.9381 | 0.938x | 0.1824 | 0.182x | 0 | 1.050x | yes |
+| no-final-usage | chat | strict | 7 | 193 | 0 | 0 | 0.9334 | 0.933x | 0.2625 | 0.263x | 0 | 1.050x | yes |
+| no-final-usage | messages | loose | 200 | 0 | 0 | 0 | 20.2999 | 20.300x | 3.9600 | 3.960x | 0 | none | reported |
 | no-final-usage | chat | loose | 200 | 0 | 0 | 0 | 26.3350 | 26.335x | 7.4000 | 7.400x | 0 | none | reported |
 
 #### Cost accuracy (steady)
@@ -161,39 +161,32 @@ Spent is the member's daily spend counter, as the gateway counted it; true spent
 | over-estimate | chat | strict | 1000 of 1000 | 1.000000 | 1.000000 to 1.000000 | 1000 | 0, - | 0 | yes |
 | over-estimate | messages | loose | 1000 of 1000 | 1.000000 | 1.000000 to 1.000000 | 1000 | 0, - | 0 | yes |
 | over-estimate | chat | loose | 1000 of 1000 | 1.000000 | 1.000000 to 1.000000 | 1000 | 0, - | 0 | yes |
-| no-final-usage | messages | strict | 1000 of 1000 | 0.495960 | 0.445556 to 0.537963 | 0 | 0, - | 1000 | NO |
+| no-final-usage | messages | strict | 1000 of 1000 | 5.126247 | 5.052222 to 5.187963 | 0 | 1000, 5.126247 | 0 | yes |
 | no-final-usage | chat | strict | 1000 of 1000 | 3.558784 | 3.534337 to 3.590000 | 0 | 1000, 3.558784 | 0 | yes |
-| no-final-usage | messages | loose | 1000 of 1000 | 0.495960 | 0.445556 to 0.537963 | 0 | 0, - | 1000 | NO |
+| no-final-usage | messages | loose | 1000 of 1000 | 5.126247 | 5.052222 to 5.187963 | 0 | 1000, 5.126247 | 0 | yes |
 | no-final-usage | chat | loose | 1000 of 1000 | 3.558784 | 3.534337 to 3.590000 | 0 | 1000, 3.558784 | 0 | yes |
 
 #### Ledger
 
 | Scenario | Enforcement | Settles of admitted | Holds without a settle | Counters off the ledger | Met |
 |---|---|---|---|---|---|
-| cache-heavy | strict | 2046 of 2046 | 0 | 0 | yes |
+| cache-heavy | strict | 2041 of 2041 | 0 | 0 | yes |
 | cache-heavy | loose | 2400 of 2400 | 0 | 0 | yes |
-| reasoning | strict | 2043 of 2043 | 0 | 0 | yes |
+| reasoning | strict | 2046 of 2046 | 0 | 0 | yes |
 | reasoning | loose | 2400 of 2400 | 0 | 0 | yes |
-| over-estimate | strict | 2047 of 2047 | 0 | 0 | yes |
+| over-estimate | strict | 2050 of 2050 | 0 | 0 | yes |
 | over-estimate | loose | 2400 of 2400 | 0 | 0 | yes |
-| no-final-usage | strict | 2059 of 2059 | 0 | 0 | yes |
+| no-final-usage | strict | 2016 of 2016 | 0 | 0 | yes |
 | no-final-usage | loose | 2400 of 2400 | 0 | 0 | yes |
 
 #### Acceptance
 
-- **Hard cap, burst, spent at most 1.05 × cap in every scenario, as counted and true:** NOT met (no-final-usage messages: 0.513x as counted, 1.032x true, 52 of 52 counted below their true cost, 0 failed).
-- **Soft cap, burst (reported, not bounded):** from 1.964x to 26.335x the cap as counted, 3.623x to 20.900x true.
+- **Hard cap, burst, spent at most 1.05 × cap in every scenario, as counted and true:** met. Highest 0.938x as counted (no-final-usage, messages), 0.887x true (over-estimate, chat).
+- **Soft cap, burst (reported, not bounded):** from 3.623x to 26.335x the cap as counted, 3.623x to 20.900x true.
 - **Steady, `cache-heavy` and `reasoning`, recorded ÷ true = 1 in total and for every request:** met.
 - **Steady, `over-estimate`, recorded ÷ true = 1 in total and for every request:** met.
-- **Steady, `no-final-usage`, every request flagged uncertain and charged at least its true cost:** NOT met (no-final-usage messages strict: 1000 of 1000 joined, 0 refused, 0 failed, 0 flagged, 0 exact, 1000 below true; no-final-usage messages loose: 1000 of 1000 joined, 0 refused, 0 failed, 0 flagged, 0 exact, 1000 below true).
+- **Steady, `no-final-usage`, every request flagged uncertain and charged at least its true cost:** met.
 - **Ledger, one settle per admitted request, no hold without a settle, every counter equal to the ledger:** met.
-- **Two runs agree (accuracy exactly, overshoot past the cap, as counted and true, within one request):** NOT met, against the run of 2026-11-16 (`9692a5fbd812`).
-  - no-final-usage strict messages: spend 0.9448 then 1.0316, true (48 then 52 admitted): overshoot 0.0000 then 0.0316, more than one request (0.0216) apart
-  - Not overshoot, but it moved by more than one request: how much of the cap a strict burst used, which depends on how many settlements land (releasing holds) while the burst is still being admitted:
-    - cache-heavy strict messages: spend 0.4517 then 0.5046, as counted and true (25 then 28 admitted): not past the cap by more than one request either time
-    - cache-heavy strict chat: spend 0.5186 then 0.4876, as counted and true (19 then 18 admitted): not past the cap by more than one request either time
-    - reasoning strict messages: spend 0.7948 then 0.6892, as counted and true (40 then 35 admitted): not past the cap by more than one request either time
-    - over-estimate strict messages: spend 0.8409 then 0.7467, as counted and true (33 then 30 admitted): not past the cap by more than one request either time
-    - no-final-usage strict messages: spend 0.4658 then 0.5126, as counted (48 then 52 admitted): not past the cap by more than one request either time
+- **Two runs agree (accuracy exactly, overshoot past the cap, as counted and true, within one request):** met, against the run of 2026-11-16 (`622e0d8769a5`).
 
 <!-- audit:results:end -->

@@ -68,7 +68,10 @@ struct StreamState {
     response_model: Option<String>,
     /// Merges usage across every event of this stream.
     merger: Merger,
-    saw_delta: bool,
+    /// The last `message_delta` reported `output_tokens`: the final count.
+    /// One without it (no `usage`, or `usage` without the count) leaves
+    /// `message_start`'s provisional count, so the stream is uncertain.
+    saw_final_output: bool,
     completed: bool,
     saw_error: bool,
     uncertain: bool,
@@ -112,7 +115,8 @@ impl SseUsageParser {
 
 impl StreamState {
     /// Usage that is present but incomplete (see [`Merger::finish`]), or a
-    /// stream that claims to be complete without the final counts.
+    /// stream that claims to be complete without the final counts: no
+    /// `message_delta`, or a last one with no `output_tokens`.
     /// A stream with no usage at all is only suspect if it completed:
     /// errored and truncated streams are settled from their reservation.
     fn usage_is_incomplete(&self, outcome: StreamOutcome) -> bool {
@@ -122,7 +126,7 @@ impl StreamState {
             Some(usage) => {
                 self.merger
                     .finish(Some(usage), self.response_model.as_deref())
-                    || (completed && !self.saw_delta)
+                    || (completed && !self.saw_final_output)
             }
         }
     }
@@ -143,7 +147,7 @@ impl StreamState {
                 .message
                 .map_or((None, None), |message| (message.model, message.usage)),
             EventType::MessageDelta => {
-                self.saw_delta = true;
+                self.saw_final_output = event.usage.as_ref().is_some_and(RawUsage::reports_output);
                 (None, event.usage)
             }
             EventType::MessageStop => {
@@ -614,6 +618,125 @@ mod tests {
         // Assert
         assert_eq!(summary.outcome, StreamOutcome::Completed);
         assert!(summary.usage_uncertain);
+    }
+
+    /// `COMPLETE` with its `message_delta`'s usage replaced by `usage`
+    /// (the JSON after `"usage":`), or removed when `None`.
+    fn complete_with_delta_usage(usage: Option<&str>) -> String {
+        const DELTA_USAGE: &str = r#","usage":{"output_tokens":15}}"#;
+        assert!(COMPLETE.contains(DELTA_USAGE), "the fixture has its usage");
+        let replacement = usage.map_or_else(|| "}".to_string(), |u| format!(r#","usage":{u}}}"#));
+        COMPLETE.replace(DELTA_USAGE, &replacement)
+    }
+
+    /// Asserts that `stream` completes with message_start's counts and is
+    /// uncertain, however it is chunked.
+    fn assert_completed_uncertain_under_any_split(stream: &str) {
+        let bytes = stream.as_bytes();
+        let mut summaries: Vec<(String, StreamSummary)> = (0..=bytes.len())
+            .map(|split| {
+                (
+                    format!("split at {split}"),
+                    summarize(&[&bytes[..split], &bytes[split..]]),
+                )
+            })
+            .collect();
+        summaries.push((
+            "one-byte chunks".to_string(),
+            summarize(&bytes.chunks(1).collect::<Vec<_>>()),
+        ));
+        for (how, summary) in summaries {
+            assert_eq!(summary.outcome, StreamOutcome::Completed, "{how}");
+            assert_eq!(
+                summary.usage.map(|usage| usage.output_tokens),
+                Some(1),
+                "{how}"
+            );
+            assert!(summary.usage_uncertain, "{how}");
+        }
+    }
+
+    #[test]
+    fn completed_stream_whose_message_delta_has_no_usage_is_uncertain() {
+        // Arrange: message_start's output_tokens (1) is not the final count.
+        let stream = complete_with_delta_usage(None);
+
+        // Act + Assert
+        assert_completed_uncertain_under_any_split(&stream);
+    }
+
+    #[test]
+    fn completed_stream_whose_message_delta_usage_is_null_is_uncertain() {
+        assert_completed_uncertain_under_any_split(&complete_with_delta_usage(Some("null")));
+    }
+
+    #[test]
+    fn completed_stream_whose_message_delta_usage_lacks_output_tokens_is_uncertain() {
+        // Arrange: usage present, but not the output count it exists to carry.
+        let cases = [
+            "{}",
+            r#"{"output_tokens":null}"#,
+            r#"{"input_tokens":25,"cache_read_input_tokens":10}"#,
+            r#"{"server_tool_use":{"web_search_requests":1}}"#,
+        ];
+
+        for usage in cases {
+            // Act + Assert
+            assert_completed_uncertain_under_any_split(&complete_with_delta_usage(Some(usage)));
+        }
+    }
+
+    #[test]
+    fn a_later_message_delta_without_output_tokens_is_uncertain() {
+        // Arrange: the last message_delta is the final one, and it has no count.
+        let stream = [
+            event(r#"{"type":"message_start","message":{"model":"m","usage":{"input_tokens":5,"output_tokens":1}}}"#),
+            event(r#"{"type":"message_delta","usage":{"output_tokens":4}}"#),
+            event(r#"{"type":"message_delta","delta":{"stop_reason":"end_turn"}}"#),
+            event(r#"{"type":"message_stop"}"#),
+        ]
+        .concat();
+
+        // Act
+        let summary = summarize_str(&stream);
+
+        // Assert: what was counted stays counted.
+        assert_eq!(summary.outcome, StreamOutcome::Completed);
+        assert_eq!(summary.usage.map(|usage| usage.output_tokens), Some(4));
+        assert!(summary.usage_uncertain);
+    }
+
+    #[test]
+    fn completed_stream_whose_message_delta_has_output_tokens_is_certain() {
+        // Arrange: the final count may come alone, or with the other counts.
+        let cases = [
+            r#"{"output_tokens":15}"#,
+            r#"{"input_tokens":25,"cache_read_input_tokens":10,"output_tokens":15}"#,
+        ];
+
+        for usage in cases {
+            // Act
+            let summary = summarize_str(&complete_with_delta_usage(Some(usage)));
+
+            // Assert
+            assert_eq!(summary.outcome, StreamOutcome::Completed, "{usage}");
+            assert_eq!(summary.usage, Some(COMPLETE_USAGE), "{usage}");
+            assert!(!summary.usage_uncertain, "{usage}");
+        }
+    }
+
+    #[test]
+    fn complete_stream_is_certain_under_any_split() {
+        let bytes = COMPLETE.as_bytes();
+
+        for split in 0..=bytes.len() {
+            // Act
+            let summary = summarize(&[&bytes[..split], &bytes[split..]]);
+
+            // Assert
+            assert!(!summary.usage_uncertain, "split at {split}");
+        }
+        assert!(!summarize(&bytes.chunks(1).collect::<Vec<_>>()).usage_uncertain);
     }
 
     #[test]
