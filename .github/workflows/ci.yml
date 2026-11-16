@@ -197,27 +197,27 @@ jobs:
         run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
       - run: scripts/check-diagrams.sh
 
-  # Milestone 4b, Task 17: the fresh-clone check (scripts/first-run.sh) joins
-  # here, and in `ci`'s needs below, once it exists. Sketch:
-  #
-  # first-run:
-  #   name: First run
-  #   runs-on: ubuntu-24.04
-  #   timeout-minutes: 20
-  #   permissions:
-  #     contents: read
-  #   steps:
-  #     - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-  #       with:
-  #         persist-credentials: false
-  #     - run: scripts/first-run.sh
+  # The README quickstart from a fresh clone of this commit: docker build,
+  # docker run, one request to scripts/stub-upstream.py (no real API, no
+  # key). The image build is cold here, so it is timed but not counted.
+  first-run:
+    name: First run
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: scripts/first-run.sh
 
   # One status for branch protection to require: green only when every
   # check above is.
   ci:
     name: CI
     if: always()
-    needs: [fmt, clippy, test, deny, msrv, diagrams]
+    needs: [fmt, clippy, test, deny, msrv, diagrams, first-run]
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     permissions: {}
