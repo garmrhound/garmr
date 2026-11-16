@@ -507,7 +507,7 @@ Eight branches built in parallel worktrees: Tasks 2, 6, 8, 11 with 12 (first par
   - **CONTRIBUTING asks outside contributors** to record deferred findings in the pull request description; only the maintainer edits the plan's Review follow-ups.
   - **`CODE_OF_CONDUCT.md`'s contact slot** holds a marked placeholder plus an interim route through GitHub's "Report a vulnerability": GitHub has no separate private channel for conduct reports.
 - **Not yet run:** "the DCO check fails on an unsigned commit in a test PR". The repository is private and nothing was pushed; equivalent local tests pass, including against real unsigned history.
-- **For the maintainer, before going public** (also in the PRD): enable private vulnerability reporting in Settings > Security; fill in the `CODE_OF_CONDUCT.md` contact placeholder (`MAINTAINERS.md` says "Independent", decided 2026-11-15).
+- **For the maintainer, before going public** (also in the PRD): enable private vulnerability reporting in Settings > Security; fill in the `CODE_OF_CONDUCT.md` contact placeholder (done 2026-11-16: houndgarmr@gmail.com, the interim GitHub route removed so the text is the Covenant's again; `MAINTAINERS.md` says "Independent", decided 2026-11-15).
 - **For Task 16:** `SECURITY.md` and `CONTRIBUTING.md` point at the README's "Not there yet". If those caveats move to `docs/limitations.md`, update both links.
 
 ### Tasks 17a and 18a (2026-11-15): stub upstream and benchmark
