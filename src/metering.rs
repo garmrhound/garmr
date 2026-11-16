@@ -54,8 +54,9 @@ impl Meter {
     pub fn for_response(format: WireFormat, status: StatusCode, headers: &HeaderMap) -> Self {
         if !status.is_success() {
             // Not metered: an error response carries no usage. Settlement
-            // counts it as 0, flagged `upstream_error` (Anthropic's docs
-            // don't say whether errors are billed; see `budget::settle`).
+            // counts it as 0, flagged `upstream_error`, by decision: whether
+            // providers bill error statuses isn't documented, and milestone
+            // 13's reconciliation checks (see `budget::settle`).
             return Self::Unmetered { uncertain: false };
         }
         if is_encoded(headers) {

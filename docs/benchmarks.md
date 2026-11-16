@@ -102,3 +102,69 @@ No request failed in runs A, B or C, and the gateway logged no warning or error.
 - **Whether `strict` meets 20 ms p99 at moderate concurrency on an idle machine** with a local Postgres is still open. Run the benchmark on a quiet machine (and ideally Postgres outside Docker Desktop) before reading these numbers as Garmr's.
 
 An earlier run at about 4 times the load (load averages 75 to 95) showed what happens past that point. Some `strict` reservations took longer than `reserve_timeout_ms` (250 ms by default) and were refused with a retryable 503 ("budget store unavailable"): 76 of 3,000 timed requests, and 23 of 300 warmup ones. The `loose` p99 overhead rose to about 100 ms. Those numbers are not tabled.
+
+### 2026-11-16, Apple M1 Max, Cloud SQL (Postgres 16.15, Sydney) through the Auth Proxy
+
+**These runs used a database about 15 ms away, not the 1 ms or less the PRD assumes.** They show how the overhead grows with the database round trip. They do not show whether Garmr meets its targets. The machine was not idle: other agents' reviews and builds were running on it, and the load averages are given with each run (on 10 cores).
+
+- **Machine:** Apple M1 Max (8 performance and 2 efficiency cores), 64 GiB, macOS 26.6.2 (Darwin 25.6.0).
+- **Software:** Garmr at `9e49670`, the code of branch `ci/green` (PR #22), with the unchanged benchmark scripts, release build, rustc 1.100.0. Python 3.15.2, psql 18.6.
+- **Postgres:** Cloud SQL for PostgreSQL 16.15 (x86_64) in Google Cloud's Sydney region. Garmr reached it through the Cloud SQL Auth Proxy on `127.0.0.1:6432` with IAM login: plain TCP to the proxy (`sslmode=disable`), and the proxy's own encrypted connection to Cloud SQL.
+- **Round trip:** psql `\timing` of `SELECT 1`, run 1,000 times on one connection through the proxy, once before the runs and once after:
+
+| Sample | min (ms) | p50 (ms) | p90 (ms) | p99 (ms) | max (ms) | mean (ms) |
+|---|---|---|---|---|---|---|
+| before | 7.40 | 15.46 | 19.51 | 104.55 | 114.36 | 18.29 |
+| after | 6.93 | 15.33 | 19.24 | 104.47 | 110.72 | 18.17 |
+
+The distribution has two peaks. In a third sample, 35 of 1,000 round trips (3.5%) took between 93 and 110 ms, and none took between 50 and 93 ms. The cause of these stalls (the proxy, the path to Sydney, or TCP timing) was not investigated. The same measurement against the compose Postgres 17 on this machine gave p50 1.91 ms and p99 7.64 ms.
+
+**Run A** (defaults: 4 threads, 3,000 timed requests; load averages 5.32, 5.24, 5.64 before and 4.99, 5.79, 5.93 after):
+
+| Strategy | Format | Stub p50 / p99 (ms) | Gateway p50 / p99 (ms) | Overhead p50 / p99 (ms) | Failed | Target | Met |
+|---|---|---|---|---|---|---|---|
+| strict | messages | 0.43 / 4.53 | 201.13 / 331.50 | 200.70 / 326.97 | 39 | < 20 | no |
+| strict | chat | 0.42 / 2.11 | 197.51 / 324.25 | 197.08 / 322.14 | 30 | < 20 | no |
+| loose | messages | 0.40 / 1.59 | 40.15 / 136.79 | 39.75 / 135.20 | 0 | < 5 | no |
+| loose | chat | 0.42 / 2.32 | 39.93 / 136.11 | 39.51 / 133.79 | 0 | < 5 | no |
+
+**Run B** (one thread, `BENCH_CONCURRENCY=1 BENCH_REQUESTS=1500`, as in run C of 2026-11-15, straight after run A; load averages 4.79, 5.69, 5.89 before and 3.72, 4.83, 5.24 after). This is the case the PRD's targets describe: one request at a time on a budget.
+
+| Strategy | Format | Stub p50 / p99 (ms) | Gateway p50 / p99 (ms) | Overhead p50 / p99 (ms) | Failed | Target | Met |
+|---|---|---|---|---|---|---|---|
+| strict | messages | 0.17 / 0.42 | 123.34 / 223.61 | 123.17 / 223.18 | 1 | < 20 | no |
+| strict | chat | 0.15 / 0.55 | 122.34 / 220.27 | 122.20 / 219.72 | 0 | < 20 | no |
+| loose | messages | 0.15 / 0.80 | 37.19 / 132.95 | 37.04 / 132.16 | 0 | < 5 | no |
+| loose | chat | 0.16 / 0.61 | 37.16 / 131.11 | 36.99 / 130.50 | 0 | < 5 | no |
+
+- **Throughput through the gateway.** The script does not report throughput. These figures are timed requests divided by each measurement's wall time, which also includes the direct side's sub-second share:
+  - Run A: about 19 requests a second under `strict` and about 82 under `loose`.
+  - Run B: about 7 requests a second under `strict` and about 22 under `loose`.
+- **Failures.** Only `strict` had any, and all were retryable 503s ("budget store unavailable"). The failed requests are left out of the percentiles, so the `strict` p99s understate the tail.
+  - Run A had 69 of 6,000 timed requests fail (1.2%), plus 16 of 600 warmup requests. The gateway logged 85 refusals in all:
+    - 72 for "the reservation timed out". This is Garmr's own bound: `reserve_timeout_ms`, 250 ms, plus a 50 ms margin.
+    - 13 for Postgres's "canceling statement due to statement timeout".
+
+    It also logged 15 warnings from sqlx for the same statement timeout, while testing a connection on its return to the pool.
+  - Run B had one timed request fail, for "the reservation timed out".
+  - `loose` had none, and no run logged an error.
+- **Each setting ran once.** The runs were not repeated to check that they agree. The two formats agree within 4 ms at p50 and 5 ms at p99. `loose` agrees with itself at 1 and 4 threads: p50 37 and 40 ms.
+
+**Against the PRD's targets.** The targets are a soft cap (`loose`) under 5 ms p99 and a hard cap (`strict`) under 20 ms p99, one request at a time on a budget, with a Postgres round trip of 1 ms or less. Neither strategy comes close at this distance. The overhead is mostly a count of round trips, not CPU time: against the local Postgres on 2026-11-15, `loose` added only 1.3 to 1.8 ms. At this distance, no design that asks Postgres on the request path could meet the soft cap's 5 ms. The hard cap's 20 ms p99 would leave room for at most one round trip, and only if that round trip did not stall.
+
+- **Loose**, one at a time, has a median overhead of 37 ms, which is two round trips:
+  1. sqlx pings every idle connection before handing it out (`test_before_acquire` is on by default, and the gateway's pool keeps that default).
+  2. The unlocked read of the nine spend counters.
+- **Strict**, one at a time, has a median overhead of 122 to 123 ms. The code makes six round trips (about 92 ms at the 15.3 ms median, or 109 ms at the 18.2 ms mean):
+  1. The ping.
+  2. `BEGIN` with the `SET LOCAL` timeouts.
+  3. Creating any missing counters.
+  4. Locking the counters.
+  5. The hold and the `reserve` entry.
+  6. `COMMIT`.
+
+  The remaining time is the round trip's tail and probably waits behind the settlement writer, which updates the same counter rows. Those waits were not measured.
+- **The p99s** (130 ms for `loose`, 220 ms for `strict`) carry the proxy path's stalls of about 100 ms.
+- **At 4 threads on one key**, `strict` queues on the counter rows. The rows stay locked from the lock to the commit, about two and a half round trips. That caps one budget at roughly 20 requests a second at this distance (19 measured). The median wait reaches 200 ms, and about 1% of requests run past the 250 ms reservation timeout and are refused.
+
+The PRD's assumption of a round trip of 1 ms or less carries real weight: a deployment has to keep Postgres beside the gateway (same region and zone, private networking). Two of the hard cap's six round trips (the ping, and the separate create-missing insert) could perhaps be removed. This run does not test that.

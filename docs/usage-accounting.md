@@ -1,6 +1,6 @@
 # Usage accounting
 
-Budgets are charged from usage records, so the pieces that produce them are built never to under-count silently. Whenever tokens might have been spent where Garmr could not see them, the record says so with `usage_uncertain`.
+Budgets are charged from usage records, so the pieces that produce them are built never to under-count silently. Whenever tokens might have been spent where Garmr could not see them, the record says so with `usage_uncertain`. The one documented exception is a provider's error status (a 429, a 5xx, a refused 4xx): it is recorded at $0, flagged `upstream_error`, by decision (see [Settlement](#settlement)).
 
 ## The pipeline
 
@@ -22,7 +22,7 @@ The meter is chosen from the provider's wire format and **what upstream sent**, 
 ```mermaid
 flowchart TB
     start(["Upstream response headers"]) --> ok{"2xx?"}
-    ok -- "no" --> none0["Unmetered<br/>uncertain = false<br/>(failed requests are not billed)"]
+    ok -- "no" --> none0["Unmetered<br/>uncertain = false<br/>(error status: $0, flagged<br/>upstream_error, by decision)"]
     ok -- "yes" --> enc{"Content-Encoding<br/>other than identity?"}
     enc -- "yes" --> none1["Unmetered<br/>uncertain = true<br/>(compressed: can't read usage)"]
     enc -- "no" --> ct{"Content-Type<br/>(case-insensitive,<br/>parameters ignored)"}
@@ -116,7 +116,7 @@ stateDiagram-v2
 
 Because the recorder is *moved* (not shared) from the handler into the body, the compiler guarantees that only one place can hold it at a time. There is no `Mutex` and no flag to forget.
 
-The budget ticket (`Admission`) rides in the same guard, so every record of an admitted request carries it on every exit path: the strategy it was admitted under, its estimate and what that would cost, and what was held (the estimate in strict mode, nothing in loose mode). A request refused or never admitted has no ticket, so there is nothing to settle. Anthropic does the billing; Garmr only enforces budgets.
+The budget ticket (`Admission`) rides in the same guard, so every record of an admitted request carries it on every exit path: the strategy it was admitted under, its estimate and what that would cost, and what was held (the estimate in strict mode, nothing in loose mode). A request refused or never admitted has no ticket, so there is nothing to settle. Providers do the billing; Garmr only enforces budgets.
 
 ## Settlement
 
@@ -130,12 +130,16 @@ Admission keeps room in the queue for every request it lets in (`store::backlog`
 |---|---|
 | No ticket (refused, or never admitted) | nothing |
 | Never reached the provider | 0 (a strict hold is released) |
-| The provider answered with an error status | 0, flagged `upstream_error` (Anthropic's docs don't say whether these are billed; reconciliation in milestone 13 will check) |
+| The provider answered with an error status (a 429, a 5xx, a refused 4xx: nothing generated) | 0, flagged `upstream_error`. See [failed calls](#failed-calls) |
 | 2xx, complete, usage certain, model and every price dimension known | the priced actual, flagged `exceeded_estimate` if above the estimate, `assumed_service_tier` if an OpenAI tier was missing or unknown, and `assumed_model` if a self-hosted response model wasn't listed (see [OpenAI Chat pricing](#openai-chat-pricing)) |
 | Anything else: cut short, errored mid-stream, client gone, usage missing or uncertain, unpriceable | the larger of the estimate and the priced known part, flagged with the reasons and `counted_estimate` |
 | A forwarded model nothing prices | See [forwarded unlisted models](#forwarded-unlisted-models): the one flagged $0 settlement. |
 
 A replayed settlement changes nothing (the ledger's key), spend counts against the periods the request started in, and the price is as of its start.
+
+### Failed calls
+
+Whether providers bill an error status isn't documented. Garmr records a provider's error status, returned before anything is generated (a 429, a 5xx, a 4xx refusing the request, and the 401, 403 and 3xx it answers with a 502), at $0, flagged `upstream_error`, by decision (2026-11-16), not because providers are known not to bill them: charging the estimate would let a burst of 429s drain budgets for calls nobody billed. This holds for both wire formats and for hosted and self-hosted providers, so any input tokens a provider does bill for such a call are not recorded. An error after generation started (an error event mid-stream, a stream cut short, a client that leaves) is never $0: it settles at the larger of the estimate and the counted usage, as the table above says. Milestone 13's reconciliation checks each provider's bill; a provider found to charge for errors gets a per-provider rule that meters them.
 
 ### What a settle entry records beyond the counts
 
@@ -184,11 +188,11 @@ Reading a JSON body first (`MeteredBody::read_whole`) keeps each chunk as it arr
 
 | Situation | `usage` | `usage_uncertain` | Why |
 |---|---|---|---|
-| Normal success (JSON or SSE) | counts | false | Anthropic reported usage |
-| Upstream 4xx or 5xx passed through | none | false | Anthropic does not bill failed requests |
-| Body rejected (413), cannot connect, or connect timeout | none | false | nothing reached Anthropic |
-| Upstream 401 / 403 / 3xx | none | false | Anthropic answered with a non-billing status |
-| Connection lost after sending, or read timeout | none | **true** | Anthropic may be generating |
+| Normal success (JSON or SSE) | counts | false | the provider reported usage |
+| Upstream 4xx or 5xx passed through | none | false | an error status: $0, flagged `upstream_error`, by decision; whether providers bill it isn't documented (see [failed calls](#failed-calls)) |
+| Body rejected (413), cannot connect, or connect timeout | none | false | nothing reached the provider |
+| Upstream 401 / 403 / 3xx | none | false | an error status, answered with a 502 and settled as above |
+| Connection lost after sending, or read timeout | none | **true** | the provider may be generating |
 | Client left before any response | none | **true** | the request was sent |
 | Client left mid-stream (SSE) | partial | false, outcome `truncated` | input known, output partial |
 | Client left mid-body (JSON) | none | **true** | can't parse an unfinished body |
@@ -206,7 +210,7 @@ Reading a JSON body first (`MeteredBody::read_whole`) keeps each chunk as it arr
 | A count too large for 64 bits (either format) | `u64::MAX` | **true** | saturated |
 | OpenAI Chat: an unknown `service_tier` | counts, tier `unknown` | false | the counts are sound; pricing charges the dearest reachable tier, flagged `assumed_service_tier` |
 
-Uncertain records are logged at `warn`. Settlement charges an uncertain, `truncated` or usage-less record the larger of the estimate and the known part (the table above), so Garmr fails closed, never open.
+Uncertain records are logged at `warn`. Settlement charges an uncertain, `truncated` or usage-less record the larger of the estimate and the known part (the table above), so Garmr fails closed, never open. A provider's error status is the exception: $0, flagged `upstream_error` (see [failed calls](#failed-calls)).
 
 ## OpenAI Chat pricing
 
