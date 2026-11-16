@@ -38,7 +38,7 @@ Today a first request needs Postgres, a config file, a seed file and an Anthropi
    - Metrics labels are renamed **without** an alias, since nobody depends on them yet: `developer` becomes `member`.
    - Rust names and the schema stay as they are (internal).
 6. **`[[extensions]]`** (Task 11). A design draft in an ADR only. Config refuses the table with a pointer to milestone 5 (YAGNI: nothing reads it yet).
-7. **Deferred out of 4b** (recorded in the PRD). The OpenSSF Best Practices badge, labelled good-first issues and GitHub Discussions are things you do on GitHub after the repo is public. The callout schema crate goes to milestone 5, which defines `garmr-callout/v1`.
+7. **Deferred out of 4b** (recorded in the PRD). The OpenSSF Best Practices badge and GitHub Discussions are things you do on GitHub after the repo is public. Changed by the user on 2026-11-16: issue templates and 15 to 20 labelled good-first issues are done before launch (Task 15b). The callout schema crate goes to milestone 5, which defines `garmr-callout/v1`.
 8. **Public-release decisions** (decided 2026-11-15):
    - **Git history is not rewritten**, unless the pre-publication scan finds a real secret or personal data. Checked on 2026-11-15:
      - all 65 commits use the GitHub no-reply address;
@@ -295,9 +295,18 @@ Each task is test-first (RED, then GREEN) with Arrange-Act-Assert tests. 🔒 ma
   - A DCO check in CI.
 - **Validate**: every link resolves; the DCO check fails on an unsigned commit in a test PR.
 
+#### Task 15b: First contributions (added by the user, 2026-11-16)
+- **Action**:
+  - GitHub issue forms in `.github/ISSUE_TEMPLATE/`: bug report, feature request, new OpenAI-compatible provider (pricing page, quirks, the live check and its cost), and a `config.yml` that sends security reports to private reporting.
+  - `docs/first-contribution.md`, "Your first contribution": setup, the checks (linked, not copied), a plain map of the code, how work is done here (tests first, DCO, the AI-assistance policy), and one worked example (adding an OpenAI-compatible provider with a live check). CLAUDE.md is too dense for a newcomer.
+  - 15 to 20 good-first issues drafted in `.claude/plans/ai-gateway-m4b-good-first-issues.md`, new OpenAI-compatible providers with a live check first, then small, safe follow-ups. Created on GitHub, with their labels, before launch, after the user approves the list.
+- **Validate**: every path, command and link in the guide and the drafts exists; each issue is small, safe (nothing in admission, settlement, the ledger, keys, auth or the parsers) and has testable acceptance criteria; `tests/vocabulary.rs` passes.
+
 #### Task 16: README rewrite and docs
 - **Action**:
-  - The README opens with a 60-second quickstart (three commands). Then integration snippets (OpenAI and Anthropic SDKs in Python and TypeScript, Vercel AI SDK, LangChain, OpenAI Agents SDK, Claude Agent SDK, Claude Code, Cursor), the two modes, and links to the docs.
+  - The README opens with the new headline (the PRD's Hypothesis, reworded 2026-11-16: dollar caps that hold under concurrency, recorded cost that matches the invoice), claimed only as far as tests show it (Honest claims), and a short demo recording: a VHS tape (`scripts/demo.tape`) recorded against `scripts/stub-upstream.py`, so it costs nothing and anyone can re-record it.
+  - It says plainly, up front, that Garmr is built with Claude Code, beside the test coverage and the review process (tests first, independent Rust and security reviews, every finding checked), linking `docs/ai-assistance.md`. Some developers distrust AI-built projects: owning it beats having it "discovered" in the launch thread (the user, 2026-11-16).
+  - Then a 60-second quickstart (three commands). Then integration snippets (OpenAI and Anthropic SDKs in Python and TypeScript, Vercel AI SDK, LangChain, OpenAI Agents SDK, Claude Agent SDK, Claude Code, Cursor), the two modes, and links to the docs.
   - `docs/limitations.md` gets the caveats, moved out of the README's "Not there yet" and the PRD's deferred lists.
   - `docs/platforms.md` gets the gotchas from the PRD's Deployment section.
   - The other docs move to the frozen vocabulary.
@@ -340,6 +349,7 @@ Each task is test-first (RED, then GREEN) with Arrange-Act-Assert tests. 🔒 ma
 - **Validate**: as listed.
 
 #### Task 21: Scan, then publish
+- **Noted 2026-11-16:** the Google Cloud project ID of the Vertex probe was removed from the PRD; one older commit (the 2026-11-15 Vertex evidence) still has it in history. The interviewee's name was already removed from history (rewritten 2026-11-16). Decide with the scan whether to rewrite again; commit authorship is clean.
 - **Action**:
   - Curate `.claude/` as Decision 8 says: the README, the wording pass, the `.gitignore` entries.
   - Scan the tree and the full history.
@@ -663,4 +673,6 @@ The user accepted all nine decisions on 2026-11-16 ("accept all nine"). Built in
 - **Task 9 (LOW): `docs/admin-api.openapi.yaml` is not scanned by `tests/vocabulary.rs`** (its spec test covers routes and the deprecated flags). Add it, with the deprecated operations exempt.
 - **Task 9 (LOW): nothing scans every gateway response for an old name.** `tests/aliases/gateway.rs` checks the known surfaces (headers, `/garmr/v1/budget`, both refusal shapes, the usage log, metrics); a new output surface needs adding there.
 - **Task 9 (LOW): the README's Roadmap and the PRD's milestone titles still say "per developer and team"** (history, exempted by the vocabulary guard). Reword in the README rewrite (Task 16).
+- **Failed calls (decided 2026-11-16, PRD Pricing):** provider error statuses stay at $0, flagged `upstream_error`, until milestone 13's reconciliation shows a provider bills them. Two doc fixes follow: `docs/usage-accounting.md` (about lines 25, 129 and 184) stops saying Anthropic doesn't bill failed requests (it isn't documented), with the comment in `src/metering.rs` (about line 57) to match; and CLAUDE.md's "never report zero" rule names provider error statuses as its documented, flagged exception beside forwarded unpriced models.
+- **The public audit (decided 2026-11-16, PRD Open Questions):** Task 18's benchmark gains a cache-heavy cost-accuracy scenario and an overshoot-against-the-cap scenario, against the stub upstream, with Garmr's own numbers only; side-by-side runs against other gateways come after milestone 5.
 - **From the dependency review (2026-11-16):** the hardening branch (`.claude/plans/ai-gateway-m4b-hardening.plan.md`, H1 to H7) is next. Its "Before 1.0" list goes here: Garmr's own accept loop (header-read timeout, HTTP/2 decided explicitly), a total request-body deadline (408), a gateway in-flight cap held to the end of the body, a catch-panic layer, the metrics histogram's `+Inf`/`_count` race, fuzz or property tests for the SSE framer, both facts parsers and `ChatRewrite::apply`, the CLI's `--opt=value` and `<cmd> --help`, one bearer-token parser, the two trust stores documented, `cargo auditable` builds, and a build-vs-buy ADR. Its "when triggered" items (lexopt, prometheus-client, milestone 8's event-stream decoder and auth crates, the milestone 5 crate split, milestone 17's proxy-or-aggregator choice) stay in that plan.
