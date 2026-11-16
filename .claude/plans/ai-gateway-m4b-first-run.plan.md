@@ -304,6 +304,7 @@ Each task is test-first (RED, then GREEN) with Arrange-Act-Assert tests. 🔒 ma
 
 #### Task 16: README rewrite and docs
 - **Action**:
+  - The logo header is already in place (`assets/brand/`); keep it above the H1 when rewriting the opening.
   - The README opens with the new headline (the PRD's Hypothesis, reworded 2026-11-16: dollar caps that hold under concurrency, recorded cost that matches the invoice), claimed only as far as tests show it (Honest claims), and a short demo recording: a VHS tape (`scripts/demo.tape`) recorded against `scripts/stub-upstream.py`, so it costs nothing and anyone can re-record it.
   - It says plainly, up front, that Garmr is built with Claude Code, beside the test coverage and the review process (tests first, independent Rust and security reviews, every finding checked), linking `docs/ai-assistance.md`. Some developers distrust AI-built projects: owning it beats having it "discovered" in the launch thread (the user, 2026-11-16).
   - Then a 60-second quickstart (three commands). Then integration snippets (OpenAI and Anthropic SDKs in Python and TypeScript, Vercel AI SDK, LangChain, OpenAI Agents SDK, Claude Agent SDK, Claude Code, Cursor), the two modes, and links to the docs.
