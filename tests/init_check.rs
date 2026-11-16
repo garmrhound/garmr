@@ -14,6 +14,9 @@ use garmr::{
     provider::WireFormat,
 };
 
+#[path = "common/coverage.rs"]
+mod coverage;
+
 const ANTHROPIC_KEY: &str = "sk-ant-integration-secret";
 const DATABASE_URL: &str =
     "postgres://garmr:integration-secret@db.internal/garmr?sslmode=verify-full";
@@ -25,12 +28,14 @@ fn scratch() -> PathBuf {
     dir
 }
 
-/// Runs the binary in `dir` with only `env` set.
+/// Runs the binary in `dir` with only `env` set (and, under coverage, where
+/// to write its profile).
 fn garmr(dir: &Path, args: &[&str], env: &[(&str, &str)]) -> Output {
     Command::new(env!("CARGO_BIN_EXE_garmr"))
         .args(args)
         .current_dir(dir)
         .env_clear()
+        .envs(coverage::llvm_profile_file())
         .envs(env.iter().copied())
         .output()
         .unwrap()

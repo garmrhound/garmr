@@ -8,6 +8,8 @@
 //! spawned gateway then uses. Needs the compose Postgres.
 
 mod audit_report;
+#[path = "../common/coverage.rs"]
+mod coverage;
 mod harness;
 mod scenarios;
 

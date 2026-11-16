@@ -406,6 +406,7 @@ impl Gateway {
         command
             .current_dir(&dir)
             .env_clear()
+            .envs(common::coverage::llvm_profile_file())
             .env("GARMR_CONFIG", &file)
             .env("GARMR_LISTEN_ADDR", format!("127.0.0.1:{port}"))
             .env("GARMR_METRICS_TOKEN", METRICS_TOKEN)

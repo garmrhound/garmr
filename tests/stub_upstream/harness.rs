@@ -208,12 +208,14 @@ seed_file = "{seed}"
 }
 
 /// The gateway binary, with only the variables it needs (never a real
-/// provider key from the environment), logging to `log`.
+/// provider key from the environment; under coverage, where to write its
+/// profile), logging to `log`.
 pub fn spawn_gateway(config: &Path, database_url: &str, log: &Path) -> Running {
     let stdout = std::fs::File::create(log).expect("gateway log");
     let stderr = stdout.try_clone().expect("gateway log");
     let child = Command::new(env!("CARGO_BIN_EXE_garmr"))
         .env_clear()
+        .envs(crate::coverage::llvm_profile_file())
         .env("GARMR_CONFIG", config)
         .env("DATABASE_URL", database_url)
         .env("ANTHROPIC_API_KEY", STUB_PROVIDER_KEY)
