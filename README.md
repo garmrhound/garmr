@@ -1,3 +1,10 @@
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="assets/brand/garmr-logo-on-dark.svg">
+    <img src="assets/brand/garmr-logo-on-light.svg" alt="Garmr" width="300">
+  </picture>
+</p>
+
 # Garmr
 
 A lean LLM gateway, written in Rust, that enforces **dollar and token budgets per member and per team**.

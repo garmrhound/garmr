@@ -18,5 +18,6 @@ Diagrams and guides for how Garmr works, drawn from the code as of milestone 4 (
 | [Benchmarks](benchmarks.md) | How much latency Garmr adds, measured against a stub upstream under strict and loose: the method, how to rerun it, and recorded results with their hardware. |
 | [Decisions](adr/README.md) | Architecture decision records: pricing, the spend ledger, the control plane, and outage and exhaustion policies (milestone 2), and the `[[extensions]]` draft (proposed, milestone 5). |
 | [AI assistance](ai-assistance.md) | The policy on AI-assisted contributions: allowed, disclosed in the pull request, and the contributor owns, understands and tests every line. |
+| [Logo and brand assets](../assets/brand/README.md) | Logo and brand assets: the logo, mark, avatar, favicons and social preview in `assets/brand/`, with the colours and how to use them. |
 
 When the code changes, update the diagram in the same commit. A diagram that disagrees with the code is worse than none.
