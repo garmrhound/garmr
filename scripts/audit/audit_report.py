@@ -372,19 +372,23 @@ def one_request(line, other):
 
 def compare_burst(name, line, other):
     """(notes where overshoot moved by more than one request, notes where
-    only spend under the cap did)."""
+    only spend under the cap did), as counted and true: one note for both
+    where they are the same in each run."""
     one = one_request(line, other)
     before, after = spends(other), spends(line)
     cap = line["cap_micros"]
     admitted = f"{other['admitted']} then {line['admitted']} admitted"
+    same = all(spend["counted"] == spend["true"] for spend in (before, after))
+    kinds = (("as counted and true", "counted"),) if same else (
+        ("as counted", "counted"), ("true", "true"))
     notes, under = [], []
-    for kind in ("counted", "true"):
+    for label, kind in kinds:
         past = [max(0, spend[kind] - cap) for spend in (before, after)]
-        moved = (f"{name}: {kind} spend {usd(before[kind])} then {usd(after[kind])} "
+        moved = (f"{name}: spend {usd(before[kind])} then {usd(after[kind])}, {label} "
                  f"({admitted})")
         if abs(past[1] - past[0]) > one:
-            notes.append(f"{moved}: {kind} overshoot {usd(past[0])} then {usd(past[1])}, "
-                         f"more than one request ({usd(one)}) apart")
+            notes.append(f"{moved}: overshoot {usd(past[0])} then {usd(past[1])}, more than "
+                         f"one request ({usd(one)}) apart")
         elif abs(after[kind] - before[kind]) > one:
             under.append(f"{moved}: not past the cap by more than one request either time")
     return notes, under

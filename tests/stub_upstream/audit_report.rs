@@ -316,6 +316,43 @@ fn two_runs_agree_when_overshoot_moves_by_less_than_one_request() {
 }
 
 #[test]
+fn a_strict_spend_that_moved_under_the_cap_is_noted_once_when_counted_and_true_agree() {
+    if !python3_reads_toml() {
+        return;
+    }
+    // Arrange: 25 then 28 admitted, counted and true spend equal each time.
+    let dir = scratch_dir();
+    let first = clean_run();
+    let mut second = clean_run();
+    let strict = line(&mut second, "burst", "strict");
+    strict["admitted"] = json!(28);
+    strict["spent_micros"] = json!(520_000);
+    strict["true_usd"] = json!("0.52");
+    let first = write_results(&dir, "first.jsonl", &first);
+    let second = write_results(&dir, "second.jsonl", &second);
+
+    // Act
+    let ran = audit(&["compare", &first, &second]);
+
+    // Assert: not overshoot, so the runs agree; one note, not two.
+    let _ = std::fs::remove_dir_all(&dir);
+    assert_eq!(ran.code, Some(0), "{}{}", ran.stdout, ran.stderr);
+    let notes: Vec<&str> = ran
+        .stdout
+        .lines()
+        .filter(|line| line.starts_with("- not overshoot"))
+        .collect();
+    assert_eq!(
+        notes,
+        [
+            "- not overshoot: cache-heavy strict messages: spend 0.4532 then 0.5200, \
+             as counted and true (25 then 28 admitted): not past the cap by more than \
+             one request either time"
+        ]
+    );
+}
+
+#[test]
 fn two_runs_disagree_when_true_overshoot_moves_by_more_than_one_request() {
     if !python3_reads_toml() {
         return;
@@ -339,7 +376,13 @@ fn two_runs_disagree_when_true_overshoot_moves_by_more_than_one_request() {
     // Assert
     let _ = std::fs::remove_dir_all(&dir);
     assert_eq!(ran.code, Some(2), "{}{}", ran.stdout, ran.stderr);
-    assert!(ran.stdout.contains("true overshoot"), "{}", ran.stdout);
+    assert!(
+        ran.stdout.contains(
+            "spend 1.0200 then 1.1160, true (25 then 25 admitted): overshoot 0.0200 then 0.1160"
+        ),
+        "{}",
+        ran.stdout
+    );
 }
 
 #[test]
