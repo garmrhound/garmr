@@ -66,6 +66,7 @@ cargo test
 cargo llvm-cov --ignore-filename-regex 'src/main\.rs' --fail-under-lines 80
 cargo deny check
 scripts/check-dco.sh main HEAD                # every commit signed off
+scripts/first-run.sh                          # the README quickstart from a fresh clone (needs Docker)
 ```
 
 - `cargo llvm-cov` needs `cargo install cargo-llvm-cov`. `cargo deny` needs `cargo install cargo-deny`.
