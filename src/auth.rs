@@ -10,14 +10,7 @@
 //! - Keys must start with [`KEY_PREFIX`] and be at most [`MAX_KEY_LEN`] bytes;
 //!   anything else is rejected before hashing.
 
-use std::{
-    net::SocketAddr,
-    sync::{
-        Arc,
-        atomic::{AtomicU64, Ordering},
-    },
-    time::{SystemTime, UNIX_EPOCH},
-};
+use std::{net::SocketAddr, sync::Arc};
 
 use axum::{
     extract::{ConnectInfo, Request, State},
@@ -30,44 +23,13 @@ use crate::{
     AppState,
     error::{ErrorShape, GatewayError},
     identity::{Identity, KEY_PREFIX, MAX_KEY_LEN},
+    logging::LogThrottle,
 };
 
 const X_API_KEY: HeaderName = HeaderName::from_static("x-api-key");
 
 /// At most one "rejected unauthenticated request" line per second.
 static REJECTION_LOG: LogThrottle = LogThrottle::new();
-
-/// Lets one event through per wall-clock second and counts the rest.
-pub(crate) struct LogThrottle {
-    current_second: AtomicU64,
-    suppressed: AtomicU64,
-}
-
-impl LogThrottle {
-    pub(crate) const fn new() -> Self {
-        Self {
-            current_second: AtomicU64::new(u64::MAX),
-            suppressed: AtomicU64::new(0),
-        }
-    }
-
-    /// `Some(suppressed count)` if this event may be logged now.
-    pub(crate) fn allow(&self) -> Option<u64> {
-        let now = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map_or(0, |elapsed| elapsed.as_secs());
-        self.allow_at(now)
-    }
-
-    fn allow_at(&self, second: u64) -> Option<u64> {
-        if self.current_second.swap(second, Ordering::Relaxed) == second {
-            self.suppressed.fetch_add(1, Ordering::Relaxed);
-            None
-        } else {
-            Some(self.suppressed.swap(0, Ordering::Relaxed))
-        }
-    }
-}
 
 /// Extracts the gateway key from the request headers.
 ///
@@ -489,20 +451,5 @@ mod tests {
         assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
         let json: serde_json::Value = serde_json::from_str(&body).unwrap();
         assert_eq!(json["error"]["type"], "api_error");
-    }
-
-    #[test]
-    fn rejection_log_throttle_allows_one_line_per_second_and_counts_the_rest() {
-        let throttle = LogThrottle::new();
-
-        assert_eq!(throttle.allow_at(10), Some(0));
-        assert_eq!(throttle.allow_at(10), None);
-        assert_eq!(throttle.allow_at(10), None);
-        assert_eq!(
-            throttle.allow_at(11),
-            Some(2),
-            "reports the 2 suppressed lines"
-        );
-        assert_eq!(throttle.allow_at(11), None);
     }
 }

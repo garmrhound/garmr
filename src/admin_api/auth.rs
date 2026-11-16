@@ -20,7 +20,7 @@ use axum::{
 use sha2::{Digest, Sha256};
 
 use super::{AdminCaller, AdminState, error::ApiError};
-use crate::{admin, auth::LogThrottle, config::Secret};
+use crate::{admin, config::Secret, logging::LogThrottle};
 
 /// What the audit log records for every change made with the admin token.
 pub const ADMIN_CALLER: &str = "bootstrap-admin";

@@ -50,7 +50,7 @@ use super::{
     outage::{Buffered, Health, Outage},
     probe,
 };
-use crate::{auth::LogThrottle, metrics::Event as Metric, policy::Enforcement};
+use crate::{logging::LogThrottle, metrics::Event as Metric, policy::Enforcement};
 
 /// At most one "replay keeps failing as busy" warning a second.
 static REPLAY_BUSY_LOG: LogThrottle = LogThrottle::new();

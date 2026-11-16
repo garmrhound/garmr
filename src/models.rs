@@ -140,7 +140,6 @@ fn openai_list(providers: &Providers) -> OpenAiList<'_> {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::Arc;
 
     use axum::http::HeaderValue;
 
@@ -150,7 +149,7 @@ mod tests {
     #[test]
     fn the_anthropic_list_is_one_page_from_the_catalog() {
         // Arrange
-        let providers = Providers::anthropic_only(Arc::unwrap_or_clone(unused_upstream())).unwrap();
+        let providers = Providers::anthropic_only(unused_upstream()).unwrap();
 
         // Act
         let list = anthropic_list(&providers);
@@ -171,7 +170,7 @@ mod tests {
     #[test]
     fn anthropic_alone_has_an_empty_openai_list() {
         // Arrange
-        let providers = Providers::anthropic_only(Arc::unwrap_or_clone(unused_upstream())).unwrap();
+        let providers = Providers::anthropic_only(unused_upstream()).unwrap();
 
         // Act
         let list = openai_list(&providers);
