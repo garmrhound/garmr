@@ -222,7 +222,7 @@ ANTHROPIC_API_KEY=... scripts/smoke-test.sh   # manual, real API
 - **Changed from the plan (Task 7):** the "replay stalled seconds" gauge was not built. The stuck case is `garmr_replay_busy_total` plus a throttled warning; alert on its rate.
 - **Task 9 done** by a doc writer: clients, operations (metrics section, scrape config, alert rules), usage accounting, request flow and architecture diagrams, README, CLAUDE.md, ADR 0004 note, `config/gateway.example.toml`. Stale milestone numbers in `docs/` and README were renumbered (ADRs keep theirs). Updated after the review fixes (`allow_unauthenticated`, `store_error`, the pool-sized read limit, the endpoint versus header wording). The gateway 404 text now names both routes.
 - **Smoke test extended:** remaining-budget headers on a real normal and streamed response, `/garmr/v1/budget`, and a metrics scrape. Compose publishes `127.0.0.1:9464` and sets `allow_unauthenticated`.
-- **Smoke test passed** (manual, real API, run by the user, 2026-11-06, `claude-haiku-5-5`). Every step passed:
+- **Smoke test passed** (manual, real API, run by the maintainer, 2026-11-06, `claude-haiku-5-5`). Every step passed:
   - Headers on both responses: `x-garmr-budget-remaining-usd: 0.999983`, $1.00 less the first request's hold.
   - Ledger: reserve and settle for both requests, 18 micro-USD spent.
   - `/garmr/v1/budget`: $0.999982 left, which is $1.00 less the 18 micro-USD settled, as expected.

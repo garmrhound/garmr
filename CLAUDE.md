@@ -87,7 +87,7 @@ Accounting modules depend in one direction: `usage ← pricing ← budget ← re
 ## Workflow
 
 1. Plan (`/plan`)
-2. TDD (`/rust-test`)
+2. TDD (`/rust-test`). Tests per task: `cargo test --lib` plus the integration test files the change touches. The full suite, coverage, `cargo deny`, the MSRV check and the diagrams run once per milestone, in CI on the milestone's pull request (a milestone's remaining tasks share one). Parallel worktrees share one `CARGO_TARGET_DIR`. Small tasks are done directly, not as multi-agent pipelines.
 3. Run `/rust-review` and `security-reviewer` in parallel. Code touching auth, network, parsing or accounting always gets the security review.
 4. Fix CRITICAL and HIGH findings. Record deferrals in the plan's "Review follow-ups".
 5. Commit with conventional messages, signed off (`git commit -s`, the DCO; CI checks it in `.github/workflows/dco.yml`), then push.

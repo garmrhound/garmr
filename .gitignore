@@ -19,3 +19,5 @@ sa-key*.json
 *service-account*.json
 *-credentials.json
 application_default_credentials.json
+/.claude/settings.local.json
+/.claude/worktrees/
