@@ -1,0 +1,76 @@
+name: New provider
+description: Add an OpenAI-compatible provider, with its prices and a live check
+title: "[Provider]: "
+labels: ["enhancement"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Today a new provider uses the `openai_chat` wire format (Chat Completions). Only the `anthropic` provider uses `anthropic_messages`.
+
+        Catalog prices come from the provider's own pricing page, copied in by hand, never from memory. A provider without a catalog is priced in its config instead.
+
+        The guide for this change is https://github.com/garmrhound/garmr/blob/main/docs/first-contribution.md
+
+        **Never paste a real key into this issue.** Say how you will run the live check instead (below).
+
+  - type: input
+    id: provider-name
+    attributes:
+      label: Provider name and slug
+      description: The company or service, then the slug you would use. A slug is a lowercase letter, then lowercase letters, digits, _ or -, up to 32 characters.
+      placeholder: Acme Inference, acme-inference
+    validations:
+      required: true
+
+  - type: input
+    id: docs-url
+    attributes:
+      label: API documentation URL
+      description: The page that documents its Chat Completions endpoint.
+      placeholder: https://
+    validations:
+      required: true
+
+  - type: input
+    id: pricing-url
+    attributes:
+      label: Pricing page URL
+      description: The page the catalog's rates will be copied from. If the provider publishes no prices, say so under known quirks. It will then be priced in config.
+      placeholder: https://
+    validations:
+      required: true
+
+  - type: dropdown
+    id: wire-format
+    attributes:
+      label: Wire format
+      options:
+        - openai_chat (Chat Completions, at {base_url}/chat/completions)
+        - Something else (say what, under known quirks)
+    validations:
+      required: true
+
+  - type: textarea
+    id: quirks
+    attributes:
+      label: Known quirks
+      description: How does it differ from OpenAI's API? Cover stream usage (does it report usage in a stream only when asked?), model names (exact names only, or aliases?), error bodies (is their text safe to show a client?), and any header or field it needs. Garmr's config knows one name quirk, ollama, and the stream_usage setting. Anything else needs code, so say so.
+    validations:
+      required: true
+
+  - type: textarea
+    id: live-check
+    attributes:
+      label: How you will run the live check
+      description: Which model you would use, whether the provider has a free tier, and what one run costs in dollars. Use your own key. State the expected cost before you run anything. If you can't run it yourself, say so. A maintainer can run it before merge.
+    validations:
+      required: true
+
+  - type: checkboxes
+    id: keys
+    attributes:
+      label: Keys
+      options:
+        - label: I will keep my key out of this issue, my pull request, my tests and my logs.
+          required: true

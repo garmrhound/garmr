@@ -2,6 +2,8 @@
 
 Thank you for helping. This page says how a change gets in.
 
+New here? Start with [your first contribution](docs/first-contribution.md).
+
 - Found a security problem? Don't open an issue. Follow [SECURITY.md](SECURITY.md).
 - Everyone here follows the [code of conduct](CODE_OF_CONDUCT.md).
 - How decisions are made, and who makes them: [GOVERNANCE.md](GOVERNANCE.md) and [MAINTAINERS.md](MAINTAINERS.md).
@@ -78,7 +80,7 @@ docker build -t garmr .                       # the container image
 
 ### Manual checks against real APIs
 
-Two scripts talk to real providers. They are never part of the test suite, and you don't need to run them to contribute. The maintainer runs them before a release.
+Two scripts talk to real providers. They are never part of the test suite, and you don't need to run them to contribute. The maintainer runs them before a release. Adding a provider is the exception: its live check (step 7 of the [first-contribution guide](docs/first-contribution.md#step-7-run-a-live-check)) is part of that pull request. If you can't run it, say so in the pull request, and a maintainer runs it before merge.
 
 - `VERTEX_PROJECT=... GOOGLE_APPLICATION_CREDENTIALS=... scripts/smoke-test.sh` runs the compose stack against Gemini on Google Vertex AI, and costs a few tokens. `SMOKE_PROVIDER=anthropic ANTHROPIC_API_KEY=...` runs it against the Anthropic API instead (the only live check of `/v1/messages` until milestone 8).
 - `scripts/live-openai-compatible.sh` needs a local Ollama (`PROVIDER=vllm` for a local vLLM, `all` for both, `openrouter` for OpenRouter's free models with `OPENROUTER_API_KEY`, `vertex` for Vertex AI's gpt-oss with `VERTEX_PROJECT` and `GOOGLE_APPLICATION_CREDENTIALS`). It is free, unless `OPENAI_API_KEY` is set, which spends a few OpenAI tokens, or `PROVIDER=vertex`, which spends a few Vertex tokens.
