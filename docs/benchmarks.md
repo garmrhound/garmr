@@ -55,6 +55,29 @@ For numbers worth comparing, run it on an otherwise idle machine, twice, and che
 
 ## Results
 
+### 2026-11-16, Apple M1 Max, both modes, one run at moderate load
+
+- **Machine and software:** as below, with Garmr at `6cc0c8a` (milestone 4b's last pull request), rustc 1.100.0 and the same Postgres container. Load averages 7.3, 8.4, 9.5 before and 7.7, 8.4, 9.4 after: a review agent, CI watchers and a browser were running, but no build or test suite.
+- **Defaults:** 4 threads, 3,000 timed requests per side and format, 3 rounds.
+
+| Run | Format | Stub p50 / p99 (ms) | Gateway p50 / p99 (ms) | Overhead p50 / p99 (ms) | Target | Met |
+|---|---|---|---|---|---|---|
+| durable, strict | messages | 0.35 / 0.84 | 7.48 / 12.25 | 7.12 / 11.41 | < 20 | yes |
+| durable, strict | chat | 0.36 / 0.82 | 7.34 / 22.35 | 6.98 / 21.53 | < 20 | no |
+| durable, loose | messages | 0.35 / 0.81 | 1.55 / 2.63 | 1.19 / 1.82 | < 5 | yes |
+| durable, loose | chat | 0.36 / 0.82 | 1.51 / 3.02 | 1.15 / 2.20 | < 5 | yes |
+| ephemeral, strict | messages | 0.35 / 0.83 | 0.40 / 0.74 | 0.05 / -0.10 | < 20 | yes |
+| ephemeral, strict | chat | 0.35 / 0.78 | 0.40 / 0.75 | 0.04 / -0.03 | < 20 | yes |
+| ephemeral, loose | messages | 0.35 / 0.83 | 0.41 / 0.81 | 0.06 / -0.02 | < 5 | yes |
+| ephemeral, loose | chat | 0.39 / 0.95 | 0.46 / 0.99 | 0.08 / 0.04 | < 5 | yes |
+
+No request failed.
+
+- **Ephemeral mode adds about 0.05 ms at p50** and nothing measurable at p99. A negative overhead is noise: the stub's and the gateway's p99 come from separate rounds.
+- **Durable, loose** meets its target with room to spare.
+- **Durable, strict** adds about 7 ms at p50: the hold's transaction, with every round trip crossing Docker Desktop's VM. Its p99 met the target for Messages (11.4 ms) and **missed it by 1.5 ms for Chat (21.5 ms)**. That is well below the heavily loaded runs of 2026-11-15 (22 to 42 ms), but it is one run, on a machine that wasn't idle.
+- **Not shown yet:** two runs agreeing on a quiet machine. That, and a CI gate on the targets, come with milestone 5.
+
 ### 2026-11-15, Apple M1 Max, taken under heavy load
 
 **These numbers were taken on a busy machine and are not a clean baseline.** Seven other builds and test suites were running on the same machine, and their `#[sqlx::test]` databases shared the same Postgres. The load averages are given with each run, on a machine with 10 cores.

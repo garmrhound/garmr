@@ -43,7 +43,11 @@ for tool in git docker python3 curl; do
   command -v "$tool" >/dev/null || { echo "FAIL: $tool is needed" >&2; exit 1; }
 done
 
-source="${1:-file://$(git -C "$(dirname "$0")" rev-parse --show-toplevel)}"
+if [[ -n "${1:-}" && -d "$1" ]]; then
+  source="$(cd "$1" && pwd)"  # resolved before the cd into the scratch directory
+else
+  source="${1:-file://$(git -C "$(dirname "$0")" rev-parse --show-toplevel)}"
+fi
 work="$(mktemp -d)"
 container="garmr-first-run-$$"
 stub_pid=""
@@ -151,8 +155,10 @@ clone="${QUICKSTART[0]}"
 rest="${clone#"git clone $UPSTREAM_URL"}"
 [[ "$rest" != "$clone" ]] || fail "the clone line no longer starts with git clone $UPSTREAM_URL"
 step "git clone $(printf '%q' "$source") garmr$rest"
-grep -Fqx -- "${QUICKSTART[0]}" README.md \
-  || echo "WARN: README.md has no line '${QUICKSTART[0]}'" >&2
+for line in "${QUICKSTART[@]}"; do
+  grep -Fqx -- "$line" README.md \
+    || fail "README.md's quickstart no longer has the line '$line': keep QUICKSTART equal to it"
+done
 start_stub
 
 # 2. Build, timed on its own.

@@ -87,7 +87,18 @@ Accounting modules depend in one direction: `usage ← pricing ← budget ← re
 ## Workflow
 
 1. Plan (`/plan`)
-2. TDD (`/rust-test`). Tests per task: `cargo test --lib` plus the integration test files the change touches. The full suite, coverage, `cargo deny`, the MSRV check and the diagrams run once per milestone, in CI on the milestone's pull request (a milestone's remaining tasks share one). Parallel worktrees share one `CARGO_TARGET_DIR`. Small tasks are done directly, not as multi-agent pipelines.
+2. TDD (`/rust-test`), testing per task as "Working fast" says.
 3. Run `/rust-review` and `security-reviewer` in parallel. Code touching auth, network, parsing or accounting always gets the security review.
 4. Fix CRITICAL and HIGH findings. Record deferrals in the plan's "Review follow-ups".
 5. Commit with conventional messages, signed off (`git commit -s`, the DCO; CI checks it in `.github/workflows/dco.yml`), then push.
+
+## Working fast
+
+The maintainer wants work finished quickly (decided 2026-11-16, after milestone 4b's last tasks took hours that were mostly test runs and cold builds). Size the process to the task, and give an honest estimate up front.
+
+- **Tests per task:** `cargo test --lib` (about 1,000 unit tests, under a second once compiled) plus only the integration test files the change touches (`--test settle_pg` for the store, `--test init_check` for the CLI). A task that touches no store, accounting or schema code runs no database tests.
+- **Once per milestone:** the full suite (about 6 minutes in CI), coverage, `cargo deny`, the MSRV check and the diagrams, run by CI on the milestone's pull request. A milestone's remaining tasks share one pull request, each task its own commit so `git bisect` still works. A last docs-only commit needs only `cargo test --test vocabulary --test deployment_docs` locally; CI runs again on `main` after the merge.
+- **Agents:** do small tasks (a changelog, a doc, a small refactor) directly. Use one agent per task only for independent work that runs in parallel, never a gather, write, verify and fix pipeline for one file. Review once per milestone (the workflow's step 3), beside CI rather than before it. Opus for public text and hard reasoning, Sonnet or Haiku for mechanical work.
+- **Parallel worktrees** share one `CARGO_TARGET_DIR`, or each compiles about 280 crates from scratch. They need their own test database only when they run database tests at the same time (see the `#[sqlx::test]` note above).
+- **Scripts from a worktree:** Docker Compose names the project after the folder, so `scripts/smoke-test.sh` and `scripts/live-openai-compatible.sh` started from a worktree try to start a second Postgres on port 5432 and fail. Run them with `COMPOSE_PROJECT_NAME=garmr`, and without a `DATABASE_URL` pointing at a test database (the live check's `psql` must read the gateway's database).
+- **Still slow, and planned:** one integration test binary instead of 36, `cargo-nextest`, real 1-2 s waits replaced in the slowest tests, a migrated template database copied per test instead of 369 migration runs, CI sharding, and docs-only pull requests skipping the Rust jobs (the 4b plan's Review follow-ups).

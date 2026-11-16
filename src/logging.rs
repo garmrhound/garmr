@@ -36,8 +36,8 @@ pub fn log_filter(rust_log: Option<&str>) -> (EnvFilter, bool) {
 }
 
 /// Lets one event through per wall-clock second and counts the rest. Shared
-/// by the authentication layers (gateway, admin, metrics), the writer's replay
-/// log and the "no such route" log.
+/// by the gateway's and the admin API's authentication layers, the writer's
+/// replay log and the "no such route" log.
 pub(crate) struct LogThrottle {
     current_second: AtomicU64,
     suppressed: AtomicU64,
