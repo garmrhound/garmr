@@ -3,7 +3,7 @@
 **Source PRD**: `.claude/prds/ai-gateway.prd.md`
 **Selected Milestone**: 4b. First run and developer experience
 **Complexity**: Large. Postgres becomes optional, which touches config, startup and every store-backed trait. A new CLI surface and two new response surfaces (`/v1/models`, the cost header). The user-facing vocabulary is renamed with aliases, and the release and community engineering starts from nothing (there is no `.github/` yet).
-**Status**: IN PROGRESS. Confirmed by the user on 2026-11-15, with Decision 8 as recommended. Task 1, Wave 1, Wave 2 step 1 (Tasks 3, 4, 5, 7 and 10) and Task 9 (renames with aliases, the vocabulary freeze) done and merged into `main` (2026-11-16; see Progress); and the hardening branch (from the dependency review) done and merged; next: Task 15b (first contributions, in progress on `m4b/contrib`), then the remaining 4b tasks (the CHANGELOG, the README rewrite, `scripts/first-run.sh`, the ephemeral bench, the rest of 19, then 20 and 21).
+**Status**: IN PROGRESS. Confirmed by the user on 2026-11-15, with Decision 8 as recommended. Task 1, Wave 1, Wave 2 step 1 (Tasks 3, 4, 5, 7 and 10) and Task 9 (renames with aliases, the vocabulary freeze) done and merged into `main` (2026-11-16; see Progress); the hardening branch (from the dependency review) and Task 15b (first contributions) done and merged; next: the remaining 4b tasks (the CHANGELOG, the README rewrite, `scripts/first-run.sh`, the ephemeral bench, the rest of 19, then 20 and 21).
 
 ## Summary
 
@@ -349,6 +349,7 @@ Each task is test-first (RED, then GREEN) with Arrange-Act-Assert tests. 🔒 ma
 - **Validate**: as listed.
 
 #### Task 21: Scan, then publish
+- **Noted 2026-11-16:** enable private vulnerability reporting when the repo goes public (SECURITY.md and `.github/ISSUE_TEMPLATE/config.yml` rely on it).
 - **Noted 2026-11-16:** the Google Cloud project ID of the Vertex probe was removed from the PRD; one older commit (the 2026-11-15 Vertex evidence) still has it in history. The interviewee's name was already removed from history (rewritten 2026-11-16). Decide with the scan whether to rewrite again; commit authorship is clean.
 - **Action**:
   - Curate `.claude/` as Decision 8 says: the README, the wording pass, the `.gitignore` entries.
@@ -645,6 +646,12 @@ From the senior dependency review (`.claude/plans/ai-gateway-m4b-hardening.plan.
 - **Validation:** full suite 1653 passed, 0 failed; `cargo llvm-cov` 97.20% of lines; `cargo deny` (with the bans), the MSRV check and DCO pass; `scripts/smoke-test.sh` (Vertex) passed on the rebased branch, with the compose opt-out logging its one warning.
 - **History:** the branch was rebased onto `main` after the 2026-11-16 history rewrite (it had been cut before it), then merged.
 - **Deferred (from the fix pass):** `src/config.rs` is 914 lines (the existing split follow-up); one unit-test row depends on `PGSSLMODE` being unset (documented); `DATABASE_URL` is still parsed twice at startup; unknown URL parameters are not refused (the log pin covers the leak); an sqlx upgrade should re-read its TLS and URL parsing, which only these tests pin.
+
+### Task 15b (2026-11-16): done, merged into `main` (`f6576f9`, `3a0de90`, `c718285`, `fa5d479`, merge `d79244b`)
+- **Built:** GitHub issue forms (`.github/ISSUE_TEMPLATE/`: bug report, feature request, new provider, question; blank issues off; security reports to `security/advisories/new`), `docs/first-contribution.md` (setup with fork and push, a plain map of the code, how work is done here, and a worked example of adding an OpenAI-compatible provider with a built-in catalog and its live check), a "new here?" pointer in CONTRIBUTING.md (plus: a new provider is the one case where a contributor runs a live check), and an index row in `docs/README.md`.
+- **Good-first issues:** 18 drafted, reviewed, revised on Opus against `main` after the hardening merge, checked again: 16 kept. Created on GitHub as #5 to #20 with the user's approval (labels `provider`, `cli`, `tests`, `metrics`, `build` created; providers also `help wanted`). The record is `.claude/plans/ai-gateway-m4b-good-first-issues.md`, with the maintainer pre-check for the provider facts (DeepSeek's base URL and models, Groq's pricing link), three maintainer tasks moved out of the list, and the providers left out with reasons.
+- **Process note:** the drafting agent (`ecc:planner`) had read-only tools and returned the file as text; it was recovered from the run's record. Give a writing task to an agent with write tools.
+- **Open for Task 21:** private vulnerability reporting can't be enabled while the repo is private (the API answers 404): turn it on at publication, since SECURITY.md and the issue forms send reporters there.
 
 ## Review follow-ups
 

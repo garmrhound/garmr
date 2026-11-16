@@ -1,6 +1,6 @@
 # Good first issues for the public launch
 
-*Status: draft for the maintainer, 2026-11-16, revised after review. Checked against `main` at ae8275e (after the hardening merge, H1 to H7) plus the `m4b/contrib` branch (`docs/first-contribution.md` and the issue forms). Not on GitHub yet: create the issues from this file once the repo is public. `#N` in this file is this list's number; when you create the issues, replace each with its GitHub number. Line numbers are at ae8275e and drift: recheck each "What to change" on the day.*
+*Status: draft for the maintainer, 2026-11-16, revised after review. Checked against `main` at ae8275e (after the hardening merge, H1 to H7) plus the `m4b/contrib` branch (`docs/first-contribution.md` and the issue forms). Created on GitHub on 2026-11-16, before launch at the user's request, as issues #5 to #20 (this list's number N is GitHub issue N + 4), with the five area labels below. Each issue body is its section here, plus "How the provider issues work" for 1 to 3 and "In every issue" for all; the `#N` cross-references were rewritten to GitHub numbers. This file is the record; edit the issues on GitHub from now on. Line numbers are at ae8275e and drift: recheck each "What to change" on the day.*
 
 ## Labels
 
