@@ -199,7 +199,7 @@ Reading a JSON body first (`MeteredBody::read_whole`) keeps each chunk as it arr
 | Compressed, unknown type, or JSON over 8 MiB | none | **true** | unreadable |
 | Unparsable SSE event, or an oversized one the parser isn't ignoring, invalid count | partial | **true** | something may be missing |
 | Invalid count in a JSON body | the valid counts | **true** | something may be missing |
-| Usage missing a required count, the model, or the final `message_delta` | the counts seen | **true** | the price could be too low |
+| Usage missing a required count or the model, or a completed stream without its final counts (no `message_delta`, or a last one with no `usage` or no `output_tokens` in it) | the counts seen | **true** | the price could be too low |
 | A pricing dimension or the response model contradicts an earlier event | counts, dimension `unknown` | **true** | the price is unclear |
 | OpenAI Chat: no `usage` in a 200 body, or a total missing | none, or the counts seen | **true** | never read as 0 |
 | OpenAI Chat: cached plus written above `prompt_tokens`, or a detail above its total | the reported counts, input 0 | **true** | the report contradicts itself; no count is trimmed |
@@ -297,7 +297,7 @@ Besides the four token meters, the parser reads what changes the price:
 Also `uncertain`, because the price could otherwise come out too low:
 
 - usage without `input_tokens` or `output_tokens` (the schema requires both), or without a valid `response_model`;
-- a completed stream that never sent `message_delta`, which carries the final output count;
+- a completed stream whose last `message_delta` doesn't report `output_tokens` (it has no `usage`, `usage` is `null`, or the count is missing or `null`), or that never sent one: `message_start`'s output count (usually 1) is provisional, and only `message_delta` carries the final one. The stream's outcome stays `completed`, but it settles `incomplete`, at the larger of the estimate and its counts;
 - a nested object that is not an object (`"cache_creation": "5m"`), or that holds a non-zero count under a key Garmr doesn't know (a new server tool, say);
 - a fractional count, which is rounded up.
 

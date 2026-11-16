@@ -894,11 +894,9 @@ async fn the_gateway_flags_a_chat_stream_with_no_usage_chunk_and_charges_at_leas
     );
 }
 
-/// The gap the audit found (docs/audit.md): the SSE parser counts a
-/// `message_delta` as the final counts even when it carries no usage, so
-/// the stream settles `completed` at message_start's one output token.
-/// Un-ignore with the fix.
-#[ignore = "known gap, docs/audit.md: a message_delta without usage is not flagged"]
+/// The gap the audit found (docs/audit.md): the SSE parser counted a
+/// `message_delta` as the final counts even when it carried no usage, so
+/// the stream settled `completed` at message_start's one output token.
 #[sqlx::test]
 async fn the_gateway_flags_a_messages_stream_whose_delta_has_no_usage_and_charges_at_least_its_true_cost(
     pool: PgPool,
