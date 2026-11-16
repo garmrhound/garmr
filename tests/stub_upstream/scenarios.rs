@@ -516,6 +516,162 @@ fn the_stub_refuses_an_unknown_scenario_and_a_truth_file_without_one() {
     assert!(lonely_err.contains("--scenario"), "{lonely_err}");
 }
 
+/// Writes `text` as a scenario file in a fresh directory; returns both.
+fn scenario_file(text: &str) -> (PathBuf, PathBuf) {
+    let dir = scratch_dir();
+    let file = dir.join("scenarios.toml");
+    std::fs::write(&file, text).expect("scenarios written");
+    (dir, file)
+}
+
+#[test]
+fn the_stub_refuses_a_scenario_whose_rates_could_split_a_micro_dollar() {
+    if !python3_reads_toml() {
+        return;
+    }
+    // Arrange: Opus 5's 5-minute write is $6.25 per million, so 10 tokens
+    // cost 62.5 micro-dollars and a true cost could fall between two.
+    let (dir, file) =
+        scenario_file(&TEST_SCENARIOS.replacen("claude-opus-5-5", "claude-opus-5", 1));
+
+    // Act
+    let (status, stderr) = stub_refusal(&[
+        "--scenario",
+        "cache-heavy",
+        "--scenarios",
+        file.to_str().expect("utf-8 path"),
+    ]);
+
+    // Assert
+    assert_eq!(status.code(), Some(2), "{stderr}");
+    assert!(stderr.contains("claude-opus-5"), "{stderr}");
+    assert!(stderr.contains("cache_write_5m"), "{stderr}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn the_stub_refuses_a_scenario_without_a_table_for_each_format() {
+    if !python3_reads_toml() {
+        return;
+    }
+    // Arrange: cache-heavy without its openai_chat table.
+    let (head, _) = TEST_SCENARIOS
+        .split_once("[cache-heavy.openai_chat]")
+        .expect("the test file has the table");
+    let (dir, file) = scenario_file(head);
+
+    // Act
+    let (status, stderr) = stub_refusal(&[
+        "--scenario",
+        "cache-heavy",
+        "--scenarios",
+        file.to_str().expect("utf-8 path"),
+    ]);
+
+    // Assert
+    assert_eq!(status.code(), Some(2), "{stderr}");
+    assert!(stderr.contains("openai_chat"), "{stderr}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn bytes_per_token_is_a_whole_number_of_at_least_one_not_a_percentage() {
+    if !python3_reads_toml() {
+        return;
+    }
+    // Arrange
+    let reasoning = "[reasoning.anthropic_messages]\nmodel = \"claude-opus-5-5\"\n\
+        body_bytes = 4000\nmax_tokens = 1000\nstream = \"alternate\"\nbytes_per_token = 4\n";
+    let zero = TEST_SCENARIOS.replacen(reasoning, &reasoning.replace("= 4\n", "= 0\n"), 1);
+    let large = TEST_SCENARIOS.replacen(reasoning, &reasoning.replace("= 4\n", "= 200\n"), 1);
+    assert_ne!(zero, TEST_SCENARIOS, "the test file has the table");
+    let (zero_dir, zero_file) = scenario_file(&zero);
+    let (large_dir, large_file) = scenario_file(&large);
+
+    // Act
+    let (status, stderr) = stub_refusal(&[
+        "--scenario",
+        "reasoning",
+        "--scenarios",
+        zero_file.to_str().expect("utf-8 path"),
+    ]);
+    let (stub, _port) = spawn_stub(
+        &large_dir.join("stub.log"),
+        &[
+            "--scenario",
+            "reasoning",
+            "--scenarios",
+            large_file.to_str().expect("utf-8 path"),
+        ],
+    );
+
+    // Assert: 0 is refused with what it must be; 200 bytes a token starts.
+    assert_eq!(status.code(), Some(2), "{stderr}");
+    assert!(
+        stderr.contains("bytes_per_token must be a whole number of at least 1"),
+        "{stderr}"
+    );
+    assert!(stub.terminate().success());
+    let _ = std::fs::remove_dir_all(&zero_dir);
+    let _ = std::fs::remove_dir_all(&large_dir);
+}
+
+#[tokio::test]
+async fn the_truth_file_starts_afresh_each_time_the_stub_starts() {
+    if !python3_reads_toml() {
+        return;
+    }
+    // Arrange: a line left over from an earlier run.
+    let dir = scratch_dir();
+    std::fs::write(dir.join("truth.jsonl"), "{\"request_id\": \"req_stale\"}\n")
+        .expect("stale truth written");
+    let (stub, port, truth) = spawn_scenario(&dir, "reasoning");
+    let client = reqwest::Client::new();
+
+    // Act
+    let answer = messages(&client, port, false).await;
+    stub.terminate();
+
+    // Assert
+    let lines = std::fs::read_to_string(&truth).expect("truth file");
+    assert_eq!(lines.lines().count(), 1, "{lines}");
+    assert!(!lines.contains("req_stale"), "{lines}");
+    truth_for(&truth, &answer.request_id);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn a_chat_stream_that_did_not_ask_for_usage_is_recorded_without_its_final_usage() {
+    if !python3_reads_toml() {
+        return;
+    }
+    // Arrange: streamed, with no stream_options.
+    let dir = scratch_dir();
+    let (stub, port, truth) = spawn_scenario(&dir, "reasoning");
+    let client = reqwest::Client::new();
+    let head = format!(
+        r#"{{"model":"gpt-6-astra","max_completion_tokens":{MAX_TOKENS},"stream":true,"messages":[{{"role":"user","content":""#
+    );
+    let url = format!("http://127.0.0.1:{port}/v1/chat/completions");
+
+    // Act
+    let answer = post(
+        &client,
+        &url,
+        padded(&head, r#""}]}"#, BODY_BYTES),
+        "x-request-id",
+    )
+    .await;
+    stub.terminate();
+
+    // Assert: no usage chunk was sent, and the truth says so.
+    assert!(!answer.text.contains("prompt_tokens"), "{}", answer.text);
+    let line = truth_for(&truth, &answer.request_id);
+    assert_eq!(line["stream"], true);
+    assert_eq!(line["final_usage"], false);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 // --- Through the gateway ---
 
 /// One org, team, member and key, with a budget that never binds.

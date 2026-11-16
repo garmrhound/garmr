@@ -35,17 +35,16 @@ Scenarios (the gateway audit, docs/audit.md; Python 3.11 or later):
 
 With --scenario, usage follows from each request, by the rules of NAME in
 the scenario file (default scripts/audit/scenarios.toml, which explains
-them): the prompt from the body's size, the output from its max_tokens.
-Anthropic answers then report their region and speed (global, standard),
-so they are priced exactly. With --truth, each answer's true cost goes to
-PATH first, one JSON line per request: the request ID, the scenario,
-format, model, whether it streamed and sent its final usage, the body's
-size, the full usage (even when the stream left it out), the catalog
-version and the cost in USD as an exact decimal. The cost is the stub's
-own: the usage at the rates of catalog/anthropic.toml or
-catalog/openai.toml, the files Garmr's built-in catalogs are built from,
-by each provider's billing rules as docs/usage-accounting.md describes
-them. It never asks Garmr.
+them and what the stub refuses). With --truth, PATH is written afresh, and
+each answer's true cost goes to it before the answer is sent, one JSON line
+per request: the request ID, the scenario, format, model, whether it
+streamed and sent its final usage, the body's size, the full usage (even
+when the stream left it out), the catalog version and the cost in USD as an
+exact decimal. The cost is the stub's own: the usage at the rates in force
+when it started (UTC) in catalog/anthropic.toml or catalog/openai.toml, the
+files Garmr's built-in catalogs are built from, by the billing rules of
+docs/usage-accounting.md (Garmr's own reading of them: see docs/audit.md).
+It never asks Garmr.
 """
 
 import argparse
@@ -82,8 +81,12 @@ CREATED = 1741569952
 ANTHROPIC = "anthropic_messages"
 CHAT = "openai_chat"
 CATALOG_FILES = {ANTHROPIC: "anthropic.toml", CHAT: "openai.toml"}
-# Every count is a multiple of this, so each true cost is a whole number of
-# micro-dollars at every rate the catalogs use.
+# Every count is a multiple of this. A rate in USD per million tokens is the
+# cost in micro-dollars of one token, so a count costs a whole number of
+# micro-dollars wherever rate × COUNT_STEP is whole: rates with at most one
+# decimal place. The stub refuses a scenario whose model has any other rate
+# (Opus 5's $6.25, say), so a true cost never falls between micro-dollars
+# and Garmr's once-per-request round-up never shows (docs/audit.md).
 COUNT_STEP = 10
 # Garmr's estimate: a body's bytes ÷ 3, rounded up.
 ESTIMATE_BYTES_PER_TOKEN = 3
@@ -94,6 +97,9 @@ FALLBACK_MAX_TOKENS = 100
 # the model's dearest).
 ANTHROPIC_DIMENSIONS = {"service_tier": "standard", "inference_geo": "global", "speed": "standard"}
 CHAT_SERVICE_TIER = "default"
+# The rates a scenario's answers can be priced at.
+ANTHROPIC_RATES = ("input", "output", "cache_write_5m", "cache_write_1h", "cache_read")
+CHAT_RATES = ("input", "cached_input", "cache_write", "output")
 TOKENS_PER_MTOK = 1_000_000
 STREAM_CHOICES = ("never", "alternate", "always")
 REQUEST_KEYS = {"model", "body_bytes", "max_tokens", "stream"}
@@ -137,6 +143,10 @@ class ScenarioError(ValueError):
     """A scenario the stub can't use."""
 
 
+def is_whole(value):
+    return isinstance(value, int) and not isinstance(value, bool)
+
+
 def round_up(count):
     return -(-count // COUNT_STEP) * COUNT_STEP
 
@@ -160,21 +170,21 @@ class Rules:
         if table["stream"] not in STREAM_CHOICES:
             raise ScenarioError(f"{where}: stream must be one of {list(STREAM_CHOICES)}")
         for key in ("body_bytes", "max_tokens"):
-            if not (isinstance(table[key], int) and not isinstance(table[key], bool)
-                    and table[key] > 0):
+            if not (is_whole(table[key]) and table[key] > 0):
                 raise ScenarioError(f"{where}: {key} must be a positive whole number")
         if sum(key in table for key in PROMPT_KEYS) != 1:
             raise ScenarioError(f"{where}: give exactly one of {list(PROMPT_KEYS)}")
         for key, value in table.items():
-            whole = isinstance(value, int) and not isinstance(value, bool)
-            if (key.endswith("_percent") or key == "bytes_per_token") and not (
-                whole and 0 <= value <= (1000 if key == "estimate_percent" else 100)
+            if key.endswith("_percent") and not (
+                is_whole(value) and 0 <= value <= (1000 if key == "estimate_percent" else 100)
             ):
                 raise ScenarioError(f"{where}: {key} must be a whole percentage")
+        if "bytes_per_token" in table and not (
+            is_whole(table["bytes_per_token"]) and table["bytes_per_token"] >= 1
+        ):
+            raise ScenarioError(f"{where}: bytes_per_token must be a whole number of at least 1")
         if sum(table.get(key, 0) for key in PROMPT_SHARES[fmt]) > 100:
             raise ScenarioError(f"{where}: the prompt's shares add up to more than 100%")
-        if table.get("bytes_per_token") == 0:
-            raise ScenarioError(f"{where}: bytes_per_token must be at least 1")
         if not isinstance(table.get("final_usage", True), bool):
             raise ScenarioError(f"{where}: final_usage must be true or false")
         self.fmt = fmt
@@ -213,6 +223,9 @@ def load_scenario(path, name):
     unknown = sorted(set(tables) - set(CATALOG_FILES))
     if unknown:
         raise ScenarioError(f"{name}: unknown formats {unknown}")
+    missing = sorted(set(CATALOG_FILES) - set(tables))
+    if missing:
+        raise ScenarioError(f"{name}: no table for {missing}")
     return {fmt: Rules(f"{name}.{fmt}", fmt, table) for fmt, table in tables.items()}
 
 
@@ -223,17 +236,19 @@ class Referee:
 
     def __init__(self, catalog_dir):
         self.catalogs = {fmt: load_toml(catalog_dir / name) for fmt, name in CATALOG_FILES.items()}
+        # Pinned, so a run that crosses midnight (UTC) never changes prices.
+        self.today = datetime.now(timezone.utc).date()
 
     def version(self, fmt):
         return self.catalogs[fmt]["version"]
 
     def entry(self, fmt, model):
-        """The model's entry in force today (UTC), or None."""
-        today = datetime.now(timezone.utc).date()
+        """The model's entry in force on the day the stub started (UTC), or
+        None."""
         entries = [
             entry
             for entry in self.catalogs[fmt]["models"]
-            if model in entry["ids"] and entry["effective_from"] <= today
+            if model in entry["ids"] and entry["effective_from"] <= self.today
         ]
         return max(entries, key=lambda entry: entry["effective_from"], default=None)
 
@@ -246,6 +261,34 @@ class Referee:
         if fmt == ANTHROPIC:
             return anthropic_cost(entry, usage)
         return chat_cost(entry, usage)
+
+
+def rates_of(fmt, entry):
+    """{name: rate} of every rate an answer on this entry can be priced at."""
+    if fmt == ANTHROPIC:
+        tables = {"": entry, "long_prompt.": entry.get("long_prompt", {})}
+        names = ANTHROPIC_RATES
+    else:
+        tier = entry["tiers"][CHAT_SERVICE_TIER]
+        prefix = f"tiers.{CHAT_SERVICE_TIER}."
+        tables = {prefix: tier, f"{prefix}long_context.": tier.get("long_context", {})}
+        names = CHAT_RATES
+    return {
+        prefix + name: table[name]
+        for prefix, table in tables.items()
+        for name in names
+        if name in table
+    }
+
+
+def split_rates(fmt, entry):
+    """The rates at which COUNT_STEP tokens cost a fraction of a
+    micro-dollar."""
+    return sorted(
+        f"{name} ${rate}"
+        for name, rate in rates_of(fmt, entry).items()
+        if (Fraction(rate) * COUNT_STEP).denominator != 1
+    )
 
 
 def anthropic_cost(entry, usage):
@@ -309,7 +352,7 @@ class Truth:
     """The truth file: one JSON line per answer, written before it is sent."""
 
     def __init__(self, path):
-        self.handle = open(path, "a", encoding="utf-8")
+        self.handle = open(path, "w", encoding="utf-8")
         self.lock = threading.Lock()
 
     def write(self, record):
@@ -317,6 +360,10 @@ class Truth:
         with self.lock:
             self.handle.write(line)
             self.handle.flush()
+
+    def close(self):
+        with self.lock:
+            self.handle.close()
 
 
 class Scenario:
@@ -327,9 +374,21 @@ class Scenario:
         self.rules = load_scenario(path, name)
         self.referee = Referee(CATALOG_DIR)
         for rules in self.rules.values():
-            if self.referee.entry(rules.fmt, rules.model) is None:
+            entry = self.referee.entry(rules.fmt, rules.model)
+            if entry is None:
                 raise ScenarioError(f"{name}.{rules.fmt}: no catalog prices {rules.model}")
+            split = split_rates(rules.fmt, entry)
+            if split:
+                raise ScenarioError(
+                    f"{name}.{rules.fmt}: {rules.model} has rates at which {COUNT_STEP} tokens "
+                    f"cost a fraction of a micro-dollar ({', '.join(split)} per million), so a "
+                    "true cost could fall between micro-dollars"
+                )
         self.truth = Truth(truth_path) if truth_path else None
+
+    def close(self):
+        if self.truth is not None:
+            self.truth.close()
 
     def record(self, request_id, fmt, model, stream, final_usage, body_bytes, usage):
         if self.truth is None:
@@ -588,12 +647,7 @@ class StubHandler(BaseHTTPRequestHandler):
     def rules(self, fmt):
         """This format's scenario rules, or None for today's fixed counts."""
         scenario = self.server.scenario
-        if scenario is None:
-            return None
-        rules = scenario.rules.get(fmt)
-        if rules is None:
-            raise ScenarioError(f"scenario {scenario.name} has no {fmt} table")
-        return rules
+        return None if scenario is None else scenario.rules[fmt]
 
     def messages(self, body, body_bytes):
         number = next_id()
@@ -635,7 +689,8 @@ class StubHandler(BaseHTTPRequestHandler):
         else:
             max_tokens = max_tokens_of(body, ("max_completion_tokens", "max_tokens"))
             usage = chat_scenario_usage(rules, body_bytes, max_tokens)
-            final_usage = rules.final_usage or not stream
+            # A stream sends its usage chunk only when asked to.
+            final_usage = not stream or (rules.final_usage and include_usage_of(body))
             self.server.scenario.record(
                 request_id, CHAT, model, stream, final_usage, body_bytes, usage
             )
@@ -696,7 +751,7 @@ def parse_args(argv):
     parser.add_argument(
         "--scenarios", type=Path, default=DEFAULT_SCENARIOS, help="the scenario file"
     )
-    parser.add_argument("--truth", type=Path, help="append each answer's true cost here")
+    parser.add_argument("--truth", type=Path, help="write each answer's true cost here, afresh")
     args = parser.parse_args(argv)
     if not 0 <= args.port <= 65535:
         parser.error("--port must be 0 to 65535")
@@ -738,6 +793,8 @@ def main(argv):
         server.serve_forever(poll_interval=0.1)
     finally:
         server.server_close()
+        if args.loaded is not None:
+            args.loaded.close()
     return 0
 
 

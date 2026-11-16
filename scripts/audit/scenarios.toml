@@ -27,9 +27,11 @@
 #   final_usage = false  streams leave out their final counts: Anthropic's
 #     message_delta comes without usage, OpenAI's stream ends without its
 #     usage chunk. A JSON answer always has its usage.
-# Every count is rounded to a multiple of 10 (prompts up, shares down), so
-# each request's true cost is a whole number of micro-dollars at every rate
-# the catalogs use: any difference from it is Garmr's, never rounding's.
+# Every count is rounded to a multiple of 10 (prompts up, shares down). The
+# stub refuses a model with a rate at which 10 tokens cost a fraction of a
+# micro-dollar (rates with more than one decimal place), so each request's
+# true cost is a whole number of micro-dollars: any difference from it is
+# Garmr's, never rounding's. Each scenario needs a table for both formats.
 # Anthropic answers report the standard tier, the global region and standard
 # speed; OpenAI's, the default tier.
 
@@ -78,6 +80,8 @@ output_percent = 80
 reasoning_percent = 75
 
 # More input than Garmr's estimate allows: 120% of bytes ÷ 3, uncached.
+# Accuracy only: plain input is priced far below a hold's dearest rates, so
+# it can't push a burst past its cap (docs/audit.md).
 [over-estimate.anthropic_messages]
 model = "claude-opus-5-5"
 body_bytes = 8_000

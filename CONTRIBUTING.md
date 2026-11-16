@@ -80,10 +80,10 @@ docker build -t garmr .                       # the container image
 
 ### Manual measurements against a stub
 
-Two scripts measure Garmr against `scripts/stub-upstream.py`, with no real API and no cost. They are not part of the test suite or CI. Run them when you change the request path, metering, pricing or settlement, and say what they showed in the pull request.
+Two scripts measure Garmr against `scripts/stub-upstream.py`, with no real API and no cost. They are not part of the test suite or CI, and you don't need to run them to contribute. They can help when you change the request path, metering, pricing or settlement; if you run one, you can say what it showed in the pull request.
 
 - `scripts/bench/run.sh` measures the latency Garmr adds ([benchmarks](docs/benchmarks.md)).
-- `scripts/audit/run.sh` measures overshoot at a cap and cost accuracy ([gateway audit](docs/audit.md)). It needs Python 3.11 or later.
+- `AUDIT_DOC= scripts/audit/run.sh` measures overshoot at a cap and cost accuracy ([gateway audit](docs/audit.md)). It needs Python 3.11 or later. Without `AUDIT_DOC=` it rewrites `docs/audit.md` with your machine's results: the maintainer commits regenerated results, so leave that file out of your pull request. It exits 2 while an acceptance criterion is not met, which it is until the gap in the audit's [findings](docs/audit.md#findings) is fixed.
 
 Both need the compose Postgres, `python3`, `psql` and `cargo`.
 

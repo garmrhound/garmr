@@ -7,6 +7,7 @@
 //! `#[sqlx::test]` gets a fresh database (migrations applied), which the
 //! spawned gateway then uses. Needs the compose Postgres.
 
+mod audit_report;
 mod harness;
 mod scenarios;
 
