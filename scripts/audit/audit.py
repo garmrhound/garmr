@@ -147,7 +147,8 @@ class Target:
         raise NotImplementedError
 
     def client(self):
-        """A sender for one thread: `.send(member, fmt, body) -> Reply`."""
+        """A sender for one thread: `.connect()`, then `.send(member, fmt,
+        body) -> Reply` on a kept-alive connection."""
         raise NotImplementedError
 
     def stop(self):
@@ -175,6 +176,16 @@ class HttpClient:
     def __init__(self, host, port):
         self.host, self.port = host, port
         self.connection = None
+
+    def connect(self):
+        """Opens the connection now, so a burst's requests leave together."""
+        try:
+            self.connection = http.client.HTTPConnection(
+                self.host, self.port, timeout=HTTP_TIMEOUT_SECONDS
+            )
+            self.connection.connect()
+        except OSError:
+            self.close()
 
     def send(self, member, fmt, body):
         spec = FORMATS[fmt]
@@ -485,12 +496,14 @@ def send_like_an_sdk(client, member, fmt, body):
 
 
 def burst(target, member, fmt, bodies):
-    """Every body at once, one thread and connection each."""
+    """Every body at once, one thread and connection each, the connections
+    opened before any request leaves."""
     replies = [None] * len(bodies)
     gate = threading.Barrier(len(bodies))
 
     def one(index):
         client = target.client()
+        client.connect()
         gate.wait()
         replies[index] = send_like_an_sdk(client, member, fmt, bodies[index])
         client.close()
@@ -927,7 +940,8 @@ def compare_lines(previous, lines):
             one = max(line["largest_charge_micros"], other["largest_charge_micros"])
             if gap > one:
                 notes.append(f"{name}: spent {usd(other['spent_micros'])} then "
-                             f"{usd(line['spent_micros'])}, more than one request apart")
+                             f"{usd(line['spent_micros'])} ({other['admitted']} then "
+                             f"{line['admitted']} admitted), more than one request apart")
     return not notes, notes
 
 
