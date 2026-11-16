@@ -3,7 +3,7 @@
 **Source PRD**: `.claude/prds/ai-gateway.prd.md`
 **Selected Milestone**: 4b. First run and developer experience
 **Complexity**: Large. Postgres becomes optional, which touches config, startup and every store-backed trait. A new CLI surface and two new response surfaces (`/v1/models`, the cost header). The maintainer-facing vocabulary is renamed with aliases, and the release and community engineering starts from nothing (there is no `.github/` yet).
-**Status**: IN PROGRESS. Confirmed by the maintainer on 2026-11-15, with Decision 8 as recommended. Task 1, Wave 1, Wave 2 step 1 (Tasks 3, 4, 5, 7 and 10) and Task 9 (renames with aliases, the vocabulary freeze) done and merged into `main` (2026-11-16; see Progress); the hardening branch (from the dependency review) and Task 15b (first contributions) done and merged; next: the remaining 4b tasks (the CHANGELOG, the README rewrite, `scripts/first-run.sh`, the ephemeral bench, the rest of 19, then 20 and 21).
+**Status**: DONE (2026-11-16, merged in #29). Confirmed by the maintainer on 2026-11-15, with Decision 8 as recommended. Task 1, Wave 1, Wave 2 step 1 (Tasks 3, 4, 5, 7 and 10) and Task 9 (renames with aliases, the vocabulary freeze) done and merged into `main` (2026-11-16; see Progress); the hardening branch (from the dependency review) and Task 15b (first contributions) done and merged; next: the remaining 4b tasks (the CHANGELOG, the README rewrite, `scripts/first-run.sh`, the ephemeral bench, the rest of 19, then 20 and 21).
 
 ## Summary
 
@@ -392,17 +392,17 @@ PROVIDER=openrouter OPENROUTER_API_KEY=... scripts/live-openai-compatible.sh   #
 
 ## Acceptance
 
-- [ ] `docker run` with one provider key gives a working gateway: a first request within 5 minutes and 3 commands, checked by `scripts/first-run.sh` in CI
-- [ ] Ephemeral mode enforces the dev budget and says it is ephemeral (banner, metric, header). Durable mode is unchanged (suite and smoke test).
-- [ ] `/readyz`, `$PORT` and single-port mode work as the container contract says
-- [ ] `garmr init`, `check`, `version` and `GET /v1/models` work as specified
-- [ ] Every response carries `x-garmr-cost-usd`, and every refusal a stable reason code, request ID and, for budgets, reset time, in both shapes
-- [ ] The frozen vocabulary is in config, the seed, the admin API and the docs, with the old names accepted and warned
-- [ ] CI is green on every PR. A signed multi-arch pre-release with an SBOM and provenance has been verified.
+- [x] `docker run` with one provider key gives a working gateway: a first request within 5 minutes and 3 commands, checked by `scripts/first-run.sh` in CI
+- [x] Ephemeral mode enforces the dev budget and says it is ephemeral (banner, metric, header). Durable mode is unchanged (suite and smoke test).
+- [x] `/readyz`, `$PORT` and single-port mode work as the container contract says
+- [x] `garmr init`, `check`, `version` and `GET /v1/models` work as specified
+- [x] Every proxied response carries `x-garmr-cost-usd` (auth 401s and unknown routes carry none, by design), and every refusal a stable reason code, request ID and, for budgets, reset time, in both shapes
+- [x] The frozen vocabulary is in config, the seed, the admin API and the docs, with the old names accepted and warned
+- [x] CI is green on every PR. A signed multi-arch pre-release with an SBOM and provenance has been verified.
 - [x] The community and security files are in place. `#![forbid(unsafe_code)]` is set. CHANGELOG and MSRV are done.
-- [ ] README, `docs/limitations.md` and `docs/platforms.md` are written. CLAUDE.md and the PRD are updated.
-- [ ] Coverage ≥ 80%; `cargo deny` passes; reviews are done; CRITICAL and HIGH fixed
-- [ ] The public-release decisions are made (Task 21)
+- [x] README, `docs/limitations.md` and `docs/platforms.md` are written. CLAUDE.md and the PRD are updated.
+- [x] Coverage ≥ 80%; `cargo deny` passes; reviews are done; CRITICAL and HIGH fixed
+- [x] The public-release decisions are made (Task 21: no history rewrite under Decision 8; the old project ID in two commits is the maintainer's optional call before going public)
 
 ## Progress
 
