@@ -55,7 +55,36 @@ For numbers worth comparing, run it on an otherwise idle machine, twice, and che
 
 ## Results
 
-### 2026-11-16, Apple M1 Max, both modes, one run at moderate load
+### 2026-11-16, Apple M1 Max, both modes, two runs with nothing else running
+
+- **Machine:** Apple M1 Max (8 performance and 2 efficiency cores), 64 GiB, macOS 26.6.2 (Darwin 25.6.0). **Software:** Garmr at `8c2bceb`, release build, rustc 1.100.0; Postgres 17 (`postgres:17-alpine`) in the compose container under Docker Desktop.
+- **Nothing else was building or testing.** The load averages the script printed (14.5, 8.7, 6.7 before the first run; 11.0, 8.6, 6.8 after the second) are mostly the run's own release build and its load: the client, the gateway, the stub and Postgres.
+- **Defaults:** 4 threads, 3,000 timed requests per side and format, 3 rounds; run twice, back to back.
+
+| Run | Format | Overhead p50 / p99 (ms), run 1 | Overhead p50 / p99 (ms), run 2 | Target | Met (both runs) |
+|---|---|---|---|---|---|
+| durable, strict | messages | 7.74 / 18.01 | 6.87 / 14.05 | < 20 | yes |
+| durable, strict | chat | 7.56 / 19.55 | 7.02 / 14.12 | < 20 | yes |
+| durable, loose | messages | 1.17 / 2.83 | 1.32 / 3.65 | < 5 | yes |
+| durable, loose | chat | 1.17 / 2.21 | 1.17 / 2.22 | < 5 | yes |
+| ephemeral, strict | messages | 0.06 / 0.10 | 0.05 / -0.10 | < 20 | yes |
+| ephemeral, strict | chat | 0.05 / -0.03 | 0.06 / -0.03 | < 20 | yes |
+| ephemeral, loose | messages | 0.04 / 0.12 | 0.06 / -0.05 | < 5 | yes |
+| ephemeral, loose | chat | 0.04 / 0.04 | 0.05 / -0.02 | < 5 | yes |
+
+No request failed in either run. The stub's own p99 was 0.8 to 1.4 ms.
+
+- **Every target was met in both runs.**
+- **The runs agree at p50:** within 0.9 ms for durable strict, 0.15 ms for durable loose and 0.02 ms for ephemeral.
+- **Durable strict's p99 moved between runs:** 18.0 and 19.6 ms in the first, 14.1 ms in the second. Both are under 20 ms, but the first run's margin is small. The p50 of about 7 ms is the hold's transaction, every round trip crossing Docker Desktop's VM.
+- **Ephemeral mode adds about 0.05 ms** and nothing measurable at p99. A negative overhead is noise: the stub's and the gateway's p99 come from separate rounds.
+- **Postgres belongs beside the gateway.** These numbers have it on the same machine. With a 15 ms round trip (the Cloud SQL run below), strict adds about 120 ms.
+
+### Earlier runs, taken under load
+
+Kept for comparison. Other builds and agents were running, so these are not a baseline.
+
+#### 2026-11-16, Apple M1 Max, both modes, one run at moderate load
 
 - **Machine and software:** as below, with Garmr at `c388d12` (milestone 4b's last pull request), rustc 1.100.0 and the same Postgres container. Load averages 7.3, 8.4, 9.5 before and 7.7, 8.4, 9.4 after: a review agent, CI watchers and a browser were running, but no build or test suite.
 - **Defaults:** 4 threads, 3,000 timed requests per side and format, 3 rounds.
@@ -78,7 +107,7 @@ No request failed.
 - **Durable, strict** adds about 7 ms at p50: the hold's transaction, with every round trip crossing Docker Desktop's VM. Its p99 met the target for Messages (11.4 ms) and **missed it by 1.5 ms for Chat (21.5 ms)**. That is well below the heavily loaded runs of 2026-11-15 (22 to 42 ms), but it is one run, on a machine that wasn't idle.
 - **Not shown yet:** two runs agreeing on a quiet machine. That, and a CI gate on the targets, come with milestone 5.
 
-### 2026-11-15, Apple M1 Max, taken under heavy load
+#### 2026-11-15, Apple M1 Max, taken under heavy load
 
 **These numbers were taken on a busy machine and are not a clean baseline.** Seven other builds and test suites were running on the same machine, and their `#[sqlx::test]` databases shared the same Postgres. The load averages are given with each run, on a machine with 10 cores.
 
