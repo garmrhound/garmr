@@ -70,7 +70,7 @@ scripts/first-run.sh                          # the README quickstart from a fre
 ```
 
 - `cargo nextest` needs `cargo install --locked cargo-nextest`. `cargo llvm-cov` needs `cargo install cargo-llvm-cov`. `cargo deny` needs `cargo install cargo-deny`.
-- A pull request that changes only documentation (`docs/`, `*.md`, `assets/`, `.claude/`) skips the Rust checks in CI, so run `cargo test --test vocabulary --test deployment_docs` yourself: they scan the docs.
+- A pull request that changes only documentation (`docs/`, `*.md`, `assets/`, `.claude/`) skips the Rust checks in CI, so run `cargo test --test it -- vocabulary:: deployment_docs::` yourself: they scan the docs.
 - `DATABASE_URL` comes from `.cargo/config.toml` for local runs, or from the environment.
 - If you changed a diagram in `docs/`, run `scripts/check-diagrams.sh`. It needs Node, and the first run downloads Chromium. In a sequence diagram, a `;` in message text ends the statement, so use `,`.
 - Changed `scripts/check-dco.sh`? Run `scripts/check-dco-test.sh`.
@@ -104,8 +104,8 @@ Never paste a real key into an issue, a pull request, a test or a log.
 
 - Write the test before the code.
 - Use Arrange, Act, Assert, and a name that says the behaviour: `refuses_a_key_from_another_header`, not `test_auth_2`.
-- Unit tests sit beside the code. Integration tests in `tests/` drive the real router.
-- **Tests never call a real provider API.** Use a fake upstream: `wiremock`, or the scripted TCP servers in `tests/common` when timing matters.
+- Unit tests sit beside the code. Integration tests drive the real router: they are one test binary, `tests/it`, with a module per suite (declare a new one in `tests/it/main.rs`); the overshoot load scenarios are `tests/overshoot`.
+- **Tests never call a real provider API.** Use a fake upstream: `wiremock`, or the scripted TCP servers in `tests/it/common` when timing matters.
 - Every database query is covered by a `#[sqlx::test]` against the compose Postgres. Each test gets its own database.
 - Migrations are append-only. Never edit one that is committed. Name every constraint, and assert the constraint's name in the schema tests, not only the SQLSTATE.
 

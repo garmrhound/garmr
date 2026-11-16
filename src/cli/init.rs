@@ -10,7 +10,7 @@ use std::{
     process::ExitCode,
 };
 
-/// The starter config. `tests/init_check.rs` and the tests below keep it
+/// The starter config. `tests/it/init_check.rs` and the tests below keep it
 /// valid.
 pub const STARTER_CONFIG: &str = include_str!("starter.toml");
 
