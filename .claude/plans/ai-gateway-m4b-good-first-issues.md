@@ -122,6 +122,14 @@ The recipe is the worked example in `docs/first-contribution.md` ("Worked exampl
 - Base URL (Step 4): `https://api.groq.com/openai/v1`.
 - Prices (Step 1): Groq prices per token, and its prices are shown only after you sign in to the Groq console (a free account; confirmed by the maintainer on 2026-11-16). Copy each model's input and output price per million tokens from the console's pricing page, and put that page's address and the date you read it in the catalog header. The public `https://groq.com/pricing` redirects to Groq's home page. Because the page is behind a sign-in, the maintainer checks every rate from their own Groq account before merging, against your rate table. Models and limits: Groq's models page in its console docs (https://console.groq.com/docs/models).
 
+**Probed by the maintainer on 2026-11-16** (Groq's free plan, `openai/gpt-oss-20b`, region `syd`; recheck each model you add):
+- The models list held `openai/gpt-oss-120b`, `openai/gpt-oss-20b`, `qwen/qwen3.8-27b` and `allam-2-7b`, plus speech (`whisper-*`), text-to-speech (`canopylabs/orpheus-*`) and prompt-guard models. List only chat models: Garmr refuses audio.
+- Answers report `service_tier: "on_demand"`, which isn't one of OpenAI's tier names. Under a catalog that lists only `default`, that prices at `default` and flags `assumed_service_tier` on every settle row: expected (see Step 1 below).
+- A stream with `include_usage` sends usage twice, with equal counts: on the last content chunk (also under `x_groq.usage`) and in a final usage-only chunk. Garmr metered it as completed, not uncertain.
+- `usage` carries Groq-only timing fields (`queue_time`, `prompt_time`, `completion_time`, `total_time`); Garmr ignores them. Reasoning tokens sat inside `completion_tokens`, and `total_tokens` equalled prompt plus completion.
+- A repeated 2,881-token prompt reported no cached tokens (`prompt_tokens_details` was `null`), so `cached_input` equal to `input` (Step 2 below) is right for this model.
+- Groq as a provider priced in the config already works through Garmr today: a plain answer and a stream both settled as completed with exact counts. This issue adds the built-in catalog, so Groq is priced from its own page and treated as hosted.
+
 **What to check, by step:**
 - **Step 5 first: stream usage.** The roadmap notes that Groq streams carry usage in `x_groq.usage`, but Garmr reads only a top-level `usage`. Record the stream fixture before anything else, with `"stream_options": {"include_usage": true}`, as Garmr sends it. If a chunk before `data: [DONE]` has a top-level `usage`, carry on. If usage is only under `x_groq`, stop and post the fixture on the issue: reading it is a parser change, for a maintainer.
 - **Extra fields in `usage`** (`queue_time` and the other timings) are skipped. That's fine.
