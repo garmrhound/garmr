@@ -362,7 +362,10 @@ fn ephemeral_settings_are_refused_in_durable_mode() {
     );
 }
 
-const UNVERIFIED_DATABASE_URL: &str = "postgres://garmr:db-secret-value-4@db.internal/garmr";
+// `sslmode` spelled out, so the verdict doesn't depend on `PGSSLMODE` in the
+// process's environment.
+const UNVERIFIED_DATABASE_URL: &str =
+    "postgres://garmr:db-secret-value-4@db.internal/garmr?sslmode=prefer";
 const DATABASE_OPT_OUT: &str = "[database]\nallow_insecure_tls = true\n";
 
 fn tls_warnings(report: &CheckReport) -> Vec<&str> {
@@ -390,6 +393,30 @@ fn a_remote_database_without_verified_tls_is_an_error_that_echoes_no_part_of_the
     assert!(message.contains("allow_insecure_tls"), "{message}");
     for part in ["db-secret-value-4", "db.internal"] {
         assert!(!message.contains(part), "{message}");
+    }
+}
+
+#[test]
+fn a_database_url_that_cannot_be_read_is_an_error_even_with_the_opt_out() {
+    for extra in ["", DATABASE_OPT_OUT] {
+        // Arrange: a typo for `verify-full` on a remote host.
+        let path = file(extra);
+        let url = "postgres://garmr:db-secret-value-5@db.internal/garmr?sslmode=verify_full";
+        let env = env(&[(DATABASE_URL_ENV, url)]);
+
+        // Act
+        let error = check(Some(&path), env, no_default_file).unwrap_err();
+
+        // Assert
+        let message = format!("{error:#}");
+        assert!(message.contains("invalid configuration"), "{message}");
+        assert!(
+            message.contains("not a valid Postgres connection URL"),
+            "{message}"
+        );
+        for part in ["db-secret-value-5", "db.internal", "verify_full"] {
+            assert!(!message.contains(part), "{message}");
+        }
     }
 }
 

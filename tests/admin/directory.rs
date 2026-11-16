@@ -465,12 +465,12 @@ async fn a_failed_change_just_before_commit_keeps_the_earlier_changes(pool: PgPo
 
 #[sqlx::test]
 async fn a_change_whose_audit_row_fails_is_rolled_back(pool: PgPool) {
-    // Arrange: an actor the audit log refuses.
+    // Arrange: an admin caller the audit log refuses.
     let mut conn = conn(&pool).await;
-    let bad_actor = admin::ChangeContext::new("admin\nlevel=error", None);
+    let bad_caller = admin::ChangeContext::new("admin\nlevel=error", None);
 
     // Act
-    let result = admin::create_org(&mut conn, &bad_actor, "acme", "Acme").await;
+    let result = admin::create_org(&mut conn, &bad_caller, "acme", "Acme").await;
 
     // Assert
     assert!(

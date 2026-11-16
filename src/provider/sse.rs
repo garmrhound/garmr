@@ -8,8 +8,8 @@
 //! - A line or event over [`MAX_EVENT_BYTES`] is dropped and reported as
 //!   [`Frame::Skipped`], so a hostile stream can't grow memory.
 //! - An event named (`event: <name>`) as irrelevant by the parser's filter
-//!   is dropped quietly, without being copied; so is an oversized line inside
-//!   it, once the name has been read.
+//!   is dropped quietly: its data is not kept and no JSON is parsed; so is an
+//!   oversized line inside it, once the name has been read.
 
 /// Longest line or event kept in memory; longer ones are skipped and
 /// reported. Usage events are a few hundred bytes, so this is generous.
@@ -382,6 +382,48 @@ mod tests {
         // Assert
         for frames in got {
             assert_eq!(frames, vec![None, Some(b"3".to_vec())]);
+        }
+    }
+
+    #[test]
+    fn an_ignored_event_of_many_small_lines_is_dropped_quietly_however_long_it_grows() {
+        // Arrange: no single line is near the cap, but together they pass it.
+        let line = format!("data: {}\n", "x".repeat(1000));
+        let lines = line.repeat(MAX_EVENT_BYTES / 1000 + 5);
+        let stream = format!("event: drop\n{lines}\nevent: keep\ndata: 2\n\n");
+
+        // Act
+        let got = frames_under_each_chunking(Some(KEEP), &stream);
+
+        // Assert
+        for frames in got {
+            assert_eq!(frames, vec![Some(b"2".to_vec())]);
+        }
+    }
+
+    #[test]
+    fn an_unterminated_oversized_line_in_a_relevant_or_unnamed_event_is_reported_at_the_end() {
+        // Arrange: upstream closes in the middle of the big line.
+        let big = "x".repeat(MAX_EVENT_BYTES * 2);
+        let streams = [
+            (format!("event: keep\ndata: 1\n\ndata: {big}"), 1),
+            (
+                format!("event: keep\ndata: 1\n\nevent: keep\ndata: {big}"),
+                1,
+            ),
+            (format!("event: keep\ndata: {big}"), 0),
+        ];
+
+        for (stream, complete_events) in streams {
+            // Act
+            let got = frames_under_each_chunking(Some(KEEP), &stream);
+
+            // Assert: the events that ended, then one report for the cut-off line.
+            let mut expected = vec![Some(b"1".to_vec()); complete_events];
+            expected.push(None);
+            for frames in got {
+                assert_eq!(frames, expected);
+            }
         }
     }
 

@@ -152,6 +152,34 @@ fn the_operations_page_links_the_readme_bullet_at_a_heading_that_exists() {
     );
 }
 
+/// The admin API gives every request 10 s, body included (and 8 at once), so
+/// the missing body deadline is the gateway listener's. The three pages must
+/// not say it of every listener.
+#[test]
+fn the_missing_body_deadline_is_scoped_to_the_gateway_listener_in_every_page() {
+    // Arrange
+    let readme = readme_bullet(&read(README));
+    let security = section(&read(SECURITY), "## What's out of scope").join("\n");
+    let operations = section(&read(OPERATIONS), "## Deployment topology").join("\n");
+
+    for (page, text) in [
+        (README, readme),
+        (SECURITY, security),
+        (OPERATIONS, operations),
+    ] {
+        // Act + Assert: the scope, and the admin API's bound.
+        assert!(
+            text.contains("gateway listener") || text.contains("gateway's"),
+            "{page} doesn't scope the body deadline to the gateway listener"
+        );
+        assert!(
+            text.contains("admin API"),
+            "{page} lacks the admin API's bound"
+        );
+        assert!(text.contains("10 s"), "{page} lacks the admin API's 10 s");
+    }
+}
+
 #[test]
 fn the_anchor_helper_matches_githubs_for_the_readme_heading() {
     // Arrange + Act + Assert

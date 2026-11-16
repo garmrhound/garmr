@@ -44,7 +44,7 @@ flowchart TB
     big -- "no" --> skipline["Skip line<br/>mark event skipped<br/>uncertain = true"]
     big -- "yes" --> dropline["Drop line quietly"]
     line -- "event: name" --> relevant{"name is message_start,<br/>message_delta, message_stop<br/>or error?"}
-    relevant -- "no" --> ignore["Ignore this event<br/>(no copy, no JSON parse)"]
+    relevant -- "no" --> ignore["Ignore this event<br/>(data not kept, no JSON parse)"]
     relevant -- "yes" --> next1["keep collecting"]
     line -- "data: …" --> data["Append to event data<br/>(cap 64 KiB, else skip + uncertain)"]
     line -- "blank" --> dispatch["Dispatch event"]

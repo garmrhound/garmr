@@ -161,6 +161,24 @@ fn check_exits_1_for_a_remote_database_without_verified_tls_and_echoes_no_part_o
 }
 
 #[test]
+fn check_exits_1_for_a_database_url_it_cannot_read() {
+    // Arrange: not a URL at all; `serve` would only fail later, at connect.
+    let dir = scratch();
+
+    // Act
+    let output = garmr(&dir, &["check"], &[(DATABASE_URL_ENV, "not a url")]);
+
+    // Assert
+    let stderr = text(&output.stderr);
+    assert_eq!(output.status.code(), Some(1));
+    assert!(
+        stderr.contains("not a valid Postgres connection URL"),
+        "{stderr}"
+    );
+    assert!(output.stdout.is_empty());
+}
+
+#[test]
 fn check_passes_with_the_opt_out_in_the_file_and_warns() {
     // Arrange
     let dir = scratch();
@@ -185,6 +203,41 @@ fn check_passes_with_the_opt_out_in_the_file_and_warns() {
     for part in ["integration-secret", "recognisable-host"] {
         assert!(!report.contains(part), "{report}");
     }
+}
+
+#[test]
+fn a_file_holding_only_the_opt_out_drops_the_openai_provider_the_environment_alone_adds() {
+    // Arrange: the migration the CHANGELOG describes. A durable setup with no
+    // file gets `openai` from OPENAI_API_KEY; adding a file for the opt-out
+    // means listing the provider in it. (A loopback URL, so no opt-out is
+    // needed here and the two runs differ only in the file.)
+    let dir = scratch();
+    std::fs::write(
+        dir.join("garmr.toml"),
+        "[database]\nallow_insecure_tls = true\n",
+    )
+    .unwrap();
+    let env = [
+        ("OPENAI_API_KEY", "sk-openai-integration"),
+        (DATABASE_URL_ENV, "postgres://garmr@127.0.0.1/garmr"),
+    ];
+
+    // Act
+    let without_file = garmr(&dir, &["check"], &env);
+    let with_file = garmr(&dir, &["check", "--config", "garmr.toml"], &env);
+
+    // Assert
+    let routed = text(&without_file.stdout);
+    let dropped = text(&with_file.stdout);
+    assert!(
+        without_file.status.success(),
+        "{}",
+        text(&without_file.stderr)
+    );
+    assert!(with_file.status.success(), "{}", text(&with_file.stderr));
+    assert!(routed.contains("/v1/chat/completions"), "{routed}");
+    assert!(!dropped.contains("/v1/chat/completions"), "{dropped}");
+    assert!(dropped.contains("no provider is configured"), "{dropped}");
 }
 
 #[test]

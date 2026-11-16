@@ -1,0 +1,147 @@
+//! `[database]`: Postgres, the control plane and the ledger, as validated
+//! settings. The database URL itself is a secret and comes from the
+//! environment; [`database_tls`] judges it once, here.
+
+use std::{path::PathBuf, time::Duration};
+
+use serde::Deserialize;
+
+use super::{ConfigError, Secret, database_tls, in_range};
+
+/// Reloads, the ledger and admin calls share the pool and mustn't starve
+/// each other. (The change listener has a connection of its own.)
+const DATABASE_CONNECTIONS: std::ops::RangeInclusive<u32> = 4..=1000;
+const DEFAULT_DATABASE_CONNECTIONS: u32 = 16;
+const DATABASE_CONNECT_TIMEOUT_SECS: std::ops::RangeInclusive<u64> = 1..=300;
+const DEFAULT_DATABASE_CONNECT_TIMEOUT_SECS: u64 = 5;
+/// Settlements waiting to be written. Admission keeps room for every
+/// request in flight and answers 503 past three quarters, so while Postgres
+/// is up the queue never fills.
+const SETTLE_QUEUE_ENTRIES: std::ops::RangeInclusive<usize> = 64..=1_000_000;
+/// Room for the settlements of ~12,000 requests in flight (three quarters):
+/// replies stream for 10–60 s, so a few hundred requests a second keep
+/// thousands open. About 1 KB each.
+const DEFAULT_SETTLE_QUEUE_ENTRIES: usize = 16_384;
+const OUTAGE_BUFFER_ENTRIES: std::ops::RangeInclusive<usize> = 2..=200_000;
+const DEFAULT_OUTAGE_BUFFER_ENTRIES: usize = 50_000;
+/// How long a budget check may take before the store counts as down.
+const RESERVE_TIMEOUT_MS: std::ops::RangeInclusive<u64> = 10..=10_000;
+const DEFAULT_RESERVE_TIMEOUT_MS: u64 = 250;
+/// The timer is the backstop for a missed notice, so it bounds how long a
+/// revocation can take while the listener is reconnecting.
+const REFRESH_INTERVAL_SECS: std::ops::RangeInclusive<u64> = 1..=300;
+const DEFAULT_REFRESH_INTERVAL_SECS: u64 = 30;
+
+/// Postgres: the control plane and the ledger.
+#[derive(Debug, Clone)]
+pub struct DatabaseConfig {
+    /// Holds the database password: never log or display it.
+    pub url: Secret,
+    pub max_connections: u32,
+    /// How long to wait for a connection before giving up.
+    pub connect_timeout: Duration,
+    /// How often the control snapshot is reloaded even without a change
+    /// notice, to catch any notice lost while the listener was reconnecting.
+    pub refresh_interval: Duration,
+    pub migrate_on_start: bool,
+    /// The longest a request's budget check (strict reservation or loose
+    /// read) may take; past it, the store counts as unavailable.
+    pub reserve_timeout: Duration,
+    /// Room for settlements waiting to be written.
+    pub settle_queue_entries: usize,
+    /// Room for ledger writes waiting for Postgres during an outage, under
+    /// the `allow` policy.
+    pub outage_buffer_entries: usize,
+    /// Applied at startup while the database has no orgs.
+    pub seed_file: Option<PathBuf>,
+    /// `[database] allow_insecure_tls`: the URL may reach a non-local
+    /// server without `sslmode=verify-full`.
+    pub allow_insecure_tls: bool,
+    /// What [`database_tls`] made of the URL at load; read through
+    /// [`Self::is_cleartext_remote`], so the URL is parsed once.
+    cleartext_remote: bool,
+}
+
+impl DatabaseConfig {
+    /// Whether the URL reaches a non-local server without verified TLS:
+    /// only possible with [`Self::allow_insecure_tls`], and worth a warning.
+    #[must_use]
+    pub fn is_cleartext_remote(&self) -> bool {
+        self.cleartext_remote
+    }
+}
+
+#[derive(Deserialize, Default)]
+#[serde(deny_unknown_fields)]
+pub(super) struct FileDatabase {
+    max_connections: Option<u32>,
+    connect_timeout_secs: Option<u64>,
+    refresh_interval_secs: Option<u64>,
+    migrate_on_start: Option<bool>,
+    reserve_timeout_ms: Option<u64>,
+    settle_queue_entries: Option<usize>,
+    outage_buffer_entries: Option<usize>,
+    seed_file: Option<PathBuf>,
+    allow_insecure_tls: Option<bool>,
+}
+
+pub(super) fn validate_database(
+    raw: FileDatabase,
+    url: Secret,
+) -> Result<DatabaseConfig, ConfigError> {
+    let max_connections = in_range(
+        "database.max_connections",
+        raw.max_connections.unwrap_or(DEFAULT_DATABASE_CONNECTIONS),
+        DATABASE_CONNECTIONS,
+    )?;
+    let connect_secs = in_range(
+        "database.connect_timeout_secs",
+        raw.connect_timeout_secs
+            .unwrap_or(DEFAULT_DATABASE_CONNECT_TIMEOUT_SECS),
+        DATABASE_CONNECT_TIMEOUT_SECS,
+    )?;
+    let refresh_secs = in_range(
+        "database.refresh_interval_secs",
+        raw.refresh_interval_secs
+            .unwrap_or(DEFAULT_REFRESH_INTERVAL_SECS),
+        REFRESH_INTERVAL_SECS,
+    )?;
+    if raw
+        .seed_file
+        .as_ref()
+        .is_some_and(|path| path.as_os_str().is_empty())
+    {
+        return Err(ConfigError::Invalid(
+            "database.seed_file must not be empty".to_string(),
+        ));
+    }
+    let allow_insecure_tls = raw.allow_insecure_tls.unwrap_or(false);
+    let cleartext_remote = database_tls::check(url.expose(), allow_insecure_tls)?;
+    Ok(DatabaseConfig {
+        url,
+        max_connections,
+        connect_timeout: Duration::from_secs(connect_secs),
+        refresh_interval: Duration::from_secs(refresh_secs),
+        migrate_on_start: raw.migrate_on_start.unwrap_or(true),
+        reserve_timeout: Duration::from_millis(in_range(
+            "database.reserve_timeout_ms",
+            raw.reserve_timeout_ms.unwrap_or(DEFAULT_RESERVE_TIMEOUT_MS),
+            RESERVE_TIMEOUT_MS,
+        )?),
+        settle_queue_entries: in_range(
+            "database.settle_queue_entries",
+            raw.settle_queue_entries
+                .unwrap_or(DEFAULT_SETTLE_QUEUE_ENTRIES),
+            SETTLE_QUEUE_ENTRIES,
+        )?,
+        outage_buffer_entries: in_range(
+            "database.outage_buffer_entries",
+            raw.outage_buffer_entries
+                .unwrap_or(DEFAULT_OUTAGE_BUFFER_ENTRIES),
+            OUTAGE_BUFFER_ENTRIES,
+        )?,
+        seed_file: raw.seed_file,
+        allow_insecure_tls,
+        cleartext_remote,
+    })
+}

@@ -225,10 +225,10 @@ Verified with the container (Docker Desktop 29.7.2):
 
 ## Database TLS
 
-A `DATABASE_URL` that reaches a server that isn't local needs `sslmode=verify-full` (or `verify-ca`). Local means a loopback address (`127.0.0.1`, `::1`), `localhost` or a Unix socket. Anything else without a verified certificate lets someone on the network path strip TLS and ask for the password: `disable` and `allow` send plain text, `prefer` (the default) falls back to it, and `require` encrypts but doesn't check who answers. Garmr refuses to start, and `garmr check` exits `1`, with a message that never repeats any part of the URL:
+A `DATABASE_URL` that reaches a server that isn't local needs `sslmode=verify-full`. Local means a loopback address (`127.0.0.1`, `::1`), `localhost` or a Unix socket. Anything else without a verified certificate lets someone on the network path strip TLS and ask for the password: `disable` and `allow` send plain text, `prefer` (the default) falls back to it, and `require` encrypts but doesn't check who answers. `verify-ca` isn't enough either: Garmr's Postgres client trusts its bundled public root certificates as well as any `sslrootcert`, and under `verify-ca` it checks no hostname, so a certificate any public authority issued for any name would pass; only `verify-full` ties the certificate to the host in the URL. Garmr refuses to start, and `garmr check` exits `1`, with a message that never repeats any part of the URL:
 
 ```text
-invalid config: DATABASE_URL reaches a non-local server without verified TLS: use sslmode=verify-full (or verify-ca), or set [database] allow_insecure_tls = true
+invalid config: DATABASE_URL reaches a non-local server without verified TLS: use sslmode=verify-full, or set [database] allow_insecure_tls = true
 ```
 
 To start anyway, for a private network you control or a Postgres without TLS (the compose one), set the opt-out in the config file:
@@ -238,9 +238,11 @@ To start anyway, for a private network you control or a Postgres without TLS (th
 allow_insecure_tls = true
 ```
 
-Garmr then logs a warning once at startup, and `garmr check` lists it. Without a `DATABASE_URL` the setting is refused, like `[database]` alone.
+Garmr then logs a warning once at startup, and `garmr check` lists it. Without a `DATABASE_URL` the setting is refused, like `[database]` alone. A URL Garmr can't read as a Postgres URL (a mistyped `sslmode`, say) is refused with or without the opt-out.
 
-**There is no environment variable for it.** Configuration from the environment alone is for [ephemeral mode](#ephemeral-mode), which has no database. A durable setup that is only `DATABASE_URL`, with no config file, and reaches a remote server without verified TLS must add a config file with the opt-out (named by `GARMR_CONFIG`), or better, use the verified URL. A local Postgres, or the Cloud SQL Auth Proxy on loopback, needs neither.
+Garmr reads the URL the way connecting does, so the verdict is where the connection really goes: a `host=` or `hostaddr=` parameter replaces the host in the authority, and `PGHOST`, `PGHOSTADDR` and `PGSSLMODE` fill in what the URL leaves out. Run `garmr check` with the same environment as `serve`.
+
+**There is no environment variable for it.** Configuration from the environment alone is for [ephemeral mode](#ephemeral-mode), which has no database. A durable setup that is only `DATABASE_URL`, with no config file, and reaches a remote server without verified TLS must add a config file with the opt-out (named by `GARMR_CONFIG`), or better, use the verified URL. A config file does not add the `openai` provider from `OPENAI_API_KEY` the way a file-less setup does (`ANTHROPIC_API_KEY` alone still configures Anthropic), so list it in the new file with a `[[providers]]` entry (`garmr init` writes a commented one) and check the routing table with `garmr check`. A local Postgres, or the Cloud SQL Auth Proxy on loopback, needs neither.
 
 ## Google Cloud SQL
 
@@ -297,12 +299,12 @@ Points to know:
 
 - Run **one instance** for now. Keys are shared through Postgres, and every instance picks up changes within a second, and several instances share budgets through Postgres (see [running more than one instance](#running-more-than-one-instance)); leases and tested scale-out come in milestone 7.
 - **The metrics port** is a third listener, off by default. Keep it on a private network or set a token; see [metrics](#metrics). On a platform that routes only one port, use [single-port mode](#single-port-mode).
-- **Postgres needs verified TLS beyond this host.** `DATABASE_URL` with `sslmode=verify-full` (or `verify-ca`), or `[database] allow_insecure_tls = true` in the config file for a private network you control; see [database TLS](#database-tls).
+- **Postgres needs verified TLS beyond this host.** `DATABASE_URL` with `sslmode=verify-full`, or `[database] allow_insecure_tls = true` in the config file for a private network you control; see [database TLS](#database-tls).
 - **Postgres outages:** a running gateway keeps accepting the keys it last loaded and logs a warning with the snapshot's age on every failed reload. The age is also `garmr_snapshot_age_seconds` on the metrics listener. Budgets follow each org's `on_store_unavailable` policy (see [budget store outages](#budget-store-outages)). It can't start without the database.
 - **Behind a load balancer, the logged peer IP is the balancer's.** `X-Forwarded-For` is deliberately ignored.
 - Garmr has **no rate limiting yet**, and a key passed in the environment is visible through `docker inspect`. The README's "Not there yet" list covers both.
 
-The proxy in front does more than terminate TLS. Garmr has no header-read timeout, no total deadline on reading a request body and no cap on connections, and every listener also accepts cleartext HTTP/2 under hyper's default settings (see the [README's "Not there yet" list](../README.md#not-there-yet-know-these-before-deploying)). Have the proxy or load balancer enforce header and body timeouts and limit connections, and let only it reach Garmr's ports. An accept loop of Garmr's own is planned before 1.0.
+The proxy in front does more than terminate TLS. Garmr has no header-read timeout on any listener, no total deadline on reading a request body on the gateway's (the admin API gives each request 10 s, body included, and handles 8 at once) and no cap on connections, and every listener also accepts cleartext HTTP/2 under hyper's default settings (see the [README's "Not there yet" list](../README.md#not-there-yet-know-these-before-deploying)). Have the proxy or load balancer enforce header and body timeouts and limit connections, and let only it reach Garmr's ports. An accept loop of Garmr's own is planned before 1.0.
 
 ## Providers
 
