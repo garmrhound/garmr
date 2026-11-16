@@ -49,10 +49,10 @@ use axum::{
 };
 
 use crate::{
-    auth::LogThrottle,
     budget::BudgetGate,
     error::GatewayError,
     identity::KeyStore,
+    logging::LogThrottle,
     metrics::Metrics,
     provider::{Providers, ProvidersError, Upstream},
     readiness::Readiness,
@@ -95,10 +95,10 @@ impl AppState {
     /// `upstream` isn't in the Anthropic Messages format.
     pub fn new(
         keys: Arc<dyn KeyStore>,
-        upstream: Arc<Upstream>,
+        upstream: Upstream,
         budget: Arc<dyn BudgetGate>,
     ) -> Result<Self, ProvidersError> {
-        let providers = Providers::anthropic_only(Arc::unwrap_or_clone(upstream))?;
+        let providers = Providers::anthropic_only(upstream)?;
         Ok(Self::from_providers(keys, Arc::new(providers), budget))
     }
 

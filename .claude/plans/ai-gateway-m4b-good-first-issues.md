@@ -1,6 +1,6 @@
 # Good first issues for the public launch
 
-*Status: draft for the maintainer, 2026-11-16, revised after review. Checked against `main` at ae8275e (after the hardening merge, H1 to H7) plus the `m4b/contrib` branch (`docs/first-contribution.md` and the issue forms). Created on GitHub on 2026-11-16, before launch at the user's request, as issues #5 to #20 (this list's number N is GitHub issue N + 4), with the five area labels below. Each issue body is its section here, plus "How the provider issues work" for 1 to 3 and "In every issue" for all; the `#N` cross-references were rewritten to GitHub numbers. This file is the record; edit the issues on GitHub from now on. Line numbers are at ae8275e and drift: recheck each "What to change" on the day.*
+*Status: draft for the maintainer, 2026-11-16, revised after review. Checked against `main` at ae8275e (after the hardening merge, H1 to H7) plus the `m4b/contrib` branch (`docs/first-contribution.md` and the issue forms). Created on GitHub on 2026-11-16, before launch at the maintainer's request, as issues #5 to #20 (this list's number N is GitHub issue N + 4), with the five area labels below. Each issue body is its section here, plus "How the provider issues work" for 1 to 3 and "In every issue" for all; the `#N` cross-references were rewritten to GitHub numbers. This file is the record; edit the issues on GitHub from now on. Line numbers are at ae8275e and drift: recheck each "What to change" on the day.*
 
 ## Labels
 
@@ -203,7 +203,7 @@ The recipe is the worked example in `docs/first-contribution.md` ("Worked exampl
 - refuse an empty value in either form, as today;
 - refuse a value that starts with `-`, with a message that names the option. A path that really starts with `-` can be written `./-name`.
 
-The messages go to stderr with the usage, and echo only what the user typed. Add a line to `CHANGELOG.md` under `## [Unreleased]`.
+The messages go to stderr with the usage, and echo only what the maintainer typed. Add a line to `CHANGELOG.md` under `## [Unreleased]`.
 
 **How to test it.**
 - Unit tests in `src/cli.rs`: both forms for both commands, an empty `--path=`, `--path -x`, `--path=-x`, and an extra argument after `--path=a`.

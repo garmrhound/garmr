@@ -507,7 +507,7 @@ async fn keys_keep_working_through_an_outage(pool: PgPool) {
         writer,
         ..
     } = Rig::start(&pool, 64).await;
-    let upstream = Arc::new(Upstream::new(config.upstream.as_ref().unwrap()).expect("upstream"));
+    let upstream = Upstream::new(config.upstream.as_ref().unwrap()).expect("upstream");
     let state = AppState::new(cache, upstream, Arc::new(gate))
         .expect("state")
         .with_usage_sink(Arc::new(sink));

@@ -107,7 +107,7 @@ Review follow-ups (deferred, documented):
 - **Well-formed made-up keys still cost one indexed lookup**, so a flood can fill the admin API's 8 slots (`503 busy`). Rate limits are milestone 7; the admin port should stay private. README and operations say so.
 - **A request already let in finishes after its key is revoked** (within the 10 s admin limit). Documented in `docs/admin-api.md`.
 - **Stringly typed `status`**, plain-text 500 if the login middleware were ever missing, paging by random UUID: as for gateway keys; not changed.
-- **A leaked admin key could mint a backdoor that outlives its own revocation** (both reviews, MEDIUM). Decided with the user (2026-11-06): only the bootstrap token issues admin keys (an admin key gets 403 `permission_error`); any admin credential revokes one, so a leak can be shut off at once. `Actor` became an enum (`Bootstrap`, `AdminKey { name }`) so the check is on the kind, not a string. Tests: an admin key's issue is refused with nothing written; a colleague's key revokes a leaked one, audited under the colleague.
+- **A leaked admin key could mint a backdoor that outlives its own revocation** (both reviews, MEDIUM). Decided with the maintainer (2026-11-06): only the bootstrap token issues admin keys (an admin key gets 403 `permission_error`); any admin credential revokes one, so a leak can be shut off at once. `Actor` became an enum (`Bootstrap`, `AdminKey { name }`) so the check is on the kind, not a string. Tests: an admin key's issue is refused with nothing written; a colleague's key revokes a leaked one, audited under the colleague.
 
 ## Acceptance
 - [x] Admin keys issue, list and revoke through the admin API

@@ -468,7 +468,7 @@ async fn a_request_through_the_gateway_reserves_then_settles(pool: PgPool) {
         fresh_outage(),
     );
     let (sink, writer) = ledger(store, 16, fresh_outage());
-    let upstream = Arc::new(Upstream::new(config.upstream.as_ref().unwrap()).expect("upstream"));
+    let upstream = Upstream::new(config.upstream.as_ref().unwrap()).expect("upstream");
     let state = AppState::new(cache, upstream, Arc::new(gate))
         .expect("state")
         .with_usage_sink(Arc::new(sink));

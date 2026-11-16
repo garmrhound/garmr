@@ -66,6 +66,7 @@ cargo test
 cargo llvm-cov --ignore-filename-regex 'src/main\.rs' --fail-under-lines 80
 cargo deny check
 scripts/check-dco.sh main HEAD                # every commit signed off
+scripts/first-run.sh                          # the README quickstart from a fresh clone (needs Docker)
 ```
 
 - `cargo llvm-cov` needs `cargo install cargo-llvm-cov`. `cargo deny` needs `cargo install cargo-deny`.
@@ -116,4 +117,4 @@ The full list is in `CLAUDE.md`. These are the ones reviews catch most often:
 - Secrets live in `Secret` and come only from the environment or a `*_FILE`. Logs and usage records never contain prompts, responses or keys.
 - Never trust the client for accounting. When tokens might have been spent unseen, mark the usage uncertain rather than report zero.
 - When code changes behaviour that a diagram in `docs/` shows, update the diagram in the same commit.
-- If your change closes or opens a known gap, update the README's "Not there yet" list.
+- If your change closes or opens a known gap, update [docs/limitations.md](docs/limitations.md) (and the README's "Not there yet" bullet, if it is the header-read timeout one).

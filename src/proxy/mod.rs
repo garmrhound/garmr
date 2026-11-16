@@ -516,7 +516,6 @@ fn upstream_send_error(error: reqwest::Error) -> (GatewayError, bool) {
 
 #[cfg(test)]
 pub(crate) mod test_support {
-    use std::sync::Arc;
 
     use crate::{
         config::{ANTHROPIC_API_KEY_ENV, Config, DATABASE_URL_ENV},
@@ -539,8 +538,8 @@ pub(crate) mod test_support {
     }
 
     /// An upstream for tests that never reach it.
-    pub fn unused_upstream() -> Arc<Upstream> {
-        Arc::new(Upstream::new(&upstream_config("http://127.0.0.1:9")).unwrap())
+    pub fn unused_upstream() -> Upstream {
+        Upstream::new(&upstream_config("http://127.0.0.1:9")).unwrap()
     }
 }
 

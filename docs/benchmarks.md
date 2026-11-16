@@ -16,29 +16,30 @@ The [gateway audit](audit.md) uses the same setup to measure overshoot at a cap 
 `scripts/bench/run.sh` runs everything on one machine, with no real provider and no real key:
 
 1. **The upstream** is `scripts/stub-upstream.py`, a stdlib-only fake of Anthropic's Messages API and OpenAI's Chat Completions. It answers at once (unless `BENCH_DELAY_MS` is set) with fixed, small token counts, in the shapes the real APIs use. Garmr reaches it through each provider's `base_url`: `anthropic` (built-in catalog) and `openai` (built-in catalog).
-2. **The gateway** is the release build (`cargo build --release`). It runs in durable mode: a fresh Postgres database per enforcement strategy (`garmr_bench_<strategy>_<pid>`, dropped afterwards), migrated and seeded at startup. The seed has one org, team, member and key, a budget at each level (org monthly, team daily, member daily; large enough never to refuse), and the org's `[[policies]]` set to `strict` or `loose`. So every request takes the real path: authentication, admission against nine spend counters, the send, metering, settlement through the ledger writer, and the usage log line (`RUST_LOG=info`).
+2. **The gateway** is the release build (`cargo build --release`). It runs in each mode in turn, with the same seed: one org, team, member and key, a budget at each level (org monthly, team daily, member daily; large enough never to refuse), and the org's `[[policies]]` set to `strict` or `loose`.
+   - **Durable:** a fresh Postgres database per enforcement strategy (`garmr_bench_<strategy>_<pid>`, dropped afterwards), migrated and seeded at startup (`[database] seed_file`). Every request takes the real path: authentication, admission against nine spend counters in Postgres, the send, metering, settlement through the ledger writer, and the usage log line (`RUST_LOG=info`).
+   - **Ephemeral:** no `DATABASE_URL`; the seed is loaded into memory (`GARMR_SEED_FILE`, with `GARMR_ALLOW_EPHEMERAL=1` since a config file is used). The same path, with admission and settlement against the in-memory counters and no ledger. It shows Garmr's own work without a database round trip.
 3. **The load** comes from `scripts/bench/load.py`, a small stdlib-only Python client. `oha` would also do, but one client everywhere keeps runs comparable between machines, and it needs nothing installed. Each client thread keeps one keep-alive connection. A request's latency runs from sending it to reading the last byte of the response. The request is a fixed, non-streamed one per format: `claude-opus-5-5` on `/v1/messages`, `gpt-6-astra` on `/v1/chat/completions`, each with `max_tokens` 64.
 4. **The overhead** is the gateway's percentile minus the same percentile measured straight to the stub, with the same client, the same request and the same concurrency. The client's own cost and the stub's time cancel out; what is left is Garmr's work plus the extra local hop. The two sides run in alternating rounds (direct, gateway, direct, and so on: 3 rounds by default), so a change in the machine's load during a run hits both sides alike.
-5. **Defaults:** 3,000 timed requests per side and format, after 300 untimed warmup requests per side; 4 client threads; strict, then loose; both formats. A run meets its target if the p99 overhead is under it and no timed request failed. Failures (any status but 200) are counted, left out of the percentiles and shown in the report.
+5. **Defaults:** 3,000 timed requests per side and format, after 300 untimed warmup requests per side; 4 client threads; durable, then ephemeral; strict, then loose; both formats. A run meets its target if the p99 overhead is under it and no timed request failed. Failures (any status but 200) are counted, left out of the percentiles and shown in the report.
 
 What it does not measure:
 
 - **Streams.** The requests are not streamed. Time to the first byte of a stream gets the same admission work, so its overhead should be close, but this run does not show it.
 - **Many members.** One key sends everything. Under `strict` that is the worst case: each request locks its member's, team's and org's spend counters in one transaction, so one member's concurrent requests queue on the same rows (by design: that is what keeps a hard cap from being overshot). Members of one team still share the team and org rows, so spreading the load over keys helps less than it seems.
-- **Ephemeral mode.** Not built yet (milestone 4b Task 2). `BENCH_MODES=ephemeral` stops with a pointer; the TODO hook is `start_ephemeral` in `run.sh`.
 
 ## Running it
 
 ```sh
 docker compose up -d --wait postgres     # or any Postgres whose user may create databases
-scripts/bench/run.sh                     # durable mode, strict and loose, both formats
+scripts/bench/run.sh                     # durable and ephemeral, strict and loose, both formats
 ```
 
-It needs `python3`, `psql`, `curl` and `cargo`. `DATABASE_URL` defaults to the one in `.cargo/config.toml`. Settings come from the environment:
+It needs `python3`, `psql`, `curl` and `cargo`; only durable mode uses Postgres. `DATABASE_URL` defaults to the one in `.cargo/config.toml`. Settings come from the environment:
 
 | Variable | Default | Meaning |
 |---|---|---|
-| `BENCH_MODES` | `durable` | `ephemeral` once Task 2 lands |
+| `BENCH_MODES` | `durable ephemeral` | `durable` (Postgres) and/or `ephemeral` (in memory) |
 | `BENCH_STRATEGIES` | `strict loose` | The seed's org policy |
 | `BENCH_FORMATS` | `messages chat` | `/v1/messages`, `/v1/chat/completions` |
 | `BENCH_REQUESTS` | `3000` | Timed requests per side and format |
@@ -53,6 +54,29 @@ It prints the machine (CPU, cores, memory, OS), the load averages before and aft
 For numbers worth comparing, run it on an otherwise idle machine, twice, and check that the two runs agree.
 
 ## Results
+
+### 2026-11-16, Apple M1 Max, both modes, one run at moderate load
+
+- **Machine and software:** as below, with Garmr at `6cc0c8a` (milestone 4b's last pull request), rustc 1.100.0 and the same Postgres container. Load averages 7.3, 8.4, 9.5 before and 7.7, 8.4, 9.4 after: a review agent, CI watchers and a browser were running, but no build or test suite.
+- **Defaults:** 4 threads, 3,000 timed requests per side and format, 3 rounds.
+
+| Run | Format | Stub p50 / p99 (ms) | Gateway p50 / p99 (ms) | Overhead p50 / p99 (ms) | Target | Met |
+|---|---|---|---|---|---|---|
+| durable, strict | messages | 0.35 / 0.84 | 7.48 / 12.25 | 7.12 / 11.41 | < 20 | yes |
+| durable, strict | chat | 0.36 / 0.82 | 7.34 / 22.35 | 6.98 / 21.53 | < 20 | no |
+| durable, loose | messages | 0.35 / 0.81 | 1.55 / 2.63 | 1.19 / 1.82 | < 5 | yes |
+| durable, loose | chat | 0.36 / 0.82 | 1.51 / 3.02 | 1.15 / 2.20 | < 5 | yes |
+| ephemeral, strict | messages | 0.35 / 0.83 | 0.40 / 0.74 | 0.05 / -0.10 | < 20 | yes |
+| ephemeral, strict | chat | 0.35 / 0.78 | 0.40 / 0.75 | 0.04 / -0.03 | < 20 | yes |
+| ephemeral, loose | messages | 0.35 / 0.83 | 0.41 / 0.81 | 0.06 / -0.02 | < 5 | yes |
+| ephemeral, loose | chat | 0.39 / 0.95 | 0.46 / 0.99 | 0.08 / 0.04 | < 5 | yes |
+
+No request failed.
+
+- **Ephemeral mode adds about 0.05 ms at p50** and nothing measurable at p99. A negative overhead is noise: the stub's and the gateway's p99 come from separate rounds.
+- **Durable, loose** meets its target with room to spare.
+- **Durable, strict** adds about 7 ms at p50: the hold's transaction, with every round trip crossing Docker Desktop's VM. Its p99 met the target for Messages (11.4 ms) and **missed it by 1.5 ms for Chat (21.5 ms)**. That is well below the heavily loaded runs of 2026-11-15 (22 to 42 ms), but it is one run, on a machine that wasn't idle.
+- **Not shown yet:** two runs agreeing on a quiet machine. That, and a CI gate on the targets, come with milestone 5.
 
 ### 2026-11-15, Apple M1 Max, taken under heavy load
 

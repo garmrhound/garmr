@@ -548,7 +548,7 @@ Each task is test-first: RED, then GREEN, with Arrange-Act-Assert tests. 🔒 ma
     - **The listener now subscribes on a one-connection pool of its own**, outside the main pool. Dropping a listener whose connection died silently sends `UNLISTEN` first and can block for minutes, so idle reconnects could pile up held pool slots.
     - **A restarted reloader loads straight away.** A panic mid-reload would otherwise lose that request until the next tick.
   - **Review follow-ups (deferred):**
-    - **Maximum snapshot age** (security, database MEDIUM): during an outage, a key revoked meanwhile works until Postgres is back. Options: an optional `max_snapshot_age` after which `resolve` answers 503 (fails closed but turns an outage into a full outage), and/or `/healthz` (or a readiness endpoint) reporting the snapshot's age. A design decision for the user; M3 (observability) at the latest.
+    - **Maximum snapshot age** (security, database MEDIUM): during an outage, a key revoked meanwhile works until Postgres is back. Options: an optional `max_snapshot_age` after which `resolve` answers 503 (fails closed but turns an outage into a full outage), and/or `/healthz` (or a readiness endpoint) reporting the snapshot's age. A design decision for the maintainer; M3 (observability) at the latest.
     - **Raw SQL membership removal** (security MEDIUM): the service revokes keys when it removes a membership; a hand-written `UPDATE memberships SET removed_at` doesn't, and clearing `removed_at` later revives the keys. Documented ("revoke them first"). Task 12, or a new migration: a trigger that revokes a membership's keys when `removed_at` is set.
     - Narrow notices to the tables the snapshot reads (budgets, policies and overrides also notify; Task 9 will read them, so revisit then). Statement triggers fire on zero-row updates too.
     - Warn above some key count (each reload reads every key; 130 ms at 100k keys, measured).
@@ -623,7 +623,7 @@ Each task is test-first: RED, then GREEN, with Arrange-Act-Assert tests. 🔒 ma
   - Verified with the real binary: an admitted request wrote one reserve and nine counters.
   - Review (Rust, security, database in parallel). No CRITICAL in Rust or security; the database review found one: the new `provider` column was a domain type, which rewrites `ledger_entries` under an exclusive lock (5.5 s per 2M rows, measured). Fixed, with the HIGHs:
     - **Migration:** `provider` is plain `text` with named CHECKs (no rewrite); the ledger's new CHECKs are `NOT VALID` (no scan under the lock; they still apply to new rows); `SET LOCAL lock_timeout = '5s'`.
-    - **A team policy could loosen the org cap** (security HIGH). The user chose "teams only tighten": the org cap is checked under the org's policies, and the team's budgets and the request's strategy under the stricter of the two. Tests: a loose, alerting team can't pass a strict org cap; an alerting org's cap only flags while the team's own blocking budget refuses.
+    - **A team policy could loosen the org cap** (security HIGH). The maintainer chose "teams only tighten": the org cap is checked under the org's policies, and the team's budgets and the request's strategy under the stricter of the two. Tests: a loose, alerting team can't pass a strict org cap; an alerting org's cap only flags while the team's own blocking budget refuses.
     - **An org missing from the snapshot was admitted with no limits** (Rust and security HIGH). Every live org now has an entry; a key whose org has none gets 503.
     - **A timeout could cancel the commit**, leaving a hold behind a 503 (Rust HIGH). The timeout now covers only the work before the commit; refusals and replays roll back explicitly.
     - **The deadlock retry could never fire** (the 250 ms lock timeout always wins against the 1 s deadlock timeout); removed.
@@ -855,7 +855,7 @@ Each task is test-first: RED, then GREEN, with Arrange-Act-Assert tests. 🔒 ma
       - developer tools: Claude Code (`ANTHROPIC_BASE_URL`, plus `ANTHROPIC_AUTH_TOKEN` or `apiKeyHelper`; managed settings that pin both, so developers can't sign in with a personal subscription or switch to Vertex or Bedrock mode), the Anthropic SDKs, and other Anthropic-format tools;
       - agents: register each agent as its own developer with its own key and budget, keep the key in a secret manager, and reach Garmr over a private network behind TLS;
       - what doesn't work yet: OpenAI-format tools (milestone 3b), tools that send requests from their vendor's cloud, Claude through Vertex AI or Bedrock (milestone 6), and endpoints other than `POST /v1/messages`;
-  - **Client check (manual, real API, run by the user):** run Claude Code through Garmr for a short session, then list the paths Garmr answered with 404 (from its logs). Record them in this plan; any path Claude Code needs becomes a pass-through item for milestone 3.
+  - **Client check (manual, real API, run by the maintainer):** run Claude Code through Garmr for a short session, then list the paths Garmr answered with 404 (from its logs). Record them in this plan; any path Claude Code needs becomes a pass-through item for milestone 3.
     - optional ADR 0005 for the money unit and the estimate rules.
   - **README "Not there yet":**
     - remove "no budgets", "revocation needs a restart" and "records are not durable";
@@ -895,7 +895,7 @@ Each task is test-first: RED, then GREEN, with Arrange-Act-Assert tests. 🔒 ma
     - requests: one normal, one streaming;
     - checks: the ledger has a reserve and a settle for each, the spend endpoint counts them, a bad key and a key revoked through the API get 401, SIGTERM exits 0, there are two usage records, and no key or token appears in the logs;
     - secrets stay out of argv, inside a `umask 077` mktemp directory, and IDs are checked as UUIDs.
-    - A dry run (the Anthropic calls cut) passes; **the full run is the user's** (real key).
+    - A dry run (the Anthropic calls cut) passes; **the full run is the maintainer's** (real key).
   - **Capacity follow-ups:**
     - `settle_queue_entries` now defaults to 16,384 (test first), which allows ~12,000 requests in flight;
     - operations gains "Sizing example" and "Running more than one instance".
@@ -914,12 +914,12 @@ Each task is test-first: RED, then GREEN, with Arrange-Act-Assert tests. 🔒 ma
     - sizing arithmetic (~220/s);
     - a 403 can also mean an unpriced model.
   - **Found:** Claude Code posts to `/v1/messages?beta=true`. Garmr serves it, but the query isn't forwarded (betas travel in `anthropic-beta`); the client check should confirm nothing depends on it. It also tries `count_tokens` (optional; it falls back to an estimate) and `HEAD /api/hello`.
-  - **Smoke test passed (2026-11-06, the user's run, real API).** Every step passed. Two requests on `claude-haiku-5-5` (about 12 in and 14 out each) cost 18 micro-USD, matching the catalog (8.2, rounded up to 9, per request).
+  - **Smoke test passed (2026-11-06, the maintainer's run, real API).** Every step passed. Two requests on `claude-haiku-5-5` (about 12 in and 14 out each) cost 18 micro-USD, matching the catalog (8.2, rounded up to 9, per request).
     - The response carried fields Garmr doesn't read: `output_tokens_details.thinking_tokens` and `diagnostics`. They are skipped, which is safe only if thinking tokens are already inside `output_tokens`. Confirm against Anthropic's docs, then in the milestone 3 reconciliation; if not, it is a pricing dimension to add.
   - **Added for the client check (2026-11-06):** Garmr didn't log 404s, so the check couldn't be read from its logs.
     - Unknown paths now get an Anthropic-style `404 not_found_error` (it was axum's empty body), and the line "no such route" is logged at info. The line carries the method and path, never the query. Segments starting `sk-`, or over 32 bytes, are `<redacted>`, and the path is capped at 128 bytes. It has its own one-line-a-second throttle.
     - Tested first (`tests/not_found.rs`, plus unit tests for the path). A security review found nothing above LOW; the key-in-path LOW is fixed.
-  - **Claude Code client check (done, 2026-11-06, the user's run):**
+  - **Claude Code client check (done, 2026-11-06, the maintainer's run):**
     - Claude Code reached Anthropic through Garmr, but every request was refused (400, "Your credit balance is too low to access the Anthropic API") on an org with about $200 of credit. Garmr passed the error through and counted nothing (`upstream_error`).
     - A trace through mitmproxy showed one request: `claude-haiku-5-5`, `max_tokens` 128000, thinking on, and 13 betas.
     - Bisecting with tiny requests through Garmr: plain, `max_tokens` 128000 and thinking all succeed; any request carrying `anthropic-beta: claude-code-20250219` is refused, alone or with the others. The other 12 betas succeed alone.
@@ -1048,7 +1048,7 @@ Garmr's ledger is its own record, kept to enforce budgets. Anthropic's bill is t
 
 ## Decisions on enforcement strategies (2026-11-06)
 
-1. **The strategy is a policy**, set per org, unset inheriting. Revised in Task 9's review: **a team can only tighten** (the user's choice), for every policy, not only enforcement.
+1. **The strategy is a policy**, set per org, unset inheriting. Revised in Task 9's review: **a team can only tighten** (the maintainer's choice), for every policy, not only enforcement.
 2. **The default is strict.**
 3. **Loose mode counts the estimate against the budget when usage is unknown or cut short**: `max(estimate, priced known part)`, like strict mode's fallback.
 

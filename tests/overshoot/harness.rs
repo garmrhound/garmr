@@ -277,8 +277,7 @@ impl Gateway {
             config.database().expect("durable").settle_queue_entries,
             outage,
         );
-        let upstream =
-            Arc::new(Upstream::new(config.upstream.as_ref().unwrap()).expect("upstream"));
+        let upstream = Upstream::new(config.upstream.as_ref().unwrap()).expect("upstream");
         let state = AppState::new(cache, upstream, Arc::new(gate))
             .expect("state")
             .with_usage_sink(Arc::new(sink));
