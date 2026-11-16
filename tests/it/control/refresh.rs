@@ -81,7 +81,7 @@ async fn a_missed_notice_is_caught_by_the_timer(pool: PgPool) {
         .expect("disable notices");
     // The timer first fires well after the check below (about 1.3 s in).
     let (cache, _refresher) =
-        started(PgStore::from_pool(pool.clone()), Duration::from_secs(3)).await;
+        started(PgStore::from_pool(pool.clone()), Duration::from_secs(4)).await;
     listener_pid(&pool).await;
     // Let the reloads that follow starting and subscribing finish, so they
     // can't see the revocation below.

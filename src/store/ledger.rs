@@ -101,7 +101,8 @@ pub fn ledger(store: PgStore, capacity: usize, outage: Arc<Outage>) -> (LedgerSi
 }
 
 /// As [`ledger`], with the writer waiting as `timing` says (tests shorten
-/// it).
+/// it; each wait is at least 1 ms).
+#[doc(hidden)]
 #[must_use]
 pub fn ledger_with_timing(
     store: PgStore,
@@ -117,7 +118,7 @@ pub fn ledger_with_timing(
         receiver,
         Arc::clone(&outage),
         Arc::clone(&queued),
-        timing,
+        timing.floored(),
     );
     (
         LedgerSink {

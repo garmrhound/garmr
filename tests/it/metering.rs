@@ -37,9 +37,11 @@ const COMPLETE_USAGE: Usage = Usage {
 const PLENTY: Micros = Micros::new(1_000_000_000);
 /// How long a test waits for something that should happen at once.
 const PROMPTLY: Duration = Duration::from_secs(5);
-/// The upstream read timeout in the timeout tests: a fifth of the
-/// shortest the config allows (1 s), so they don't wait seconds.
-const READ_TIMEOUT: Duration = Duration::from_millis(200);
+/// The upstream read timeout in the timeout tests: under half the
+/// shortest the config allows (1 s), so they don't wait seconds, and long
+/// enough that a gap of a quarter of it stays 300 ms short of it on a
+/// loaded runner.
+const READ_TIMEOUT: Duration = Duration::from_millis(400);
 
 fn messages_request(stream: bool) -> Request<Body> {
     messages_request_capped(stream, 64)

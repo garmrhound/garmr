@@ -71,11 +71,14 @@ const CONNECTIONS: u32 = 4;
 const ACQUIRE_TIMEOUT: Duration = Duration::from_millis(300);
 /// The gate's reservation timeout, production's default.
 const RESERVE_TIMEOUT: Duration = Duration::from_millis(250);
-/// The gate's waits around a `COMMIT`, half production's (2 s, 1 s and
-/// 1 s), in the same order; `commit.rs` times its faults from them.
+/// The gate's waits around a `COMMIT`, in production's order: half its
+/// commit wait (2 s) and idle margin (1 s), and all of its lookup (1 s),
+/// which must open a connection to the lookup pool (through the relay, in
+/// a debug build, on a loaded runner) before it can ask. `commit.rs` times
+/// its faults from them.
 const GATE_TIMING: GateTiming = GateTiming {
     commit_wait: Duration::from_secs(1),
-    resolve_wait: Duration::from_millis(500),
+    resolve_wait: Duration::from_secs(1),
     idle_margin: Duration::from_millis(500),
 };
 /// The writer probes a down store ten times as often as production's

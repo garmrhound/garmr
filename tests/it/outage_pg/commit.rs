@@ -25,7 +25,7 @@ use crate::outage_pg::{
 };
 
 /// The rig's wait for a commit's answer (1 s) and the lookup after it
-/// (500 ms): the faults below are timed from them.
+/// (1 s): the faults below are timed from them.
 const COMMIT_WAIT: Duration = GATE_TIMING.commit_wait;
 const RESOLVE_WAIT: Duration = GATE_TIMING.resolve_wait;
 /// Later than the reservation timeout, well within the wait for a
@@ -41,8 +41,9 @@ const STALL: Duration = Duration::from_secs(10);
 /// A team budget far below the org's, so `remaining` shows it.
 const TEAM_BUDGET: i64 = 1_000_000_000;
 /// Later than the wait for a commit's answer, and well before the end of
-/// the lookup that follows it.
-const SENT_LATE: Duration = COMMIT_WAIT.saturating_add(Duration::from_millis(200));
+/// the lookup that follows it: half a second from each, so a late timer on
+/// a loaded runner still lands inside the window.
+const SENT_LATE: Duration = COMMIT_WAIT.saturating_add(Duration::from_millis(500));
 /// When another caller starts waiting for the gateway's pool: once the
 /// reservation has its connection, well before its commit wait ends.
 const QUEUED_AFTER: Duration = Duration::from_millis(500);
@@ -51,7 +52,7 @@ const QUEUED_AFTER: Duration = Duration::from_millis(500);
 const KEPT_PAST_THE_LOOKUP: Duration = RESOLVE_WAIT.saturating_add(Duration::from_millis(500));
 /// Longer than Postgres lets a reservation sit idle in its transaction
 /// once the gateway has stopped waiting for its commit (the commit wait,
-/// the lookup, then 500 ms: 2 s), counted from the gateway giving up.
+/// the lookup, then 500 ms: 2.5 s), counted from the gateway giving up.
 const UNLOCKED_WITHIN: Duration = Duration::from_secs(3);
 
 // The order the tests rely on, checked when they compile.

@@ -58,9 +58,6 @@ static REPLAY_BUSY_LOG: LogThrottle = LogThrottle::new();
 
 /// Waits before each retry of a transient failure.
 const RETRY_WAITS: [Duration; 2] = [Duration::from_millis(100), Duration::from_millis(500)];
-/// How much longer than its deadline `finish` waits for the writer: the
-/// write under way when the deadline passes may take its own limit.
-const WRITE_GRACE: Duration = Duration::from_secs(3);
 /// How long a probe may take.
 const PROBE_LIMIT: Duration = Duration::from_secs(1);
 /// The pause after a busy replay that the probe found healthy.
@@ -74,6 +71,9 @@ pub struct LedgerWriter {
     /// Tells the writer to stop taking settlements, and by when it must
     /// have written the queued and buffered ones.
     stop: oneshot::Sender<Instant>,
+    /// How much longer than that deadline `finish` waits for it: the write
+    /// under way when the deadline passes may take its own limit.
+    grace: Duration,
 }
 
 impl LedgerWriter {
@@ -85,6 +85,7 @@ impl LedgerWriter {
         timing: WriterTiming,
     ) -> Self {
         let (stop, stopped) = oneshot::channel();
+        let grace = timing.finish_grace();
         let writer = Writer {
             store,
             begin: timing.write_begin(),
@@ -101,6 +102,7 @@ impl LedgerWriter {
             queued,
             outage,
             stop,
+            grace,
         }
     }
 
@@ -121,12 +123,13 @@ impl LedgerWriter {
             queued,
             outage,
             stop,
+            grace,
         } = self;
         // The writer may already have ended (every sink dropped).
         let _ = stop.send(Instant::now() + within);
         let abort = task.abort_handle();
         // A write already under way may take up to its own limit.
-        match tokio::time::timeout(within + WRITE_GRACE, task).await {
+        match tokio::time::timeout(within + grace, task).await {
             Ok(Ok(())) => {}
             Ok(Err(error)) => tracing::error!(%error, "the settlement writer failed"),
             Err(_) => {

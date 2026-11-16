@@ -24,6 +24,13 @@ const WRITE_TIMEOUT: Duration = Duration::from_secs(2);
 const WRITE_MARGIN: Duration = Duration::from_millis(500);
 /// How often the writer probes a down store.
 const PROBE_EVERY: Duration = Duration::from_secs(1);
+/// How much longer than one write's client-side limit `finish` waits for
+/// the writer past its deadline: the write under way may take its limit.
+const FINISH_MARGIN: Duration = Duration::from_millis(500);
+/// The shortest wait the `*_with_timing` constructors pass on: a zero
+/// would spin a retry loop, panic a timer, or let Postgres end a session
+/// the gateway is still waiting on.
+pub(super) const MIN_WAIT: Duration = Duration::from_millis(1);
 
 /// The budget gate's waits around a reservation's `COMMIT`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -49,6 +56,16 @@ impl Default for GateTiming {
 }
 
 impl GateTiming {
+    /// `self` with every wait at least [`MIN_WAIT`].
+    #[must_use]
+    pub(super) fn floored(self) -> Self {
+        Self {
+            commit_wait: self.commit_wait.max(MIN_WAIT),
+            resolve_wait: self.resolve_wait.max(MIN_WAIT),
+            idle_margin: self.idle_margin.max(MIN_WAIT),
+        }
+    }
+
     /// How long a reservation's `COMMIT` waits for its answer: at least
     /// `commit_wait`, or the reservation's own `timeout` if longer.
     pub(super) fn commit_wait_for(&self, timeout: Duration) -> Duration {
@@ -88,6 +105,21 @@ impl Default for WriterTiming {
 }
 
 impl WriterTiming {
+    /// `self` with every wait at least [`MIN_WAIT`].
+    #[must_use]
+    pub(super) fn floored(self) -> Self {
+        Self {
+            write_timeout: self.write_timeout.max(MIN_WAIT),
+            probe_every: self.probe_every.max(MIN_WAIT),
+        }
+    }
+
+    /// How long `finish` waits for the writer past its deadline: one
+    /// write's client-side limit plus a margin.
+    pub(super) fn finish_grace(&self) -> Duration {
+        self.write_limit() + FINISH_MARGIN
+    }
+
     /// The longest one write may take on the client side: the server-side
     /// limit plus a margin, so the server gives up first.
     pub(super) fn write_limit(&self) -> Duration {
@@ -130,10 +162,39 @@ mod tests {
             }
         );
         assert_eq!(writer.write_limit(), Duration::from_millis(2_500));
+        assert_eq!(writer.finish_grace(), Duration::from_secs(3));
         assert_eq!(
             writer.write_begin(),
             "BEGIN; SET LOCAL statement_timeout = 2000; SET LOCAL lock_timeout = 2000"
         );
+    }
+
+    #[test]
+    fn a_zero_wait_is_raised_to_the_least_one() {
+        // Arrange
+        let gate = GateTiming {
+            commit_wait: Duration::ZERO,
+            resolve_wait: Duration::ZERO,
+            idle_margin: Duration::ZERO,
+        };
+        let writer = WriterTiming {
+            write_timeout: Duration::ZERO,
+            probe_every: Duration::ZERO,
+        };
+
+        // Act
+        let (gate, writer) = (gate.floored(), writer.floored());
+
+        // Assert: Postgres still outwaits the gateway, and nothing is zero.
+        assert_eq!(gate.idle_margin, MIN_WAIT);
+        assert!(
+            gate.idle_limit(Duration::ZERO)
+                > gate.commit_wait_for(Duration::ZERO) + gate.resolve_wait
+        );
+        assert_eq!(writer.write_timeout, MIN_WAIT);
+        assert_eq!(writer.probe_every, MIN_WAIT);
+        assert_eq!(GateTiming::default().floored(), GateTiming::default());
+        assert_eq!(WriterTiming::default().floored(), WriterTiming::default());
     }
 
     #[test]

@@ -1,7 +1,7 @@
 //! `garmr init`, `check` and `version`, through the real binary: exit
 //! codes, what goes to stdout and stderr, and that `init`'s file passes
 //! `check`. Also that the starter's commented providers parse once
-//! uncommented, as `tests/example_config.rs` does for the example.
+//! uncommented, as `example_config` does for the example.
 
 use std::{
     path::{Path, PathBuf},

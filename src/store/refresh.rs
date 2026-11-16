@@ -30,7 +30,7 @@ use tokio::{
     time::{Instant, MissedTickBehavior},
 };
 
-use super::PgStore;
+use super::{PgStore, timing::MIN_WAIT};
 use crate::{control::ControlCache, metrics::Event, pricing::Catalogs};
 
 /// The channel the control tables' triggers notify (`migrations/`).
@@ -101,13 +101,18 @@ impl Refresher {
     }
 
     /// As [`Refresher::spawn`], reloading and retrying as `timing` says
-    /// (tests shorten it; nothing enforces the 1 s floor here).
+    /// (tests shorten it: the 1 s floor doesn't apply here, only 1 ms).
+    #[doc(hidden)]
     pub fn spawn_with_timing(
         store: PgStore,
         cache: Arc<ControlCache>,
         catalogs: impl Into<Catalogs>,
         timing: RefreshTiming,
     ) -> Self {
+        let timing = RefreshTiming {
+            interval: timing.interval.max(MIN_WAIT),
+            retry_first_wait: timing.retry_first_wait.max(MIN_WAIT),
+        };
         let catalogs = Arc::new(catalogs.into());
         let wanted = Arc::new(Notify::new());
         let listener = tokio::spawn(supervise("listener", {

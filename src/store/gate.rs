@@ -115,7 +115,8 @@ impl PgBudgetGate {
     }
 
     /// As [`PgBudgetGate::new`], waiting on a `COMMIT` as `timing` says
-    /// (tests shorten it).
+    /// (tests shorten it; each wait is at least 1 ms).
+    #[doc(hidden)]
     #[must_use]
     pub fn with_timing(
         store: PgStore,
@@ -125,6 +126,7 @@ impl PgBudgetGate {
         outage: Arc<Outage>,
         timing: GateTiming,
     ) -> Self {
+        let timing = timing.floored();
         Self {
             lookups: store.lookup_pool(timing.resolve_wait),
             store,

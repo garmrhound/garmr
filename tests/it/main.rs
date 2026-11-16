@@ -32,6 +32,7 @@ mod ephemeral;
 mod example_config;
 mod healthz;
 mod init_check;
+mod layout;
 mod metering;
 mod metrics;
 mod models;
