@@ -5,6 +5,11 @@
 //! never adds up past the cap; only usage above the estimate can overshoot,
 //! and the PRD allows 5%. Loose lets everything in flight through, so its
 //! overshoot is recorded, not bounded.
+//!
+//! The sender retries a retryable `503` as an SDK does: a burst of 200 can
+//! outrun the pool or a counter's lock wait, which is capacity, not budget.
+//! The checks are on the final answers, and every busy one must be
+//! retryable.
 
 use axum::http::StatusCode;
 use garmr::{
@@ -18,7 +23,10 @@ use sqlx::{
 use wiremock::MockServer;
 
 use crate::{
-    harness::{self, Answer, Gateway, Run, mismatched_counters, scalar, send_one},
+    harness::{
+        self, Answer, Client, Gateway, Run, assert_settled, mismatched_counters, one_at_a_time,
+        scalar, send_one,
+    },
     tenants::{self, Capped, DOLLAR},
 };
 
@@ -48,9 +56,10 @@ impl Outcome {
     fn report(&self, label: &str) {
         let ratio = self.spent as f64 / CAP as f64;
         eprintln!(
-            "[overshoot] {label}: admitted {}/{REQUESTS}, held {:.4} USD, \
-             spent {:.4} USD = {ratio:.3}x the cap",
+            "[overshoot] {label}: admitted {}/{REQUESTS} ({} busy answers retried), \
+             held {:.4} USD, spent {:.4} USD = {ratio:.3}x the cap",
             self.accepted(),
+            self.run.busy().count(),
             self.held as f64 / DOLLAR as f64,
             self.spent as f64 / DOLLAR as f64,
         );
@@ -74,7 +83,12 @@ async fn run_capped(
 
     // Act
     let run = gateway
-        .send(std::slice::from_ref(&tenant.key), REQUESTS, REQUESTS)
+        .send(
+            std::slice::from_ref(&tenant.key),
+            REQUESTS,
+            REQUESTS,
+            Client::LikeAnSdk,
+        )
         .await;
     gateway.finish().await;
 
@@ -106,13 +120,14 @@ async fn membership_spent(pool: &PgPool, tenant: &Capped) -> i64 {
     .expect("counter")
 }
 
-/// The checks every blocking run shares: 200 answers, each a 200 or a 403
-/// SDKs won't retry, one settle per admitted request, and a ledger that
-/// adds up to the counters.
+/// The checks every blocking run shares: 200 final answers, each a 200 or
+/// a 403 SDKs won't retry, every busy answer before them retryable, one
+/// settle per admitted request, and a ledger that adds up to the counters.
 async fn assert_accounted(pool: &PgPool, outcome: &Outcome) {
     let accepted = outcome.accepted();
     let rejected = outcome.run.count(StatusCode::FORBIDDEN);
     assert_eq!(accepted + rejected, REQUESTS, "only 200s and 403s");
+    outcome.run.assert_busy_is_retryable();
     for refused in outcome
         .run
         .replies
@@ -122,12 +137,7 @@ async fn assert_accounted(pool: &PgPool, outcome: &Outcome) {
         assert_eq!(refused.error_type.as_deref(), Some("permission_error"));
         assert_eq!(refused.should_retry.as_deref(), Some("false"));
     }
-    let settles = scalar(
-        pool,
-        "SELECT count(*) FROM ledger_entries WHERE kind = 'settle'",
-    )
-    .await;
-    assert_eq!(settles, i64::try_from(accepted).expect("small"));
+    assert_settled(pool, &outcome.run).await;
     assert_eq!(mismatched_counters(pool).await, 0, "ledger equals counters");
 }
 
@@ -137,6 +147,7 @@ async fn strict_block(
     answer: Answer,
     label: &str,
 ) -> Outcome {
+    let _load = one_at_a_time().await;
     let (pool, outcome) = run_capped(
         options,
         connect,
@@ -220,6 +231,7 @@ async fn loose_block(
     answer: Answer,
     label: &str,
 ) {
+    let _load = one_at_a_time().await;
     let (pool, outcome) = run_capped(
         options,
         connect,
@@ -295,6 +307,7 @@ async fn alert(
     enforcement: Enforcement,
     label: &str,
 ) {
+    let _load = one_at_a_time().await;
     let answer = Answer::Usage { percent: 100 };
     let (pool, outcome) = run_capped(
         options,
@@ -308,6 +321,8 @@ async fn alert(
 
     // Assert: everything through, and the ledger still adds up.
     assert_eq!(outcome.accepted(), REQUESTS, "alert refuses nothing");
+    outcome.run.assert_busy_is_retryable();
+    assert_settled(&pool, &outcome.run).await;
     assert_eq!(mismatched_counters(&pool).await, 0);
     assert!(outcome.spent > CAP);
 

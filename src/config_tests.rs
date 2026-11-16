@@ -23,13 +23,21 @@ pub(super) fn assert_invalid(source: &str) -> String {
     }
 }
 
-/// A file in the scratch directory for this test, removed on drop.
+/// A file in the scratch directory for this test, removed on drop. Each
+/// gets a path of its own, even when two tests running at once pick the
+/// same name: one test's drop can't remove another's file.
 pub(super) struct TempFile(PathBuf);
+
+/// Numbers each [`TempFile`] made by this test process.
+static TEMP_FILES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 impl TempFile {
     pub(super) fn with(name: &str, contents: &[u8]) -> Self {
-        let path =
-            std::env::temp_dir().join(format!("garmr-config-test-{}-{name}", std::process::id()));
+        let n = TEMP_FILES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let path = std::env::temp_dir().join(format!(
+            "garmr-config-test-{}-{n}-{name}",
+            std::process::id()
+        ));
         std::fs::write(&path, contents).unwrap();
         Self(path)
     }
@@ -51,6 +59,18 @@ impl Drop for TempFile {
     fn drop(&mut self) {
         let _ = std::fs::remove_file(&self.0);
     }
+}
+
+#[test]
+fn temp_files_named_alike_get_their_own_paths() {
+    // Arrange
+    let first = TempFile::with("same-name", b"first");
+
+    // Act: another test's file of the same name comes and goes.
+    drop(TempFile::with("same-name", b"second"));
+
+    // Assert
+    assert_eq!(std::fs::read(first.path()).unwrap(), b"first");
 }
 
 #[test]

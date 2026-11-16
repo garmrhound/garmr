@@ -11,6 +11,8 @@ mod fixtures;
 #[path = "../common/relay.rs"]
 mod relay;
 
+mod commit;
+
 use std::{net::SocketAddr, sync::Arc, time::Duration};
 
 use axum::{
@@ -52,6 +54,8 @@ const RECOVERY: Duration = Duration::from_secs(10);
 /// unplugged, sharing one outage state.
 struct Rig {
     relay: Relay,
+    /// The pool the gate reserves on, through the relay.
+    pool: PgPool,
     gate: PgBudgetGate,
     cache: Arc<ControlCache>,
     outage: Arc<Outage>,
@@ -61,9 +65,24 @@ struct Rig {
 
 /// The rig's settlement queue: more than any test sends at once.
 const SETTLE_QUEUE: usize = 1_024;
+/// The size of the pool the gate reserves on, and how long it waits for a
+/// connection, unless a test asks for others.
+const CONNECTIONS: u32 = 4;
+const ACQUIRE_TIMEOUT: Duration = Duration::from_millis(300);
 
 impl Rig {
     async fn start(pool: &PgPool, buffer: usize) -> Self {
+        Self::start_with(pool, buffer, CONNECTIONS, ACQUIRE_TIMEOUT).await
+    }
+
+    /// As [`Rig::start`], with a pool of `connections` that waits up to
+    /// `acquire_timeout` for one.
+    async fn start_with(
+        pool: &PgPool,
+        buffer: usize,
+        connections: u32,
+        acquire_timeout: Duration,
+    ) -> Self {
         let options = pool.connect_options();
         let target: SocketAddr = tokio::net::lookup_host((options.get_host(), options.get_port()))
             .await
@@ -72,12 +91,12 @@ impl Rig {
             .expect("an address");
         let relay = Relay::start(target).await;
         let relayed = PgPoolOptions::new()
-            .max_connections(4)
-            .acquire_timeout(Duration::from_millis(300))
+            .max_connections(connections)
+            .acquire_timeout(acquire_timeout)
             .connect_with((*options).clone().host("127.0.0.1").port(relay.port()))
             .await
             .expect("connect through the relay");
-        let store = PgStore::from_pool(relayed);
+        let store = PgStore::from_pool(relayed.clone());
         let snapshot = store.load_snapshot(&catalog()).await.expect("snapshot");
         let cache = Arc::new(ControlCache::new(snapshot));
         let outage = Outage::load(&store, buffer).await.expect("counters");
@@ -93,6 +112,7 @@ impl Rig {
         let (sink, writer) = ledger(store, SETTLE_QUEUE, Arc::clone(&outage));
         Self {
             relay,
+            pool: relayed,
             gate,
             cache,
             outage,
@@ -485,6 +505,7 @@ async fn keys_keep_working_through_an_outage(pool: PgPool) {
         outage,
         sink,
         writer,
+        ..
     } = Rig::start(&pool, 64).await;
     let upstream = Arc::new(Upstream::new(config.upstream.as_ref().unwrap()).expect("upstream"));
     let state = AppState::new(cache, upstream, Arc::new(gate))
@@ -649,6 +670,68 @@ async fn a_busy_counter_refuses_that_request_but_is_not_an_outage(pool: PgPool) 
     );
     assert!(!after.expect("admitted through Postgres").during_outage);
     rig.finish().await;
+}
+
+/// Longer than the writer's three tries at a write blocked on a lock (2 s
+/// each, with waits between), its probe, and some room.
+const GIVES_UP_WRITING_DIRECTLY: Duration = Duration::from_secs(15);
+
+#[sqlx::test]
+async fn a_settlement_that_keeps_timing_out_while_the_store_answers_is_written_later(pool: PgPool) {
+    // Arrange: a strict hold taken in Postgres; then another session holds
+    // the org counter's lock past every write attempt, while the store
+    // still answers probes.
+    let acme = org(
+        &pool,
+        "acme",
+        ALICE_KEY,
+        100_000_000,
+        Enforcement::Strict,
+        StoreUnavailable::Allow,
+    )
+    .await;
+    let rig = Rig::start(&pool, 64).await;
+    let metrics = Arc::new(garmr::metrics::Metrics::new(false));
+    rig.outage.attach_metrics(Arc::clone(&metrics));
+    let who = rig.identity(ALICE_KEY);
+    let id = RequestId::generate();
+    let admission = rig.admit(&who, &id).await.expect("held in Postgres");
+    let mut blocker = pool.begin().await.expect("blocker");
+    sqlx::query("SELECT 1 FROM spend_counters WHERE subject_kind = 'org' FOR UPDATE")
+        .execute(&mut *blocker)
+        .await
+        .expect("lock");
+
+    // Act: it settles while the lock is held; the lock goes once the writer
+    // has stopped trying to write it directly.
+    rig.sink
+        .record(completed(&who, &id, admission, usage(40, 12)));
+    let outage = Arc::clone(&rig.outage);
+    let kept = within(GIVES_UP_WRITING_DIRECTLY, || {
+        let outage = Arc::clone(&outage);
+        async move { outage.health() == Health::Recovering }
+    })
+    .await;
+    blocker.rollback().await.expect("release");
+    let up = back_up(&outage).await;
+    rig.finish().await;
+
+    // Assert: kept for a later write and written, not given up; not
+    // flagged as an outage, since there was none.
+    assert!(kept.is_some(), "kept for a later write");
+    assert!(up, "written once the lock went");
+    let text = garmr::metrics::render(&metrics, &garmr::metrics::Gauges::default());
+    assert!(text.contains("garmr_settlements_lost_total 0\n"), "{text}");
+    assert!(text.contains("garmr_store_down_total 0\n"), "{text}");
+    let settles: Vec<(i64, Vec<String>)> = sqlx::query_as(
+        "SELECT tokens, flags FROM ledger_entries WHERE org_id = $1 AND kind = 'settle'",
+    )
+    .bind(acme.org)
+    .fetch_all(&pool)
+    .await
+    .expect("settles");
+    assert_eq!(settles, [(52, Vec::new())]);
+    assert_eq!(org_spent(&pool, acme.org).await.1, 52, "the hold settled");
 }
 
 #[sqlx::test]

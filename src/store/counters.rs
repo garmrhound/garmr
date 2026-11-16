@@ -82,6 +82,21 @@ impl SpentBy {
     pub(super) fn of(&self, subject: Uuid, period: Period) -> Spent {
         self.0.get(&(subject, period)).copied().unwrap_or_default()
     }
+
+    /// The spend before a charge of `micros` and `tokens` that is already
+    /// counted in every counter, never below zero.
+    pub(super) fn without(&self, micros: i64, tokens: i64) -> Self {
+        self.0
+            .iter()
+            .map(|(&key, spent)| {
+                let before = Spent {
+                    micros: spent.micros.saturating_sub(micros).max(0),
+                    tokens: spent.tokens.saturating_sub(tokens).max(0),
+                };
+                (key, before)
+            })
+            .collect()
+    }
 }
 
 impl Counters {
@@ -232,5 +247,35 @@ impl Counters {
     /// The arrays, for statements that update the counters themselves.
     pub(super) fn keys(&self) -> (&[&'static str], &[Uuid], &[&'static str], &[Date]) {
         (&self.kinds, &self.ids, &self.periods, &self.starts)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn spend_without_a_counted_charge_takes_off_micros_and_tokens_each_never_below_zero() {
+        // Arrange: one counter at $0.000100 and 50 tokens.
+        let subject = Uuid::nil();
+        let spent: SpentBy = [(
+            (subject, Period::Daily),
+            Spent {
+                micros: 100,
+                tokens: 50,
+            },
+        )]
+        .into_iter()
+        .collect();
+
+        // Act
+        let fewer_micros = spent.without(30, 80).of(subject, Period::Daily);
+        let fewer_tokens = spent.without(200, 10).of(subject, Period::Daily);
+
+        // Assert
+        assert_eq!((fewer_micros.micros, fewer_micros.tokens), (70, 0));
+        assert_eq!((fewer_tokens.micros, fewer_tokens.tokens), (0, 40));
+        let untouched = spent.of(subject, Period::Daily);
+        assert_eq!((untouched.micros, untouched.tokens), (100, 50));
     }
 }

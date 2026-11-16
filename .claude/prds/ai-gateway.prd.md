@@ -432,7 +432,7 @@ The design inputs for 4b and 5 are already in this PRD: Developer experience, Ar
 - Enable GitHub private vulnerability reporting (Settings > Security).
 - [x] The conduct contact in `CODE_OF_CONDUCT.md` is filled in (houndgarmr@gmail.com, the author's choice, 2026-11-16). (`MAINTAINERS.md` says "Independent", decided 2026-11-15.)
 - Open a test PR with an unsigned commit to confirm the DCO job fails.
-- Scorecard's SARIF upload needs code scanning, which a private repo gets only with GitHub Advanced Security: until the repo is public that step fails.
+- Scorecard's SARIF upload needs code scanning, which a private repo gets only with GitHub Advanced Security. `scorecard.yml` skips itself while the repo is private (a job condition on the event's `repository.private`); after the repo goes public, check its first run.
 
 **Benchmark** (m4b Task 18)
 - Rerun `scripts/bench/run.sh` on an idle machine (ideally Postgres outside Docker Desktop) and replace the loaded results in `docs/benchmarks.md`.
@@ -440,7 +440,8 @@ The design inputs for 4b and 5 are already in this PRD: Developer experience, Ar
 
 **Test infrastructure**
 - `#[sqlx::test]` names its databases after the test path, so several worktrees running `cargo test` against one Postgres collide: sqlx's cleanup at test-binary start drops other runs' `_sqlx_test` databases (SQLSTATE 55006, or 23505), failing `settle_pg` and others at setup. Give each worktree its own master database (CLAUDE.md, Commands), or run one at a time. CI is unaffected (one run per job).
-- `overshoot` `fleet::a_strict_fleet_is_admitted_settled_and_accounted_for` fails under heavy machine load: an outage is declared and buffered writes are lost at shutdown. It passed on a quiet machine.
+- [x] `overshoot` failed on every CI run (GitHub's private-repo runners have 2 vCPUs): fixed on `ci/green` (2026-11-16; the 4b plan's Progress, "CI green"). The scenarios run one at a time, the sender retries retryable 503s as SDKs do, and the fleet's checks allow the designed outage path while still requiring every admitted request to settle. Reproduced and checked in a 2-CPU Linux container. Not yet seen green on GitHub itself: check the first run after the push.
+- Product follow-ups from that diagnosis are in the 4b plan's Review follow-ups: the outage buffer replays one write at a time (about 140 a second on CI), and one slow acquire plus one failed probe marks the store down. Fixed on `ci/green` after its review: a settlement is no longer dropped when busy writes are followed by a passing probe, and a reservation's commit with no answer is looked up in Postgres (`pg_xact_status`) rather than guessed.
 
 **Found while testing on Cloud SQL (2026-11-15)**
 - The request that finds the store down took about 2 s to fail, though `database.reserve_timeout_ms` is 250. Waiting on a connection whose other end has gone seems to take longer than that timeout. Look at it in Wave 2 or milestone 7's hardening: it bounds how long clients wait at the start of an outage.

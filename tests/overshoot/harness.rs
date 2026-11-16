@@ -3,6 +3,7 @@
 //! scenario shares.
 
 use std::{
+    collections::HashSet,
     sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
@@ -22,6 +23,7 @@ use garmr::{
     config::{ANTHROPIC_API_KEY_ENV, Config, DATABASE_URL_ENV},
     control::ControlCache,
     identity::Identity,
+    metrics::{Gauges, Metrics, render},
     pricing::Catalog,
     provider::Upstream,
     store::{LedgerWriter, Outage, PgBudgetGate, PgStore, ledger},
@@ -42,10 +44,29 @@ pub const MODEL: &str = "claude-opus-5-5";
 pub const MAX_TOKENS: u64 = 1_000;
 /// Body size; the estimate counts bytes ÷ 3 as input tokens.
 const BODY_BYTES: usize = 3_000;
-/// How long `finish` gives the writer.
-const FLUSH_WITHIN: Duration = Duration::from_secs(30);
+/// How long `finish` gives the writer. Far more than it needs: `finish`
+/// returns once everything is written, and a deadline the writer misses
+/// loses settlements (logged), which would fail the scenario for the
+/// harness's sake. A store marked down under load replays its buffer one
+/// write at a time, which takes most of a minute on a 2-CPU runner.
+const FLUSH_WITHIN: Duration = Duration::from_secs(300);
 /// How often the settlement queue's depth is sampled.
 const QUEUE_SAMPLE_EVERY: Duration = Duration::from_millis(1);
+
+/// One load scenario at a time. Each `#[sqlx::test]` runs the whole gateway
+/// (200 requests at once, the writer, sqlx's tasks) on one current-thread
+/// runtime of a debug build; two at once on a 2-CPU runner, sharing it with
+/// Postgres, starve each other past the production timeouts (2 s for a
+/// connection, 250 ms for a reservation), and those 503s say nothing about
+/// budgets. Every test in this binary takes it first. Tokio's mutex, not
+/// std's: it is held across awaits, and each test waits on its own runtime.
+static LOAD: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+/// Waits for the other scenarios to finish; held until dropped (a test
+/// that panics drops it as it unwinds).
+pub async fn one_at_a_time() -> tokio::sync::MutexGuard<'static, ()> {
+    LOAD.lock().await
+}
 
 /// A Messages body the estimate sizes at 1,000 input and 1,000 output tokens.
 pub fn body() -> String {
@@ -204,6 +225,19 @@ pub struct Gateway {
     pub app: Router,
     pub admits: Arc<Timings>,
     writer: LedgerWriter,
+    /// What the gate, sink and writer counted: store losses, lost
+    /// settlements.
+    metrics: Arc<Metrics>,
+}
+
+/// What the gateway's shutdown found.
+pub struct Finished {
+    /// How long the writer still needed.
+    pub took: Duration,
+    /// Times the store was marked down during the run.
+    pub store_downs: u64,
+    /// Settlements given up (each also logged by the gateway).
+    pub settlements_lost: u64,
 }
 
 impl Gateway {
@@ -225,6 +259,8 @@ impl Gateway {
         )
         .await
         .expect("outage state");
+        let metrics = Arc::new(Metrics::new(false));
+        outage.attach_metrics(Arc::clone(&metrics));
         let admits = Arc::new(Timings::default());
         let gate = TimedGate {
             inner: PgBudgetGate::new(
@@ -250,14 +286,22 @@ impl Gateway {
             app: build_app(state),
             admits,
             writer,
+            metrics,
         }
     }
 
     /// Sends `total` requests, at most `concurrency` at a time, using the
-    /// keys in turn, while sampling the settlement queue's depth.
-    pub async fn send(&self, keys: &[String], total: usize, concurrency: usize) -> Run {
+    /// keys in turn, while sampling the settlement queue's depth. `client`
+    /// says whether a retryable 503 is retried.
+    pub async fn send(
+        &self,
+        keys: &[String],
+        total: usize,
+        concurrency: usize,
+        client: Client,
+    ) -> Run {
         let started = Instant::now();
-        let sending = send_all(&self.app, keys, total, concurrency);
+        let sending = send_all(&self.app, keys, total, concurrency, client);
         tokio::pin!(sending);
         let mut deepest_queue = 0;
         let replies = loop {
@@ -276,15 +320,53 @@ impl Gateway {
     }
 
     /// Drops the router and writes every queued settlement, as shutdown
-    /// does. Returns how long the writer still needed.
-    pub async fn finish(self) -> Duration {
-        let Self { app, writer, .. } = self;
+    /// does.
+    pub async fn finish(self) -> Finished {
+        let Self {
+            app,
+            writer,
+            metrics,
+            ..
+        } = self;
         drop(app);
         let started = Instant::now();
         writer.finish(FLUSH_WITHIN).await;
-        started.elapsed()
+        Finished {
+            took: started.elapsed(),
+            store_downs: counted(&metrics, "garmr_store_down_total"),
+            settlements_lost: counted(&metrics, "garmr_settlements_lost_total"),
+        }
     }
 }
+
+/// The value of the unlabelled counter `name` in a scrape of `metrics`.
+fn counted(metrics: &Metrics, name: &str) -> u64 {
+    let text = render(metrics, &Gauges::default());
+    let prefix = format!("{name} ");
+    text.lines()
+        .find_map(|line| line.strip_prefix(&prefix))
+        .and_then(|value| value.parse().ok())
+        .unwrap_or_else(|| panic!("no {name} in the scrape:\n{text}"))
+}
+
+/// How a sender treats a `503` the gateway says to retry.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Client {
+    /// Takes the first answer: what the capacity tables count.
+    Once,
+    /// Retries as Anthropic's SDKs do: a `503` with `x-should-retry: true`,
+    /// after its `retry-after`, a few times. Busy answers are capacity, not
+    /// budgets, and Garmr promises them only as retryable.
+    LikeAnSdk,
+}
+
+/// Tries per request under [`Client::LikeAnSdk`]: SDKs default to 2
+/// retries; a few more ride out a cold pool on a starved runner.
+const SDK_ATTEMPTS: usize = 5;
+/// The wait before a retry when the answer names none.
+const SDK_BACKOFF: Duration = Duration::from_millis(500);
+/// The longest `retry-after` an SDK honours.
+const SDK_MAX_RETRY_AFTER: Duration = Duration::from_secs(60);
 
 /// One request's outcome.
 #[derive(Debug, Clone)]
@@ -292,9 +374,25 @@ pub struct Reply {
     pub status: StatusCode,
     /// `error.type` from an error body.
     pub error_type: Option<String>,
+    /// `error.garmr.request_id` from an error body: the ledger's ID for the
+    /// attempt.
+    pub request_id: Option<String>,
     /// `x-should-retry`, if sent.
     pub should_retry: Option<String>,
+    /// `retry-after`, if sent and a whole number of seconds.
+    retry_after: Option<Duration>,
+    /// From the first attempt to this answer.
     pub took: Duration,
+    /// The retryable `503`s answered before this one, oldest first.
+    pub busy: Vec<Reply>,
+}
+
+impl Reply {
+    /// A `503` the gateway says to retry.
+    pub fn retryable(&self) -> bool {
+        self.status == StatusCode::SERVICE_UNAVAILABLE
+            && self.should_retry.as_deref() == Some("true")
+    }
 }
 
 pub struct Run {
@@ -304,6 +402,7 @@ pub struct Run {
 }
 
 impl Run {
+    /// Final answers with `status`.
     pub fn count(&self, status: StatusCode) -> usize {
         self.replies.iter().filter(|r| r.status == status).count()
     }
@@ -311,8 +410,41 @@ impl Run {
     pub fn latencies(&self) -> Vec<Duration> {
         self.replies.iter().map(|r| r.took).collect()
     }
+
+    /// Every busy answer that was retried.
+    pub fn busy(&self) -> impl Iterator<Item = &Reply> {
+        self.replies.iter().flat_map(|r| &r.busy)
+    }
+
+    /// Requests whose first answer was a retryable `503`: what a client
+    /// that doesn't retry would have seen fail.
+    pub fn busy_first_time(&self) -> usize {
+        self.replies
+            .iter()
+            .filter(|r| !r.busy.is_empty() || r.retryable())
+            .count()
+    }
+
+    /// Every attempt answered with a `503`, retried or final.
+    fn unavailable(&self) -> impl Iterator<Item = &Reply> {
+        self.busy().chain(
+            self.replies
+                .iter()
+                .filter(|r| r.status == StatusCode::SERVICE_UNAVAILABLE),
+        )
+    }
+
+    /// Checks that every busy answer was one an SDK retries: a `503`
+    /// `api_error` with `x-should-retry: true`.
+    pub fn assert_busy_is_retryable(&self) {
+        for busy in self.busy() {
+            assert!(busy.retryable(), "{busy:?}");
+            assert_eq!(busy.error_type.as_deref(), Some("api_error"), "{busy:?}");
+        }
+    }
 }
 
+/// One attempt.
 pub async fn send_one(app: &Router, key: &str) -> Reply {
     let request = Request::post("/v1/messages")
         .header("x-api-key", key)
@@ -322,28 +454,74 @@ pub async fn send_one(app: &Router, key: &str) -> Reply {
     let started = Instant::now();
     let response = app.clone().oneshot(request).await.expect("response");
     let status = response.status();
-    let should_retry = response
-        .headers()
-        .get("x-should-retry")
-        .map(|v| v.to_str().unwrap_or("?").to_owned());
+    let should_retry = header(&response, "x-should-retry");
+    let retry_after = header(&response, "retry-after")
+        .and_then(|v| v.parse().ok())
+        .map(Duration::from_secs);
     let bytes = response
         .into_body()
         .collect()
         .await
         .expect("body")
         .to_bytes();
-    let error_type = serde_json::from_slice::<serde_json::Value>(&bytes)
+    let error = serde_json::from_slice::<serde_json::Value>(&bytes)
         .ok()
-        .and_then(|v| v["error"]["type"].as_str().map(str::to_owned));
+        .map(|v| v["error"].clone());
+    let text = |pointer: &str| {
+        error
+            .as_ref()
+            .and_then(|e| e.pointer(pointer))
+            .and_then(serde_json::Value::as_str)
+            .map(str::to_owned)
+    };
     Reply {
         status,
-        error_type,
+        error_type: text("/type"),
+        request_id: text("/garmr/request_id"),
         should_retry,
+        retry_after,
         took: started.elapsed(),
+        busy: Vec::new(),
     }
 }
 
-async fn send_all(app: &Router, keys: &[String], total: usize, concurrency: usize) -> Vec<Reply> {
+fn header(response: &axum::response::Response, name: &str) -> Option<String> {
+    response
+        .headers()
+        .get(name)
+        .map(|v| v.to_str().unwrap_or("?").to_owned())
+}
+
+/// One request, retried as `client` does.
+pub async fn send_as(app: &Router, key: &str, client: Client) -> Reply {
+    let started = Instant::now();
+    let mut busy = Vec::new();
+    loop {
+        let reply = send_one(app, key).await;
+        let tries_left = client == Client::LikeAnSdk && busy.len() + 1 < SDK_ATTEMPTS;
+        if !(reply.retryable() && tries_left) {
+            return Reply {
+                took: started.elapsed(),
+                busy,
+                ..reply
+            };
+        }
+        let wait = reply
+            .retry_after
+            .filter(|after| *after <= SDK_MAX_RETRY_AFTER)
+            .unwrap_or(SDK_BACKOFF);
+        busy.push(reply);
+        tokio::time::sleep(wait).await;
+    }
+}
+
+async fn send_all(
+    app: &Router,
+    keys: &[String],
+    total: usize,
+    concurrency: usize,
+    client: Client,
+) -> Vec<Reply> {
     let permits = Arc::new(Semaphore::new(concurrency));
     let mut tasks = JoinSet::new();
     for i in 0..total {
@@ -352,7 +530,7 @@ async fn send_all(app: &Router, keys: &[String], total: usize, concurrency: usiz
         let permits = Arc::clone(&permits);
         tasks.spawn(async move {
             let _permit = permits.acquire_owned().await.expect("semaphore");
-            send_one(&app, &key).await
+            send_as(&app, &key, client).await
         });
     }
     tasks.join_all().await
@@ -401,6 +579,48 @@ pub async fn mismatched_counters(pool: &PgPool) -> i64 {
     .fetch_one(pool)
     .await
     .expect("reconcile")
+}
+
+/// Checks what Garmr promises about settlement: every admitted request
+/// settled exactly once, and a hold with no settlement only for an attempt
+/// answered `503`: a reservation whose commit outcome stayed unknown, so
+/// its hold stands, counted at the estimate, for the planned cleanup job.
+pub async fn assert_settled(pool: &PgPool, run: &Run) {
+    let admitted = i64::try_from(run.count(StatusCode::OK)).expect("small");
+    let settles = scalar(
+        pool,
+        "SELECT count(*) FROM ledger_entries WHERE kind = 'settle'",
+    )
+    .await;
+    assert_eq!(
+        settles, admitted,
+        "every admitted request settled; none lost"
+    );
+    let unsettled: Vec<String> = sqlx::query_scalar(
+        "SELECT r.request_id FROM ledger_entries r
+         WHERE r.kind = 'reserve' AND NOT EXISTS (
+             SELECT 1 FROM ledger_entries s
+             WHERE s.request_id = r.request_id AND s.kind = 'settle')",
+    )
+    .fetch_all(pool)
+    .await
+    .expect("unsettled holds");
+    let refused: HashSet<&str> = run
+        .unavailable()
+        .filter_map(|reply| reply.request_id.as_deref())
+        .collect();
+    for id in &unsettled {
+        assert!(
+            refused.contains(id.as_str()),
+            "{id} holds with no settle, but was never answered 503"
+        );
+    }
+    if !unsettled.is_empty() {
+        eprintln!(
+            "[overshoot]   {} holds stand with no settle: 503s whose commit outcome was unknown",
+            unsettled.len()
+        );
+    }
 }
 
 pub async fn scalar(pool: &PgPool, sql: &'static str) -> i64 {

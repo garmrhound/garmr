@@ -407,7 +407,6 @@ fn indent(text: &str) -> String {
 
 /// `garmr check`: the report on stdout and exit 0, or the error on stderr
 /// and exit 1.
-#[must_use]
 pub fn run(config: Option<&Path>) -> ExitCode {
     match check(config, |name| std::env::var(name).ok(), probe_default_file) {
         Ok(report) => crate::cli::print_stdout(&report.to_string()),

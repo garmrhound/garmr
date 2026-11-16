@@ -95,7 +95,6 @@ pub fn parse_args<I: IntoIterator<Item = String>>(args: I) -> Result<Command, St
 }
 
 /// Writes to stdout without panicking if the reader has gone (`| head`).
-#[must_use]
 pub fn print_stdout(text: &str) -> ExitCode {
     match std::io::stdout().lock().write_all(text.as_bytes()) {
         Ok(()) => ExitCode::SUCCESS,

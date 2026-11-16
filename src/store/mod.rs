@@ -48,6 +48,9 @@ const ADMIN_LOCK_TIMEOUT: &str = "2s";
 /// ([`PgStore::writer_store`]): it writes one transaction at a time.
 const WRITER_CONNECTIONS: u32 = 2;
 const WRITER_ACQUIRE_TIMEOUT: Duration = Duration::from_secs(2);
+/// Connections in the pool admission asks on whether a commit that got no
+/// answer went through ([`PgStore::lookup_pool`]).
+const LOOKUP_CONNECTIONS: u32 = 2;
 
 /// How big the pool is, and how long to wait for a connection.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -164,6 +167,19 @@ impl PgStore {
         Self { pool }
     }
 
+    /// A small pool of its own on the same database, for asking whether a
+    /// reservation's `COMMIT` that got no answer went through: on the
+    /// gateway's pool the question would queue behind every admission
+    /// waiting there (the pool serves in turn), and under the load that
+    /// slows commits it would time out unanswered. Waits at most
+    /// `acquire_timeout` for a connection. Connects lazily.
+    pub(super) fn lookup_pool(&self, acquire_timeout: Duration) -> PgPool {
+        PgPoolOptions::new()
+            .max_connections(LOOKUP_CONNECTIONS)
+            .acquire_timeout(acquire_timeout)
+            .connect_lazy_with((*self.pool.connect_options()).clone())
+    }
+
     /// Applies any migrations not yet applied. sqlx holds a Postgres advisory
     /// lock while it runs, so replicas starting together don't race.
     ///
@@ -255,12 +271,19 @@ async fn probe(store: &PgStore, within: Duration) -> bool {
     matches!(tokio::time::timeout(within, check).await, Ok(Ok(())))
 }
 
-/// A `BEGIN` that also sets the transaction's statement and lock timeouts,
-/// sent as one simple query: one round trip instead of two. The value is a
-/// whole number of milliseconds, never text from outside.
-fn begin_with_timeouts(timeout: Duration) -> String {
+/// A `BEGIN` that also sets the transaction's statement and lock timeouts
+/// (`timeout`), and how long it may sit idle (between statements, or
+/// waiting for its `COMMIT`) before Postgres ends the session and rolls it
+/// back (`idle`), sent as one simple query: one round trip instead of
+/// several. The values are whole numbers of milliseconds, never text from
+/// outside.
+fn begin_with_timeouts(timeout: Duration, idle: Duration) -> String {
     let ms = timeout.as_millis().max(1);
-    format!("BEGIN; SET LOCAL statement_timeout = {ms}; SET LOCAL lock_timeout = {ms}")
+    let idle_ms = idle.as_millis().max(1);
+    format!(
+        "BEGIN; SET LOCAL statement_timeout = {ms}; SET LOCAL lock_timeout = {ms}; \
+         SET LOCAL idle_in_transaction_session_timeout = {idle_ms}"
+    )
 }
 
 /// Bounds the current transaction's statements and lock waits on the
@@ -308,5 +331,21 @@ mod tests {
                 "{error:?}"
             );
         }
+    }
+
+    #[test]
+    fn a_reservation_begins_with_its_statement_lock_and_idle_limits_in_milliseconds() {
+        // Arrange
+        let (timeout, idle) = (Duration::from_millis(250), Duration::from_secs(4));
+
+        // Act
+        let begin = begin_with_timeouts(timeout, idle);
+
+        // Assert
+        assert_eq!(
+            begin,
+            "BEGIN; SET LOCAL statement_timeout = 250; SET LOCAL lock_timeout = 250; \
+             SET LOCAL idle_in_transaction_session_timeout = 4000"
+        );
     }
 }

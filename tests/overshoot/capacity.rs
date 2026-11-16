@@ -19,7 +19,7 @@ use sqlx::{
 };
 
 use crate::{
-    harness::{self, Answer, Gateway, percentile},
+    harness::{self, Answer, Client, Gateway, one_at_a_time, percentile},
     latency_proxy::{self, Delay},
     tenants::{self, DOLLAR},
 };
@@ -40,9 +40,9 @@ async fn step(
     label: &str,
 ) {
     let gateway = Gateway::start(pool, config).await;
-    let run = gateway.send(keys, total, concurrency).await;
+    let run = gateway.send(keys, total, concurrency, Client::Once).await;
     let admits = gateway.admits.all();
-    let drain = gateway.finish().await;
+    let drain = gateway.finish().await.took;
     let rate = total as f64 / run.took.as_secs_f64();
     let settled = total as f64 / (run.took + drain).as_secs_f64();
     eprintln!(
@@ -88,6 +88,7 @@ async fn concurrency_sweep(
     connect: PgConnectOptions,
     enforcement: Enforcement,
 ) {
+    let _load = one_at_a_time().await;
     let (_upstream, config, pool) = setup(options, connect).await;
     let (org, keys) = tenants::fleet(&pool, "fleet", 5, 10, ORG_CAP).await;
     tenants::policy(&pool, org, enforcement, BudgetExhausted::Block).await;
@@ -113,6 +114,7 @@ async fn capacity_loose_by_concurrency(options: PgPoolOptions, connect: PgConnec
 #[sqlx::test]
 #[ignore = "capacity measurement; run by hand"]
 async fn capacity_strict_by_number_of_orgs(options: PgPoolOptions, connect: PgConnectOptions) {
+    let _load = one_at_a_time().await;
     let (_upstream, config, pool) = setup(options, connect).await;
     let mut by_org = Vec::new();
     for o in 0..8 {
@@ -131,6 +133,7 @@ async fn capacity_strict_by_number_of_orgs(options: PgPoolOptions, connect: PgCo
 }
 
 async fn burst(options: PgPoolOptions, connect: PgConnectOptions, enforcement: Enforcement) {
+    let _load = one_at_a_time().await;
     let (_upstream, config, pool) = setup(options, connect).await;
     let (org, keys) = tenants::fleet(&pool, "burst", 1, 1, ORG_CAP).await;
     tenants::policy(&pool, org, enforcement, BudgetExhausted::Block).await;

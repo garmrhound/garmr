@@ -23,8 +23,10 @@
 //! so its settlement always fits. When the slots run out, every request
 //! under `allow` gets a 503 until the buffer drains. A settlement of a
 //! request admitted before the outage needs a free slot, or is lost (and
-//! logged). The buffer is lost if Garmr stops before Postgres is back;
-//! each entry is logged for replay by hand.
+//! logged). A settlement whose writes kept timing out while the store
+//! answered probes goes to the buffer too, unflagged, and is replayed like
+//! the rest; it also needs a free slot. The buffer is lost if Garmr stops
+//! before Postgres is back; each entry is logged for replay by hand.
 
 use std::{
     collections::VecDeque,
@@ -71,6 +73,22 @@ pub(super) struct OutageHold {
     /// The model the request asked for, as a label.
     pub(super) model: Option<String>,
     pub(super) admission: Admission,
+}
+
+/// Whether a request's charge is already in the in-memory counters.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Counted {
+    No,
+    Yes,
+}
+
+/// Why a settlement goes to the buffer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Kept {
+    /// The store is down (or recovering, and its hold is buffered).
+    ForOutage,
+    /// The store is up, but its writes kept timing out.
+    ToRetry,
 }
 
 /// A ledger write waiting for Postgres.
@@ -354,6 +372,31 @@ impl Outage {
         charge: Charge,
         hold: Option<OutageHold>,
     ) -> Result<Judged, AdmitError> {
+        self.admit_from_memory(check, enforcement, charge, hold, Counted::No)
+    }
+
+    /// As [`Self::admit`], for a request whose `charge` the in-memory
+    /// counters already count: a reservation whose commit outcome is
+    /// unknown, so Postgres may hold it. Judged as if not yet held and
+    /// counted once; refused, it stays counted.
+    pub(super) fn admit_counted(
+        &self,
+        check: &Check,
+        enforcement: Enforcement,
+        charge: Charge,
+        hold: Option<OutageHold>,
+    ) -> Result<Judged, AdmitError> {
+        self.admit_from_memory(check, enforcement, charge, hold, Counted::Yes)
+    }
+
+    fn admit_from_memory(
+        &self,
+        check: &Check,
+        enforcement: Enforcement,
+        charge: Charge,
+        hold: Option<OutageHold>,
+        counted: Counted,
+    ) -> Result<Judged, AdmitError> {
         let mut inner = self.lock();
         let slots = 1 + usize::from(hold.is_some());
         if inner.used() + slots > self.capacity {
@@ -370,12 +413,17 @@ impl Outage {
             return Err(AdmitError::StoreUnavailable);
         }
         inner.full = false;
+        let (micros, tokens) = (charge.micros.get(), charge.tokens_stored());
         let spent = inner.mirror.spent(&check.counters);
+        let spent = match counted {
+            Counted::Yes => spent.without(micros, tokens),
+            Counted::No => spent,
+        };
         let judged = check.assess(enforcement, charge, &spent)?;
         let over_limit = judged.over_limit;
-        inner
-            .mirror
-            .add(&check.counters, charge.micros.get(), charge.tokens_stored());
+        if counted == Counted::No {
+            inner.mirror.add(&check.counters, micros, tokens);
+        }
         inner.promised += 1;
         if let Some(hold) = hold {
             let admission = Admission {
@@ -390,14 +438,26 @@ impl Outage {
     /// Buffers a settlement, flagged `during_outage`, and moves the
     /// in-memory counters by it. A request admitted during the outage uses
     /// its kept slot; any other needs a free one, or is handed back.
-    pub(super) fn buffer(&self, mut pending: Box<Pending>) -> Result<(), Box<Pending>> {
+    pub(super) fn buffer(&self, pending: Box<Pending>) -> Result<(), Box<Pending>> {
+        self.keep(pending, Kept::ForOutage)
+    }
+
+    /// Buffers a settlement whose writes kept timing out while the store
+    /// answered probes, so the replay writes it rather than it being lost,
+    /// and moves the in-memory counters by it. Not flagged: there was no
+    /// outage. Needs a free slot (or one it kept), or is handed back.
+    pub(super) fn retry_later(&self, pending: Box<Pending>) -> Result<(), Box<Pending>> {
+        self.keep(pending, Kept::ToRetry)
+    }
+
+    fn keep(&self, mut pending: Box<Pending>, kept: Kept) -> Result<(), Box<Pending>> {
         let mut inner = self.lock();
         if pending.admission.during_outage {
             inner.promised = inner.promised.saturating_sub(1);
         } else if inner.used() >= self.capacity {
             return Err(pending);
         }
-        if !pending.settlement.flags.contains(&DURING_OUTAGE_FLAG) {
+        if kept == Kept::ForOutage && !pending.settlement.flags.contains(&DURING_OUTAGE_FLAG) {
             pending.settlement.flags.push(DURING_OUTAGE_FLAG);
         }
         let (micros, tokens) = pending.delta();
@@ -605,6 +665,11 @@ mod tests {
         spent.of(alice().membership_id, Period::Daily).micros
     }
 
+    fn daily_tokens(outage: &Outage) -> i64 {
+        let spent = outage.lock().mirror.spent(&counters());
+        spent.of(alice().membership_id, Period::Daily).tokens
+    }
+
     #[test]
     fn starts_up_and_a_failure_marks_it_down() {
         // Arrange
@@ -644,6 +709,118 @@ mod tests {
         assert!(matches!(third, Err(AdmitError::Exhausted { .. })));
         assert_eq!(daily_spent(&outage), 800_000);
         assert_eq!(outage.buffered(), 2, "one hold per admitted request");
+    }
+
+    #[test]
+    fn a_hold_memory_already_counts_is_judged_without_itself_and_counted_once() {
+        // Arrange: $1 a day; a $0.60 hold whose commit outcome is unknown,
+        // already counted.
+        let outage = Outage::new(16);
+        outage.counted(&counters(), 600_000, 0);
+        outage.mark_down(&"down");
+
+        // Act
+        let admitted = outage.admit_counted(
+            &check(1),
+            Enforcement::Strict,
+            charge(600_000),
+            Some(hold(ticket(600_000, true))),
+        );
+
+        // Assert
+        assert_eq!(admitted.map(|judged| judged.over_limit), Ok(false));
+        assert_eq!(daily_spent(&outage), 600_000, "counted once");
+        assert_eq!(outage.buffered(), 1, "its hold is buffered for replay");
+    }
+
+    #[test]
+    fn a_hold_memory_already_counts_stays_counted_when_refused() {
+        // Arrange: $1 a day, $0.50 spent, and a $0.60 hold whose commit
+        // outcome is unknown, already counted.
+        let outage = Outage::new(16);
+        outage.counted(&counters(), 500_000, 0);
+        outage.counted(&counters(), 600_000, 0);
+        outage.mark_down(&"down");
+
+        // Act
+        let refused = outage.admit_counted(
+            &check(1),
+            Enforcement::Strict,
+            charge(600_000),
+            Some(hold(ticket(600_000, true))),
+        );
+
+        // Assert: Postgres may hold it, so memory keeps counting it.
+        assert!(matches!(refused, Err(AdmitError::Exhausted { .. })));
+        assert_eq!(daily_spent(&outage), 1_100_000);
+        assert_eq!(outage.buffered(), 0);
+    }
+
+    #[test]
+    fn a_hold_memory_already_counts_is_judged_without_its_tokens_and_counted_once() {
+        // Arrange: 1,000 tokens a day and no dollar budget; a hold of 600
+        // tokens and $0.60 whose commit outcome is unknown, already counted.
+        let outage = Outage::new(16);
+        outage.counted(&counters(), 600_000, 600);
+        outage.mark_down(&"down");
+        let tokens_only = Check {
+            counters: counters(),
+            limits: vec![(
+                Limit {
+                    scope: BudgetScope::Developer,
+                    period: Period::Daily,
+                    micros: None,
+                    tokens: Some(1_000),
+                },
+                false,
+            )],
+        };
+        let held = Charge {
+            micros: Micros::new(600_000),
+            tokens: 600,
+        };
+
+        // Act
+        let admitted = outage.admit_counted(
+            &tokens_only,
+            Enforcement::Strict,
+            held,
+            Some(hold(ticket(600_000, true))),
+        );
+
+        // Assert: judged against what was spent before it, counted once.
+        assert_eq!(admitted.map(|judged| judged.over_limit), Ok(false));
+        assert_eq!(daily_tokens(&outage), 600, "counted once");
+        assert_eq!(daily_spent(&outage), 600_000);
+    }
+
+    #[test]
+    fn a_hold_memory_already_counts_stays_counted_when_the_buffer_is_full() {
+        // Arrange: room for one strict request's writes, taken; then a
+        // $0.60 hold whose commit outcome is unknown, already counted.
+        let outage = Outage::new(MIN_OUTAGE_BUFFER);
+        outage.mark_down(&"down");
+        outage
+            .admit(
+                &check(100),
+                Enforcement::Strict,
+                charge(400_000),
+                Some(hold(ticket(400_000, true))),
+            )
+            .expect("fits");
+        outage.counted(&counters(), 600_000, 0);
+
+        // Act
+        let refused = outage.admit_counted(
+            &check(100),
+            Enforcement::Strict,
+            charge(600_000),
+            Some(hold(ticket(600_000, true))),
+        );
+
+        // Assert
+        assert_eq!(refused.err(), Some(AdmitError::StoreUnavailable));
+        assert_eq!(daily_spent(&outage), 1_000_000);
     }
 
     #[test]
@@ -763,6 +940,39 @@ mod tests {
             panic!("a settlement was buffered");
         };
         assert!(pending.settlement.flags.contains(&"during_outage"));
+    }
+
+    #[test]
+    fn a_settlement_kept_to_retry_while_up_is_not_flagged_and_starts_a_replay() {
+        // Arrange: the store is up, but this settlement's writes kept
+        // timing out.
+        let outage = Outage::new(8);
+
+        // Act
+        outage.retry_later(pending(ticket(0, false), 5)).unwrap();
+
+        // Assert: counted in memory, written by the replay, no outage flag.
+        assert_eq!(outage.health(), Health::Recovering);
+        assert_eq!(daily_spent(&outage), 5);
+        let Some(Buffered::Settle(pending)) = outage.next() else {
+            panic!("a settlement was kept");
+        };
+        assert!(pending.settlement.flags.is_empty());
+    }
+
+    #[test]
+    fn a_settlement_kept_to_retry_needs_a_free_slot() {
+        // Arrange: room for two writes, both taken.
+        let outage = Outage::new(MIN_OUTAGE_BUFFER);
+        outage.retry_later(pending(ticket(0, false), 1)).unwrap();
+        outage.retry_later(pending(ticket(0, false), 2)).unwrap();
+
+        // Act
+        let refused = outage.retry_later(pending(ticket(0, false), 3));
+
+        // Assert: handed back, and not counted.
+        assert!(refused.is_err());
+        assert_eq!(daily_spent(&outage), 3);
     }
 
     #[test]
