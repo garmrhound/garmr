@@ -57,7 +57,7 @@ For numbers worth comparing, run it on an otherwise idle machine, twice, and che
 
 ### 2026-11-16, Apple M1 Max, both modes, one run at moderate load
 
-- **Machine and software:** as below, with Garmr at `6cc0c8a` (milestone 4b's last pull request), rustc 1.100.0 and the same Postgres container. Load averages 7.3, 8.4, 9.5 before and 7.7, 8.4, 9.4 after: a review agent, CI watchers and a browser were running, but no build or test suite.
+- **Machine and software:** as below, with Garmr at `c388d12` (milestone 4b's last pull request), rustc 1.100.0 and the same Postgres container. Load averages 7.3, 8.4, 9.5 before and 7.7, 8.4, 9.4 after: a review agent, CI watchers and a browser were running, but no build or test suite.
 - **Defaults:** 4 threads, 3,000 timed requests per side and format, 3 rounds.
 
 | Run | Format | Stub p50 / p99 (ms) | Gateway p50 / p99 (ms) | Overhead p50 / p99 (ms) | Target | Met |
@@ -134,7 +134,7 @@ An earlier run at about 4 times the load (load averages 75 to 95) showed what ha
 **These runs used a database about 15 ms away, not the 1 ms or less the PRD assumes.** They show how the overhead grows with the database round trip. They do not show whether Garmr meets its targets. The machine was not idle: other agents' reviews and builds were running on it, and the load averages are given with each run (on 10 cores).
 
 - **Machine:** Apple M1 Max (8 performance and 2 efficiency cores), 64 GiB, macOS 26.6.2 (Darwin 25.6.0).
-- **Software:** Garmr at `9e49670`, the code of branch `ci/green` (PR #22), with the unchanged benchmark scripts, release build, rustc 1.100.0. Python 3.15.2, psql 18.6.
+- **Software:** Garmr at `4193f29`, the code of branch `ci/green` (PR #22), with the unchanged benchmark scripts, release build, rustc 1.100.0. Python 3.15.2, psql 18.6.
 - **Postgres:** Cloud SQL for PostgreSQL 16.15 (x86_64) in Google Cloud's Sydney region. Garmr reached it through the Cloud SQL Auth Proxy on `127.0.0.1:6432` with IAM login: plain TCP to the proxy (`sslmode=disable`), and the proxy's own encrypted connection to Cloud SQL.
 - **Round trip:** psql `\timing` of `SELECT 1`, run 1,000 times on one connection through the proxy, once before the runs and once after:
 

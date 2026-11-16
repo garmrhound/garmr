@@ -1,6 +1,6 @@
 # Good first issues for the public launch
 
-*Status: draft for the maintainer, 2026-11-16, revised after review. Checked against `main` at ae8275e (after the hardening merge, H1 to H7) plus the `m4b/contrib` branch (`docs/first-contribution.md` and the issue forms). Created on GitHub on 2026-11-16, before launch at the maintainer's request, as issues #5 to #20 (this list's number N is GitHub issue N + 4), with the five area labels below. Each issue body is its section here, plus "How the provider issues work" for 1 to 3 and "In every issue" for all; the `#N` cross-references were rewritten to GitHub numbers. This file is the record; edit the issues on GitHub from now on. Line numbers are at ae8275e and drift: recheck each "What to change" on the day.*
+*Status: draft for the maintainer, 2026-11-16, revised after review. Checked against `main` at c15371f (after the hardening merge, H1 to H7) plus the `m4b/contrib` branch (`docs/first-contribution.md` and the issue forms). Created on GitHub on 2026-11-16, before launch at the maintainer's request, as issues #5 to #20 (this list's number N is GitHub issue N + 4), with the five area labels below. Each issue body is its section here, plus "How the provider issues work" for 1 to 3 and "In every issue" for all; the `#N` cross-references were rewritten to GitHub numbers. This file is the record; edit the issues on GitHub from now on. Line numbers are at c15371f and drift: recheck each "What to change" on the day.*
 
 ## Labels
 
@@ -306,10 +306,10 @@ Keep lines under 80 columns, in the style of the existing text.
 
 **What to change.**
 - In `tests/vocabulary.rs`, add `docs/admin-api.openapi.yaml` to what `scanned_pages()` returns, and to the expected paths in `the_scan_covers_the_pages_and_leaves_the_adrs_alone`.
-- The spec keeps old names on purpose, for the aliases read until Garmr 1.0. At ae8275e the scan's `OLD_TOKENS` match 17 lines. Today's rule, a line that says "deprecated", already lets 4 through: 38, 847, 942 and 1002.
+- The spec keeps old names on purpose, for the aliases read until Garmr 1.0. At c15371f the scan's `OLD_TOKENS` match 17 lines. Today's rule, a line that says "deprecated", already lets 4 through: 38, 847, 942 and 1002.
 - Add two rules, for this file only. Work them out from indentation; don't add a YAML crate.
-  1. Inside a block scalar (`description: |`), a line may keep an old name when its paragraph, or its `- ` list item, says "deprecated". At ae8275e: 39, 41, 42 and 43 (the info description's bullet about members) and 943 (`BudgetScopeInput`).
-  2. Elsewhere, a line may keep an old name when its own node contains a `deprecated: true` line at any depth. A node is the line plus every following line indented deeper than it. That covers the deprecated path keys, whose `deprecated: true` sits two levels down under `get:` or `patch:`. Don't look at ancestors, so a new one-line `developer_id: { type: string }` beside a deprecated sibling is still flagged. Add one unit test where the old name is on a path-like key whose `deprecated: true` is two levels down. At ae8275e: the two deprecated paths (184, `/admin/v1/orgs/{id}/developers:`, and 244, `/admin/v1/developers/{id}:`) and the two deprecated properties (852, `developer_id:`, and 1017, `on_unknown_model:`).
+  1. Inside a block scalar (`description: |`), a line may keep an old name when its paragraph, or its `- ` list item, says "deprecated". At c15371f: 39, 41, 42 and 43 (the info description's bullet about members) and 943 (`BudgetScopeInput`).
+  2. Elsewhere, a line may keep an old name when its own node contains a `deprecated: true` line at any depth. A node is the line plus every following line indented deeper than it. That covers the deprecated path keys, whose `deprecated: true` sits two levels down under `get:` or `patch:`. Don't look at ancestors, so a new one-line `developer_id: { type: string }` beside a deprecated sibling is still flagged. Add one unit test where the old name is on a path-like key whose `deprecated: true` is two levels down. At c15371f: the two deprecated paths (184, `/admin/v1/orgs/{id}/developers:`, and 244, `/admin/v1/developers/{id}:`) and the two deprecated properties (852, `developer_id:`, and 1017, `on_unknown_model:`).
 - Look no further up than the line's own node. A parent such as `properties:` holds properties that aren't deprecated, so a new `developer_id` beside `on_unknown_model` must still be flagged.
 - Four lines are left that no rule explains. Put them in a short, commented list of exact line texts, trimmed, matched by text rather than line number:
   - `- required: [developer_id]` (`NewMembership`'s `oneOf`)
@@ -389,7 +389,7 @@ Keep lines under 80 columns, in the style of the existing text.
 **What to change.**
 - Turn on `clippy::unwrap_used` and `clippy::expect_used` for the library and the binary, but not for tests. One way: `#![cfg_attr(not(test), deny(clippy::unwrap_used, clippy::expect_used))]` beside `#![forbid(unsafe_code)]` at the top of `src/lib.rs` and `src/main.rs`. Unit tests (`#[cfg(test)]`) and the integration tests in `tests/` stay as they are.
 - If you choose `[lints.clippy]` in `Cargo.toml` instead, check that `cargo clippy --all-targets -- -D warnings` still passes, tests included.
-- No code should need to change: on ae8275e, `cargo clippy --lib --bins -- -W clippy::unwrap_used -W clippy::expect_used` reports nothing. If it does on the day, list the hits on the issue first.
+- No code should need to change: on c15371f, `cargo clippy --lib --bins -- -W clippy::unwrap_used -W clippy::expect_used` reports nothing. If it does on the day, list the hits on the issue first.
 - Leave `build.rs` alone (#12 changes it).
 
 **How to test it.**
@@ -478,7 +478,7 @@ Keep lines under 80 columns, in the style of the existing text.
 
 **Why it matters.** Garmr uses two trust stores: one for its providers, another for Postgres. An operator with a private certificate authority needs to know which applies where, and what to do. The hardening branch's database TLS section (`docs/operations.md#database-tls`) already says that the Postgres client trusts its bundled public roots plus any `sslrootcert`, but only to explain why `verify-ca` isn't enough. Nothing says what the provider connections trust, or how to add a private CA to either. This is in the hardening plan's "Before 1.0" list (`.claude/plans/ai-gateway-m4b-hardening.plan.md`).
 
-**What to change.** Add a short subsection to `docs/operations.md`, after "Database TLS", and link it from the providers' "Cleartext" section. What the dependency tree shows at ae8275e:
+**What to change.** Add a short subsection to `docs/operations.md`, after "Database TLS", and link it from the providers' "Cleartext" section. What the dependency tree shows at c15371f:
 - **Providers.** reqwest 0.13.5, with its `rustls` feature, checks certificates through `rustls-platform-verifier` 0.7.1: the operating system's store. On Linux that goes through `rustls-native-certs` 0.8.5 and `openssl-probe` 0.2.2. In the image, the store is the distroless base's CA certificates.
 - **Postgres.** sqlx 0.9.0, with `tls-rustls-aws-lc-rs`, checks against Mozilla's roots compiled into the binary (`webpki-roots` 1.0.11), plus any CA that `sslrootcert` in `DATABASE_URL` names. The system store isn't used.
 
