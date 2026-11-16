@@ -16,7 +16,7 @@ Why that date: it leaves one Engineering run for the history rewrite (17 Novembe
 
 | # | Item | Owner | Done when |
 |---|---|---|---|
-| 1 | History rewrite: the old Google Cloud project ID gone from every commit, file, message, branch and tag (CEO's directive of 2026-11-16, `garmr-marketing/DECISIONS.md`) | Engineering | Recorded in the 4b plan's Progress with the verification; `v0.1.0-rc.1` recreated and its release re-verified; any old SHA GitHub still serves reported to the CEO |
+| 1 | History rewrite: the old Google Cloud project ID gone from every commit, file, message, branch and tag (CEO's directive of 2026-11-16, `garmr-marketing/DECISIONS.md`) | Engineering | Recorded in the 4b plan's Progress with the verification; `v0.1.0-rc.1` recreated and its release re-verified. **Status 2026-11-16:** built and verified (new `main` `984e9e5de8b4`, tree identical), but Engineering's sandbox refused the force-push, so the CEO pushes it (Garmr HQ decision `eng-20261116-history-rewrite`). GitHub keeps the old commits in `refs/pull/*/head` for PRs 1-4 and 21-29; only GitHub Support can purge them. Gate for launch: the push done and the Support request filed. Waiting for Support's purge does not hold the date; the CEO may choose to make it a gate |
 | 2 | Handoff 05 (the audit, part one) merged | Engineering | Done: #25, gap fixed in #27, rerun `5f57e01` |
 | 3 | Handoff 06 (contributor fixes) merged | Engineering | Done: #26 (the Discussions line waits for item 11) |
 | 4 | Images report their build commit, not `unknown` (4b Review follow-ups: `GARMR_GIT_COMMIT` as a build argument in the Dockerfile and `release.yml`'s image job) | Engineering | `docker run ghcr.io/garmrhound/garmr:<rc tag> version` prints the commit |
@@ -50,3 +50,4 @@ If the agents' GitHub access can't change a repository setting (items 10 to 13),
 ## Progress
 
 - 2026-11-16: plan written; date proposed to the CEO (Garmr HQ decision).
+- 2026-11-16 (evening): the rewrite is ready but waits for the CEO's push and a GitHub Support purge request (item 1). Handoffs 05 and 06 confirmed merged.
