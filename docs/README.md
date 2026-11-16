@@ -13,6 +13,8 @@ Diagrams and guides for how Garmr works, drawn from the code as of milestone 4 (
 | [Admin API guide](admin-api.md) | Running the control plane task by task: keys, people, budgets, policies, prices, spend and the audit log. |
 | [Connecting clients](clients.md) | Pointing Claude Code, the SDKs and agents at Garmr, keeping developers from going around it, and what doesn't work yet. |
 | [Admin API spec](admin-api.openapi.yaml) | OpenAPI 3.1 description of every admin route, body and error. A test keeps it equal to the router. |
+| [Limitations](limitations.md) | What Garmr doesn't do yet, and where it is weaker than it may look: read before deploying. |
+| [Platforms](platforms.md) | Container platform settings that break Garmr (CPU throttling, scale to zero, poolers, shutdown time) and what to set instead. |
 | [Glossary](glossary.md) | The words Garmr uses: org, team, member, membership, key, budget, enforcement, policy, provider, unlisted and unpriced, and the four names reserved for milestone 8. |
 | [Deprecations](deprecations.md) | Every renamed name still read as an alias until Garmr 1.0, how each warns, what was renamed with no alias, and what keeps its old name. |
 | [Benchmarks](benchmarks.md) | How much latency Garmr adds, measured against a stub upstream under strict and loose: the method, how to rerun it, and recorded results with their hardware. |

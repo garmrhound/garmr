@@ -7,13 +7,120 @@
 
 # Garmr
 
-A lean LLM gateway, written in Rust, that enforces **dollar and token budgets per member and per team**.
+Garmr is an LLM gateway in one small container, written in Rust. It gives each member and team dollar and token budgets, checks every request against them before sending it, and records what each request cost. It serves Anthropic's Messages API and OpenAI's Chat Completions API (OpenAI, vLLM and Ollama). Clients change only their base URL and key.
 
-Garmr sits between your developers and their LLM providers: Anthropic, and OpenAI-compatible servers such as OpenAI, vLLM and Ollama. Each member gets their own gateway key. Garmr checks the key, forwards the request with the provider's own key, streams the response back untouched, and writes one usage record per request saying who spent what.
+Its aim is **dollar caps that hold when many requests arrive at once, and recorded cost that matches the provider's invoice.** What the tests show so far, against a stub provider and a fixed price table (the [gateway audit](docs/audit.md)):
 
-> **Status: milestones 1 to 4 complete (budgets, admin keys, developer visibility, OpenAI-compatible providers). Milestone 4b (first run and developer experience) is in progress.** Garmr authenticates, proxies and meters `POST /v1/messages` (Anthropic) and `POST /v1/chat/completions` (OpenAI Chat: OpenAI, vLLM and Ollama), streaming included. Keys, orgs, teams, members, budgets and policies live in Postgres (or, for a quick try, in memory: see [ephemeral mode](#without-a-database-ephemeral-mode)), and a revoked key normally stops working within a second (at most `refresh_interval_secs`, 30 s by default, while Postgres is reachable). Requests are checked against budgets before they are sent, under the hard cap (formerly `strict`) or the soft cap (formerly `loose`) per org (a team can only tighten its org's settings), and each response's real cost is counted against them afterwards.
+- **The hard cap held under a burst.** 200 requests at once against a $1.00 cap spent at most 0.94 times the cap as Garmr counted it, and at most 0.89 times in true cost, in every scenario. The audit's bound is 1.05 times. The soft cap doesn't bound a burst, by design: it let 3.6 to 26 times the cap through.
+- **Settlement is exact where the provider reports usage.** In the cache-heavy, reasoning and over-estimate workloads, every request (12,000 a run) was recorded at its true cost to the micro-dollar, cached and reasoning tokens included.
+- **Missing usage is never charged low.** A stream that ends without its usage is flagged and charged at least its true cost.
 
-## Quick start with Docker Compose
+Matching a real invoice isn't shown yet: the audit compares Garmr with an independent calculation of its own documented billing rules, not with a provider's bill. Reconciling with provider reports is milestone 13.
+
+**Built with Claude Code.** Much of Garmr's code, tests and docs is written with Claude Code, Anthropic's coding agent, and the maintainer decides what goes in. Tests come first, and cover about 97% of lines; CI fails below 80%. Every change then gets two independent reviews, one for Rust and one for security, each by a separate review agent, and every finding is checked against the code before it is fixed or recorded as deferred. The rules for contributions, AI-assisted or not, are in [AI assistance](docs/ai-assistance.md).
+
+> **Status: before 1.0.** Milestones 1 to 4 are complete (budgets, admin keys, visibility, OpenAI-compatible providers), and 4b (first run and developer experience) is in progress. Read [limitations](docs/limitations.md) before deploying.
+
+## Quick start
+
+You need Docker, and an Anthropic API key exported as `ANTHROPIC_API_KEY`.
+
+```sh
+git clone https://github.com/garmrhound/garmr && cd garmr
+docker build -t garmr .
+docker run --rm -p 127.0.0.1:8080:8080 -e ANTHROPIC_API_KEY garmr
+```
+
+The first build takes a few minutes. With no config file and no database, Garmr starts in [ephemeral mode](#without-a-database-ephemeral-mode) and prints a dev key once to stderr, with a $5 daily hard cap. From another terminal, send one request with that key:
+
+```sh
+curl -sS -D - http://127.0.0.1:8080/v1/messages \
+  -H "x-api-key: sk-garmr-..." \
+  -H "anthropic-version: 2023-06-01" \
+  -H "content-type: application/json" \
+  -d '{"model": "claude-haiku-5-5", "max_tokens": 64,
+       "messages": [{"role": "user", "content": "Hello"}]}'
+```
+
+This calls Anthropic for real, for a fraction of a cent. The response headers show what the request cost (`x-garmr-cost-usd`) and what is left of today's budget (`x-garmr-budget-remaining-usd`). Ctrl-C stops Garmr, and its keys and spend go with it.
+
+![Garmr in front of a stub provider: one request with its cost and budget headers, then one refused at the cap](assets/demo.gif)
+
+The recording runs against a stub provider, with no real API. [`scripts/demo.tape`](scripts/demo.tape) re-records it with [VHS](https://github.com/charmbracelet/vhs).
+
+## Connect a client
+
+Clients change only the base URL and the key. Send the gateway key as `x-api-key` or `Authorization: Bearer`; if both are present they must carry the same key. Anthropic-format clients go to `/v1/messages`. OpenAI-format clients go to `/v1/chat/completions`, where the model name picks the provider, an `openai_chat` entry under `[[providers]]` (see [providers](docs/operations.md#providers)). In the quick start, add `-e OPENAI_API_KEY` to `docker run` for OpenAI's models.
+
+| Client | Base URL | Key |
+|---|---|---|
+| Anthropic SDK, Python and TypeScript | `http://127.0.0.1:8080`, as `base_url`, `baseURL` or `ANTHROPIC_BASE_URL` | `api_key`, `apiKey` or `ANTHROPIC_API_KEY` |
+| OpenAI SDK, Python and TypeScript | `http://127.0.0.1:8080/v1`, as `base_url`, `baseURL` or `OPENAI_BASE_URL` | `api_key`, `apiKey` or `OPENAI_API_KEY` |
+| Vercel AI SDK | `/v1`, in `createAnthropic` or `createOpenAI` (then `openai.chat(…)`) | `apiKey` |
+| LangChain | `base_url` on `ChatAnthropic` (root) or `ChatOpenAI` (`/v1`) | `api_key` |
+| OpenAI Agents SDK | an `AsyncOpenAI` client on `/v1`, set to Chat Completions, tracing off | `api_key` |
+| Claude Code, Claude Agent SDK | `ANTHROPIC_BASE_URL` | `ANTHROPIC_AUTH_TOKEN` |
+| Cursor | its OpenAI base URL override, `/v1`, reachable from Cursor's servers | its OpenAI API key field |
+
+Python, with either SDK:
+
+```python
+import anthropic
+from openai import OpenAI
+
+claude = anthropic.Anthropic(base_url="http://127.0.0.1:8080", api_key="sk-garmr-...")
+gpt = OpenAI(base_url="http://127.0.0.1:8080/v1", api_key="sk-garmr-...")
+```
+
+Claude Code, in the shell or the `env` block of `~/.claude/settings.json`:
+
+```sh
+export ANTHROPIC_BASE_URL=http://127.0.0.1:8080
+export ANTHROPIC_AUTH_TOKEN=sk-garmr-...
+unset ANTHROPIC_API_KEY   # an Anthropic key here would bypass Garmr
+```
+
+Every client's snippet, Claude Code's managed settings (which keep developers from going around Garmr), the errors and advice for agents are in [connecting clients](docs/clients.md).
+
+## Two modes
+
+One image, two modes, chosen by whether `DATABASE_URL` is set.
+
+| | Ephemeral (no database) | Durable (Postgres) |
+|---|---|---|
+| For | trying Garmr | teams and production |
+| Keys | a dev key, or a seed file loaded into memory | the admin API and a seed file |
+| Budgets and spend | in memory, lost on restart | in Postgres, shared by instances |
+| Usage records | logs and metrics | the ledger, logs and metrics |
+| Admin API and audit log | no | yes |
+| Instances | one | several (one is what's tested) |
+
+### Without a database (ephemeral mode)
+
+With no `DATABASE_URL`, Garmr runs **ephemeral**: keys, budgets and spend live in memory. With no config file either, a provider key is all it needs:
+
+```sh
+cargo build --release
+read -rs ANTHROPIC_API_KEY && export ANTHROPIC_API_KEY
+./target/release/garmr
+```
+
+At startup Garmr makes one dev key (org, team, member and key all named `dev`) with a $5 daily hard cap, and prints the key once to **stderr**, never to the JSON log on stdout. Container runtimes (`docker logs`, Kubernetes pod logs) keep stderr with stdout, so anyone who can read the container's logs can read that key: beyond a local trial, set `GARMR_DEV_KEY` yourself. `GARMR_DEV_KEY` pins a key instead (it must have `garmr keygen`'s shape), and `GARMR_DEV_DAILY_USD` changes the cap (`0` refuses everything, free models included; a positive cap never stops a model priced at $0). To load your own orgs, keys and budgets into memory instead, set `GARMR_SEED_FILE` to a seed file and `GARMR_ALLOW_EPHEMERAL=1`. A config file without a database also needs `GARMR_ALLOW_EPHEMERAL=1`, so a deployment that lost its `DATABASE_URL` never starts in memory by accident.
+
+What ephemeral mode can't do:
+
+- **Spend is lost on restart**, and so is a generated dev key (pin one with `GARMR_DEV_KEY`). A seed file is loaded afresh at each start.
+- **One instance only.** Each instance enforces the whole cap on its own counters, so two instances allow twice the budget.
+- **No admin API.** `[admin]` is refused without a database; keys and budgets come from the dev settings or the seed file, fixed until restart.
+- **No ledger.** Usage records are still logged, and metrics work when `[metrics]` is set.
+
+In a container it takes no config file and no flags: `docker run -p 127.0.0.1:8080:8080 -e ANTHROPIC_API_KEY garmr` (see [container](#container)).
+
+At startup Garmr prints a short banner to stderr (never to the JSON log on stdout): the store mode, the listen address, the providers, where the keys came from (and where a generated dev key went), and, in ephemeral mode, that spend is lost on restart. In ephemeral mode every response also carries `x-garmr-store: ephemeral`, and with `[metrics]` set, `garmr_store_mode{mode="ephemeral"}` is 1.
+
+### With Postgres (durable mode)
+
+#### With Docker Compose
 
 You need Docker and an Anthropic API key. Compose builds the image and runs it next to Postgres, with the demo org from `config/seed.example.toml` (an org, two teams, a member, budgets, a policy and a price override; no keys).
 
@@ -23,9 +130,9 @@ export GARMR_ADMIN_TOKEN="$(openssl rand -hex 32)"         # for the admin API
 docker compose up -d --build
 ```
 
-This stack is for trying Garmr locally, not for production: no TLS, a throwaway database password, and secrets in the containers' environment (visible to `docker inspect`). For a deployment, see [Container](#container) and [operations](docs/operations.md#deployment-topology). The gateway is on `127.0.0.1:8080` and the admin API on `127.0.0.1:8081`. Issue a key for the demo member through the admin API (each step in [docs/admin-api.md](docs/admin-api.md)), then point a client at the gateway as shown below. `docker compose down` stops both; add `-v` to start the database over.
+This stack is for trying Garmr locally, not for production: no TLS, a throwaway database password, and secrets in the containers' environment (visible to `docker inspect`). For a deployment, see [Container](#container) and [operations](docs/operations.md#deployment-topology). The gateway is on `127.0.0.1:8080` and the admin API on `127.0.0.1:8081`. Issue a key for the demo member through the admin API (each step in [docs/admin-api.md](docs/admin-api.md)), then [connect a client](#connect-a-client). `docker compose down` stops both; add `-v` to start the database over.
 
-## Quick start without Docker for Garmr
+#### Without Docker for Garmr
 
 You need Rust (stable), Docker (for Postgres) and an Anthropic API key.
 
@@ -60,68 +167,6 @@ export DATABASE_URL=postgres://garmr:garmr-dev-only@127.0.0.1:5432/garmr
 ```
 
 On its first start Garmr creates its tables, applies the seed file (only while the database has no orgs), and loads the keys. It refuses to start if any of that fails.
-
-## Without a database (ephemeral mode)
-
-With no `DATABASE_URL`, Garmr runs **ephemeral**: keys, budgets and spend live in memory. With no config file either, a provider key is all it needs:
-
-```sh
-cargo build --release
-read -rs ANTHROPIC_API_KEY && export ANTHROPIC_API_KEY
-./target/release/garmr
-```
-
-At startup Garmr makes one dev key (org, team, member and key all named `dev`) with a $5 daily hard cap, and prints the key once to **stderr**, never to the JSON log on stdout. Container runtimes (`docker logs`, Kubernetes pod logs) keep stderr with stdout, so anyone who can read the container's logs can read that key: beyond a local trial, set `GARMR_DEV_KEY` yourself. `GARMR_DEV_KEY` pins a key instead (it must have `garmr keygen`'s shape), and `GARMR_DEV_DAILY_USD` changes the cap (`0` refuses everything, free models included; a positive cap never stops a model priced at $0). To load your own orgs, keys and budgets into memory instead, set `GARMR_SEED_FILE` to a seed file and `GARMR_ALLOW_EPHEMERAL=1`. A config file without a database also needs `GARMR_ALLOW_EPHEMERAL=1`, so a deployment that lost its `DATABASE_URL` never starts in memory by accident.
-
-What ephemeral mode can't do:
-
-- **Spend is lost on restart**, and so is a generated dev key (pin one with `GARMR_DEV_KEY`). A seed file is loaded afresh at each start.
-- **One instance only.** Each instance enforces the whole cap on its own counters, so two instances allow twice the budget.
-- **No admin API.** `[admin]` is refused without a database; keys and budgets come from the dev settings or the seed file, fixed until restart.
-- **No ledger.** Usage records are still logged, and metrics work when `[metrics]` is set.
-
-In a container it takes no config file and no flags: `docker run -p 127.0.0.1:8080:8080 -e ANTHROPIC_API_KEY garmr` (see [container](#container)).
-
-At startup Garmr prints a short banner to stderr (never to the JSON log on stdout): the store mode, the listen address, the providers, where the keys came from (and where a generated dev key went), and, in ephemeral mode, that spend is lost on restart. In ephemeral mode every response also carries `x-garmr-store: ephemeral`, and with `[metrics]` set, `garmr_store_mode{mode="ephemeral"}` is 1.
-
-## Calling the gateway
-
-Developers then change only the base URL and the key:
-
-```sh
-curl http://127.0.0.1:8080/v1/messages \
-  -H "x-api-key: sk-garmr-..." \
-  -H "anthropic-version: 2023-06-01" \
-  -H "content-type: application/json" \
-  -d '{"model": "claude-sonnet-5-5", "max_tokens": 256,
-       "messages": [{"role": "user", "content": "Hello"}]}'
-```
-
-```python
-import anthropic
-
-client = anthropic.Anthropic(
-    base_url="http://127.0.0.1:8080",
-    api_key="sk-garmr-...",  # the gateway key, not an Anthropic key
-)
-```
-
-OpenAI SDK clients point `base_url` at Garmr's `/v1` and use the same gateway key. The model name picks the provider, an `openai_chat` entry under `[[providers]]` (see [providers](docs/operations.md#providers)):
-
-```python
-from openai import OpenAI
-
-client = OpenAI(
-    base_url="http://127.0.0.1:8080/v1",
-    api_key="sk-garmr-...",  # the gateway key, not an OpenAI key
-)
-client.chat.completions.create(
-    model="gpt-6-astra",
-    messages=[{"role": "user", "content": "Hello"}],
-)
-```
-
-`Authorization: Bearer sk-garmr-...` works as well as `x-api-key`. Send one of them; if both are present they must carry the same key. [Connecting clients](docs/clients.md) covers Claude Code (including managed settings that keep developers from going around Garmr), the SDKs and agents.
 
 ## Container
 
@@ -251,40 +296,16 @@ Records never contain prompts, responses or keys. Requests with a bad gateway ke
 
 ### Not there yet (know these before deploying)
 
-- **Ephemeral mode is for trying Garmr, not for production.** Without `DATABASE_URL`, spend is lost on restart, each instance enforces the whole cap on its own counters, and there is no admin API or ledger. See [ephemeral mode](#without-a-database-ephemeral-mode).
-- **Spend is counted after the response, off the request path.** Settlements wait in a bounded queue (`database.settle_queue_entries`, 16,384), and one writer writes up to 100 of them per transaction. While Postgres is up, the queue can't overflow: once queued settlements plus requests in flight reach three quarters of it, new requests get a retryable `503` until the writer catches up. That also caps one gateway at about 12,000 requests in flight by default. A write that keeps timing out while Postgres still answers goes to the outage buffer and is retried, not lost. If a write fails for good (Postgres refuses it, or that buffer is full), a hard-cap request stays counted at its estimate (an overcount) and a soft-cap request's spend is lost (an undercount); both are logged as errors with every field needed to apply the settlement by hand. Settlements still queued 2 seconds into shutdown are lost the same way, and logged. While Postgres is down, settlements are buffered and replayed instead (see below).
-- **Whether Anthropic bills errored requests isn't documented.** Garmr counts nothing for a request Anthropic answers with an error status (flagged `upstream_error`), and the estimate for one cut short mid-stream. The reconciliation job planned for milestone 13 will check this against Anthropic's own reports.
-- **A crash between a hard-cap request's admission and its settlement leaves its hold counted at the estimate.** When a reservation's commit gets no answer (within 2 s, or `database.reserve_timeout_ms` if longer, or its connection drops), Garmr asks Postgres on another connection whether it committed: if so the request goes ahead, if not it gets a retryable `503`. Only if Postgres can't say within 1 s does the hold possibly stand: the client gets a retryable `503` and its retry holds again, and the in-memory counters keep counting the first hold until restart or the period's end. A cleanup job is planned.
-- **The outage buffer lives in memory.** Under `on_store_unavailable = allow`, requests admitted while Postgres is down are checked against in-memory counters and their ledger writes buffered, then replayed when it is back. If Garmr stops first, those writes are lost; each is logged with its replay fields. Overshoot during an outage isn't bounded by the 5% target. The buffer is shared: one org sending many requests during an outage can fill it, and then every org under `allow` gets `503` until Postgres is back (no per-org share or rate limiting yet).
-- **Admin credentials can do almost everything.** Admin keys give each person or script their own revocable key, named in the audit log, but there are no roles: anyone with an admin key or `GARMR_ADMIN_TOKEN` can issue gateway keys and change every org's budgets. Only `GARMR_ADMIN_TOKEN` can issue admin keys. Rotating `GARMR_ADMIN_TOKEN` needs a restart. No SSO yet (milestone 6b), and no web console yet (milestone 14). It speaks plain HTTP: keep it on loopback or a private network, behind TLS.
-- **Capacity is one instance's.** Measured limits, and how they fall as the round trip to Postgres grows, are in [operations](docs/operations.md#capacity). In short, at a 1 ms round trip: about 1,800 settlements a second for the whole gateway, about 320 hard-cap admissions a second per org (each org's requests take turns on its counters), and hard-cap admission adds about 9 ms at the median, 17 ms at p99 (soft cap about 2 and 5 ms). Several instances come in milestone 7.
-- **No rate limiting (milestone 5b).** Neither leaked keys nor unauthenticated floods are throttled. On the admin port, made-up admin keys each cost one database lookup, so a flood can fill its 8 request slots. Only the rejection *log line* is limited, to one per second.
+Garmr is before 1.0. [Limitations](docs/limitations.md) lists what it doesn't do yet: among others, no rate limiting, one instance tested, spend counted after the response, and ephemeral mode only for trying it out. One gap needs a component in front of Garmr:
+
 - **No header-read timeout, no gateway body deadline, no cap on connections; cleartext HTTP/2 is accepted.** Garmr sets no timeout on reading a request's headers on any listener, and the gateway listener has no total deadline on reading a request body (the admin API gives each request 10 s, body included, and handles 8 at once), so a client that sends a byte at a time can hold a connection (and a buffer of up to 32 MB) open. There is no cap on connections, or on requests in flight, beyond the limits listed in this section (the settlement queue, large bodies, the budget endpoint and the admin port's request slots). Every listener also accepts cleartext HTTP/2 (prior knowledge, no upgrade) with hyper's default settings, besides HTTP/1.1. Run Garmr behind a reverse proxy or load balancer that terminates TLS, enforces header and body timeouts and limits connections ([operations](docs/operations.md#deployment-topology)). Fixed before 1.0, with an accept loop of Garmr's own.
-- **A key revoked while Postgres is unreachable** keeps working on gateways that can't reach it, until the database is back. There is no maximum snapshot age yet, and `/healthz` doesn't report the snapshot's age; watch for the "cannot reload the control snapshot" warning, or `garmr_snapshot_age_seconds` when metrics are on.
-- **Code execution isn't billed by Garmr.** Anthropic charges the code execution tool by container time, which responses don't report per request. Budgets won't include it.
-- **Usage records are log lines, not durable accounting.** They can be lost to log rotation, dropped logs or a crash. The ledger in Postgres is durable: chargeback should come from it (or the admin API's spend), not the logs.
-- **One instance is what's tested.** Several share budgets correctly (counters and reservations live in Postgres), but each one's in-memory counters see only its own spend, which matters during an outage, and while a settlement whose writes kept timing out waits to be retried (that instance then judges by its memory). Leases and tested scale-out come in milestone 7; until then see [running more than one instance](docs/operations.md#running-more-than-one-instance).
-- **Metrics and the budget endpoint count per instance.** Each gateway's counters and memory reads cover only its own traffic, so add instances together in Prometheus. During an outage, `GET /garmr/v1/budget` answers from one instance's memory.
-- **The budget endpoint is bounded, not rate-limited.** At most a quarter of the database pool (four at most) reads at once per gateway, so it can never take the connections admission needs; more get a retryable `503`. One key can still take all of them. Per-key rate limits come in milestone 5b.
-- **The organisation's cap can refuse while the headers show money left.** Garmr never shows the org's budget to a member, so a `403` naming the organisation can follow a response that showed dollars left. That is by design; see [connecting clients](docs/clients.md#seeing-what-is-left).
-- **Remaining-budget headers are estimates.** They are taken at admission, and under the hard cap they already exclude the request's own hold, so they err low. Settlement corrects spend later, and a response is never updated after it starts.
-- **The hard cap reserves the most a request could cost.** Every request holds its full `max_tokens` (and the estimate of its input) until it settles, so near a cap a large request can be refused even when its real cost would fit. The soft cap never refuses for that, but can overshoot a cap by whatever is in flight when it runs out.
-- **Prices change only with releases.** The built-in catalogs (`catalog/anthropic.toml`, `catalog/openai.toml`) are updated by hand from each provider's pricing page; until the pricing API exists, a price change needs a new release or an org price override. Self-hosted providers take their rates from config.
-- **Large bodies are parsed a few at a time.** Bodies over 1 MiB are parsed (and rewritten) on blocking threads, at most 8 at once per gateway across both routes; a request that waits more than a second for its turn gets a retryable `503` (`x-should-retry: true`, `retry-after: 1`). This applies to `/v1/messages` too since milestone 4 (before, each large body got its own blocking thread, unbounded), which bounds the memory a flood of large bodies can hold.
-- **Forwarded unlisted models settle at $0 until milestone 16.** With `unlisted_models = "forward"` on a provider, a model no provider lists is sent to it. If nothing prices it (and the org's `on_unpriced_model` isn't `block`), the hard cap holds it like any unlisted model (its tokens, and dollars at the catalog's dearest reachable rates), so a budget the hold doesn't fit refuses it. It then settles at its real tokens and $0, flagged `unpriced`, releasing the dollar hold: dollar budgets gate each request but never accumulate what forwarded models spent. Give such teams a token budget too. Back-pricing is milestone 16, and refusing these requests from dollar-only budgets is considered for it too. See [models no provider lists](docs/operations.md#models-no-provider-lists) and [usage accounting](docs/usage-accounting.md#forwarded-unlisted-models).
-- **Rate overrides on OpenAI-format providers aren't supported; only discounts apply.** The admin API refuses an override with rates for an `openai_chat` provider (`422 rates_not_supported`), and one for a provider the gateway isn't configured with prices for (`422 unknown_provider`). The seed file, and the admin service beneath the API, still accept a rate override for such a provider. The gateway then ignores the whole override, discount included, and logs a warning once per org and override version. Rate overrides for these providers come later.
-- **Translation is milestone 8.** `/v1/chat/completions` reaches only OpenAI-compatible providers. An OpenAI-format client can't reach a Claude model there (`404`), and an Anthropic-format client can't reach OpenAI, vLLM or Ollama.
-- **Only the launch set is supported.** OpenAI, vLLM and Ollama. DeepSeek is next; Groq, Fireworks, Mistral, xAI, Together and Azure follow one at a time, each with its quirks and a live check. Gemini waits for Vertex AI (milestone 8).
-- **OpenAI pricing leaves some things out.** Batch, 12-hour cache writes (Responses API only), the 10% uplift for regional processing (a response doesn't report it) and models the catalog doesn't list (refused, or forwarded as above) are not priced. A `scale` or other unknown service tier is priced at the dearest tier Chat Completions can reach, and flagged. Audio input or output, `web_search_options` and `prediction` are refused with a `400`. The Responses API isn't served. See [OpenAI Chat pricing](docs/usage-accounting.md#openai-chat-pricing).
-- **The estimate is bytes ÷ 3.** Dense input (CJK text, base64 inside text) can have more tokens than that. The estimate is clamped to the model's context window, and settlement charges the real usage, so only the hard cap's overshoot can widen. Revisit with a per-script estimate if overshoot shows up.
-- **Ollama's cap relies on its OpenAI endpoint.** Garmr caps output with `max_tokens`, which Ollama honours there, and its native fields (`num_predict`) don't override it. Re-check that on each Ollama upgrade.
 
 ## API surface
 
 | Route | Auth | Notes |
 |---|---|---|
 | `POST /v1/messages` | gateway key | Anthropic Messages API, streaming and non-streaming. Always the `anthropic` provider. |
-| `POST /v1/chat/completions` | gateway key | OpenAI Chat Completions, streaming and non-streaming, passed through to the `openai_chat` provider that lists the requested model (exact name; under the `ollama` quirk, any name Ollama resolves to a listed model, such as `Llama3.1` for `llama3.1:latest`, which is then priced and capped as that model). A model no provider lists, a Claude model included, is `404 model_not_found` (translation is milestone 8), unless one provider sets `unlisted_models = "forward"`: then it goes there (see "Not there yet"). A dated snapshot of a catalog model (`gpt-6-astra-2026-11-01`) routes and is priced as that model. Garmr changes two things in the body: `stream_options.include_usage` is forced on for streams, and a self-hosted (config-priced) provider gets `max_tokens` capped at what was reserved, in place of `max_completion_tokens`. Errors, authentication's included, are in OpenAI's shape. A provider's own error answer is passed through from a hosted (catalog-priced) provider such as OpenAI; from a self-hosted (config-priced) one such as vLLM or Ollama, only its status, `retry-after`, `x-ratelimit-*` and `x-request-id` come back, with a static `upstream_error` body, since its text may name internal hosts. |
+| `POST /v1/chat/completions` | gateway key | OpenAI Chat Completions, streaming and non-streaming, passed through to the `openai_chat` provider that lists the requested model (exact name; under the `ollama` quirk, any name Ollama resolves to a listed model, such as `Llama3.1` for `llama3.1:latest`, which is then priced and capped as that model). A model no provider lists, a Claude model included, is `404 model_not_found` (translation is milestone 8), unless one provider sets `unlisted_models = "forward"`: then it goes there (see [limitations](docs/limitations.md)). A dated snapshot of a catalog model (`gpt-6-astra-2026-11-01`) routes and is priced as that model. Garmr changes two things in the body: `stream_options.include_usage` is forced on for streams, and a self-hosted (config-priced) provider gets `max_tokens` capped at what was reserved, in place of `max_completion_tokens`. Errors, authentication's included, are in OpenAI's shape. A provider's own error answer is passed through from a hosted (catalog-priced) provider such as OpenAI; from a self-hosted (config-priced) one such as vLLM or Ollama, only its status, `retry-after`, `x-ratelimit-*` and `x-request-id` come back, with a static `upstream_error` body, since its text may name internal hosts. |
 | `GET /v1/models` | gateway key | The models the caller can route, in the client's shape: with `anthropic-version`, Anthropic's list of the models `/v1/messages` serves; otherwise OpenAI's list of the models `/v1/chat/completions` routes by name, each `owned_by` its provider. Listed names only (a forwarding provider shows its listed models), one page, from configuration alone. See [listing models](docs/clients.md#listing-models). |
 | `GET /garmr/v1/budget` | gateway key | The caller's own and team budgets: what is left, in dollars and tokens, and the tightest of each. Never the org's. Bounded to a quarter of the database pool (four at most) per gateway. See [connecting clients](docs/clients.md#seeing-what-is-left). |
 | `GET /healthz` | none | Liveness: `200 ok`. |
@@ -323,9 +344,14 @@ Admin API routes (`/admin/v1`, on the admin listener only; each needs the bootst
 
 Errors use Anthropic's error shape (`{"type":"error","error":{"type":…,"message":…,"garmr":{…}}}`), so SDKs handle them as usual; on `/v1/chat/completions` they use OpenAI's, and on `GET /v1/models` the client's (Anthropic's with `anthropic-version`, else OpenAI's) (`{"error":{"message","type","param","code"}}`: `invalid_api_key` for a bad key, `model_not_found`, a 400 naming its `param`, and `insufficient_quota` with status 403 for a budget refusal). Every error Garmr writes also carries Garmr's `garmr` object inside `error` (`reason`, a stable code; `request_id`; and for a budget refusal `resets_at`, when the budget resets) and an `x-garmr-reason` header; see [reason codes](docs/clients.md#reason-codes). A hosted provider's own error, passed through, has neither. Every response carries `x-garmr-request-id`, and the provider's own request ID header (`request-id`, or OpenAI's `x-request-id`) is passed through. An admitted response also carries `x-garmr-budget-remaining-usd` and related headers for the caller's tightest own or team budget. Every response from the two proxy routes carries `x-garmr-cost-usd` (six decimal places) and `x-garmr-cost-basis`: the settled cost for a non-streamed answer, which Garmr reads whole (up to 8 MiB) before sending, the admission estimate for a stream, and `0` for a refusal; see [what a request cost](docs/clients.md#what-a-request-cost). A budget refusal sends `x-should-retry: false`; a briefly unavailable store sends `x-should-retry: true` with `retry-after: 1`.
 
-## How it works
+## Docs
 
-Architecture and sequence diagrams are in [`docs/`](docs/README.md): the request flow for every success and failure path, how usage is counted, startup, shutdown and deployment.
+- [Connecting clients](docs/clients.md): every SDK and tool above, Claude Code's managed settings, errors, reason codes and agents.
+- [Operations](docs/operations.md): keys, the admin API, startup, shutdown, outages, metrics, capacity and deployment.
+- [Platforms](docs/platforms.md): container platform settings that break Garmr, and what to set instead.
+- [Limitations](docs/limitations.md): what Garmr doesn't do yet. Read it before deploying.
+- [Gateway audit](docs/audit.md) and [benchmarks](docs/benchmarks.md): the measurements behind the claims at the top, and how to rerun them.
+- [Internals](docs/README.md): architecture and sequence diagrams for every request path, usage accounting and the data model.
 
 ## Development
 
