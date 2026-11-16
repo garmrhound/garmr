@@ -54,6 +54,8 @@ const RECOVERY: Duration = Duration::from_secs(10);
 /// unplugged, sharing one outage state.
 struct Rig {
     relay: Relay,
+    /// The pool the gate reserves on, through the relay.
+    pool: PgPool,
     gate: PgBudgetGate,
     cache: Arc<ControlCache>,
     outage: Arc<Outage>,
@@ -63,9 +65,24 @@ struct Rig {
 
 /// The rig's settlement queue: more than any test sends at once.
 const SETTLE_QUEUE: usize = 1_024;
+/// The size of the pool the gate reserves on, and how long it waits for a
+/// connection, unless a test asks for others.
+const CONNECTIONS: u32 = 4;
+const ACQUIRE_TIMEOUT: Duration = Duration::from_millis(300);
 
 impl Rig {
     async fn start(pool: &PgPool, buffer: usize) -> Self {
+        Self::start_with(pool, buffer, CONNECTIONS, ACQUIRE_TIMEOUT).await
+    }
+
+    /// As [`Rig::start`], with a pool of `connections` that waits up to
+    /// `acquire_timeout` for one.
+    async fn start_with(
+        pool: &PgPool,
+        buffer: usize,
+        connections: u32,
+        acquire_timeout: Duration,
+    ) -> Self {
         let options = pool.connect_options();
         let target: SocketAddr = tokio::net::lookup_host((options.get_host(), options.get_port()))
             .await
@@ -74,12 +91,12 @@ impl Rig {
             .expect("an address");
         let relay = Relay::start(target).await;
         let relayed = PgPoolOptions::new()
-            .max_connections(4)
-            .acquire_timeout(Duration::from_millis(300))
+            .max_connections(connections)
+            .acquire_timeout(acquire_timeout)
             .connect_with((*options).clone().host("127.0.0.1").port(relay.port()))
             .await
             .expect("connect through the relay");
-        let store = PgStore::from_pool(relayed);
+        let store = PgStore::from_pool(relayed.clone());
         let snapshot = store.load_snapshot(&catalog()).await.expect("snapshot");
         let cache = Arc::new(ControlCache::new(snapshot));
         let outage = Outage::load(&store, buffer).await.expect("counters");
@@ -95,6 +112,7 @@ impl Rig {
         let (sink, writer) = ledger(store, SETTLE_QUEUE, Arc::clone(&outage));
         Self {
             relay,
+            pool: relayed,
             gate,
             cache,
             outage,
@@ -487,6 +505,7 @@ async fn keys_keep_working_through_an_outage(pool: PgPool) {
         outage,
         sink,
         writer,
+        ..
     } = Rig::start(&pool, 64).await;
     let upstream = Arc::new(Upstream::new(config.upstream.as_ref().unwrap()).expect("upstream"));
     let state = AppState::new(cache, upstream, Arc::new(gate))

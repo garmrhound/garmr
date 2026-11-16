@@ -249,3 +249,33 @@ impl Counters {
         (&self.kinds, &self.ids, &self.periods, &self.starts)
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn spend_without_a_counted_charge_takes_off_micros_and_tokens_each_never_below_zero() {
+        // Arrange: one counter at $0.000100 and 50 tokens.
+        let subject = Uuid::nil();
+        let spent: SpentBy = [(
+            (subject, Period::Daily),
+            Spent {
+                micros: 100,
+                tokens: 50,
+            },
+        )]
+        .into_iter()
+        .collect();
+
+        // Act
+        let fewer_micros = spent.without(30, 80).of(subject, Period::Daily);
+        let fewer_tokens = spent.without(200, 10).of(subject, Period::Daily);
+
+        // Assert
+        assert_eq!((fewer_micros.micros, fewer_micros.tokens), (70, 0));
+        assert_eq!((fewer_tokens.micros, fewer_tokens.tokens), (0, 40));
+        let untouched = spent.of(subject, Period::Daily);
+        assert_eq!((untouched.micros, untouched.tokens), (100, 50));
+    }
+}

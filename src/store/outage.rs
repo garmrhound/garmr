@@ -665,6 +665,11 @@ mod tests {
         spent.of(alice().membership_id, Period::Daily).micros
     }
 
+    fn daily_tokens(outage: &Outage) -> i64 {
+        let spent = outage.lock().mirror.spent(&counters());
+        spent.of(alice().membership_id, Period::Daily).tokens
+    }
+
     #[test]
     fn starts_up_and_a_failure_marks_it_down() {
         // Arrange
@@ -749,6 +754,44 @@ mod tests {
         assert!(matches!(refused, Err(AdmitError::Exhausted { .. })));
         assert_eq!(daily_spent(&outage), 1_100_000);
         assert_eq!(outage.buffered(), 0);
+    }
+
+    #[test]
+    fn a_hold_memory_already_counts_is_judged_without_its_tokens_and_counted_once() {
+        // Arrange: 1,000 tokens a day and no dollar budget; a hold of 600
+        // tokens and $0.60 whose commit outcome is unknown, already counted.
+        let outage = Outage::new(16);
+        outage.counted(&counters(), 600_000, 600);
+        outage.mark_down(&"down");
+        let tokens_only = Check {
+            counters: counters(),
+            limits: vec![(
+                Limit {
+                    scope: BudgetScope::Developer,
+                    period: Period::Daily,
+                    micros: None,
+                    tokens: Some(1_000),
+                },
+                false,
+            )],
+        };
+        let held = Charge {
+            micros: Micros::new(600_000),
+            tokens: 600,
+        };
+
+        // Act
+        let admitted = outage.admit_counted(
+            &tokens_only,
+            Enforcement::Strict,
+            held,
+            Some(hold(ticket(600_000, true))),
+        );
+
+        // Assert: judged against what was spent before it, counted once.
+        assert_eq!(admitted.map(|judged| judged.over_limit), Ok(false));
+        assert_eq!(daily_tokens(&outage), 600, "counted once");
+        assert_eq!(daily_spent(&outage), 600_000);
     }
 
     #[test]

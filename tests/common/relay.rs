@@ -1,7 +1,7 @@
 //! A TCP relay that can be unplugged, to make a server look down, or upset
 //! a transaction's `COMMIT` (its answer late or lost, or the `COMMIT`
-//! itself never delivered), to make a commit's outcome unknown to the
-//! client.
+//! itself late or never delivered), to make a commit's outcome unknown to
+//! the client.
 
 use std::{
     net::SocketAddr,
@@ -39,6 +39,28 @@ pub enum AtCommit {
     /// The connection is cut before the `COMMIT` reaches Postgres, which
     /// rolls the transaction back.
     NeverSent,
+    /// The `COMMIT` (and everything after it on that connection) reaches
+    /// Postgres this late.
+    SentLate(Duration),
+    /// The `COMMIT`, and everything after it from the client, is dropped;
+    /// the connection to Postgres closes when the client's does, so
+    /// Postgres rolls the transaction back then.
+    Swallowed,
+    /// As `Swallowed`, but the connection to Postgres stays open after the
+    /// client's closes: Postgres sees a session idle in its transaction,
+    /// holding its locks, until it ends the session itself.
+    BlackHoled,
+}
+
+/// What to do with a chunk from the client.
+enum Sending {
+    /// Forward it, not before this instant.
+    At(Instant),
+    /// Cut the connection.
+    Cut,
+    /// Drop it and everything after it; when the client closes, close the
+    /// connection to Postgres too, or (`keep_open`) never.
+    Swallow { keep_open: bool },
 }
 
 /// The faults the relay applies, shared by every connection.
@@ -58,13 +80,23 @@ impl Faults {
         }
     }
 
-    /// Whether to cut the connection instead of sending this client chunk.
-    fn cut_before_sending(&mut self, chunk: &[u8]) -> bool {
-        let cut = self.at_commit == AtCommit::NeverSent && contains(chunk, COMMIT);
-        if cut {
-            self.start_stall();
+    /// What to do with this chunk from the client.
+    fn sending(&mut self, chunk: &[u8]) -> Sending {
+        let now = Instant::now();
+        if !contains(chunk, COMMIT) {
+            return Sending::At(now);
         }
-        cut
+        let sending = match self.at_commit {
+            AtCommit::Pass | AtCommit::AnswerLate(_) | AtCommit::AnswerLost => {
+                return Sending::At(now);
+            }
+            AtCommit::NeverSent => Sending::Cut,
+            AtCommit::SentLate(by) => Sending::At(now + by),
+            AtCommit::Swallowed => Sending::Swallow { keep_open: false },
+            AtCommit::BlackHoled => Sending::Swallow { keep_open: true },
+        };
+        self.start_stall();
+        sending
     }
 
     /// What to do with this answer from Postgres: `None` to cut the
@@ -82,7 +114,11 @@ impl Faults {
                     self.start_stall();
                     return None;
                 }
-                AtCommit::Pass | AtCommit::NeverSent => {}
+                AtCommit::Pass
+                | AtCommit::NeverSent
+                | AtCommit::SentLate(_)
+                | AtCommit::Swallowed
+                | AtCommit::BlackHoled => {}
             }
         }
         Some(
@@ -190,17 +226,33 @@ async fn forward(client: TcpStream, server: TcpStream, faults: Arc<Mutex<Faults>
     let (mut server_read, mut server_write) = server.into_split();
     let to_server = async {
         let mut buf = vec![0; CHUNK_BYTES];
+        // Set once a `COMMIT` is swallowed: whether to keep the connection
+        // to Postgres open after the client's closes.
+        let mut swallowing = None;
         while let Ok(n) = client_read.read(&mut buf).await {
             if n == 0 {
                 break;
             }
+            if swallowing.is_some() {
+                continue;
+            }
             let chunk = &buf[..n];
-            if faults.lock().unwrap().cut_before_sending(chunk) {
-                return Err(Cut);
+            let sending = faults.lock().unwrap().sending(chunk);
+            match sending {
+                Sending::At(not_before) => tokio::time::sleep_until(not_before).await,
+                Sending::Cut => return Err(Cut),
+                Sending::Swallow { keep_open } => {
+                    swallowing = Some(keep_open);
+                    continue;
+                }
             }
             if server_write.write_all(chunk).await.is_err() {
                 break;
             }
+        }
+        if swallowing == Some(true) {
+            // Postgres never hears that the client went.
+            std::future::pending::<()>().await;
         }
         let _ = server_write.shutdown().await;
         Ok(())

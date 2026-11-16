@@ -30,16 +30,18 @@
 //!
 //! **A commit with no answer.** Once a reservation's `COMMIT` is sent,
 //! giving up doesn't undo it. If no answer comes (past [`COMMIT_WAIT`], or
-//! the connection fails), admission asks Postgres on another connection
-//! whether that transaction committed: if it did, the request is admitted;
-//! if it rolled back, the failure stands as above. If nobody can say, the
-//! hold stays counted in memory, as Postgres may hold it (over-count,
-//! never under), and the failure stands.
+//! the connection fails), admission asks Postgres on another connection,
+//! from a small pool of its own, whether that transaction committed: if it
+//! did, the request is admitted; if it rolled back, the failure stands as
+//! above. If nobody can say, the hold stays counted in memory, as Postgres
+//! may hold it (over-count, never under), and the failure stands.
 
 use std::{sync::Arc, time::Duration};
 
 use futures_util::future::BoxFuture;
-use sqlx::{AssertSqlSafe, Connection, PgConnection, Postgres, Transaction, pool::PoolConnection};
+use sqlx::{
+    AssertSqlSafe, Connection, PgConnection, PgPool, Postgres, Transaction, pool::PoolConnection,
+};
 use time::{UtcDateTime, UtcOffset};
 
 use super::{
@@ -83,6 +85,27 @@ const RESOLVE_WAIT: Duration = Duration::from_secs(1);
 /// How long to wait before asking again about a transaction still in
 /// progress (its `COMMIT` may yet arrive, or its connection's end).
 const RESOLVE_POLL: Duration = Duration::from_millis(20);
+/// How much longer than the wait for a commit's answer and the lookup
+/// after it Postgres lets a reservation sit idle in its transaction.
+const IDLE_MARGIN: Duration = Duration::from_secs(1);
+
+/// How long a reservation's `COMMIT` waits for its answer: at least
+/// [`COMMIT_WAIT`], or the reservation's own `timeout` if longer.
+fn commit_wait(timeout: Duration) -> Duration {
+    timeout.max(COMMIT_WAIT)
+}
+
+/// How long Postgres lets a reservation sit idle in its transaction before
+/// it ends the session, which rolls the transaction back and releases the
+/// counters' locks. Without it, a `COMMIT` lost on a connection that never
+/// closes (a network that drops packets, a proxy that stalls) would hold
+/// the org's counters until the server's TCP keepalive noticed, turning
+/// every other reservation on them away. Longer than the gateway waits for
+/// the commit and asks about it, so a session is only ended once the
+/// gateway has given up on it.
+fn idle_limit(timeout: Duration) -> Duration {
+    commit_wait(timeout) + RESOLVE_WAIT + IDLE_MARGIN
+}
 
 /// Admits requests against the budgets in Postgres.
 pub struct PgBudgetGate {
@@ -91,10 +114,13 @@ pub struct PgBudgetGate {
     default_tool_uses: u64,
     /// The longest a reservation (or loose check) may take on the server.
     timeout: Duration,
-    /// `BEGIN` with `timeout` as the statement and lock timeouts: one round
-    /// trip instead of two.
+    /// `BEGIN` with `timeout` as the statement and lock timeouts, and
+    /// [`idle_limit`] as the idle-in-transaction one: one round trip.
     begin: String,
     outage: Arc<Outage>,
+    /// Where admission asks whether a commit that got no answer went
+    /// through: never behind admissions queueing for `store`'s pool.
+    lookups: PgPool,
 }
 
 impl PgBudgetGate {
@@ -107,11 +133,12 @@ impl PgBudgetGate {
         outage: Arc<Outage>,
     ) -> Self {
         Self {
+            lookups: store.lookup_pool(RESOLVE_WAIT),
             store,
             cache,
             default_tool_uses,
             timeout,
-            begin: begin_with_timeouts(timeout),
+            begin: begin_with_timeouts(timeout, idle_limit(timeout)),
             outage,
         }
     }
@@ -287,7 +314,7 @@ impl PgBudgetGate {
         // it again).
         let (micros, tokens) = (charge.micros.get(), charge.tokens_stored());
         self.outage.counted(&check.counters, micros, tokens);
-        let wait = self.timeout.max(COMMIT_WAIT);
+        let wait = commit_wait(self.timeout);
         let unanswered = match tokio::time::timeout(wait, tx.commit()).await {
             Ok(Ok(())) => return Ok(judged),
             Ok(Err(error)) if rolled_back(&error) => {
@@ -337,11 +364,12 @@ impl PgBudgetGate {
     }
 
     /// What became of transaction `xact`, whose `COMMIT` got no answer:
-    /// asked on another connection, again while it is still in progress
-    /// (its `COMMIT` may yet arrive), all within [`RESOLVE_WAIT`].
+    /// asked on another connection (from the lookup pool), again while it
+    /// is still in progress (its `COMMIT` may yet arrive), all within
+    /// [`RESOLVE_WAIT`].
     async fn commit_outcome(&self, xact: &str) -> Outcome {
         let deadline = tokio::time::Instant::now() + RESOLVE_WAIT;
-        let mut conn = match tokio::time::timeout_at(deadline, self.store.pool().acquire()).await {
+        let mut conn = match tokio::time::timeout_at(deadline, self.lookups.acquire()).await {
             Ok(Ok(conn)) => conn,
             Ok(Err(error)) => {
                 tracing::warn!(%error, "cannot ask whether a budget reservation committed");
@@ -840,3 +868,7 @@ fn unavailable(error: &dyn std::fmt::Display) -> AdmitError {
     tracing::warn!(%error, "budget store unavailable; refusing the request");
     AdmitError::StoreUnavailable
 }
+
+#[cfg(test)]
+#[path = "gate_tests.rs"]
+mod tests;
