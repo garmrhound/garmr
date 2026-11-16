@@ -13,7 +13,7 @@ use sqlx::{
 use uuid::Uuid;
 
 use crate::{
-    harness::{self, Answer, Gateway, scalar, send_one},
+    harness::{self, Answer, Gateway, one_at_a_time, scalar, send_one},
     tenants::{self, DOLLAR},
 };
 
@@ -40,6 +40,7 @@ async fn a_backed_up_settlement_queue_turns_requests_away_instead_of_losing_spen
     connect: PgConnectOptions,
 ) {
     // Arrange: a loose org whose counters exist (one request settled).
+    let _load = one_at_a_time().await;
     let upstream = harness::anthropic(Answer::Usage { percent: 100 }).await;
     let config = harness::config_with(&upstream.uri(), &format!("settle_queue_entries = {QUEUE}"));
     let pool = harness::pool(options, connect, &config).await;

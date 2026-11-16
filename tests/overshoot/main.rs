@@ -3,7 +3,9 @@
 //! router, Postgres gate and ledger writer against a fake Anthropic.
 //!
 //! Each `#[sqlx::test]` gets a fresh database with every migration applied.
-//! Needs the compose Postgres (`docker compose up -d postgres`).
+//! Needs the compose Postgres (`docker compose up -d postgres`). The
+//! scenarios run one at a time (`harness::one_at_a_time`), whatever
+//! `--test-threads` says: each loads the machine on its own.
 
 mod agent;
 mod backlog;

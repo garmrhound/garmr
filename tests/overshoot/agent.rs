@@ -6,7 +6,7 @@ use garmr::policy::{BudgetExhausted, Enforcement};
 use sqlx::postgres::{PgConnectOptions, PgPoolOptions};
 
 use crate::{
-    harness::{self, Answer, Gateway, send_one},
+    harness::{self, Answer, Gateway, one_at_a_time, send_one},
     tenants::{self, DOLLAR},
 };
 
@@ -22,6 +22,7 @@ async fn a_spent_agent_is_refused_for_good_with_an_error_sdks_do_not_retry(
     connect: PgConnectOptions,
 ) {
     // Arrange
+    let _load = one_at_a_time().await;
     let upstream = harness::anthropic(Answer::Usage { percent: 100 }).await;
     let config = harness::config(&upstream.uri());
     let pool = harness::pool(options, connect, &config).await;
@@ -72,6 +73,7 @@ async fn under_alert_an_agent_runs_on_past_its_cap_flagged(
     connect: PgConnectOptions,
 ) {
     // Arrange
+    let _load = one_at_a_time().await;
     let upstream = harness::anthropic(Answer::Usage { percent: 100 }).await;
     let config = harness::config(&upstream.uri());
     let pool = harness::pool(options, connect, &config).await;

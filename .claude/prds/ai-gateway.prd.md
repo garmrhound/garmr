@@ -440,7 +440,8 @@ The design inputs for 4b and 5 are already in this PRD: Developer experience, Ar
 
 **Test infrastructure**
 - `#[sqlx::test]` names its databases after the test path, so several worktrees running `cargo test` against one Postgres collide: sqlx's cleanup at test-binary start drops other runs' `_sqlx_test` databases (SQLSTATE 55006, or 23505), failing `settle_pg` and others at setup. Give each worktree its own master database (CLAUDE.md, Commands), or run one at a time. CI is unaffected (one run per job).
-- `overshoot` `fleet::a_strict_fleet_is_admitted_settled_and_accounted_for` fails under heavy machine load: an outage is declared and buffered writes are lost at shutdown. It passed on a quiet machine.
+- [x] `overshoot` failed on every CI run (GitHub's private-repo runners have 2 vCPUs): fixed on `ci/green` (2026-11-16; the 4b plan's Progress, "CI green"). The scenarios run one at a time, the sender retries retryable 503s as SDKs do, and the fleet's checks allow the designed outage path while still requiring every admitted request to settle. Reproduced and checked in a 2-CPU Linux container. Not yet seen green on GitHub itself: check the first run after the push.
+- Product follow-ups from that diagnosis are in the 4b plan's Review follow-ups: the outage buffer replays one write at a time (about 140 a second on CI), a settlement can be dropped when busy writes are followed by a passing probe, and one slow acquire plus one failed probe marks the store down.
 
 **Found while testing on Cloud SQL (2026-11-15)**
 - The request that finds the store down took about 2 s to fail, though `database.reserve_timeout_ms` is 250. Waiting on a connection whose other end has gone seems to take longer than that timeout. Look at it in Wave 2 or milestone 7's hardening: it bounds how long clients wait at the start of an outage.
