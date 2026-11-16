@@ -301,7 +301,7 @@ Keep lines under 80 columns, in the style of the existing text.
 - The spec keeps old names on purpose, for the aliases read until Garmr 1.0. At ae8275e the scan's `OLD_TOKENS` match 17 lines. Today's rule, a line that says "deprecated", already lets 4 through: 38, 847, 942 and 1002.
 - Add two rules, for this file only. Work them out from indentation; don't add a YAML crate.
   1. Inside a block scalar (`description: |`), a line may keep an old name when its paragraph, or its `- ` list item, says "deprecated". At ae8275e: 39, 41, 42 and 43 (the info description's bullet about members) and 943 (`BudgetScopeInput`).
-  2. Elsewhere, a line may keep an old name when its own node says `deprecated: true`: the key on that line, and every line below it that is indented deeper. At ae8275e: the two deprecated paths (184, `/admin/v1/orgs/{id}/developers:`, and 244, `/admin/v1/developers/{id}:`) and the two deprecated properties (852, `developer_id:`, and 1017, `on_unknown_model:`).
+  2. Elsewhere, a line may keep an old name when its own node contains a `deprecated: true` line at any depth. A node is the line plus every following line indented deeper than it. That covers the deprecated path keys, whose `deprecated: true` sits two levels down under `get:` or `patch:`. Don't look at ancestors, so a new one-line `developer_id: { type: string }` beside a deprecated sibling is still flagged. Add one unit test where the old name is on a path-like key whose `deprecated: true` is two levels down. At ae8275e: the two deprecated paths (184, `/admin/v1/orgs/{id}/developers:`, and 244, `/admin/v1/developers/{id}:`) and the two deprecated properties (852, `developer_id:`, and 1017, `on_unknown_model:`).
 - Look no further up than the line's own node. A parent such as `properties:` holds properties that aren't deprecated, so a new `developer_id` beside `on_unknown_model` must still be flagged.
 - Four lines are left that no rule explains. Put them in a short, commented list of exact line texts, trimmed, matched by text rather than line number:
   - `- required: [developer_id]` (`NewMembership`'s `oneOf`)
@@ -452,8 +452,8 @@ Keep lines under 80 columns, in the style of the existing text.
 **What to change.**
 - In `docs/admin-api.md`, under "Naming things in a path" (line 49), add two points beside the bullet that says key labels are unique only in their membership:
   - **Revoked keys.** A key label is looked up across every key, revoked ones included (`key_id` in `src/admin/lookup.rs`, line 128, filters nothing out). So if keys in two memberships are both called `laptop`, the name is `409 ambiguous` even when one of them is revoked: use the key's id. A revoked key can still be named by its label. Inside one membership a label can't be used again, revoked or not (`keys_label_unique` in `migrations/0001_control_plane.sql`). That includes a membership that was removed and added back: it keeps its id, so its revoked keys keep their labels.
-  - **Policy reads.** `GET /orgs/{id}/policy` by id answers from the gateway's memory, so it works while Postgres is down. By slug, it reads Postgres first to find the org. `GET /teams/{id}/policy` always reads Postgres (`org_policy` and `team_policy` in `src/admin_api/reads.rs`).
-- Optional: the same notes in `org_policy`'s and `team_policy`'s doc comments.
+  - **Policy reads.** `GET /orgs/{id}/policy` by id answers from the gateway's memory and needs no database once the caller is authenticated. With the bootstrap token that works while Postgres is down; with an admin key it does not, because the key is looked up in Postgres first (`identify` in `src/admin_api/auth.rs`). By slug, it reads Postgres first to find the org. `GET /teams/{id}/policy` always reads Postgres (`org_policy` and `team_policy` in `src/admin_api/reads.rs`).
+- Optional: the same notes, with the same wording about the bootstrap token and admin keys, in `org_policy`'s and `team_policy`'s doc comments.
 - Don't change any behaviour.
 
 **How to test it.** `cargo test --test vocabulary`. If you edit `reads.rs`, also `cargo test --lib admin_api::reads`.
@@ -475,7 +475,7 @@ Keep lines under 80 columns, in the style of the existing text.
 - **Postgres.** sqlx 0.9.0, with `tls-rustls-aws-lc-rs`, checks against Mozilla's roots compiled into the binary (`webpki-roots` 1.0.11), plus any CA that `sslrootcert` in `DATABASE_URL` names. The system store isn't used.
 
 Verify each claim before writing it:
-- `cargo tree -e normal -i rustls-platform-verifier` and `cargo tree -e normal -i webpki-roots` show which crate brings each one in.
+- `cargo tree -e normal -i rustls-platform-verifier` and `cargo tree -e normal -i webpki-roots` show which crate brings each one in. For the Linux-only crates add `--target all`: `cargo tree --target all -e normal -i rustls-native-certs` and `cargo tree --target all -e normal -i openssl-probe` (without it, a non-Linux host prints nothing).
 - The docs for the exact versions in `Cargo.lock` say how each store is found. On Linux, check whether `SSL_CERT_FILE` and `SSL_CERT_DIR` are honoured.
 
 Then say what an operator does:
