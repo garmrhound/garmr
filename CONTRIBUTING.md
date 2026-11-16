@@ -2,6 +2,8 @@
 
 Thank you for helping. This page says how a change gets in.
 
+New here? Start with [your first contribution](docs/first-contribution.md).
+
 - Found a security problem? Don't open an issue. Follow [SECURITY.md](SECURITY.md).
 - Everyone here follows the [code of conduct](CODE_OF_CONDUCT.md).
 - How decisions are made, and who makes them: [GOVERNANCE.md](GOVERNANCE.md) and [MAINTAINERS.md](MAINTAINERS.md).

@@ -1,0 +1,10 @@
+# Blank issues are off, so every report starts from a form or from one of the
+# links below. GitHub applies this file once it is on the default branch.
+blank_issues_enabled: false
+contact_links:
+  - name: Report a security problem
+    url: https://github.com/garmrhound/garmr/security
+    about: Report it privately, as SECURITY.md describes. Never open a public issue for a vulnerability.
+  - name: Your first contribution
+    url: https://github.com/garmrhound/garmr/blob/main/docs/first-contribution.md
+    about: New here? The guide covers setting up, running the tests and sending a change.

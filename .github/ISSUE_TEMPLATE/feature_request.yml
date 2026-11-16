@@ -1,0 +1,57 @@
+name: Feature request
+description: Suggest a change or a new capability
+title: "[Feature]: "
+labels: ["enhancement"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Start with the problem. A proposal is easier to judge once everyone agrees what is missing or wrong.
+
+        Garmr's roadmap is the roadmap section of the README, and the milestones in the PRD (`.claude/prds/ai-gateway.prd.md`). Say where your idea fits, or that it fits nowhere yet.
+
+        A change to a recorded decision needs a new ADR. Accepted ADRs are not edited. The ADRs are in https://github.com/garmrhound/garmr/tree/main/docs/adr
+
+  - type: textarea
+    id: problem
+    attributes:
+      label: The problem
+      description: What can't you do today, or what goes wrong? Who runs into it, and how often?
+    validations:
+      required: true
+
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposal
+      description: What should Garmr do? Keep it small, and say what you would leave out.
+    validations:
+      required: true
+
+  - type: textarea
+    id: roadmap
+    attributes:
+      label: Where it fits on the roadmap
+      description: The milestone or roadmap item it belongs to, or "none".
+    validations:
+      required: false
+
+  - type: dropdown
+    id: decision
+    attributes:
+      label: Does it change a recorded decision?
+      description: A recorded decision is one of the ADRs. If your change alters one, the new ADR is part of the change.
+      options:
+        - "No"
+        - "Yes, and I will write the new ADR"
+        - "Not sure"
+    validations:
+      required: true
+
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: Alternatives you considered
+      description: Other ways to solve the problem, and why you did not pick them.
+    validations:
+      required: false

@@ -1,0 +1,95 @@
+name: Bug report
+description: Report something Garmr gets wrong
+title: "[Bug]: "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for reporting this. Search the open issues first, in case it is already known.
+
+        **Never paste a real key, token, prompt or response.** Garmr's own log never contains them, but what you copy from your shell, your config or your client might. Replace them with made-up values before you submit.
+
+  - type: textarea
+    id: garmr-version
+    attributes:
+      label: Garmr version
+      description: Paste the output of `garmr version`. It shows the version, the commit and each price catalog's version.
+    validations:
+      required: true
+
+  - type: dropdown
+    id: store-mode
+    attributes:
+      label: Store mode
+      description: Durable means DATABASE_URL is set, so keys, budgets and spend live in Postgres. Ephemeral means it is not set, so they live in memory and are lost on restart. The startup banner says which one is running.
+      options:
+        - Durable (Postgres)
+        - Ephemeral (in memory)
+    validations:
+      required: true
+
+  - type: dropdown
+    id: wire-format
+    attributes:
+      label: Wire format
+      description: The route you called. POST /v1/messages uses anthropic_messages, and POST /v1/chat/completions uses openai_chat.
+      options:
+        - anthropic_messages (POST /v1/messages)
+        - openai_chat (POST /v1/chat/completions)
+        - Not sure, or the route is not one of these
+    validations:
+      required: true
+
+  - type: input
+    id: provider-slug
+    attributes:
+      label: Provider slug
+      description: The slug of the [[providers]] entry that served the request, or none if no provider did. Do not include its base URL or any key.
+      placeholder: openai
+    validations:
+      required: true
+
+  - type: textarea
+    id: what-happened
+    attributes:
+      label: What happened?
+      description: What did Garmr do, and what did your client see? Include the status code and the error body, if there was one.
+    validations:
+      required: true
+
+  - type: textarea
+    id: expected
+    attributes:
+      label: What did you expect?
+      description: What should have happened instead, and why?
+    validations:
+      required: true
+
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to reproduce
+      description: Numbered steps that someone else can follow. Use a made-up key and made-up prompts. Say which config file you used, and paste its provider section with keys removed, if it matters.
+      placeholder: |
+        1. Start Garmr with ...
+        2. Send a request with ...
+    validations:
+      required: true
+
+  - type: textarea
+    id: logs
+    attributes:
+      label: Logs
+      description: Garmr writes its log as JSON lines on stdout. Its startup banner goes to stderr. Paste the lines around the problem, and remove any key, token, prompt or response first.
+      render: json
+    validations:
+      required: false
+
+  - type: checkboxes
+    id: scrubbed
+    attributes:
+      label: Before you submit
+      options:
+        - label: I have removed keys, tokens, prompts and responses from everything I pasted into this issue.
+          required: true
