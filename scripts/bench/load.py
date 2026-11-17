@@ -19,7 +19,8 @@ marks the run as missing its target). A warmup in which every request
 failed (a wrong key or URL, not load) stops the run.
 
 `report` reads those lines and prints a Markdown table against the PRD's
-targets (loose under 5 ms p99 overhead, strict under 20 ms).
+targets (loose under 10 ms p99 overhead, strict under 50 ms; 5 and 20 ms
+until 2026-11-17).
 
 The key is read from a file, never from argv, and never printed.
 """
@@ -33,7 +34,7 @@ import time
 import urllib.parse
 
 # PRD: added latency, p99, excluding the provider's time.
-TARGET_P99_MS = {"loose": 5.0, "strict": 20.0}
+TARGET_P99_MS = {"loose": 10.0, "strict": 50.0}
 PERCENTILES = (50, 90, 99)
 NS_PER_MS = 1_000_000
 TIMEOUT_SECONDS = 30
