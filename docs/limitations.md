@@ -45,7 +45,7 @@ What Garmr doesn't do yet, and where it is weaker than it may look. Read this be
 
 These are on the roadmap or parked, not hidden:
 
-- **Single sign-on and roles** for the admin API (milestone 6b), verified end users (milestone 6) and a web console (milestone 14).
+- **Verified end users and IdP tokens** (milestone 6). Single sign-on with roles and a web console are not planned for this project: they are planned for a separate commercial add-on (see [GOVERNANCE.md](../GOVERNANCE.md#commitments)).
 - **Rate limits per key** (milestone 5b).
 - **TLS on Garmr's own listeners, leases for several instances and a Helm chart** (milestone 7). Platform-specific deployment beyond a generic container comes later; see [platforms](platforms.md) for the gotchas today.
 - **Amazon Bedrock, Google Vertex AI, Azure OpenAI and translation between the two API formats** (milestone 8).
