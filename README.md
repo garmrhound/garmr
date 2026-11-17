@@ -402,7 +402,7 @@ Re-prioritised 2026-11-15 after persona reviews; the full table is in the PRD.
 4. A second provider: OpenAI-compatible upstreams (OpenAI, vLLM and Ollama) *(done)*
 4b. First run and developer experience: an ephemeral mode with no database, a container contract (`$PORT`, readiness, SIGTERM), releases, `garmr init`, `garmr check`, `GET /v1/models`, stable refusal codes, and a rewritten README *(done)*
 5. Modular architecture: a request kernel, policies (budgets and rate limits per key) and callouts for your own code
-6. Identity and attribution: verified end users (JWT), SSO for people, and RBAC with cost centres
+6. Identity and attribution: IdP token validation, verified end users (JWT), per-group model allowlists, cost centres and read-only admin keys
 7. Production hardening: TLS and mTLS, egress proxies, multi-instance with leases, a Helm chart
 8. Provider reach: Amazon Bedrock, Google Vertex AI, Azure OpenAI and cross-format translation
 9. Audit logging and OpenTelemetry export
@@ -410,7 +410,7 @@ Re-prioritised 2026-11-15 after persona reviews; the full table is in the PRD.
 11. Declarative control plane: `garmr apply` from files, with diffs and two-person approval
 12. Routing strategies, fallback and a cheaper-model action
 13. Provider reconciliation and chargeback export
-14. A web UI for the admin API
+14. *(moved out: an admin UI is planned for the commercial add-on, built on the public admin API; see [ADR 0008](docs/adr/0008-open-source-promise-and-commercial-add-on.md))*
 15. Deployment and scale-out: optional separate gateway and admin images, multi-region and data-residency guidance
 16. Back-pricing forwarded usage recorded at $0 (`unpriced`) once its model has a price
 17. MCP gateway
@@ -419,7 +419,7 @@ Parked: semantic caching, prompt management, ID-JAG, A2A proxying, and the CLI b
 
 ## Contributing
 
-Contributions are welcome under the DCO (sign off each commit with `git commit -s`); see [CONTRIBUTING.md](CONTRIBUTING.md) and the [code of conduct](CODE_OF_CONDUCT.md). Report vulnerabilities privately, as [SECURITY.md](SECURITY.md) says. Governance and maintainers: [GOVERNANCE.md](GOVERNANCE.md), [MAINTAINERS.md](MAINTAINERS.md). AI-assisted contributions: [docs/ai-assistance.md](docs/ai-assistance.md). Design decisions are in [`docs/adr/`](docs/adr/README.md), including the proposed `[[extensions]]` draft (ADR 0005).
+Contributions are welcome under the DCO (sign off each commit with `git commit -s`); see [CONTRIBUTING.md](CONTRIBUTING.md) and the [code of conduct](CODE_OF_CONDUCT.md). Report vulnerabilities privately, as [SECURITY.md](SECURITY.md) says. Governance and maintainers: [GOVERNANCE.md](GOVERNANCE.md), [MAINTAINERS.md](MAINTAINERS.md). AI-assisted contributions: [docs/ai-assistance.md](docs/ai-assistance.md). Design decisions are in [`docs/adr/`](docs/adr/README.md), including the proposed `[[extensions]]` draft (ADR 0005) and why the open list and the commercial add-on are drawn where they are (ADR 0008).
 
 What stays open, permanently, is everything needed to enforce and audit spend: dollar and token budgets at every level (org, team, member, end user), hard and soft caps, the ledger and the audit log of admin changes, pricing and overrides, routing and fallback, rate limits, caller identity needed to enforce budgets (gateway keys and IdP token validation), the admin API with full and read-only admin keys, metrics and export, and the extension contract. A commercial add-on product exists alongside Garmr. It lives in a separate repository, is built only on Garmr's public extension contract and public APIs, and the open-source gateway never depends on it. Single sign-on with roles and an admin UI are planned for the add-on. Nothing on the list above will be taken out or held back.
 

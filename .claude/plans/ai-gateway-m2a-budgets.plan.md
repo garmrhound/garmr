@@ -47,6 +47,7 @@ Keys, budgets, policies and price overrides live in Postgres.
 **Out**
 - 2b: single sign-on and roles, the `garmr admin` CLI, budget import.
 - 2c: the UI.
+- *(Note, 2026-11-17: single sign-on with roles and the UI are now planned for the commercial add-on, not this project; [ADR 0008](../../docs/adr/0008-open-source-promise-and-commercial-add-on.md).)*
 - M3: remaining-budget headers, the "my budget" endpoint, Prometheus.
 - M4: leases and several instances.
 - Catalog layer 2 (signed and fetched).

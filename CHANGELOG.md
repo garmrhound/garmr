@@ -35,6 +35,10 @@ The first release. Garmr is a lean LLM gateway in Rust that puts dollar and toke
 - [The gateway audit](docs/audit.md) (`scripts/audit/run.sh`): rerunnable against a stub provider, it measures hard-cap overshoot and recorded against true cost. [Benchmarks](docs/benchmarks.md) (`scripts/bench/run.sh`) measure the latency Garmr adds.
 - Docs on the architecture, request flows, usage accounting, the data model and operations, a [glossary](docs/glossary.md), and a guide to [your first contribution](docs/first-contribution.md).
 
+**The project**
+
+- Apache-2.0, contributions under the DCO with no CLA, and [GOVERNANCE.md](GOVERNANCE.md)'s commitments: what stays open permanently (everything needed to enforce and audit spend, listed there), no telemetry, and the name. Single sign-on with roles and an admin UI are planned for a separate commercial add-on that Garmr never depends on ([ADR 0008](docs/adr/0008-open-source-promise-and-commercial-add-on.md)).
+
 ### Deprecated
 
 These old names are still read, with a warning, until Garmr 1.0. A file or request body that spells one name both ways is refused. See [deprecations](docs/deprecations.md).
