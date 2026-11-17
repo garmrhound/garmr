@@ -19,7 +19,7 @@ Matching a real invoice isn't shown yet: the audit compares Garmr with an indepe
 
 **Built with Claude Code.** Much of Garmr's code, tests and docs is written with Claude Code, Anthropic's coding agent, and the maintainer decides what goes in. Tests come first, and cover about 97% of lines; CI fails below 80%. Every change then gets two independent reviews, one for Rust and one for security, each by a separate review agent, and every finding is checked against the code before it is fixed or recorded as deferred. The rules for contributions, AI-assisted or not, are in [AI assistance](docs/ai-assistance.md).
 
-> **Status: before 1.0.** Milestones 1 to 4 are complete (budgets, admin keys, visibility, OpenAI-compatible providers), and 4b (first run and developer experience) is in progress. Read [limitations](docs/limitations.md) before deploying.
+> **Status: before 1.0.** Milestones 1 to 4b are complete (budgets, admin keys, visibility, OpenAI-compatible providers, and first run and developer experience). Read [limitations](docs/limitations.md) before deploying.
 
 ## Quick start
 
@@ -400,7 +400,7 @@ Re-prioritised 2026-11-15 after persona reviews; the full table is in the PRD.
 2. Dollar and token budgets per developer and team *(done: 2a budgets, 2b admin service keys)*
 3. Developer visibility: remaining budget in headers and an endpoint, metrics *(done)*
 4. A second provider: OpenAI-compatible upstreams (OpenAI, vLLM and Ollama) *(done)*
-4b. First run and developer experience: an ephemeral mode with no database, a container contract (`$PORT`, readiness, SIGTERM), releases, `garmr init`, `garmr check`, `GET /v1/models`, stable refusal codes, and a rewritten README *(in progress: ephemeral mode, `GET /v1/models` and the refusal codes are in)*
+4b. First run and developer experience: an ephemeral mode with no database, a container contract (`$PORT`, readiness, SIGTERM), releases, `garmr init`, `garmr check`, `GET /v1/models`, stable refusal codes, and a rewritten README *(done)*
 5. Modular architecture: a request kernel, policies (budgets and rate limits per key) and callouts for your own code
 6. Identity and attribution: verified end users (JWT), SSO for people, and RBAC with cost centres
 7. Production hardening: TLS and mTLS, egress proxies, multi-instance with leases, a Helm chart
