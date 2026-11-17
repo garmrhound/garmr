@@ -12,7 +12,7 @@ Running spend must:
 - **work across several instances** (milestone 4);
 - **reconcile with Anthropic's bill**, which needs a per-request record, not just totals;
 - **add little infrastructure.** LiteLLM needing both Postgres and Redis is a common complaint;
-- **stay off the request path's critical latency**: the PRD targets under 5 ms p99 added latency. *Update (2026-11-17): the targets are now a soft cap under 10 ms p99 and a hard cap under 50 ms p99, per request, one at a time ([benchmarks](../benchmarks.md)); the 5 ms figure is kept as it stood when this was decided.*
+- **stay off the request path's critical latency**: the PRD targets under 5 ms p99 added latency. *Update (2026-11-17): the targets were raised to a soft cap under 10 ms p99 and a hard cap under 50 ms p99 (from 5 ms and 20 ms), per request, one request at a time on a budget (the PRD's Success Metrics, [benchmarks](../benchmarks.md)); the 5 ms figure is kept as it stood when this was decided.*
 
 The control plane ([ADR 0003](0003-control-plane-admin-api.md)) already needs a database, so spend can share it.
 

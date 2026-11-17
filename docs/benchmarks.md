@@ -7,7 +7,7 @@ How much latency Garmr adds to a request, measured so anyone can rerun it. The P
 | `loose` (soft cap: refuse only a used-up budget) | under 10 ms |
 | `strict` (hard cap: a durable reservation in Postgres before sending) | under 50 ms |
 
-**Changed 2026-11-17.** The targets were 5 ms (soft cap) and 20 ms (hard cap) until 17 November 2026, when they were set to 10 ms and 50 ms. The results below are unchanged; their Target and Met columns, and the notes under them, now judge them against the new targets.
+**Changed 2026-11-17.** The targets were raised on 2026-11-17 from 5 ms (soft cap) and 20 ms (hard cap), because the gateway's overhead is small against LLM call times (the PRD's Success Metrics). The results below are unchanged; their Target and Met columns, and the notes under them, now judge them against the new targets.
 
 This is not a CI gate yet: milestone 5 adds one.
 
