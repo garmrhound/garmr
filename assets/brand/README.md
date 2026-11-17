@@ -11,7 +11,7 @@ The mark is a letter G turned so its opening faces down. It forms a cave mouth w
 | `garmr-mark-on-light.svg` | The mark alone on a light background. |
 | `garmr-mark-on-dark.svg` | The mark alone on a dark background. |
 | `garmr-avatar.svg`, `garmr-avatar-512.png` | The square avatar for GitHub and social accounts. |
-| `favicon.svg`, `favicon.ico`, `favicon-32.png`, `favicon-180.png` | Browser tab and home-screen icons for a docs site or the admin UI. |
+| `favicon.svg`, `favicon.ico`, `favicon-32.png`, `favicon-180.png` | Browser tab and home-screen icons for a docs site. |
 | `garmr-social-preview.png` (and `.svg`) | The 1280 × 640 image GitHub shows when the repository is shared. |
 | `garmr-logo-on-*.png`, `garmr-mark-on-*-512.png` | PNG copies for places that don't take SVG. They have transparent backgrounds. |
 
