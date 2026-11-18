@@ -44,6 +44,8 @@ A **control plane**, made of an admin API and Postgres, holds organisations, tea
 
 **Update (2026-11-06).** The roadmap was re-prioritised around any provider behind one budget model, with API keys as the security model for now. Milestone 2b ships **admin service keys** instead: issued and revoked through the admin API, each named in the audit log (`admin-key:<name>`). An admin key can do everything the bootstrap token can except issue admin keys: only the bootstrap token issues them, so a leaked key can't mint a replacement, while any admin key can revoke one, so a leak can be shut off without the bootstrap token. SSO, roles, the CLI and budget import are parked until after the admin UI (milestone 12). See the PRD's milestone table.
 
+**Update (2026-11-17).** Single sign-on, roles and the web UI are no longer planned for this project: they are planned for the commercial add-on ([ADR 0008](0008-open-source-promise-and-commercial-add-on.md)). The rest of this record stands.
+
 ## Consequences
 
 - Budgets and keys change live, and revoking a key no longer needs a restart.
