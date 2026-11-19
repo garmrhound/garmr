@@ -4,6 +4,7 @@
 #
 #   scripts/first-run.sh            # clones this checkout's HEAD (file://)
 #   scripts/first-run.sh SOURCE     # clones SOURCE, a path or URL
+#   scripts/first-run.sh --check-readme [FILE]   # only checks the README
 #
 # The quickstart (keep these three lines equal to the README's):
 #
@@ -38,6 +39,28 @@ QUICKSTART=(
 )
 GATEWAY="http://127.0.0.1:8080"
 CONFIG_IN_CONTAINER="/etc/garmr/first-run.toml"
+
+# check_readme FILE: every QUICKSTART line is a whole line of FILE.
+check_readme() {
+  local line
+  for line in "${QUICKSTART[@]}"; do
+    if ! grep -Fqx -- "$line" "$1"; then
+      echo "FAIL: $1's quickstart no longer has the line '$line': keep QUICKSTART equal to it" >&2
+      return 1
+    fi
+  done
+}
+
+# --check-readme [FILE]: only the README comparison, with no Docker, clone
+# or network (FILE defaults to this checkout's README.md). CI's docs-scans
+# job runs it, so a README-only change, which skips the First run job, is
+# still held to the tested quickstart. scripts/first-run-test.sh tests it.
+if [[ "${1:-}" == --check-readme ]]; then
+  readme="${2:-$(git -C "$(dirname "$0")" rev-parse --show-toplevel)/README.md}"
+  check_readme "$readme"
+  echo "README quickstart matches QUICKSTART"
+  exit 0
+fi
 
 for tool in git docker python3 curl; do
   command -v "$tool" >/dev/null || { echo "FAIL: $tool is needed" >&2; exit 1; }
@@ -155,10 +178,7 @@ clone="${QUICKSTART[0]}"
 rest="${clone#"git clone $UPSTREAM_URL"}"
 [[ "$rest" != "$clone" ]] || fail "the clone line no longer starts with git clone $UPSTREAM_URL"
 step "git clone $(printf '%q' "$source") garmr$rest"
-for line in "${QUICKSTART[@]}"; do
-  grep -Fqx -- "$line" README.md \
-    || fail "README.md's quickstart no longer has the line '$line': keep QUICKSTART equal to it"
-done
+check_readme README.md || fail "README.md and QUICKSTART differ"
 start_stub
 
 # 2. Build, timed on its own.

@@ -8,10 +8,13 @@
 # .claude/), whether a pull request or a push to main, skips the full Rust
 # jobs: `changes` decides, from the pull request's diff or the push's, and
 # `ci` counts a skipped job as passed. It runs `docs-scans` instead, the two
-# tests that scan the docs (tests/vocabulary.rs, tests/deployment_docs.rs),
-# so a documentation change is checked before it merges and again on main.
-# The Mermaid diagrams are checked either way. Anything `changes` can't
-# classify runs everything.
+# tests that scan the docs (tests/vocabulary.rs, tests/deployment_docs.rs)
+# and the README's quickstart against the one First run tests
+# (scripts/first-run.sh --check-readme), so a documentation change is checked
+# before it merges and again on main. The Mermaid diagrams are checked either
+# way. Anything `changes` can't classify runs everything. So a green `ci` on
+# a docs-only push to main does not mean the full suite ran on that commit:
+# it ran on the last commit that changed code.
 #
 # A draft pull request runs only `changes`, the diagrams and `ci`: marking it
 # ready for review (`ready_for_review`) starts the full run, whose `CI`
@@ -74,6 +77,10 @@ jobs:
           persist-credentials: false
       - name: Test the decision
         run: scripts/ci-changes-test.sh
+      # Here, not in docs-scans: a change to first-run.sh is code, which
+      # skips docs-scans, and this job always runs.
+      - name: Test the README check
+        run: scripts/first-run-test.sh
       - name: Decide which jobs run
         id: diff
         env:
@@ -248,6 +255,9 @@ jobs:
         with:
           key: docs-scans
           save-if: ${{ github.ref == 'refs/heads/main' }}
+      # The First run job, skipped here, makes the same comparison.
+      - name: The README's quickstart is the tested one
+        run: scripts/first-run.sh --check-readme
       - run: cargo test --locked --test vocabulary --test deployment_docs
 
   diagrams:
@@ -297,8 +307,9 @@ jobs:
 
   # One status for branch protection to require: green only when every
   # check above is, a skipped one (a documentation-only change skips the
-  # full Rust jobs, a draft skips the docs scans too) counting as green. `changes` is listed too: if it fails,
-  # every job behind it is skipped, and the failure must still show here.
+  # full Rust jobs, a draft skips the docs scans too) counting as green.
+  # `changes` is listed too: if it fails, every job behind it is skipped,
+  # and the failure must still show here.
   # A failed or cancelled job is never green.
   ci:
     name: CI

@@ -75,6 +75,16 @@ merge_pr "$code" .github/workflows/ci.yml
 expect "a workflow counts as code" "true false" GITHUB_EVENT_NAME=pull_request
 merge_pr "$code" "docs/odd name é.md"
 expect "a path git quotes counts as code" "true false" GITHUB_EVENT_NAME=pull_request
+# A rename lists both paths, so code moved into docs/ is still code.
+git_ checkout -q --detach "$code"
+git_ checkout -q -b "pr$RANDOM"
+mkdir -p "$work/repo/docs"
+git_ mv src/lib.rs docs/lib.md
+git_ commit -q -m "move code into docs"
+moved="$(git_ rev-parse HEAD)"
+git_ checkout -q --detach "$code"
+git_ merge -q --no-ff --no-edit "$moved"
+expect "code moved into docs/ counts as code" "true false" GITHUB_EVENT_NAME=pull_request DRAFT=false
 merge_pr "$code" src/main.rs
 expect "a draft runs neither" "false false" GITHUB_EVENT_NAME=pull_request DRAFT=true
 

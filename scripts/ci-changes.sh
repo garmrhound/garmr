@@ -61,7 +61,9 @@ if [ -z "$base" ]; then
 fi
 
 rust=false
-files="$(git diff --name-only "$base" HEAD)"
+# --no-renames: a move lists the old path as deleted and the new one as
+# added, so code moved into docs/ still counts as code.
+files="$(git diff --no-renames --name-only "$base" HEAD)"
 while IFS= read -r file; do
   [ -n "$file" ] || continue
   echo "changed: $file"
