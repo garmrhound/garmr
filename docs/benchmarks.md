@@ -1,11 +1,13 @@
 # Benchmarks
 
-How much latency Garmr adds to a request, measured so anyone can rerun it. The PRD's targets are for the gateway's own time, excluding the provider's:
+How much latency Garmr adds to a request, measured so anyone can rerun it. The PRD's targets are for the gateway's own time, excluding the provider's, per request, one request at a time on a budget, with a Postgres round trip of 1 ms or less:
 
 | Enforcement | Target (p99 added latency) |
 |---|---|
-| `loose` (soft cap: refuse only a used-up budget) | under 5 ms |
-| `strict` (hard cap: a durable reservation in Postgres before sending) | under 20 ms |
+| `loose` (soft cap: refuse only a used-up budget) | under 10 ms |
+| `strict` (hard cap: a durable reservation in Postgres before sending) | under 50 ms |
+
+**Changed 2026-11-17.** The targets were raised on 2026-11-17 from 5 ms (soft cap) and 20 ms (hard cap), because the gateway's overhead is small against LLM call times (the PRD's Success Metrics). The results below are unchanged; their Target and Met columns, and the notes under them, now judge them against the new targets.
 
 This is not a CI gate yet: milestone 5 adds one.
 
@@ -63,20 +65,20 @@ For numbers worth comparing, run it on an otherwise idle machine, twice, and che
 
 | Run | Format | Overhead p50 / p99 (ms), run 1 | Overhead p50 / p99 (ms), run 2 | Target | Met (both runs) |
 |---|---|---|---|---|---|
-| durable, strict | messages | 7.74 / 18.01 | 6.87 / 14.05 | < 20 | yes |
-| durable, strict | chat | 7.56 / 19.55 | 7.02 / 14.12 | < 20 | yes |
-| durable, loose | messages | 1.17 / 2.83 | 1.32 / 3.65 | < 5 | yes |
-| durable, loose | chat | 1.17 / 2.21 | 1.17 / 2.22 | < 5 | yes |
-| ephemeral, strict | messages | 0.06 / 0.10 | 0.05 / -0.10 | < 20 | yes |
-| ephemeral, strict | chat | 0.05 / -0.03 | 0.06 / -0.03 | < 20 | yes |
-| ephemeral, loose | messages | 0.04 / 0.12 | 0.06 / -0.05 | < 5 | yes |
-| ephemeral, loose | chat | 0.04 / 0.04 | 0.05 / -0.02 | < 5 | yes |
+| durable, strict | messages | 7.74 / 18.01 | 6.87 / 14.05 | < 50 | yes |
+| durable, strict | chat | 7.56 / 19.55 | 7.02 / 14.12 | < 50 | yes |
+| durable, loose | messages | 1.17 / 2.83 | 1.32 / 3.65 | < 10 | yes |
+| durable, loose | chat | 1.17 / 2.21 | 1.17 / 2.22 | < 10 | yes |
+| ephemeral, strict | messages | 0.06 / 0.10 | 0.05 / -0.10 | < 50 | yes |
+| ephemeral, strict | chat | 0.05 / -0.03 | 0.06 / -0.03 | < 50 | yes |
+| ephemeral, loose | messages | 0.04 / 0.12 | 0.06 / -0.05 | < 10 | yes |
+| ephemeral, loose | chat | 0.04 / 0.04 | 0.05 / -0.02 | < 10 | yes |
 
 No request failed in either run. The stub's own p99 was 0.8 to 1.4 ms.
 
 - **Every target was met in both runs.**
 - **The runs agree at p50:** within 0.9 ms for durable strict, 0.15 ms for durable loose and 0.02 ms for ephemeral.
-- **Durable strict's p99 moved between runs:** 18.0 and 19.6 ms in the first, 14.1 ms in the second. Both are under 20 ms, but the first run's margin is small. The p50 of about 7 ms is the hold's transaction, every round trip crossing Docker Desktop's VM.
+- **Durable strict's p99 moved between runs:** 18.0 and 19.6 ms in the first, 14.1 ms in the second. All are well under 50 ms (against the old 20 ms target, the first run's margin was 0.45 ms). The p50 of about 7 ms is the hold's transaction, every round trip crossing Docker Desktop's VM.
 - **Ephemeral mode adds about 0.05 ms** and nothing measurable at p99. A negative overhead is noise: the stub's and the gateway's p99 come from separate rounds.
 - **Postgres belongs beside the gateway.** These numbers have it on the same machine. With a 15 ms round trip (the Cloud SQL run below), strict adds about 120 ms.
 
@@ -91,20 +93,20 @@ Kept for comparison. Other builds and agents were running, so these are not a ba
 
 | Run | Format | Stub p50 / p99 (ms) | Gateway p50 / p99 (ms) | Overhead p50 / p99 (ms) | Target | Met |
 |---|---|---|---|---|---|---|
-| durable, strict | messages | 0.35 / 0.84 | 7.48 / 12.25 | 7.12 / 11.41 | < 20 | yes |
-| durable, strict | chat | 0.36 / 0.82 | 7.34 / 22.35 | 6.98 / 21.53 | < 20 | no |
-| durable, loose | messages | 0.35 / 0.81 | 1.55 / 2.63 | 1.19 / 1.82 | < 5 | yes |
-| durable, loose | chat | 0.36 / 0.82 | 1.51 / 3.02 | 1.15 / 2.20 | < 5 | yes |
-| ephemeral, strict | messages | 0.35 / 0.83 | 0.40 / 0.74 | 0.05 / -0.10 | < 20 | yes |
-| ephemeral, strict | chat | 0.35 / 0.78 | 0.40 / 0.75 | 0.04 / -0.03 | < 20 | yes |
-| ephemeral, loose | messages | 0.35 / 0.83 | 0.41 / 0.81 | 0.06 / -0.02 | < 5 | yes |
-| ephemeral, loose | chat | 0.39 / 0.95 | 0.46 / 0.99 | 0.08 / 0.04 | < 5 | yes |
+| durable, strict | messages | 0.35 / 0.84 | 7.48 / 12.25 | 7.12 / 11.41 | < 50 | yes |
+| durable, strict | chat | 0.36 / 0.82 | 7.34 / 22.35 | 6.98 / 21.53 | < 50 | yes |
+| durable, loose | messages | 0.35 / 0.81 | 1.55 / 2.63 | 1.19 / 1.82 | < 10 | yes |
+| durable, loose | chat | 0.36 / 0.82 | 1.51 / 3.02 | 1.15 / 2.20 | < 10 | yes |
+| ephemeral, strict | messages | 0.35 / 0.83 | 0.40 / 0.74 | 0.05 / -0.10 | < 50 | yes |
+| ephemeral, strict | chat | 0.35 / 0.78 | 0.40 / 0.75 | 0.04 / -0.03 | < 50 | yes |
+| ephemeral, loose | messages | 0.35 / 0.83 | 0.41 / 0.81 | 0.06 / -0.02 | < 10 | yes |
+| ephemeral, loose | chat | 0.39 / 0.95 | 0.46 / 0.99 | 0.08 / 0.04 | < 10 | yes |
 
 No request failed.
 
 - **Ephemeral mode adds about 0.05 ms at p50** and nothing measurable at p99. A negative overhead is noise: the stub's and the gateway's p99 come from separate rounds.
 - **Durable, loose** meets its target with room to spare.
-- **Durable, strict** adds about 7 ms at p50: the hold's transaction, with every round trip crossing Docker Desktop's VM. Its p99 met the target for Messages (11.4 ms) and **missed it by 1.5 ms for Chat (21.5 ms)**. That is well below the heavily loaded runs of 2026-11-15 (22 to 42 ms), but it is one run, on a machine that wasn't idle.
+- **Durable, strict** adds about 7 ms at p50: the hold's transaction, with every round trip crossing Docker Desktop's VM. Its p99 was 11.4 ms for Messages and 21.5 ms for Chat, both under the 50 ms target (Chat missed the old 20 ms target by 1.5 ms). That is below the heavily loaded runs of 2026-11-15 (22 to 42 ms), but it is one run, on a machine that wasn't idle.
 - **Not shown yet:** two runs agreeing on a quiet machine. That, and a CI gate on the targets, come with milestone 5.
 
 #### 2026-11-15, Apple M1 Max, taken under heavy load
@@ -119,28 +121,28 @@ No request failed.
 
 | Strategy | Format | Stub p50 / p99 (ms) | Gateway p50 / p99 (ms) | Overhead p50 / p99 (ms) | Target | Met |
 |---|---|---|---|---|---|---|
-| strict | messages | 0.45 / 1.13 | 9.38 / 43.49 | 8.94 / 42.36 | < 20 | no |
-| strict | chat | 0.47 / 1.10 | 10.41 / 34.42 | 9.94 / 33.32 | < 20 | no |
-| loose | messages | 0.47 / 1.02 | 1.90 / 3.72 | 1.43 / 2.69 | < 5 | yes |
-| loose | chat | 0.48 / 1.11 | 1.96 / 4.20 | 1.48 / 3.09 | < 5 | yes |
+| strict | messages | 0.45 / 1.13 | 9.38 / 43.49 | 8.94 / 42.36 | < 50 | yes |
+| strict | chat | 0.47 / 1.10 | 10.41 / 34.42 | 9.94 / 33.32 | < 50 | yes |
+| loose | messages | 0.47 / 1.02 | 1.90 / 3.72 | 1.43 / 2.69 | < 10 | yes |
+| loose | chat | 0.48 / 1.11 | 1.96 / 4.20 | 1.48 / 3.09 | < 10 | yes |
 
 **Run B** (the same, straight after; load averages 14.2, 24.0, 37.4 before and 14.7, 23.4, 36.8 after):
 
 | Strategy | Format | Stub p50 / p99 (ms) | Gateway p50 / p99 (ms) | Overhead p50 / p99 (ms) | Target | Met |
 |---|---|---|---|---|---|---|
-| strict | messages | 0.47 / 1.14 | 11.29 / 23.13 | 10.81 / 22.00 | < 20 | no |
-| strict | chat | 0.45 / 1.14 | 10.07 / 29.35 | 9.62 / 28.21 | < 20 | no |
-| loose | messages | 0.47 / 1.16 | 2.21 / 5.19 | 1.74 / 4.04 | < 5 | yes |
-| loose | chat | 0.40 / 0.89 | 1.68 / 4.32 | 1.28 / 3.42 | < 5 | yes |
+| strict | messages | 0.47 / 1.14 | 11.29 / 23.13 | 10.81 / 22.00 | < 50 | yes |
+| strict | chat | 0.45 / 1.14 | 10.07 / 29.35 | 9.62 / 28.21 | < 50 | yes |
+| loose | messages | 0.47 / 1.16 | 2.21 / 5.19 | 1.74 / 4.04 | < 10 | yes |
+| loose | chat | 0.40 / 0.89 | 1.68 / 4.32 | 1.28 / 3.42 | < 10 | yes |
 
 **Run C** (one thread, `BENCH_CONCURRENCY=1 BENCH_REQUESTS=1500`, straight after; load averages 14.6, 23.1, 36.5 before and 14.9, 22.4, 35.8 after):
 
 | Strategy | Format | Stub p50 / p99 (ms) | Gateway p50 / p99 (ms) | Overhead p50 / p99 (ms) | Target | Met |
 |---|---|---|---|---|---|---|
-| strict | messages | 0.16 / 0.46 | 4.29 / 12.21 | 4.13 / 11.74 | < 20 | yes |
-| strict | chat | 0.13 / 0.22 | 3.68 / 11.14 | 3.55 / 10.91 | < 20 | yes |
-| loose | messages | 0.19 / 0.44 | 2.02 / 4.95 | 1.83 / 4.51 | < 5 | yes |
-| loose | chat | 0.19 / 0.58 | 1.63 / 2.91 | 1.44 / 2.33 | < 5 | yes |
+| strict | messages | 0.16 / 0.46 | 4.29 / 12.21 | 4.13 / 11.74 | < 50 | yes |
+| strict | chat | 0.13 / 0.22 | 3.68 / 11.14 | 3.55 / 10.91 | < 50 | yes |
+| loose | messages | 0.19 / 0.44 | 2.02 / 4.95 | 1.83 / 4.51 | < 10 | yes |
+| loose | chat | 0.19 / 0.58 | 1.63 / 2.91 | 1.44 / 2.33 | < 10 | yes |
 
 No request failed in runs A, B or C, and the gateway logged no warning or error.
 
@@ -153,8 +155,8 @@ No request failed in runs A, B or C, and the gateway logged no warning or error.
 **What the numbers say, for now:**
 
 - **`loose` meets its target here**, even under load, at 4 threads and at 1.
-- **`strict` meets its target at 1 thread** (p99 about 11 ms), and misses it at 4 threads on one key. Most of that is queueing: the four requests wait on the same counter rows, so a request's latency includes the reservations ahead of it. The p50 (about 4 ms alone, about 10 ms at 4 threads) shows the effect.
-- **Whether `strict` meets 20 ms p99 at moderate concurrency on an idle machine** with a local Postgres is still open. Run the benchmark on a quiet machine (and ideally Postgres outside Docker Desktop) before reading these numbers as Garmr's.
+- **`strict` meets its target at 1 thread** (p99 about 11 ms) and at 4 threads on one key (p99 22 to 42 ms; those missed the old 20 ms target). Most of the 4-thread tail is queueing: the four requests wait on the same counter rows, so a request's latency includes the reservations ahead of it. The p50 (about 4 ms alone, about 10 ms at 4 threads) shows the effect.
+- **Whether `strict` stays under 50 ms p99 at higher concurrency on an idle machine** with a local Postgres is still open (the quiet runs above used 4 threads). Run the benchmark on a quiet machine (and ideally Postgres outside Docker Desktop) before reading these numbers as Garmr's.
 
 An earlier run at about 4 times the load (load averages 75 to 95) showed what happens past that point. Some `strict` reservations took longer than `reserve_timeout_ms` (250 ms by default) and were refused with a retryable 503 ("budget store unavailable"): 76 of 3,000 timed requests, and 23 of 300 warmup ones. The `loose` p99 overhead rose to about 100 ms. Those numbers are not tabled.
 
@@ -178,19 +180,19 @@ The distribution has two peaks. In a third sample, 35 of 1,000 round trips (3.5%
 
 | Strategy | Format | Stub p50 / p99 (ms) | Gateway p50 / p99 (ms) | Overhead p50 / p99 (ms) | Failed | Target | Met |
 |---|---|---|---|---|---|---|---|
-| strict | messages | 0.43 / 4.53 | 201.13 / 331.50 | 200.70 / 326.97 | 39 | < 20 | no |
-| strict | chat | 0.42 / 2.11 | 197.51 / 324.25 | 197.08 / 322.14 | 30 | < 20 | no |
-| loose | messages | 0.40 / 1.59 | 40.15 / 136.79 | 39.75 / 135.20 | 0 | < 5 | no |
-| loose | chat | 0.42 / 2.32 | 39.93 / 136.11 | 39.51 / 133.79 | 0 | < 5 | no |
+| strict | messages | 0.43 / 4.53 | 201.13 / 331.50 | 200.70 / 326.97 | 39 | < 50 | no |
+| strict | chat | 0.42 / 2.11 | 197.51 / 324.25 | 197.08 / 322.14 | 30 | < 50 | no |
+| loose | messages | 0.40 / 1.59 | 40.15 / 136.79 | 39.75 / 135.20 | 0 | < 10 | no |
+| loose | chat | 0.42 / 2.32 | 39.93 / 136.11 | 39.51 / 133.79 | 0 | < 10 | no |
 
 **Run B** (one thread, `BENCH_CONCURRENCY=1 BENCH_REQUESTS=1500`, as in run C of 2026-11-15, straight after run A; load averages 4.79, 5.69, 5.89 before and 3.72, 4.83, 5.24 after). This is the case the PRD's targets describe: one request at a time on a budget.
 
 | Strategy | Format | Stub p50 / p99 (ms) | Gateway p50 / p99 (ms) | Overhead p50 / p99 (ms) | Failed | Target | Met |
 |---|---|---|---|---|---|---|---|
-| strict | messages | 0.17 / 0.42 | 123.34 / 223.61 | 123.17 / 223.18 | 1 | < 20 | no |
-| strict | chat | 0.15 / 0.55 | 122.34 / 220.27 | 122.20 / 219.72 | 0 | < 20 | no |
-| loose | messages | 0.15 / 0.80 | 37.19 / 132.95 | 37.04 / 132.16 | 0 | < 5 | no |
-| loose | chat | 0.16 / 0.61 | 37.16 / 131.11 | 36.99 / 130.50 | 0 | < 5 | no |
+| strict | messages | 0.17 / 0.42 | 123.34 / 223.61 | 123.17 / 223.18 | 1 | < 50 | no |
+| strict | chat | 0.15 / 0.55 | 122.34 / 220.27 | 122.20 / 219.72 | 0 | < 50 | no |
+| loose | messages | 0.15 / 0.80 | 37.19 / 132.95 | 37.04 / 132.16 | 0 | < 10 | no |
+| loose | chat | 0.16 / 0.61 | 37.16 / 131.11 | 36.99 / 130.50 | 0 | < 10 | no |
 
 - **Throughput through the gateway.** The script does not report throughput. These figures are timed requests divided by each measurement's wall time, which also includes the direct side's sub-second share:
   - Run A: about 19 requests a second under `strict` and about 82 under `loose`.
@@ -205,7 +207,7 @@ The distribution has two peaks. In a third sample, 35 of 1,000 round trips (3.5%
   - `loose` had none, and no run logged an error.
 - **Each setting ran once.** The runs were not repeated to check that they agree. The two formats agree within 4 ms at p50 and 5 ms at p99. `loose` agrees with itself at 1 and 4 threads: p50 37 and 40 ms.
 
-**Against the PRD's targets.** The targets are a soft cap (`loose`) under 5 ms p99 and a hard cap (`strict`) under 20 ms p99, one request at a time on a budget, with a Postgres round trip of 1 ms or less. Neither strategy comes close at this distance. The overhead is mostly a count of round trips, not CPU time: against the local Postgres on 2026-11-15, `loose` added only 1.3 to 1.8 ms. At this distance, no design that asks Postgres on the request path could meet the soft cap's 5 ms. The hard cap's 20 ms p99 would leave room for at most one round trip, and only if that round trip did not stall.
+**Against the PRD's targets.** The targets are a soft cap (`loose`) under 10 ms p99 and a hard cap (`strict`) under 50 ms p99, one request at a time on a budget, with a Postgres round trip of 1 ms or less (5 ms and 20 ms when these runs were taken). Neither strategy comes close at this distance. The overhead is mostly a count of round trips, not CPU time: against the local Postgres on 2026-11-15, `loose` added only 1.3 to 1.8 ms. At this distance, no design that asks Postgres on the request path could meet the soft cap's 10 ms. The hard cap's 50 ms p99 would leave room for at most three round trips at the 15 ms median, and only if none stalled; the hard cap makes six.
 
 - **Loose**, one at a time, has a median overhead of 37 ms, which is two round trips:
   1. sqlx pings every idle connection before handing it out (`test_before_acquire` is on by default, and the gateway's pool keeps that default).
