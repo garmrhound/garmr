@@ -70,10 +70,11 @@ scripts/first-run.sh                          # the README quickstart from a fre
 ```
 
 - `cargo nextest` needs `cargo install --locked cargo-nextest`. `cargo llvm-cov` needs `cargo install cargo-llvm-cov`. `cargo deny` needs `cargo install cargo-deny`.
-- A pull request that changes only documentation (`docs/`, `*.md`, `assets/`, `.claude/`) skips the Rust checks in CI, so run `cargo test --test vocabulary --test deployment_docs` yourself: they scan the docs.
+- A pull request that changes only documentation (`docs/`, `*.md`, `assets/`, `.claude/`) skips the full Rust checks in CI and runs only the two tests that scan the docs (`cargo test --test vocabulary --test deployment_docs`), the check that the README's quickstart is the tested one (`scripts/first-run.sh --check-readme`, no Docker needed), plus the diagrams.
+- A draft pull request runs no Rust checks. Marking it ready for review starts the full run.
 - `DATABASE_URL` comes from `.cargo/config.toml` for local runs, or from the environment.
 - If you changed a diagram in `docs/`, run `scripts/check-diagrams.sh`. It needs Node, and the first run downloads Chromium. In a sequence diagram, a `;` in message text ends the statement, so use `,`.
-- Changed `scripts/check-dco.sh`? Run `scripts/check-dco-test.sh`.
+- Changed `scripts/check-dco.sh`? Run `scripts/check-dco-test.sh`. Changed `scripts/ci-changes.sh`, which decides which CI jobs run? Run `scripts/ci-changes-test.sh`. Changed the README check in `scripts/first-run.sh`? Run `scripts/first-run-test.sh`.
 
 Other commands you may want:
 
