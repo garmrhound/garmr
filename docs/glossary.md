@@ -21,10 +21,6 @@ The words Garmr uses in its config, its API, its logs and these docs. Where an o
 - **extension**: operator code added as an `[[extensions]]` entry, with the capabilities it is granted. Proposed for milestone 5 ([ADR 0005](adr/0005-extensions-config.md)); the config refuses the table today.
 - **`unknown_model`**: the ledger's name for a response model the price book doesn't list, with no `default_model` to price it. It is a stored value, so it keeps its name; it is not the old name of `unpriced`, and no input takes it.
 
-## The project
-
-- **commercial add-on**: a separate, paid product built on Garmr's public extension contract and public admin API. Single sign-on with roles and an admin UI are planned for it. Garmr never depends on it, and nothing GOVERNANCE.md lists as open moves into it ([ADR 0008](adr/0008-open-source-promise-and-commercial-add-on.md)).
-
 ## Reserved for milestone 8
 
 [ADR 0006](adr/0006-one-model-many-providers.md) fixes four names now, so milestone 8 adds them without renaming anything after the first public release. Nothing reads or accepts them yet.

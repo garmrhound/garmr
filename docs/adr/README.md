@@ -12,4 +12,4 @@ Vocabulary: ADRs 0002 to 0004 were written before the vocabulary freeze (milesto
 | [0004](0004-failure-and-exhaustion-policy.md) | What happens on an outage and on an exhausted budget are separate, selectable policies | Accepted |
 | [0005](0005-extensions-config.md) | Operators add their own code as `[[extensions]]` entries, each granted explicit capabilities | Proposed (draft, milestone 5) |
 | [0006](0006-one-model-many-providers.md) | One model from several providers is named once, and clients reach a provider only through aliases the operator declares | Proposed (milestone 8) |
-| [0008](0008-open-source-promise-and-commercial-add-on.md) | What stays open is everything needed to enforce and audit spend; single sign-on with roles and an admin UI are planned for a separate commercial add-on | Accepted |
+| [0008](0008-what-stays-open.md) | What stays open is everything needed to enforce and audit spend; single sign-on with roles and an admin UI are not planned in this project | Accepted |

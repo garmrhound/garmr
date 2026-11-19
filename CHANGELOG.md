@@ -39,7 +39,7 @@ The first release. Garmr is a lean LLM gateway in Rust that puts dollar and toke
 
 **The project**
 
-- Apache-2.0, contributions under the DCO with no CLA, and [GOVERNANCE.md](GOVERNANCE.md)'s commitments: what stays open permanently (everything needed to enforce and audit spend, listed there), no telemetry, and the name. Single sign-on with roles and an admin UI are planned for a separate commercial add-on that Garmr never depends on ([ADR 0008](docs/adr/0008-open-source-promise-and-commercial-add-on.md)).
+- Apache-2.0, contributions under the DCO with no CLA, and [GOVERNANCE.md](GOVERNANCE.md)'s commitments: what stays open permanently (everything needed to enforce and audit spend, listed there), no telemetry, and the name. Single sign-on with roles and an admin UI are not planned in this project ([ADR 0008](docs/adr/0008-what-stays-open.md)).
 
 ### Deprecated
 
