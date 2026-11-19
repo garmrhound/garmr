@@ -61,9 +61,10 @@ pub fn write_starter(path: &Path) -> Result<(), InitError> {
 pub fn next_steps(path: &Path) -> String {
     let path = path.display();
     format!(
-        "wrote {path}\n\nNext, validate it and see the routing table:\n  garmr check --config \
-         {path}\nThen run with it: set DATABASE_URL for Postgres, or GARMR_ALLOW_EPHEMERAL=1 to \
-         keep everything in memory:\n  GARMR_CONFIG={path} garmr\n"
+        "wrote {path}\n\nNext, validate it and see the routing table. Export ANTHROPIC_API_KEY \
+         first. Set DATABASE_URL for Postgres, or GARMR_ALLOW_EPHEMERAL=1 to keep everything in \
+         memory, as here:\n  GARMR_ALLOW_EPHEMERAL=1 garmr check --config {path}\nThen run with \
+         it:\n  GARMR_ALLOW_EPHEMERAL=1 GARMR_CONFIG={path} garmr\n"
     )
 }
 
@@ -246,5 +247,24 @@ mod tests {
             text.contains("GARMR_CONFIG=conf/garmr.toml garmr"),
             "{text}"
         );
+    }
+
+    #[test]
+    fn next_steps_check_line_runs_without_a_database() {
+        // Act
+        let text = next_steps(Path::new("garmr.toml"));
+
+        // Assert: a config file with no DATABASE_URL needs the opt-in,
+        // on the check line as well as the run line.
+        assert!(
+            text.contains("\n  GARMR_ALLOW_EPHEMERAL=1 garmr check --config garmr.toml\n"),
+            "{text}"
+        );
+        assert!(
+            text.contains("\n  GARMR_ALLOW_EPHEMERAL=1 GARMR_CONFIG=garmr.toml garmr\n"),
+            "{text}"
+        );
+        assert!(text.contains("DATABASE_URL"), "{text}");
+        assert!(text.contains("ANTHROPIC_API_KEY"), "{text}");
     }
 }
