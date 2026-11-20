@@ -6,6 +6,10 @@ All notable changes to Garmr are listed here. The format follows [Keep a Changel
 
 ## [Unreleased]
 
+### Changed
+
+- `garmr init` now suggests a `garmr check` line that passes on the file it just wrote without a database (`GARMR_ALLOW_EPHEMERAL=1 garmr check --config garmr.toml`), and says the check reads `ANTHROPIC_API_KEY`. Before, the suggested line exited 1 until `DATABASE_URL` or `GARMR_ALLOW_EPHEMERAL=1` was set.
+
 ## [0.1.0] - 2026-11-19
 
 The first release. Garmr is a lean LLM gateway in Rust that puts dollar and token budgets on every member and team, admits each request against them before it is sent, and records what the request really cost in a Postgres ledger, settled exactly once. It covers milestones 1 to 4b.

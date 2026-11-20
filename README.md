@@ -48,6 +48,43 @@ This calls Anthropic for real, for a fraction of a cent. The response headers sh
 
 The recording runs against a stub provider, with no real API. [`scripts/demo.tape`](scripts/demo.tape) re-records it with [VHS](https://github.com/charmbracelet/vhs).
 
+### Try it without a key
+
+[`scripts/stub-upstream.py`](scripts/stub-upstream.py) stands in for Anthropic: it answers every request with fixed token counts and calls nothing, so you need no key and nothing is billed. It needs Python 3. Point the `anthropic` provider at it with a config file, start it where Garmr can reach it, and run Garmr with that config. With the image from the quick start:
+
+```sh
+cat > stub.toml <<'EOF'
+[[providers]]
+slug = "anthropic"
+format = "anthropic_messages"
+base_url = "http://host.docker.internal:8099"
+api_key_env = "ANTHROPIC_API_KEY"
+catalog = "anthropic"
+allow_cleartext = true
+EOF
+chmod 644 stub.toml   # read by the image's nonroot user
+
+# Docker Desktop: as is. Linux: the stub must listen on the Docker bridge's
+# gateway, so add --host "$(docker network inspect bridge --format '{{(index .IPAM.Config 0).Gateway}}')"
+python3 scripts/stub-upstream.py --port 8099 &
+
+docker run --rm -p 127.0.0.1:8080:8080 --add-host host.docker.internal:host-gateway \
+  -v "$PWD/stub.toml:/etc/garmr/stub.toml:ro" \
+  -e GARMR_CONFIG=/etc/garmr/stub.toml -e GARMR_ALLOW_EPHEMERAL=1 \
+  -e ANTHROPIC_API_KEY=stub garmr
+```
+
+Inside the container, `127.0.0.1` is the container itself, so the config names `host.docker.internal`, and plain `http://` to anything but loopback needs `allow_cleartext`. A config file without a database needs `GARMR_ALLOW_EPHEMERAL=1`. This is the wiring [`scripts/first-run.sh`](scripts/first-run.sh) uses in CI. With a build instead of the image ([without a database](#without-a-database-ephemeral-mode) shows how), the stub can stay on loopback:
+
+```sh
+./target/release/garmr init   # writes garmr.toml
+sed -i.bak 's|https://api.anthropic.com|http://127.0.0.1:8099|' garmr.toml
+python3 scripts/stub-upstream.py --port 8099 &
+GARMR_CONFIG=garmr.toml GARMR_ALLOW_EPHEMERAL=1 ANTHROPIC_API_KEY=stub ./target/release/garmr
+```
+
+Either way Garmr prints a dev key to stderr; send the request above with it. The cost headers price the stub's counts at the catalog's real rates.
+
 ## Connect a client
 
 Clients change only the base URL and the key. Send the gateway key as `x-api-key` or `Authorization: Bearer`; if both are present they must carry the same key. Anthropic-format clients go to `/v1/messages`. OpenAI-format clients go to `/v1/chat/completions`, where the model name picks the provider, an `openai_chat` entry under `[[providers]]` (see [providers](docs/operations.md#providers)). In the quick start, add `-e OPENAI_API_KEY` to `docker run` for OpenAI's models.
@@ -97,7 +134,7 @@ One image, two modes, chosen by whether `DATABASE_URL` is set.
 
 ### Without a database (ephemeral mode)
 
-With no `DATABASE_URL`, Garmr runs **ephemeral**: keys, budgets and spend live in memory. With no config file either, a provider key is all it needs:
+With no `DATABASE_URL`, Garmr runs **ephemeral**: keys, budgets and spend live in memory. With no config file either, a provider key is all it needs. Building needs Rust 1.98 or later:
 
 ```sh
 cargo build --release
@@ -134,7 +171,7 @@ This stack is for trying Garmr locally, not for production: no TLS, a throwaway 
 
 #### Without Docker for Garmr
 
-You need Rust (stable), Docker (for Postgres) and an Anthropic API key.
+You need Rust 1.98 or later, Docker (for Postgres) and an Anthropic API key.
 
 ```sh
 cargo build --release
@@ -208,6 +245,14 @@ Settings come from a TOML file. Its path is `GARMR_CONFIG`, defaulting to `confi
 garmr init                                       # writes garmr.toml
 ANTHROPIC_API_KEY=... DATABASE_URL=... garmr check --config garmr.toml
 garmr version                                    # version, build commit, built-in catalogs, MSRV
+```
+
+`garmr` here is the binary. From a build, run `./target/release/garmr init` and so on. From the image, put the subcommand after the image name: `docker run --rm garmr version`. The image has no shell and runs as `nonroot`, so `init` there writes its file inside the container, which `--rm` then deletes. Give it a mounted folder and your own user instead, and mount the file for `check`:
+
+```sh
+docker run --rm --user "$(id -u):$(id -g)" -v "$PWD:/work" garmr init --path /work/garmr.toml
+docker run --rm -v "$PWD/garmr.toml:/work/garmr.toml:ro" \
+  -e ANTHROPIC_API_KEY -e GARMR_ALLOW_EPHEMERAL=1 garmr check --config /work/garmr.toml
 ```
 
 `garmr check` reads the same environment as `serve`: the provider keys a config names, `DATABASE_URL`, and in ephemeral mode the dev key settings or `GARMR_SEED_FILE` (a seed file is loaded and checked too). Without `--config` it checks the file `serve` would read. `garmr serve` is an explicit name for `garmr` with no arguments. The commit `garmr version` prints comes from the build's git checkout, or from `GARMR_GIT_COMMIT` at build time; it is `unknown` otherwise. Release images carry their commit; a local `docker build` needs `--build-arg GARMR_GIT_COMMIT="$(git rev-parse HEAD)"`, since the image is built without `.git`.
@@ -397,7 +442,7 @@ It starts the compose Postgres and runs the gateway itself on ports 18080, 18081
 Re-prioritised 2026-11-15 after persona reviews; the full table is in the PRD.
 
 1. Anthropic passthrough with usage records *(done)*
-2. Dollar and token budgets per developer and team *(done: 2a budgets, 2b admin service keys)*
+2. Dollar and token budgets per member and team *(done: 2a budgets, 2b admin service keys)*
 3. Developer visibility: remaining budget in headers and an endpoint, metrics *(done)*
 4. A second provider: OpenAI-compatible upstreams (OpenAI, vLLM and Ollama) *(done)*
 4b. First run and developer experience: an ephemeral mode with no database, a container contract (`$PORT`, readiness, SIGTERM), releases, `garmr init`, `garmr check`, `GET /v1/models`, stable refusal codes, and a rewritten README *(done)*
