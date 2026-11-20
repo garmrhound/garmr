@@ -451,8 +451,8 @@ Re-prioritised 2026-11-15 after persona reviews; the full table is in the PRD.
 7. Production hardening: TLS and mTLS, egress proxies, multi-instance with leases, a Helm chart
 8. Provider reach: Amazon Bedrock, Google Vertex AI, Azure OpenAI and cross-format translation
 9. Audit logging and OpenTelemetry export
-10. Guardrails: PII redaction, secret scanning and prompt-injection checks
-11. Declarative control plane: `garmr apply` from files, with diffs and two-person approval
+10. Guardrails: a guardrail slot with callouts to services such as Presidio, with a worked PII-redaction example
+11. Declarative control plane: `garmr apply` from files, with diffs and dry runs
 12. Routing strategies, fallback and a cheaper-model action
 13. Provider reconciliation and chargeback export
 14. *(not planned in this project: an admin UI; see [ADR 0008](docs/adr/0008-what-stays-open.md))*

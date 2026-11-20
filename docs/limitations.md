@@ -49,6 +49,6 @@ These are on the roadmap or parked, not hidden:
 - **Rate limits per key** (milestone 5b).
 - **TLS on Garmr's own listeners, leases for several instances and a Helm chart** (milestone 7). Platform-specific deployment beyond a generic container comes later; see [platforms](platforms.md) for the gotchas today.
 - **Amazon Bedrock, Google Vertex AI, Azure OpenAI and translation between the two API formats** (milestone 8).
-- **Guardrails** such as PII redaction and prompt-injection checks (milestone 10).
+- **Guardrails** (milestone 10): a guardrail slot with callouts to services such as Presidio for PII redaction.
 - **Reconciliation with provider reports and chargeback exports** (milestone 13).
 - **An MCP gateway** (milestone 17). Response caching and A2A proxying are parked.
