@@ -455,7 +455,7 @@ Re-prioritised 2026-11-15 after persona reviews; the full table is in the PRD.
 11. Declarative control plane: `garmr apply` from files, with diffs and two-person approval
 12. Routing strategies, fallback and a cheaper-model action
 13. Provider reconciliation and chargeback export
-14. *(moved out: an admin UI is planned for the commercial add-on, built on the public admin API; see [ADR 0008](docs/adr/0008-open-source-promise-and-commercial-add-on.md))*
+14. *(not planned in this project: an admin UI; see [ADR 0008](docs/adr/0008-what-stays-open.md))*
 15. Deployment and scale-out: optional separate gateway and admin images, multi-region and data-residency guidance
 16. Back-pricing forwarded usage recorded at $0 (`unpriced`) once its model has a price
 17. MCP gateway
@@ -464,9 +464,9 @@ Parked: semantic caching, prompt management, ID-JAG, A2A proxying, and the CLI b
 
 ## Contributing
 
-Contributions are welcome under the DCO (sign off each commit with `git commit -s`); see [CONTRIBUTING.md](CONTRIBUTING.md) and the [code of conduct](CODE_OF_CONDUCT.md). Report vulnerabilities privately, as [SECURITY.md](SECURITY.md) says. Governance and maintainers: [GOVERNANCE.md](GOVERNANCE.md), [MAINTAINERS.md](MAINTAINERS.md). AI-assisted contributions: [docs/ai-assistance.md](docs/ai-assistance.md). Design decisions are in [`docs/adr/`](docs/adr/README.md), including the proposed `[[extensions]]` draft (ADR 0005) and why the open list and the commercial add-on are drawn where they are (ADR 0008).
+Contributions are welcome under the DCO (sign off each commit with `git commit -s`); see [CONTRIBUTING.md](CONTRIBUTING.md) and the [code of conduct](CODE_OF_CONDUCT.md). Report vulnerabilities privately, as [SECURITY.md](SECURITY.md) says. Governance and maintainers: [GOVERNANCE.md](GOVERNANCE.md), [MAINTAINERS.md](MAINTAINERS.md). AI-assisted contributions: [docs/ai-assistance.md](docs/ai-assistance.md). Design decisions are in [`docs/adr/`](docs/adr/README.md), including the proposed `[[extensions]]` draft (ADR 0005) and what stays open (ADR 0008).
 
-What stays open, permanently, is everything needed to enforce and audit spend: dollar and token budgets at every level (org, team, member, end user), hard and soft caps, the ledger and the audit log of admin changes, pricing and overrides, routing and fallback, rate limits, caller identity needed to enforce budgets (gateway keys and IdP token validation), the admin API with full and read-only admin keys, metrics and export, and the extension contract. Some of these are not built yet. A commercial add-on product exists alongside Garmr. It lives in a separate repository, is built only on Garmr's public extension contract and public APIs, and the open-source gateway never depends on it. Single sign-on with roles and an admin UI are planned for the add-on. Nothing on the list above will be taken out or held back.
+What stays open, permanently, is everything needed to enforce and audit spend: dollar and token budgets at every level (org, team, member, end user), hard and soft caps, the ledger and the audit log of admin changes, pricing and overrides, routing and fallback, rate limits, caller identity needed to enforce budgets (gateway keys and IdP token validation), the admin API with full and read-only admin keys, metrics and export, and the extension contract. Some of these are not built yet. Single sign-on for people with roles, and an admin UI, are not planned in this project. Nothing on the list above will be taken out or held back.
 
 ## License
 

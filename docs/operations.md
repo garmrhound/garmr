@@ -663,7 +663,7 @@ What sets each limit:
 
 ### Sizing example
 
-An enterprise is one org (one company per deployment), so every request shares the org's counters. Take 2,000 developers and 300 agents. These rates are estimates, not measurements: about 40% of developers active at once, each sending a request every 7 s or so, and each agent every 3 s.
+A large organisation is one org (one company per deployment), so every request shares the org's counters. Take 2,000 developers and 300 agents. These rates are estimates, not measurements: about 40% of developers active at once, each sending a request every 7 s or so, and each agent every 3 s.
 
 | | Estimate | Limit at a 1 ms round trip | Use |
 |---|---|---|---|
