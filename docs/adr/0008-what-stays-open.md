@@ -6,11 +6,7 @@
 
 ## Context
 
-[GOVERNANCE.md](../../GOVERNANCE.md#commitments) makes promises to users and contributors that "can be made stronger, never weaker". One of them is the list of what stays in the open-source project. Until this decision it read:
-
-> **What stays open.** Everything needed to enforce and audit spend stays in the open-source project: budgets at every level, hard and soft caps, the ledger, pricing and overrides, routing and fallback, rate limits, single sign-on and roles, the admin API and UI, metrics and export, and the extension contract. Some of these are not built yet. If a paid offering ever exists, it will be hosting, support or a separate product, never one of these features taken out or held back.
-
-That list left out things that are needed to enforce and audit spend: the audit log of admin changes, the caller identity a budget is enforced against, and a way to give someone read access to the admin API without the power to change it.
+[GOVERNANCE.md](../../GOVERNANCE.md#commitments) makes promises to users and contributors that "can be made stronger, never weaker". One of them is the list of what stays in the open-source project. Until this decision that list also named single sign-on with roles and an admin UI, and it left out three things needed to enforce and audit spend: the audit log of admin changes, the caller identity a budget is enforced against, and a way to give someone read access to the admin API without the power to change it.
 
 The repository has not been public. No release has been tagged except a release candidate, and nobody outside the project has relied on the list. Once the repository is public, a change to the list can only make it stronger, as GOVERNANCE.md says. So the list had to be right before the first public release.
 
