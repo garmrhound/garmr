@@ -70,6 +70,36 @@ fn init_writes_garmr_toml_and_its_output_passes_check() {
 }
 
 #[test]
+fn the_check_line_init_prints_passes_as_printed() {
+    // Arrange: run init, then take the check line it suggests, with only
+    // the provider key exported (no DATABASE_URL), as a newcomer would.
+    let dir = scratch();
+    let init = garmr(&dir, &["init"], &[]);
+    assert!(init.status.success(), "{}", text(&init.stderr));
+    let stdout = text(&init.stdout);
+    let line = stdout
+        .lines()
+        .map(str::trim)
+        .find(|line| line.contains("garmr check"))
+        .unwrap_or_else(|| panic!("no check line in: {stdout}"));
+    let mut env = vec![(ANTHROPIC_API_KEY_ENV, ANTHROPIC_KEY)];
+    let mut words = line.split_whitespace().peekable();
+    while let Some((name, value)) = words.peek().and_then(|word| word.split_once('=')) {
+        env.push((name, value));
+        words.next();
+    }
+    let args: Vec<&str> = words.collect();
+    assert_eq!(args.first(), Some(&"garmr"), "{line}");
+
+    // Act
+    let check = garmr(&dir, &args[1..], &env);
+
+    // Assert
+    assert!(check.status.success(), "{line}: {}", text(&check.stderr));
+    assert!(text(&check.stdout).starts_with("configuration is valid\n"));
+}
+
+#[test]
 fn init_refuses_to_overwrite_and_exits_1() {
     // Arrange
     let dir = scratch();
