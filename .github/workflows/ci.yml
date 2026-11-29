@@ -311,7 +311,7 @@ jobs:
       # The First run job, skipped here, makes the same comparison.
       - name: The README's quickstart is the tested one
         run: scripts/first-run.sh --check-readme
-      - run: cargo test --locked --test it -- vocabulary:: deployment_docs::
+      - run: "cargo test --locked --test it -- vocabulary:: deployment_docs::"
 
   diagrams:
     name: Mermaid diagrams
