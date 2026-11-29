@@ -69,6 +69,7 @@ scripts/check-dco.sh main HEAD                # every commit signed off
 scripts/first-run.sh                          # the README quickstart from a fresh clone (needs Docker)
 ```
 
+- On Windows, the build needs Microsoft's C++ build tools (Visual Studio Build Tools, with "Desktop development with C++"): a `link.exe` error means they are missing. Building under WSL2 works too. CI runs on Linux only.
 - `cargo nextest` needs `cargo install --locked cargo-nextest`. `cargo llvm-cov` needs `cargo install cargo-llvm-cov`. `cargo deny` needs `cargo install cargo-deny`.
 - A pull request that changes only documentation (`docs/`, `*.md`, `assets/`, `.claude/`) skips the full Rust checks in CI and runs only the two tests that scan the docs (`cargo test --test vocabulary --test deployment_docs`), the check that the README's quickstart is the tested one (`scripts/first-run.sh --check-readme`, no Docker needed), plus the diagrams.
 - A draft pull request runs no Rust checks. Marking it ready for review starts the full run.
