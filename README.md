@@ -42,7 +42,7 @@ curl -sS -D - http://127.0.0.1:8080/v1/messages \
        "messages": [{"role": "user", "content": "Hello"}]}'
 ```
 
-This calls Anthropic for real, for a fraction of a cent. The response headers show what the request cost (`x-garmr-cost-usd`) and what is left of today's budget (`x-garmr-budget-remaining-usd`). Ctrl-C stops Garmr, and its keys and spend go with it.
+This calls Anthropic for real, for a fraction of a cent. The response headers show what the request cost (`x-garmr-cost-usd`) and what is left of today's budget (`x-garmr-budget-remaining-usd`). The remaining figure is taken before the request runs and already leaves out what was held for it, so it reads lower than the cap minus the cost ([limitations](docs/limitations.md)). Ctrl-C stops Garmr, and its keys and spend go with it.
 
 ![Garmr in front of a stub provider: one request with its cost and budget headers, then one refused at the cap](assets/demo.gif)
 
