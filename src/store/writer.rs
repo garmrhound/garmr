@@ -14,7 +14,7 @@
 //!   failure is logged at once, so one bad settlement can't stall the
 //!   queue.
 //! - **Down**: settlements go straight to the buffer; Postgres is probed
-//!   every second.
+//!   every second (`WriterTiming::probe_every`).
 //! - **Recovering**: buffered writes are replayed one by one, oldest first,
 //!   each written exactly as it would have been (the ledger's unique
 //!   request IDs make a repeat harmless), taking turns with new
@@ -49,6 +49,7 @@ use super::{
     ledger::{Pending, lost, write},
     outage::{Buffered, Health, Outage},
     probe,
+    timing::WriterTiming,
 };
 use crate::{logging::LogThrottle, metrics::Event as Metric, policy::Enforcement};
 
@@ -57,14 +58,8 @@ static REPLAY_BUSY_LOG: LogThrottle = LogThrottle::new();
 
 /// Waits before each retry of a transient failure.
 const RETRY_WAITS: [Duration; 2] = [Duration::from_millis(100), Duration::from_millis(500)];
-/// The longest one write may take on the client side: the server-side
-/// limit (`ledger::WRITE_TIMEOUT`) plus a margin.
-const WRITE_LIMIT: Duration = Duration::from_millis(2500);
-/// How much longer than its deadline `finish` waits for the writer: the
-/// write under way when the deadline passes may take its own limit.
-const WRITE_GRACE: Duration = Duration::from_secs(3);
-/// How often a down store is probed, and how long a probe may take.
-const PROBE_EVERY: Duration = Duration::from_secs(1);
+/// How long a probe may take.
+const PROBE_LIMIT: Duration = Duration::from_secs(1);
 /// The pause after a busy replay that the probe found healthy.
 const REPLAY_BACKOFF: Duration = Duration::from_millis(100);
 
@@ -76,6 +71,9 @@ pub struct LedgerWriter {
     /// Tells the writer to stop taking settlements, and by when it must
     /// have written the queued and buffered ones.
     stop: oneshot::Sender<Instant>,
+    /// How much longer than that deadline `finish` waits for it: the write
+    /// under way when the deadline passes may take its own limit.
+    grace: Duration,
 }
 
 impl LedgerWriter {
@@ -84,10 +82,14 @@ impl LedgerWriter {
         receiver: mpsc::Receiver<Box<Pending>>,
         outage: Arc<Outage>,
         queued: Arc<AtomicUsize>,
+        timing: WriterTiming,
     ) -> Self {
         let (stop, stopped) = oneshot::channel();
+        let grace = timing.finish_grace();
         let writer = Writer {
             store,
+            begin: timing.write_begin(),
+            timing,
             outage: Arc::clone(&outage),
             queued: Arc::clone(&queued),
             receiver,
@@ -100,6 +102,7 @@ impl LedgerWriter {
             queued,
             outage,
             stop,
+            grace,
         }
     }
 
@@ -120,12 +123,13 @@ impl LedgerWriter {
             queued,
             outage,
             stop,
+            grace,
         } = self;
         // The writer may already have ended (every sink dropped).
         let _ = stop.send(Instant::now() + within);
         let abort = task.abort_handle();
         // A write already under way may take up to its own limit.
-        match tokio::time::timeout(within + WRITE_GRACE, task).await {
+        match tokio::time::timeout(within + grace, task).await {
             Ok(Ok(())) => {}
             Ok(Err(error)) => tracing::error!(%error, "the settlement writer failed"),
             Err(_) => {
@@ -144,6 +148,9 @@ impl LedgerWriter {
 
 struct Writer {
     store: PgStore,
+    /// `BEGIN` for every write, with the timing's write timeout.
+    begin: String,
+    timing: WriterTiming,
     outage: Arc<Outage>,
     queued: Arc<AtomicUsize>,
     receiver: mpsc::Receiver<Box<Pending>>,
@@ -186,7 +193,9 @@ impl Writer {
                 }
                 () = std::future::ready(()), if health == Health::Recovering => Event::Replay,
                 () = self.outage.woken(), if health == Health::Up => Event::Tick,
-                () = tokio::time::sleep(PROBE_EVERY), if health == Health::Down => Event::Tick,
+                () = tokio::time::sleep(self.timing.probe_every), if health == Health::Down => {
+                    Event::Tick
+                }
                 () = sleep_until(deadline), if deadline.is_some() => Event::Tick,
             };
             match event {
@@ -225,7 +234,7 @@ impl Writer {
     /// died. Probes are already rare: one per suspicion (taken once), one
     /// per failed write, one a second while down.
     async fn probe(&self) -> bool {
-        probe(&self.store, PROBE_EVERY).await
+        probe(&self.store, PROBE_LIMIT).await
     }
 
     /// Takes `first` and whatever else is already queued (up to
@@ -273,7 +282,10 @@ impl Writer {
         reason = "the queue and the outage buffer carry boxed settlements"
     )]
     async fn settle_batch(&mut self, batch: Vec<Box<Pending>>) {
-        match limited(write_batch(&self.store, &batch)).await {
+        match self
+            .limited(write_batch(&self.store, &self.begin, &batch))
+            .await
+        {
             Ok(new) => {
                 for (pending, new) in batch.iter().zip(new) {
                     if new {
@@ -363,7 +375,9 @@ impl Writer {
         } else {
             &RETRY_WAITS[..]
         };
-        match write_with_retries(&self.store, &self.outage, &pending, retries, failed_before).await
+        match self
+            .write_with_retries(&pending, retries, failed_before)
+            .await
         {
             Ok(counted) => {
                 if counted {
@@ -418,8 +432,14 @@ impl Writer {
             return;
         };
         let written = match &entry {
-            Buffered::Hold(hold) => limited(write_hold(&self.store, hold)).await,
-            Buffered::Settle(pending) => limited(write(&self.store, pending)).await.map(|_| ()),
+            Buffered::Hold(hold) => {
+                self.limited(write_hold(&self.store, &self.begin, hold))
+                    .await
+            }
+            Buffered::Settle(pending) => self
+                .limited(write(&self.store, &self.begin, pending))
+                .await
+                .map(|_| ()),
         };
         match written {
             Ok(()) => {
@@ -457,6 +477,42 @@ impl Writer {
                 }
             }
         }
+    }
+
+    /// `write`, bounded on the client side by the timing's write limit.
+    async fn limited<T>(
+        &self,
+        write: impl Future<Output = Result<T, sqlx::Error>>,
+    ) -> Result<T, WriteFailure> {
+        match tokio::time::timeout(self.timing.write_limit(), write).await {
+            Ok(result) => result.map_err(WriteFailure::Database),
+            Err(_) => Err(WriteFailure::TimedOut),
+        }
+    }
+
+    /// Writes with retries. Returns whether this writer's change reached
+    /// the counters: a settlement found already written after a failed
+    /// attempt counts as ours (that attempt committed but its answer was
+    /// lost; a single instance settles each request once).
+    async fn write_with_retries(
+        &self,
+        pending: &Pending,
+        retries: &[Duration],
+        mut failed_before: bool,
+    ) -> Result<bool, WriteFailure> {
+        let mut result = self.limited(write(&self.store, &self.begin, pending)).await;
+        for &wait in retries {
+            match &result {
+                Err(failure) if failure.fault() != Fault::Other => {
+                    failed_before = true;
+                    self.outage.event(Metric::WriteRetry);
+                    tokio::time::sleep(wait).await;
+                    result = self.limited(write(&self.store, &self.begin, pending)).await;
+                }
+                _ => break,
+            }
+        }
+        result.map(|written| written || failed_before)
     }
 
     /// Out of time: logs every settlement queued or buffered, for replay
@@ -535,7 +591,7 @@ async fn sleep_until(deadline: Option<Instant>) {
     }
 }
 
-/// A write that failed, or ran past [`WRITE_LIMIT`].
+/// A write that failed, or ran past the timing's write limit.
 enum WriteFailure {
     Database(sqlx::Error),
     TimedOut,
@@ -557,39 +613,4 @@ impl std::fmt::Display for WriteFailure {
             Self::TimedOut => f.write_str("the write timed out"),
         }
     }
-}
-
-async fn limited<T>(
-    write: impl Future<Output = Result<T, sqlx::Error>>,
-) -> Result<T, WriteFailure> {
-    match tokio::time::timeout(WRITE_LIMIT, write).await {
-        Ok(result) => result.map_err(WriteFailure::Database),
-        Err(_) => Err(WriteFailure::TimedOut),
-    }
-}
-
-/// Writes with retries. Returns whether this writer's change reached the
-/// counters: a settlement found already written after a failed attempt
-/// counts as ours (that attempt committed but its answer was lost; a
-/// single instance settles each request once).
-async fn write_with_retries(
-    store: &PgStore,
-    outage: &Outage,
-    pending: &Pending,
-    retries: &[Duration],
-    mut failed_before: bool,
-) -> Result<bool, WriteFailure> {
-    let mut result = limited(write(store, pending)).await;
-    for &wait in retries {
-        match &result {
-            Err(failure) if failure.fault() != Fault::Other => {
-                failed_before = true;
-                outage.event(Metric::WriteRetry);
-                tokio::time::sleep(wait).await;
-                result = limited(write(store, pending)).await;
-            }
-            _ => break,
-        }
-    }
-    result.map(|written| written || failed_before)
 }

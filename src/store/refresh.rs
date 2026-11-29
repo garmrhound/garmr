@@ -30,7 +30,7 @@ use tokio::{
     time::{Instant, MissedTickBehavior},
 };
 
-use super::PgStore;
+use super::{PgStore, timing::MIN_WAIT};
 use crate::{control::ControlCache, metrics::Event, pricing::Catalogs};
 
 /// The channel the control tables' triggers notify (`migrations/`).
@@ -41,6 +41,8 @@ const DEBOUNCE: Duration = Duration::from_millis(50);
 const MIN_RELOAD_GAP: Duration = Duration::from_millis(250);
 /// A reload that takes longer than this is treated as failed.
 const LOAD_TIMEOUT: Duration = Duration::from_secs(10);
+/// The shortest reload interval [`Refresher::spawn`] allows.
+const MIN_INTERVAL: Duration = Duration::from_secs(1);
 /// First wait before retrying a failed reload or reconnecting; it doubles
 /// up to [`RETRY_MAX_WAIT`].
 const RETRY_FIRST_WAIT: Duration = Duration::from_secs(1);
@@ -51,6 +53,29 @@ const LISTENER_STABLE: Duration = Duration::from_secs(30);
 /// A listener that hears nothing for this long reconnects, in case a
 /// middlebox dropped its connection without telling either end.
 const LISTENER_IDLE: Duration = Duration::from_secs(300);
+
+/// How often the refresher reloads, and how soon it retries.
+/// [`RefreshTiming::every`] is production's; tests shorten both.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RefreshTiming {
+    /// The reload timer's interval.
+    pub interval: Duration,
+    /// The first wait before retrying a failed reload or reconnecting the
+    /// listener (1 s); it doubles up to 30 s, and for reloads up to
+    /// `interval`.
+    pub retry_first_wait: Duration,
+}
+
+impl RefreshTiming {
+    /// Production's timing: a reload every `interval`, at least 1 s.
+    #[must_use]
+    pub fn every(interval: Duration) -> Self {
+        Self {
+            interval: interval.max(MIN_INTERVAL),
+            retry_first_wait: RETRY_FIRST_WAIT,
+        }
+    }
+}
 
 /// The running refresher. Dropping it stops both tasks.
 #[derive(Debug)]
@@ -72,14 +97,36 @@ impl Refresher {
         catalogs: impl Into<Catalogs>,
         interval: Duration,
     ) -> Self {
+        Self::spawn_with_timing(store, cache, catalogs, RefreshTiming::every(interval))
+    }
+
+    /// As [`Refresher::spawn`], reloading and retrying as `timing` says
+    /// (tests shorten it: the 1 s floor doesn't apply here, only 1 ms).
+    #[doc(hidden)]
+    pub fn spawn_with_timing(
+        store: PgStore,
+        cache: Arc<ControlCache>,
+        catalogs: impl Into<Catalogs>,
+        timing: RefreshTiming,
+    ) -> Self {
+        let timing = RefreshTiming {
+            interval: timing.interval.max(MIN_WAIT),
+            retry_first_wait: timing.retry_first_wait.max(MIN_WAIT),
+        };
         let catalogs = Arc::new(catalogs.into());
-        let interval = interval.max(Duration::from_secs(1));
         let wanted = Arc::new(Notify::new());
         let listener = tokio::spawn(supervise("listener", {
             let pool = store.pool().clone();
             let wanted = Arc::clone(&wanted);
             let cache = Arc::clone(&cache);
-            move || listen(pool.clone(), Arc::clone(&wanted), Arc::clone(&cache))
+            move || {
+                listen(
+                    pool.clone(),
+                    Arc::clone(&wanted),
+                    Arc::clone(&cache),
+                    timing.retry_first_wait,
+                )
+            }
         }));
         let reloader = tokio::spawn(supervise("reloader", move || {
             reload(
@@ -87,7 +134,7 @@ impl Refresher {
                 Arc::clone(&cache),
                 Arc::clone(&catalogs),
                 Arc::clone(&wanted),
-                interval,
+                timing,
             )
         }));
         Self { listener, reloader }
@@ -117,8 +164,8 @@ where
     }
 }
 
-async fn listen(pool: PgPool, wanted: Arc<Notify>, cache: Arc<ControlCache>) {
-    let mut wait = RETRY_FIRST_WAIT;
+async fn listen(pool: PgPool, wanted: Arc<Notify>, cache: Arc<ControlCache>, first_wait: Duration) {
+    let mut wait = first_wait;
     loop {
         match subscribe(&pool).await {
             Ok(mut listener) => {
@@ -136,7 +183,7 @@ async fn listen(pool: PgPool, wanted: Arc<Notify>, cache: Arc<ControlCache>) {
                     }
                 }
                 if connected.elapsed() >= LISTENER_STABLE {
-                    wait = RETRY_FIRST_WAIT;
+                    wait = first_wait;
                 }
             }
             Err(sqlx::Error::PoolClosed) => return,
@@ -146,7 +193,7 @@ async fn listen(pool: PgPool, wanted: Arc<Notify>, cache: Arc<ControlCache>) {
             }
         }
         tokio::time::sleep(wait).await;
-        wait = next_wait(Some(wait), RETRY_MAX_WAIT);
+        wait = next_wait(Some(wait), first_wait, RETRY_MAX_WAIT);
     }
 }
 
@@ -188,8 +235,9 @@ async fn reload(
     cache: Arc<ControlCache>,
     catalogs: Arc<Catalogs>,
     wanted: Arc<Notify>,
-    every: Duration,
+    timing: RefreshTiming,
 ) {
+    let every = timing.interval;
     let mut timer = tokio::time::interval_at(Instant::now() + every, every);
     timer.set_missed_tick_behavior(MissedTickBehavior::Delay);
     let mut retry: Option<Duration> = None;
@@ -233,7 +281,7 @@ async fn reload(
             // the connection before it is used again.
             Err(_) => "timed out".to_string(),
         };
-        let wait = next_wait(retry, every);
+        let wait = next_wait(retry, timing.retry_first_wait, every);
         cache.event(Event::SnapshotReloadFailed);
         tracing::warn!(
             error = failure,
@@ -245,11 +293,11 @@ async fn reload(
     }
 }
 
-/// The wait after `previous` (none yet: the first wait), doubling, and never
-/// more than [`RETRY_MAX_WAIT`] or `cap`.
-fn next_wait(previous: Option<Duration>, cap: Duration) -> Duration {
+/// The wait after `previous` (none yet: `first`), doubling, and never more
+/// than [`RETRY_MAX_WAIT`] or `cap`.
+fn next_wait(previous: Option<Duration>, first: Duration, cap: Duration) -> Duration {
     previous
-        .map_or(RETRY_FIRST_WAIT, |wait| wait.saturating_mul(2))
+        .map_or(first, |wait| wait.saturating_mul(2))
         .min(RETRY_MAX_WAIT)
         .min(cap)
 }
@@ -266,19 +314,45 @@ mod tests {
         let long = Duration::from_secs(3600);
 
         // Act
-        let waits: Vec<u64> = std::iter::successors(Some(next_wait(None, long)), |&wait| {
-            Some(next_wait(Some(wait), long))
-        })
-        .take(7)
-        .map(|wait| wait.as_secs())
-        .collect();
+        let waits: Vec<u64> =
+            std::iter::successors(Some(next_wait(None, RETRY_FIRST_WAIT, long)), |&wait| {
+                Some(next_wait(Some(wait), RETRY_FIRST_WAIT, long))
+            })
+            .take(7)
+            .map(|wait| wait.as_secs())
+            .collect();
 
         // Assert
         assert_eq!(waits, [1, 2, 4, 8, 16, 30, 30]);
         assert_eq!(
-            next_wait(Some(Duration::from_secs(8)), Duration::from_secs(5)).as_secs(),
+            next_wait(
+                Some(Duration::from_secs(8)),
+                RETRY_FIRST_WAIT,
+                Duration::from_secs(5)
+            )
+            .as_secs(),
             5
         );
+    }
+
+    #[test]
+    fn production_timing_is_unchanged() {
+        // Arrange
+        let interval = Duration::from_secs(60);
+
+        // Act
+        let timing = RefreshTiming::every(interval);
+        let floored = RefreshTiming::every(Duration::from_millis(10));
+
+        // Assert: the values before they became injectable.
+        assert_eq!(
+            timing,
+            RefreshTiming {
+                interval,
+                retry_first_wait: Duration::from_secs(1),
+            }
+        );
+        assert_eq!(floored.interval, Duration::from_secs(1));
     }
 
     #[tokio::test(start_paused = true)]

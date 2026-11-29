@@ -16,14 +16,14 @@
 
 use std::collections::{BTreeMap, HashSet};
 
-use sqlx::{Postgres, Transaction};
+use sqlx::{AssertSqlSafe, Postgres, Transaction};
 use time::{Date, OffsetDateTime, UtcOffset};
 use uuid::Uuid;
 
 use super::{
     PgStore,
     detail::usage_detail,
-    ledger::{LEDGER_MAX, Pending, WRITE_BEGIN, capped},
+    ledger::{LEDGER_MAX, Pending, capped},
 };
 use crate::{
     budget::settle::DURING_OUTAGE_FLAG,
@@ -36,14 +36,16 @@ use crate::{
 /// admissions in that org wait behind.
 pub(super) const MAX_BATCH: usize = 100;
 
-/// Writes `batch` in one transaction. Returns, for each settlement in
-/// order, whether it was new (a replay, or a repeat within the batch,
-/// writes nothing and moves no counter).
+/// Writes `batch` in one transaction, opened by `begin` (the writer's,
+/// with its timeouts). Returns, for each settlement in order, whether it
+/// was new (a replay, or a repeat within the batch, writes nothing and
+/// moves no counter).
 pub(super) async fn write_batch(
     store: &PgStore,
+    begin: &str,
     batch: &[Box<Pending>],
 ) -> Result<Vec<bool>, sqlx::Error> {
-    let mut tx = store.pool().begin_with(WRITE_BEGIN).await?;
+    let mut tx = store.pool().begin_with(AssertSqlSafe(begin)).await?;
     let loose: Vec<&Pending> = batch
         .iter()
         .map(AsRef::as_ref)

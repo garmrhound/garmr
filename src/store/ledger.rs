@@ -5,7 +5,7 @@
 //! works out the settlement (`budget::settle`), and hands it to a bounded
 //! queue without blocking: it runs in `Drop` and stream polls. One writer
 //! task (`writer`) drains the queue. For each settlement, in one
-//! transaction ([`write`]):
+//! transaction ([`write`], bounded by the writer's timeouts):
 //! - a loose ticket gets its `reserve` entry now, with amount zero (the
 //!   ledger requires one before a settle);
 //! - the `settle` entry is inserted; a replay inserts nothing and stops;
@@ -28,12 +28,13 @@ use std::{
     },
 };
 
-use sqlx::{Postgres, Transaction};
+use sqlx::{AssertSqlSafe, Postgres, Transaction};
 use time::UtcOffset;
 use tokio::sync::mpsc::{self, error::TrySendError};
 
 use super::{
-    PgStore, counters::Counters, detail::usage_detail, outage::Outage, writer::LedgerWriter,
+    PgStore, counters::Counters, detail::usage_detail, outage::Outage, timing::WriterTiming,
+    writer::LedgerWriter,
 };
 use crate::{
     budget::{
@@ -49,13 +50,6 @@ use crate::{
 
 /// The ledger's cap on amounts and token counts (`migrations/0002`).
 pub(super) const LEDGER_MAX: i64 = 1_000_000_000_000_000;
-/// Server-side limit on one write's statements and lock waits. Off the
-/// request path, but short: one writer serves every settlement.
-pub(super) const WRITE_TIMEOUT: &str = "2s";
-/// `BEGIN` with [`WRITE_TIMEOUT`] as the statement and lock timeouts, in
-/// one round trip.
-pub(super) const WRITE_BEGIN: &str =
-    "BEGIN; SET LOCAL statement_timeout = '2s'; SET LOCAL lock_timeout = '2s'";
 
 /// One settlement waiting to be written.
 #[derive(Debug)]
@@ -103,6 +97,19 @@ pub struct LedgerSink {
 /// `outage` is shared with the budget gate.
 #[must_use]
 pub fn ledger(store: PgStore, capacity: usize, outage: Arc<Outage>) -> (LedgerSink, LedgerWriter) {
+    ledger_with_timing(store, capacity, outage, WriterTiming::default())
+}
+
+/// As [`ledger`], with the writer waiting as `timing` says (tests shorten
+/// it; each wait is at least 1 ms).
+#[doc(hidden)]
+#[must_use]
+pub fn ledger_with_timing(
+    store: PgStore,
+    capacity: usize,
+    outage: Arc<Outage>,
+    timing: WriterTiming,
+) -> (LedgerSink, LedgerWriter) {
     let (queue, receiver) = mpsc::channel(capacity.max(1));
     let queued = Arc::new(AtomicUsize::new(0));
     outage.watch_settle_queue(Arc::clone(&queued), capacity.max(1));
@@ -111,6 +118,7 @@ pub fn ledger(store: PgStore, capacity: usize, outage: Arc<Outage>) -> (LedgerSi
         receiver,
         Arc::clone(&outage),
         Arc::clone(&queued),
+        timing.floored(),
     );
     (
         LedgerSink {
@@ -210,10 +218,15 @@ pub(super) fn lost(outage: &Outage, pending: &Pending, why: &'static str) {
     );
 }
 
-/// Writes one settlement in one transaction. Returns whether it was new
-/// (a replay writes nothing and moves no counter).
-pub(super) async fn write(store: &PgStore, pending: &Pending) -> Result<bool, sqlx::Error> {
-    let mut tx = store.pool().begin_with(WRITE_BEGIN).await?;
+/// Writes one settlement in one transaction, opened by `begin` (the
+/// writer's, with its timeouts). Returns whether it was new (a replay
+/// writes nothing and moves no counter).
+pub(super) async fn write(
+    store: &PgStore,
+    begin: &str,
+    pending: &Pending,
+) -> Result<bool, sqlx::Error> {
+    let mut tx = store.pool().begin_with(AssertSqlSafe(begin)).await?;
     let admission = &pending.admission;
     if admission.enforcement == Enforcement::Loose {
         insert_loose_reserve(&mut tx, pending).await?;

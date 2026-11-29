@@ -8,7 +8,7 @@
 # .claude/), whether a pull request or a push to main, skips the full Rust
 # jobs: `changes` decides, from the pull request's diff or the push's, and
 # `ci` counts a skipped job as passed. It runs `docs-scans` instead, the two
-# tests that scan the docs (tests/vocabulary.rs, tests/deployment_docs.rs)
+# tests that scan the docs (tests/it/vocabulary.rs, tests/it/deployment_docs.rs)
 # and the README's quickstart against the one First run tests
 # (scripts/first-run.sh --check-readme), so a documentation change is checked
 # before it merges and again on main. The Mermaid diagrams are checked either
@@ -126,13 +126,20 @@ jobs:
       # sqlx's runtime queries need no database to compile.
       - run: cargo clippy --all-targets --locked -- -D warnings
 
-  # Every test, under coverage, run by nextest (parallel across the test
-  # binaries; .config/nextest.toml keeps the overshoot load scenarios apart),
-  # so there is no separate test job. The crate has no doctests, which nextest
+  # Every test but the overshoot load scenarios (the next job runs those),
+  # under coverage, run by nextest (parallel across the test binaries), so
+  # there is no separate test job. The crate has no doctests, which nextest
   # doesn't run: add `cargo test --doc` here with the first one. Against a
   # Postgres of its own: the version and digest compose.yaml pins, and its
   # throwaway credentials (a database that lives as long as the job, on the
   # runner's loopback).
+  #
+  # One job, build and tests together. Building a nextest archive once and
+  # running its tests on two runners was tried (step B, 2026-11-16) and left
+  # out: cargo-llvm-cov 0.9.1 reads Cargo's new build-dir layout by the
+  # `fingerprint` directory beside each test binary, which an archive doesn't
+  # carry, so a report from the archive leaves out every test binary and
+  # still passes the 80% gate (85.8% of lines against 97.0%).
   coverage:
     name: coverage
     needs: changes
@@ -176,7 +183,53 @@ jobs:
           tool: cargo-llvm-cov@0.9.1,cargo-nextest@0.9.152
       # --no-fail-fast: one run lists every failing test, not the first.
       - name: cargo llvm-cov nextest (at least 80% of lines)
-        run: cargo llvm-cov nextest --locked --no-fail-fast --ignore-filename-regex 'src/main\.rs' --fail-under-lines 80
+        run: cargo llvm-cov nextest --locked --no-fail-fast -E 'not binary(overshoot)' --ignore-filename-regex 'src/main\.rs' --fail-under-lines 80
+
+  # The overshoot load scenarios (tests/overshoot), beside coverage and not
+  # instrumented: each loads the runner on its own (.config/nextest.toml
+  # runs them one at a time), so in the coverage job they only made it
+  # longer. The same Postgres as coverage.
+  overshoot:
+    name: overshoot scenarios
+    needs: changes
+    if: needs.changes.outputs.rust == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    services:
+      postgres:
+        # Keep equal to compose.yaml's postgres image.
+        image: postgres:17-alpine@sha256:266d3c257594e195b309ae9d1805e54c788f1d7b375f56bf6c367aac6c917e7b
+        env:
+          POSTGRES_USER: garmr
+          POSTGRES_PASSWORD: garmr-dev-only
+          POSTGRES_DB: garmr
+        ports:
+          - 127.0.0.1:5432:5432
+        options: >-
+          --health-cmd "pg_isready -U garmr -d garmr"
+          --health-interval 2s
+          --health-timeout 3s
+          --health-retries 15
+    env:
+      DATABASE_URL: postgres://garmr:garmr-dev-only@127.0.0.1:5432/garmr
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install the toolchain
+        run: rustup toolchain install stable --profile minimal --component "$RUST_COMPONENTS"
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - name: Install cargo-nextest
+        uses: taiki-e/install-action@ab49d3c64680143e184118bed66a46419fc15519 # v2.90.5
+        with:
+          tool: cargo-nextest@0.9.152
+      # Builds only this test binary (and the crate it tests).
+      - name: cargo nextest run --test overshoot
+        run: cargo nextest run --locked --no-fail-fast --test overshoot
 
   deny:
     name: cargo deny
@@ -258,7 +311,7 @@ jobs:
       # The First run job, skipped here, makes the same comparison.
       - name: The README's quickstart is the tested one
         run: scripts/first-run.sh --check-readme
-      - run: cargo test --locked --test vocabulary --test deployment_docs
+      - run: "cargo test --locked --test it -- vocabulary:: deployment_docs::"
 
   diagrams:
     name: Mermaid diagrams
@@ -314,7 +367,7 @@ jobs:
   ci:
     name: CI
     if: always()
-    needs: [changes, fmt, clippy, coverage, deny, msrv, docs-scans, diagrams, first-run]
+    needs: [changes, fmt, clippy, coverage, overshoot, deny, msrv, docs-scans, diagrams, first-run]
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     permissions: {}

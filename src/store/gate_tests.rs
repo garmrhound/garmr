@@ -1,5 +1,5 @@
-//! Unit tests for `gate.rs`: how a failed `COMMIT` is read, and how long
-//! Postgres lets a reservation sit idle.
+//! Unit tests for `gate.rs`: how a failed `COMMIT` is read. How long
+//! Postgres lets a reservation sit idle is tested in `timing.rs`.
 
 use std::{borrow::Cow, error::Error as StdError, fmt};
 
@@ -72,17 +72,5 @@ fn a_commit_postgres_refused_rolled_back_and_one_whose_connection_failed_is_unkn
     }
     for error in &unknown {
         assert!(!rolled_back(error), "{error:?}");
-    }
-}
-
-#[test]
-fn postgres_ends_a_reservation_left_idle_only_after_the_gateway_has_given_up_on_it() {
-    // Arrange: the default reservation timeout, and the longest allowed.
-    for timeout in [Duration::from_millis(250), Duration::from_secs(10)] {
-        // Act
-        let idle = idle_limit(timeout);
-
-        // Assert: past the wait for the commit's answer and the lookup.
-        assert!(idle > commit_wait(timeout) + RESOLVE_WAIT, "{timeout:?}");
     }
 }
