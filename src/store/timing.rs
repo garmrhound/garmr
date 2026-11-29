@@ -24,9 +24,6 @@ const WRITE_TIMEOUT: Duration = Duration::from_secs(2);
 const WRITE_MARGIN: Duration = Duration::from_millis(500);
 /// How often the writer probes a down store.
 const PROBE_EVERY: Duration = Duration::from_secs(1);
-/// How much longer than one write's client-side limit `finish` waits for
-/// the writer past its deadline: the write under way may take its limit.
-const FINISH_MARGIN: Duration = Duration::from_millis(500);
 /// The shortest wait the `*_with_timing` constructors pass on: a zero
 /// would spin a retry loop, panic a timer, or let Postgres end a session
 /// the gateway is still waiting on.
@@ -114,10 +111,13 @@ impl WriterTiming {
         }
     }
 
-    /// How long `finish` waits for the writer past its deadline: one
-    /// write's client-side limit plus a margin.
+    /// How much of `finish`'s time is kept back from starting writes: one
+    /// write's client-side limit, so the write under way when the writer's
+    /// deadline passes still ends by the time `finish` must return. No
+    /// margin beyond it: the shutdown deadline leaves the flush 3 s, and a
+    /// margin would come out of the half second left to start writes.
     pub(super) fn finish_grace(&self) -> Duration {
-        self.write_limit() + FINISH_MARGIN
+        self.write_limit()
     }
 
     /// The longest one write may take on the client side: the server-side
@@ -162,7 +162,7 @@ mod tests {
             }
         );
         assert_eq!(writer.write_limit(), Duration::from_millis(2_500));
-        assert_eq!(writer.finish_grace(), Duration::from_secs(3));
+        assert_eq!(writer.finish_grace(), Duration::from_millis(2_500));
         assert_eq!(
             writer.write_begin(),
             "BEGIN; SET LOCAL statement_timeout = 2000; SET LOCAL lock_timeout = 2000"

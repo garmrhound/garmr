@@ -30,6 +30,7 @@ pub mod proxy;
 pub mod readiness;
 pub mod record;
 pub mod request_id;
+pub mod shutdown;
 pub mod single_port;
 pub mod store;
 pub mod store_mode;
