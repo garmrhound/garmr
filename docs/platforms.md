@@ -21,13 +21,13 @@ Each instance keeps its own in-memory counters. In durable mode several instance
 
 Garmr uses one `DATABASE_URL` for everything, including its change listener (`LISTEN` needs a session of its own) and the migration lock. A pooler in transaction mode, such as PgBouncer with `pool_mode = transaction` or a managed pooler's transaction port, breaks both. Connect directly, or through a session-mode pooler (which saves no connections). The Cloud SQL Auth Proxy is a tunnel, not a pooler, and works ([Google Cloud SQL](operations.md#google-cloud-sql)).
 
-## Give shutdown more than 9 seconds
+## Give shutdown more than 12 seconds
 
-On `SIGTERM`, Garmr drains open requests for up to 7 seconds, then writes their settlements for up to 2 more. A platform that kills it sooner loses the records of cut streams.
+On `SIGTERM`, Garmr drains open requests for up to 7 seconds, then writes their settlements for up to 2 more, and up to 3 more for a write already under way. A platform that kills it sooner loses the records of cut streams.
 
-- **Docker:** `--stop-timeout 10`, or `stop_grace_period: 10s` in Compose. Docker Desktop was seen killing after about 3 seconds without it.
+- **Docker:** `--stop-timeout 15`, or `stop_grace_period: 15s` in Compose. Docker Desktop was seen killing after about 3 seconds without it.
 - **Kubernetes:** the default `terminationGracePeriodSeconds` of 30 is enough.
-- **Cloud Run:** sends `SIGKILL` 10 seconds after `SIGTERM`, which leaves little margin.
+- **Cloud Run:** sends `SIGKILL` 10 seconds after `SIGTERM`, less than the 12 seconds Garmr can need: a settlement still being written then may be lost.
 
 See [graceful shutdown](operations.md#graceful-shutdown).
 

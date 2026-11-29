@@ -202,12 +202,12 @@ sequenceDiagram
         M->>M: warn "drain timed out"
         M->>Sink: dropped bodies write their records<br/>(outcome truncated, body_end client_gone)
     end
-    M->>Sink: wait up to 2 s for queued settlements to be written<br/>(and, mid-outage, for Postgres to come back and the buffer to replay)
+    M->>Sink: wait up to 2 s for queued settlements to be written,<br/>plus up to 3 s for a write already under way<br/>(and, mid-outage, for Postgres to come back and the buffer to replay)
     alt some still queued or buffered
         M->>M: error per lost write (with its replay fields),<br/>then the count and amount lost
     end
     M-->>O: exit 0
-    Note over O,M: the orchestrator must allow more than 9 s<br/>before SIGKILL, or cut streams lose their records and settlements
+    Note over O,M: the orchestrator must allow more than 12 s<br/>before SIGKILL, or cut streams lose their records and settlements
 ```
 
 Verified with the container (Docker Desktop 29.7.2):
@@ -218,9 +218,9 @@ Verified with the container (Docker Desktop 29.7.2):
 | Stop during a 16 s stream, `docker stop -t 15` (measured before settlement, with an 8 s drain; now 7 s plus up to 2 s to flush settlements) | Garmr drained for exactly 8 s, logged "drain timed out", wrote the record (`truncated`, `client_gone`, 25 input tokens) and exited 0. |
 | Same, plain `docker stop` | Docker Desktop sent SIGKILL after about **3 s**, not Docker's documented 10 s default. Exit code 137, and **no record**. |
 
-**Set the stop grace period explicitly**, to 10 s or more:
-- `docker run --stop-timeout 10` (or `docker stop -t 10`);
-- `stop_grace_period: 10s` in Compose;
+**Set the stop grace period explicitly**, to 15 s or more. Shutdown can take up to 12 s: the 7 s drain, 2 s to flush queued settlements, and up to 3 s more for a write already under way when that deadline passes.
+- `docker run --stop-timeout 15` (or `docker stop -t 15`);
+- `stop_grace_period: 15s` in Compose;
 - `terminationGracePeriodSeconds` in Kubernetes (its default of 30 s is fine).
 
 ## Database TLS
@@ -682,7 +682,7 @@ Only one instance is tested; leases and tested scale-out come in milestone 7. Se
 - **What grows with instances:** settlements (each has its own writer), loose admissions, and requests in flight (each has its own queue). **What doesn't:** strict admissions per org stay at about 320 a second in total at a 1 ms round trip, because every instance takes turns on the same counter rows.
 - **Use `on_store_unavailable = block`.** Each instance's in-memory counters hold its own spend only, so during an outage under `allow` each would admit against a total that leaves out the others': overshoot grows with the number of instances. `block` doesn't cover one case yet: while a settlement whose writes kept timing out waits in an instance's buffer to be retried (a counter lock held for seconds, say), that instance judges requests by its own memory with no outage (see [budget store outages](#budget-store-outages)), so it can admit past what the others spent until the retry is written.
 - **Count Postgres connections.** Each instance opens up to `database.max_connections` (16), 2 for the writer, 2 for commit lookups, 4 for the admin API and 1 for change notices: about 25. Twenty instances need more than Postgres's default 100: raise Postgres's `max_connections`, or lower `database.max_connections` per instance. Garmr uses one `DATABASE_URL` for everything, including its change listener (`LISTEN` needs a session) and the migration lock, so a transaction-mode pooler such as PgBouncer in transaction mode doesn't work yet; session mode does, but saves no connections. A separate URL for the listener is a follow-up.
-- **Scale in gently.** On SIGTERM an instance drains for 7 s, then flushes settlements for 2 s: give it at least 10 s (`terminationGracePeriodSeconds`). Streams still open after 7 s are cut and charged at their estimate (an overcount); settlements not flushed, and anything in its outage buffer, are logged as lost.
+- **Scale in gently.** On SIGTERM an instance drains for 7 s, then flushes settlements for 2 s, plus up to 3 s for a write already under way: give it at least 15 s (`terminationGracePeriodSeconds`). Streams still open after 7 s are cut and charged at their estimate (an overcount); settlements not flushed, and anything in its outage buffer, are logged as lost.
 - **Scale out freely.** A new instance loads keys, rules and current spend at startup; migrations take an advisory lock and are expand-only, so instances of two versions can run together.
 - **Expose one admin API.** Every instance serves it with the same token; reach it on one, privately.
 - **Scale on requests in flight and the 503 rate**, not CPU: Garmr is mostly waiting on Anthropic and Postgres.

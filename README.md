@@ -42,7 +42,7 @@ curl -sS -D - http://127.0.0.1:8080/v1/messages \
        "messages": [{"role": "user", "content": "Hello"}]}'
 ```
 
-This calls Anthropic for real, for a fraction of a cent. The response headers show what the request cost (`x-garmr-cost-usd`) and what is left of today's budget (`x-garmr-budget-remaining-usd`). Ctrl-C stops Garmr, and its keys and spend go with it.
+This calls Anthropic for real, for a fraction of a cent. The response headers show what the request cost (`x-garmr-cost-usd`) and what is left of today's budget (`x-garmr-budget-remaining-usd`). The remaining figure is taken before the request runs and already leaves out what was held for it, so it reads lower than the cap minus the cost ([limitations](docs/limitations.md)). Ctrl-C stops Garmr, and its keys and spend go with it.
 
 ![Garmr in front of a stub provider: one request with its cost and budget headers, then one refused at the cap](assets/demo.gif)
 
@@ -214,7 +214,7 @@ docker build -t garmr .
 docker run --rm -p 127.0.0.1:8080:8080 -e ANTHROPIC_API_KEY garmr
 
 # Durable: a mounted config and Postgres.
-docker run --rm -p 127.0.0.1:8080:8080 --stop-timeout 10 \
+docker run --rm -p 127.0.0.1:8080:8080 --stop-timeout 15 \
   --read-only --cap-drop ALL --security-opt no-new-privileges \
   --pids-limit 64 --memory 512m \
   -v "$PWD/config/gateway.toml:/etc/garmr/gateway.toml:ro" \
@@ -231,7 +231,7 @@ The hardening flags are optional, but Garmr runs fine with all of them. It only 
 
 - **Small and sparse.** The image is about 14 MB: the release binary on [distroless](https://github.com/GoogleContainerTools/distroless) `cc`, which holds glibc, CA certificates and a non-root user, and no shell or package manager. Base images are pinned by digest in the `Dockerfile`.
 - **Runs as `nonroot`** (uid 65532). The config is mounted read-only. `ANTHROPIC_API_KEY` and `DATABASE_URL` are passed through from your environment (`-e NAME` with no value), so they never appear in the command line. They are still visible to anyone who can run `docker inspect` or reach the Docker socket. To avoid that, mount them as files and set `ANTHROPIC_API_KEY_FILE` and `DATABASE_URL_FILE` to their paths instead, as Docker and Kubernetes secrets do.
-- **`docker stop` is graceful.** On SIGTERM, Garmr stops accepting connections and gives open requests, streams included, up to 7 seconds to finish, then up to 2 more seconds to write their settlements to the ledger. Streams still open after 7 seconds are cut, but still get a usage record and a settlement. Give the container more than 9 seconds before SIGKILL: `--stop-timeout 10` as above. Docker Desktop was seen killing after about 3 seconds without it, which loses those records.
+- **`docker stop` is graceful.** On SIGTERM, Garmr stops accepting connections and gives open requests, streams included, up to 7 seconds to finish, then up to 2 more seconds to write their settlements to the ledger, and up to 3 more for a write already under way. Streams still open after 7 seconds are cut, but still get a usage record and a settlement. Give the container more than 12 seconds before SIGKILL: `--stop-timeout 15` as above. Docker Desktop was seen killing after about 3 seconds without it, which loses those records.
 - **Health checks:** `GET /healthz` is liveness: `200 ok` while the process serves. `GET /readyz` is readiness: `200 ready` once the keys have loaded (before that the port isn't open yet, so a probe is refused) and `503 draining` on connections still open once shutdown has begun (new connections are refused; use a `preStop` sleep so a load balancer stops routing first). Neither needs a key. The image has no shell, so point your orchestrator's HTTP probes at them (Kubernetes `livenessProbe` and `readinessProbe`). A Postgres outage doesn't make a gateway unready: admission follows `on_store_unavailable` instead.
 - **Still needs TLS in front.** Inside the container Garmr listens on `0.0.0.0`, so the `127.0.0.1:` in `-p 127.0.0.1:8080:8080` is what keeps it local. Drop it only when a TLS-terminating proxy or load balancer sits in front. Otherwise gateway keys cross the network in clear text.
 
