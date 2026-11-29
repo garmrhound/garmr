@@ -19,7 +19,7 @@ Matching a real invoice isn't shown yet: the audit compares Garmr with an indepe
 
 **Built with Claude Code.** Much of Garmr's code, tests and docs is written with Claude Code, Anthropic's coding agent, and the maintainer decides what goes in. Tests come first, and cover about 97% of lines; CI fails below 80%. Every change then gets two independent reviews, one for Rust and one for security, each by a separate review agent, and every finding is checked against the code before it is fixed or recorded as deferred. The rules for contributions, AI-assisted or not, are in [AI assistance](docs/ai-assistance.md).
 
-> **Status: before 1.0.** Milestones 1 to 4 are complete (budgets, admin keys, visibility, OpenAI-compatible providers), and 4b (first run and developer experience) is in progress. Read [limitations](docs/limitations.md) before deploying.
+> **Status: before 1.0.** Milestones 1 to 4b are complete (budgets, admin keys, visibility, OpenAI-compatible providers, and first run and developer experience). Read [limitations](docs/limitations.md) before deploying.
 
 ## Quick start
 
@@ -47,6 +47,43 @@ This calls Anthropic for real, for a fraction of a cent. The response headers sh
 ![Garmr in front of a stub provider: one request with its cost and budget headers, then one refused at the cap](assets/demo.gif)
 
 The recording runs against a stub provider, with no real API. [`scripts/demo.tape`](scripts/demo.tape) re-records it with [VHS](https://github.com/charmbracelet/vhs).
+
+### Try it without a key
+
+[`scripts/stub-upstream.py`](scripts/stub-upstream.py) stands in for Anthropic: it answers every request with fixed token counts and calls nothing, so you need no key and nothing is billed. It needs Python 3. Point the `anthropic` provider at it with a config file, start it where Garmr can reach it, and run Garmr with that config. With the image from the quick start:
+
+```sh
+cat > stub.toml <<'EOF'
+[[providers]]
+slug = "anthropic"
+format = "anthropic_messages"
+base_url = "http://host.docker.internal:8099"
+api_key_env = "ANTHROPIC_API_KEY"
+catalog = "anthropic"
+allow_cleartext = true
+EOF
+chmod 644 stub.toml   # read by the image's nonroot user
+
+# Docker Desktop: as is. Linux: the stub must listen on the Docker bridge's
+# gateway, so add --host "$(docker network inspect bridge --format '{{(index .IPAM.Config 0).Gateway}}')"
+python3 scripts/stub-upstream.py --port 8099 &
+
+docker run --rm -p 127.0.0.1:8080:8080 --add-host host.docker.internal:host-gateway \
+  -v "$PWD/stub.toml:/etc/garmr/stub.toml:ro" \
+  -e GARMR_CONFIG=/etc/garmr/stub.toml -e GARMR_ALLOW_EPHEMERAL=1 \
+  -e ANTHROPIC_API_KEY=stub garmr
+```
+
+Inside the container, `127.0.0.1` is the container itself, so the config names `host.docker.internal`, and plain `http://` to anything but loopback needs `allow_cleartext`. A config file without a database needs `GARMR_ALLOW_EPHEMERAL=1`. This is the wiring [`scripts/first-run.sh`](scripts/first-run.sh) uses in CI. With a build instead of the image ([without a database](#without-a-database-ephemeral-mode) shows how), the stub can stay on loopback:
+
+```sh
+./target/release/garmr init   # writes garmr.toml
+sed -i.bak 's|https://api.anthropic.com|http://127.0.0.1:8099|' garmr.toml
+python3 scripts/stub-upstream.py --port 8099 &
+GARMR_CONFIG=garmr.toml GARMR_ALLOW_EPHEMERAL=1 ANTHROPIC_API_KEY=stub ./target/release/garmr
+```
+
+Either way Garmr prints a dev key to stderr; send the request above with it. The cost headers price the stub's counts at the catalog's real rates.
 
 ## Connect a client
 
@@ -97,7 +134,7 @@ One image, two modes, chosen by whether `DATABASE_URL` is set.
 
 ### Without a database (ephemeral mode)
 
-With no `DATABASE_URL`, Garmr runs **ephemeral**: keys, budgets and spend live in memory. With no config file either, a provider key is all it needs:
+With no `DATABASE_URL`, Garmr runs **ephemeral**: keys, budgets and spend live in memory. With no config file either, a provider key is all it needs. Building needs Rust 1.98 or later:
 
 ```sh
 cargo build --release
@@ -134,7 +171,7 @@ This stack is for trying Garmr locally, not for production: no TLS, a throwaway 
 
 #### Without Docker for Garmr
 
-You need Rust (stable), Docker (for Postgres) and an Anthropic API key.
+You need Rust 1.98 or later, Docker (for Postgres) and an Anthropic API key.
 
 ```sh
 cargo build --release
@@ -208,6 +245,14 @@ Settings come from a TOML file. Its path is `GARMR_CONFIG`, defaulting to `confi
 garmr init                                       # writes garmr.toml
 ANTHROPIC_API_KEY=... DATABASE_URL=... garmr check --config garmr.toml
 garmr version                                    # version, build commit, built-in catalogs, MSRV
+```
+
+`garmr` here is the binary. From a build, run `./target/release/garmr init` and so on. From the image, put the subcommand after the image name: `docker run --rm garmr version`. The image has no shell and runs as `nonroot`, so `init` there writes its file inside the container, which `--rm` then deletes. Give it a mounted folder and your own user instead, and mount the file for `check`:
+
+```sh
+docker run --rm --user "$(id -u):$(id -g)" -v "$PWD:/work" garmr init --path /work/garmr.toml
+docker run --rm -v "$PWD/garmr.toml:/work/garmr.toml:ro" \
+  -e ANTHROPIC_API_KEY -e GARMR_ALLOW_EPHEMERAL=1 garmr check --config /work/garmr.toml
 ```
 
 `garmr check` reads the same environment as `serve`: the provider keys a config names, `DATABASE_URL`, and in ephemeral mode the dev key settings or `GARMR_SEED_FILE` (a seed file is loaded and checked too). Without `--config` it checks the file `serve` would read. `garmr serve` is an explicit name for `garmr` with no arguments. The commit `garmr version` prints comes from the build's git checkout, or from `GARMR_GIT_COMMIT` at build time; it is `unknown` otherwise. Release images carry their commit; a local `docker build` needs `--build-arg GARMR_GIT_COMMIT="$(git rev-parse HEAD)"`, since the image is built without `.git`.
@@ -397,20 +442,20 @@ It starts the compose Postgres and runs the gateway itself on ports 18080, 18081
 Re-prioritised 2026-11-15 after persona reviews; the full table is in the PRD.
 
 1. Anthropic passthrough with usage records *(done)*
-2. Dollar and token budgets per developer and team *(done: 2a budgets, 2b admin service keys)*
+2. Dollar and token budgets per member and team *(done: 2a budgets, 2b admin service keys)*
 3. Developer visibility: remaining budget in headers and an endpoint, metrics *(done)*
 4. A second provider: OpenAI-compatible upstreams (OpenAI, vLLM and Ollama) *(done)*
-4b. First run and developer experience: an ephemeral mode with no database, a container contract (`$PORT`, readiness, SIGTERM), releases, `garmr init`, `garmr check`, `GET /v1/models`, stable refusal codes, and a rewritten README *(in progress: ephemeral mode, `GET /v1/models` and the refusal codes are in)*
+4b. First run and developer experience: an ephemeral mode with no database, a container contract (`$PORT`, readiness, SIGTERM), releases, `garmr init`, `garmr check`, `GET /v1/models`, stable refusal codes, and a rewritten README *(done)*
 5. Modular architecture: a request kernel, policies (budgets and rate limits per key) and callouts for your own code
-6. Identity and attribution: verified end users (JWT), SSO for people, and RBAC with cost centres
+6. Identity and attribution: IdP token validation, verified end users (JWT), per-group model allowlists, cost centres and read-only admin keys
 7. Production hardening: TLS and mTLS, egress proxies, multi-instance with leases, a Helm chart
 8. Provider reach: Amazon Bedrock, Google Vertex AI, Azure OpenAI and cross-format translation
 9. Audit logging and OpenTelemetry export
-10. Guardrails: PII redaction, secret scanning and prompt-injection checks
-11. Declarative control plane: `garmr apply` from files, with diffs and two-person approval
+10. Guardrails: a guardrail slot with callouts to services such as Presidio, with a worked PII-redaction example
+11. Declarative control plane: `garmr apply` from files, with diffs and dry runs
 12. Routing strategies, fallback and a cheaper-model action
 13. Provider reconciliation and chargeback export
-14. A web UI for the admin API
+14. *(not planned in this project: an admin UI; see [ADR 0008](docs/adr/0008-what-stays-open.md))*
 15. Deployment and scale-out: optional separate gateway and admin images, multi-region and data-residency guidance
 16. Back-pricing forwarded usage recorded at $0 (`unpriced`) once its model has a price
 17. MCP gateway
@@ -419,7 +464,9 @@ Parked: semantic caching, prompt management, ID-JAG, A2A proxying, and the CLI b
 
 ## Contributing
 
-Contributions are welcome under the DCO (sign off each commit with `git commit -s`); see [CONTRIBUTING.md](CONTRIBUTING.md) and the [code of conduct](CODE_OF_CONDUCT.md). Report vulnerabilities privately, as [SECURITY.md](SECURITY.md) says. Governance and maintainers: [GOVERNANCE.md](GOVERNANCE.md), [MAINTAINERS.md](MAINTAINERS.md). AI-assisted contributions: [docs/ai-assistance.md](docs/ai-assistance.md). Design decisions are in [`docs/adr/`](docs/adr/README.md), including the proposed `[[extensions]]` draft (ADR 0005).
+Contributions are welcome under the DCO (sign off each commit with `git commit -s`); see [CONTRIBUTING.md](CONTRIBUTING.md) and the [code of conduct](CODE_OF_CONDUCT.md). Report vulnerabilities privately, as [SECURITY.md](SECURITY.md) says. Governance and maintainers: [GOVERNANCE.md](GOVERNANCE.md), [MAINTAINERS.md](MAINTAINERS.md). AI-assisted contributions: [docs/ai-assistance.md](docs/ai-assistance.md). Design decisions are in [`docs/adr/`](docs/adr/README.md), including the proposed `[[extensions]]` draft (ADR 0005) and what stays open (ADR 0008).
+
+What stays open, permanently, is everything needed to enforce and audit spend: dollar and token budgets at every level (org, team, member, end user), hard and soft caps, the ledger and the audit log of admin changes, pricing and overrides, routing and fallback, rate limits, caller identity needed to enforce budgets (gateway keys and IdP token validation), the admin API with full and read-only admin keys, metrics and export, and the extension contract. Some of these are not built yet. Single sign-on for people with roles, and an admin UI, are not planned in this project. Nothing on the list above will be taken out or held back.
 
 ## License
 

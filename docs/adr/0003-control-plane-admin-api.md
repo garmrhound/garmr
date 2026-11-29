@@ -8,7 +8,7 @@
 
 Budget management is Garmr's main feature. The PRD first said budget definitions would come from "a cache plus a backing API", meaning each customer would build an API for Garmr to call. Few will.
 
-Enterprises need to:
+Organisations need to:
 
 - change budgets often (top-ups, new teams) **without restarting** anything;
 - know **who changed what**, and when;
@@ -43,6 +43,8 @@ A **control plane**, made of an admin API and Postgres, holds organisations, tea
 | Audit | Every change recorded | Export |
 
 **Update (2026-11-06).** The roadmap was re-prioritised around any provider behind one budget model, with API keys as the security model for now. Milestone 2b ships **admin service keys** instead: issued and revoked through the admin API, each named in the audit log (`admin-key:<name>`). An admin key can do everything the bootstrap token can except issue admin keys: only the bootstrap token issues them, so a leaked key can't mint a replacement, while any admin key can revoke one, so a leak can be shut off without the bootstrap token. SSO, roles, the CLI and budget import are parked until after the admin UI (milestone 12). See the PRD's milestone table.
+
+**Update (2026-11-17).** Single sign-on, roles and the web UI are not planned in this project ([ADR 0008](0008-what-stays-open.md)). The rest of this record stands.
 
 ## Consequences
 

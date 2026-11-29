@@ -10,7 +10,7 @@ Please report vulnerabilities privately. Do not open a public issue, pull reques
 
 Never put a real provider key, gateway key or admin token in a report. Use a made-up or revoked one.
 
-If you cannot use GitHub's private reporting, open a public issue that says only that you have something to report privately, with no details. The maintainer will reply with a way to send it.
+If you cannot use GitHub's private reporting, email security@garmrhound.com. Do not open a public issue.
 
 ## Supported versions
 

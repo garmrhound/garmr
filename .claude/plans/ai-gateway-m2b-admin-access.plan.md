@@ -11,6 +11,8 @@ Today the admin API has one shared bootstrap token. It can't be revoked without 
 
 Everything else from the earlier 2b plan moves to after milestone 12: budget import, team-manager and finance roles, dry-run previews, SSO, the admin CLI, MCP and audit export.
 
+*Note (2026-11-17): team-manager and finance roles and SSO are not planned in this project; read-only admin keys are planned in milestone 6a ([ADR 0008](../../docs/adr/0008-what-stays-open.md)).*
+
 ## Decisions
 
 1. **One role.** Every admin key has `org_admin`. Roles are added with milestone 12 if they're still needed.

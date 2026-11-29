@@ -81,11 +81,11 @@ Garmr uses a fixed set of words, and some are easy to mix up. A member is a pers
 
 ## Worked example: a small CLI fix
 
-Most good first issues are small. This example shows the whole loop at that size, with issue [#8](https://github.com/garmrhound/garmr/issues/8): "Let `garmr <command> --help` print the usage and exit 0". It doesn't give you the finished fix. The issue is left open for a newcomer, and that may be you. If it is closed when you read this, the steps still show the loop.
+Most good first issues are small. This example shows the whole loop at that size, with issue [#17](https://github.com/garmrhound/garmr/issues/17): "Let `garmr <command> --help` print the usage and exit 0". It doesn't give you the finished fix. The issue is left open for a newcomer, and that may be you. If it is closed when you read this, the steps still show the loop.
 
 The line numbers below were right when this was written. If one is off, search for the name instead.
 
-1. **Claim the issue.** Read [#8](https://github.com/garmrhound/garmr/issues/8) in full. It says what to change, how to test it, and when it is done. Then comment on it to say you're taking it. Issues #9 and #11 change the same code, so claim only one of the three at a time.
+1. **Claim the issue.** Read [#17](https://github.com/garmrhound/garmr/issues/17) in full. It says what to change, how to test it, and when it is done. Then comment on it to say you're taking it. Issues #16 and #14 change the same code, so claim only one of the three at a time.
 
 2. **Make a branch** from the latest `main`. `origin` is your fork, from [your first run](#your-first-run). Add `garmrhound/garmr` as `upstream` once, then bring your `main` up to date and branch from it:
 
@@ -192,7 +192,7 @@ The line numbers below were right when this was written. If one is off, search f
 
 10. **Open the pull request** on GitHub, from your branch to `main` in `garmrhound/garmr`. After the push, your fork's page shows a "Compare & pull request" button. In the description:
 
-    - Write `Closes #8`, so the issue closes when the pull request is merged.
+    - Write `Closes #17`, so the issue closes when the pull request is merged.
     - Say which checks you ran, and that they passed.
     - Name any AI tool you used, and which parts it helped with.
 

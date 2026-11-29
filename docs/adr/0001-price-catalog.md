@@ -6,7 +6,7 @@
 
 ## Context
 
-Budgets are in dollars, so every request needs a cost. The PRD first said a separate pricing API would "return costs". Enterprises add requirements that rule out calling such a service on the request path:
+Budgets are in dollars, so every request needs a cost. The PRD first said a separate pricing API would "return costs". Organisations add requirements that rule out calling such a service on the request path:
 
 - **Negotiated rates.** Large customers rarely pay list price.
 - **Auditability.** Finance must be able to reproduce any charge: which price, effective when.
@@ -38,7 +38,6 @@ The **pricing API's role changes**: it publishes signed catalogs. It never compu
 - No network call to price a request; pricing adds no latency and has no outage mode.
 - Charges are reproducible from the ledger alone.
 - Garmr releases must track price changes until layer 2 exists. Overrides cover the gap.
-- A maintained catalog feed is a natural paid add-on later, while the gateway stays fully open source.
 - Milestone 2a builds layers 1 and 3. Layer 2 arrives with the pricing API.
 
 ## Alternatives considered

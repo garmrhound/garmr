@@ -40,7 +40,7 @@ Not public: size, architecture, rate-limit figures, calibration metrics, any ind
 | Laya | Open weights | Typed questions | Text; 512–8,192 tokens | 421M; 33–40 ms (T4) | Yes | Apache-2.0 | No | System One | Author; needs fine-tuning |
 | vLLM Semantic Router | Open-source router | Model, reasoning | Text, signals | CPU p50 15.5 ms | Sidecar | Apache-2.0; a Gemma-terms tokenizer | No | Decision or proxy | RouterArena 10th |
 | `switchyard-libsy` (NVIDIA) | Rust library, Beta | Model tier | Messages, tool results | No figures | In-process | Apache-2.0 | Only to a hosted judge | Host makes calls | Vendor |
-| Arch-Router-1.5B | Restricted weights | Route policy | Routes, conversation | 1.5B; 51 ms (L40S) | Yes | Commercial use needs a DigitalOcean licence | No | Route name | Paper |
+| Arch-Router-1.5B | Restricted weights | Route policy | Routes, conversation | 1.5B; 51 ms (L40S) | Yes | Use in a business needs a DigitalOcean licence | No | Route name | Paper |
 
 "?" means undisclosed. Latencies are vendor- or author-reported, except vLLM-SR's published record. Routers that call the model themselves (OpenRouter Auto, Azure, Bedrock) take the provider choice away from Garmr, so they don't fit.
 

@@ -297,6 +297,7 @@ flowchart LR
 
 Points to know:
 
+- **Keep Postgres beside the gateway: same region and zone, private networking.** Every request's admission talks to Postgres before it is sent: six round trips under the hard cap (`strict`), two under the soft cap (`loose`). At a 1 ms round trip that is a few milliseconds; with Postgres about 15 ms away the hard cap added a median of about 122 ms ([benchmarks](benchmarks.md)). A managed database in another zone, or reached through a proxy, costs that on every request.
 - Run **one instance** for now. Keys are shared through Postgres, and every instance picks up changes within a second, and several instances share budgets through Postgres (see [running more than one instance](#running-more-than-one-instance)); leases and tested scale-out come in milestone 7.
 - **The metrics port** is a third listener, off by default. Keep it on a private network or set a token; see [metrics](#metrics). On a platform that routes only one port, use [single-port mode](#single-port-mode).
 - **Postgres needs verified TLS beyond this host.** `DATABASE_URL` with `sslmode=verify-full`, or `[database] allow_insecure_tls = true` in the config file for a private network you control; see [database TLS](#database-tls).
@@ -662,7 +663,7 @@ What sets each limit:
 
 ### Sizing example
 
-An enterprise is one org (one company per deployment), so every request shares the org's counters. Take 2,000 developers and 300 agents. These rates are estimates, not measurements: about 40% of developers active at once, each sending a request every 7 s or so, and each agent every 3 s.
+A large organisation is one org (one company per deployment), so every request shares the org's counters. Take 2,000 developers and 300 agents. These rates are estimates, not measurements: about 40% of developers active at once, each sending a request every 7 s or so, and each agent every 3 s.
 
 | | Estimate | Limit at a 1 ms round trip | Use |
 |---|---|---|---|

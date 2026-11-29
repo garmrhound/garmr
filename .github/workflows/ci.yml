@@ -4,13 +4,23 @@
 # its cause. No job here reads a secret, and pull_request (never
 # pull_request_target) runs a fork's code with a read-only token.
 #
-# A pull request that changes nothing but documentation (docs/, *.md,
-# assets/, .claude/) skips the Rust jobs: `changes` decides, and `ci` counts a
-# skipped job as passed. The Mermaid diagrams are checked either way, and a
-# push to main runs everything. Skipped with them: the tests that scan the
-# docs (tests/it/vocabulary.rs, tests/it/deployment_docs.rs); they run in the
-# coverage job on main after the merge, so run them locally for a docs change
-# (`cargo test --test it -- vocabulary:: deployment_docs::`).
+# A change that touches nothing but documentation (docs/, *.md, assets/,
+# .claude/), whether a pull request or a push to main, skips the full Rust
+# jobs: `changes` decides, from the pull request's diff or the push's, and
+# `ci` counts a skipped job as passed. It runs `docs-scans` instead, the two
+# tests that scan the docs (tests/it/vocabulary.rs, tests/it/deployment_docs.rs)
+# and the README's quickstart against the one First run tests
+# (scripts/first-run.sh --check-readme), so a documentation change is checked
+# before it merges and again on main. The Mermaid diagrams are checked either
+# way. Anything `changes` can't classify runs everything. So a green `ci` on
+# a docs-only push to main does not mean the full suite ran on that commit:
+# it ran on the last commit that changed code.
+#
+# A draft pull request runs only `changes`, the diagrams and `ci`: marking it
+# ready for review (`ready_for_review`) starts the full run, whose `CI`
+# status then replaces the draft's, so nothing merges on a draft's result.
+# Together with cancelling superseded pull-request runs (`concurrency`),
+# this keeps the Actions minutes for the runs that guard a merge.
 #
 # Third-party actions are pinned by full commit SHA, the release in a comment;
 # Dependabot (.github/dependabot.yml) proposes the bumps.
@@ -18,6 +28,7 @@ name: CI
 
 on:
   pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
   push:
     branches: [main]
 
@@ -38,11 +49,16 @@ env:
   RUST_COMPONENTS: rustfmt,clippy,llvm-tools-preview
 
 jobs:
-  # Whether the pull request touches anything but documentation. Two commits
-  # are enough: a pull request's checkout is the merge of its head into the
-  # base, and HEAD^1 is the base. Anything it can't classify (a path git
-  # quotes, a file outside the documentation) counts as code, and a failed
-  # diff fails the job, which fails `ci`; neither can skip a Rust job.
+  # Whether the change touches anything but documentation. For a pull
+  # request two commits are enough: its checkout is the merge of its head
+  # into the base, and HEAD^1 is the base. For a push to main the diff is
+  # from the push's `before` commit; a push with no
+  # usable `before` (a new branch, a force-push whose old tip is gone, a
+  # `before` that isn't an ancestor) runs everything. Anything it can't
+  # classify (a path git quotes, a file outside the documentation) counts
+  # as code, and a failed diff fails the job, which fails `ci`; neither can
+  # skip a Rust job. `rust` runs the full Rust jobs; `docs` runs only the
+  # docs scans; a draft pull request runs neither.
   changes:
     name: Changed files
     runs-on: ubuntu-24.04
@@ -51,31 +67,27 @@ jobs:
       contents: read
     outputs:
       rust: ${{ steps.diff.outputs.rust }}
+      docs: ${{ steps.diff.outputs.docs }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          fetch-depth: 2
+          # The whole history, so a push's `before` commit is here without a
+          # second, authenticated fetch. The repository is small.
+          fetch-depth: 0
           persist-credentials: false
-      - name: Decide whether the Rust jobs run
+      - name: Test the decision
+        run: scripts/ci-changes-test.sh
+      # Here, not in docs-scans: a change to first-run.sh is code, which
+      # skips docs-scans, and this job always runs.
+      - name: Test the README check
+        run: scripts/first-run-test.sh
+      - name: Decide which jobs run
         id: diff
-        run: |
-          rust=true
-          if [ "$GITHUB_EVENT_NAME" = pull_request ]; then
-            rust=false
-            files="$(git diff --name-only HEAD^1 HEAD)"
-            while IFS= read -r file; do
-              [ -n "$file" ] || continue
-              echo "changed: $file"
-              case "$file" in
-                # tests/it/admin_api/spec.rs compares the route table with it.
-                docs/admin-api.openapi.yaml) rust=true ;;
-                docs/* | assets/* | .claude/* | *.md) ;;
-                *) rust=true ;;
-              esac
-            done <<< "$files"
-          fi
-          echo "Rust jobs run: $rust"
-          echo "rust=$rust" >> "$GITHUB_OUTPUT"
+        env:
+          # Read through the environment, never spliced into the script.
+          DRAFT: ${{ github.event.pull_request.draft || false }}
+          BEFORE: ${{ github.event.before || '' }}
+        run: scripts/ci-changes.sh
 
   fmt:
     name: rustfmt
@@ -274,6 +286,33 @@ jobs:
           MSRV: ${{ steps.msrv.outputs.version }}
         run: cargo "+$MSRV" check --all-targets --locked
 
+  # The two tests that scan the docs and shipped configs for retired names
+  # and for what the deployment docs must say, for a change that runs no
+  # coverage job (where they otherwise run). They link the crate, so this
+  # builds it, from a cache of its own that only main writes.
+  docs-scans:
+    name: Docs scans
+    needs: changes
+    if: needs.changes.outputs.docs == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install the toolchain
+        run: rustup toolchain install stable --profile minimal --component "$RUST_COMPONENTS"
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          key: docs-scans
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      # The First run job, skipped here, makes the same comparison.
+      - name: The README's quickstart is the tested one
+        run: scripts/first-run.sh --check-readme
+      - run: cargo test --locked --test it -- vocabulary:: deployment_docs::
+
   diagrams:
     name: Mermaid diagrams
     runs-on: ubuntu-24.04
@@ -320,14 +359,15 @@ jobs:
       - run: scripts/first-run.sh
 
   # One status for branch protection to require: green only when every
-  # check above is, a skipped one (a documentation-only pull request skips
-  # the Rust jobs) counting as green. `changes` is listed too: if it fails,
-  # every job behind it is skipped, and the failure must still show here.
+  # check above is, a skipped one (a documentation-only change skips the
+  # full Rust jobs, a draft skips the docs scans too) counting as green.
+  # `changes` is listed too: if it fails, every job behind it is skipped,
+  # and the failure must still show here.
   # A failed or cancelled job is never green.
   ci:
     name: CI
     if: always()
-    needs: [changes, fmt, clippy, coverage, overshoot, deny, msrv, diagrams, first-run]
+    needs: [changes, fmt, clippy, coverage, overshoot, deny, msrv, docs-scans, diagrams, first-run]
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     permissions: {}
