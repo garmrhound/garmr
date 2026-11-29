@@ -9,6 +9,8 @@ This is part one, Garmr only. Part two (after milestone 5) runs the same workloa
 
 **The provider is a stub and the prices are a fixed test table.** No real API is called. The provider is `scripts/stub-upstream.py`, and the prices are Garmr's built-in catalogs (`catalog/anthropic.toml` and `catalog/openai.toml`) at the commit the run names, which the stub reads from the same files. **The stub also follows Garmr's own reading of each provider's usage fields and billing rules**, as [usage accounting](usage-accounting.md) describes them: which field counts what, and what each count is priced at. So a ratio of 1 shows that Garmr's accounting matches an independent calculation of its own documented rules at that table. It does not show that those rules, or the table, match any provider's bill. Checking against a provider's bill is milestone 13's reconciliation.
 
+**To be rerun (noted 2026-11-30).** The results below come from runs made before this repository's public history begins, so the commits they name (`622e0d8`, `68fbaad` and `9692a5f`) are not in it and can't be checked out. The method and scripts are unchanged. The audit will be rerun at a public commit, with the raw result files committed beside this page, and these results replaced, before they are quoted again.
+
 ## Method
 
 `scripts/audit/run.sh` runs everything on one machine. The [benchmark](benchmarks.md) uses the same setup to measure latency instead.
