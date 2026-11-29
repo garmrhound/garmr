@@ -260,15 +260,13 @@ async fn run_durable(
     )
     .await;
     // The writer stops taking settlements, then drains what is queued in
-    // what is left of the shutdown deadline (after a server error, a
-    // deadline that starts now). Connection tasks the drain cut short may
+    // what is left of the shutdown deadline (after a server error before
+    // any signal, a deadline that starts then). Connection tasks the drain cut short may
     // still hold a sink; anything they record from now on is refused and
     // logged for replay.
-    let clock = served
-        .as_ref()
-        .map_or_else(|_| ShutdownClock::start(), |clock| *clock);
+    let (clock, served) = served;
     writer.finish(clock.remaining()).await;
-    served.map(|_| ())
+    served
 }
 
 /// Ephemeral mode: keys, budgets and spend in memory, lost on restart.
@@ -349,7 +347,7 @@ async fn run_ephemeral(config: &Config, providers: Arc<Providers>) -> anyhow::Re
         &readiness,
     )
     .await
-    .map(|_| ())
+    .1
 }
 
 /// `section`, when it has a listener of its own: never in single-port mode.
@@ -602,7 +600,8 @@ fn log_prices(providers: &Providers) {
 /// Serves the gateway, and the admin API if configured, until a shutdown
 /// signal; then both drain for up to [`shutdown::DRAIN_LIMIT`]. Returns
 /// once both servers (with their routers and every sink) are dropped, with
-/// the shutdown's clock, so the caller can flush the settlement queue in
+/// the shutdown's clock (started at the signal, even when the drain then
+/// fails), so the caller can flush the settlement queue in
 /// what is left of [`shutdown::DEADLINE`].
 async fn serve_until_stopped(
     listener: TcpListener,
@@ -610,7 +609,7 @@ async fn serve_until_stopped(
     admin: Option<(TcpListener, axum::Router)>,
     metrics: Option<(TcpListener, axum::Router)>,
     readiness: &Readiness,
-) -> anyhow::Result<ShutdownClock> {
+) -> (ShutdownClock, anyhow::Result<()>) {
     let (stop, stopping) = watch::channel(false);
     let stopped = |mut stopping: watch::Receiver<bool>| async move {
         let _ = stopping.wait_for(|stop| *stop).await;
@@ -649,7 +648,7 @@ async fn serve_until_stopped(
     });
 
     tokio::select! {
-        result = &mut servers => result.map(|()| ShutdownClock::start()),
+        result = &mut servers => (ShutdownClock::start(), result),
         () = shutdown_signal() => {
             let clock = ShutdownClock::start();
             tracing::info!(
@@ -659,13 +658,14 @@ async fn serve_until_stopped(
             );
             readiness.mark_draining();
             let _ = stop.send(true);
-            match tokio::time::timeout_at(clock.drain_ends(), &mut servers).await {
-                Ok(result) => result.context("error during shutdown").map(|()| clock),
+            let result = match tokio::time::timeout_at(clock.drain_ends(), &mut servers).await {
+                Ok(result) => result.context("error during shutdown"),
                 Err(_) => {
                     tracing::warn!("drain timed out, closing remaining connections");
-                    Ok(clock)
+                    Ok(())
                 }
-            }
+            };
+            (clock, result)
         }
     }
 }

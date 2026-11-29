@@ -202,7 +202,7 @@ sequenceDiagram
         M->>M: warn "drain timed out"
         M->>Sink: dropped bodies write their records<br/>(outcome truncated, body_end client_gone)
     end
-    M->>Sink: write queued settlements until 9 s after the signal,<br/>starting no write later than one write's limit before it<br/>(and, mid-outage, wait for Postgres to come back and the buffer to replay)
+    M->>Sink: write queued settlements until 9 s after the signal,<br/>starting none in its last half second, cutting any still running<br/>(and, mid-outage, wait for Postgres to come back and the buffer to replay)
     alt some still queued or buffered
         M->>M: error per lost write (with its replay fields),<br/>then the count and amount lost
     end
@@ -218,7 +218,7 @@ Verified with the container (Docker Desktop 29.7.2):
 | Stop during a 16 s stream, `docker stop -t 15` (measured before settlement, with an 8 s drain; now 6 s, then the flush, all within 9 s) | Garmr drained for exactly 8 s, logged "drain timed out", wrote the record (`truncated`, `client_gone`, 25 input tokens) and exited 0. |
 | Same, plain `docker stop` | Docker Desktop sent SIGKILL after about **3 s**, not Docker's documented 10 s default. Exit code 137, and **no record**. |
 
-**Set the stop grace period explicitly**, to 10 s or more. Shutdown has one deadline, 9 s from the signal: the drain takes at most 6 s, so the flush always keeps at least 3 s, and a write is never started too late to finish by the deadline. A settlement still unwritten at the deadline is logged with its replay fields and counted as lost, as it would be under the `SIGKILL` that follows.
+**Set the stop grace period explicitly**, to 10 s or more. Shutdown has one deadline, 9 s from the signal: the drain takes at most 6 s, so the flush always keeps at least 3 s, and every write still running a quarter of a second before the deadline is cut short. A settlement still unwritten then, or cut short, is logged with its replay fields and counted as lost, as it would be under the `SIGKILL` that follows (one cut short may in fact have committed: replaying it is harmless, since the ledger keeps one entry per request).
 - `docker run --stop-timeout 10` (or `docker stop -t 10`);
 - `stop_grace_period: 10s` in Compose;
 - `terminationGracePeriodSeconds` in Kubernetes (its default of 30 s is fine).

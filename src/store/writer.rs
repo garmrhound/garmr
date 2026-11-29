@@ -29,7 +29,7 @@
 use std::{
     collections::HashSet,
     sync::{
-        Arc,
+        Arc, OnceLock,
         atomic::{AtomicUsize, Ordering},
     },
     time::Duration,
@@ -49,7 +49,7 @@ use super::{
     ledger::{Pending, lost, write},
     outage::{Buffered, Health, Outage},
     probe,
-    timing::WriterTiming,
+    timing::{CUT_MARGIN, WriterTiming},
 };
 use crate::{logging::LogThrottle, metrics::Event as Metric, policy::Enforcement};
 
@@ -71,8 +71,11 @@ pub struct LedgerWriter {
     /// Tells the writer to stop taking settlements, and by when it must
     /// have written the queued and buffered ones.
     stop: oneshot::Sender<Instant>,
+    /// When `finish` returns, set once before it wakes the writer, so a
+    /// write or probe started after that sees it too.
+    shutdown: Arc<OnceLock<Instant>>,
     /// How long before `finish` must return the writer stops starting
-    /// writes: the write under way then may take its own limit.
+    /// writes.
     grace: Duration,
 }
 
@@ -85,6 +88,7 @@ impl LedgerWriter {
         timing: WriterTiming,
     ) -> Self {
         let (stop, stopped) = oneshot::channel();
+        let shutdown = Arc::new(OnceLock::new());
         let grace = timing.finish_grace();
         let writer = Writer {
             store,
@@ -95,6 +99,7 @@ impl LedgerWriter {
             receiver,
             open: true,
             deadline: None,
+            shutdown: Arc::clone(&shutdown),
         };
         let task = tokio::spawn(writer.run(stopped));
         Self {
@@ -102,6 +107,7 @@ impl LedgerWriter {
             queued,
             outage,
             stop,
+            shutdown,
             grace,
         }
     }
@@ -129,13 +135,17 @@ impl LedgerWriter {
             queued,
             outage,
             stop,
+            shutdown,
             grace,
         } = self;
         let now = Instant::now();
+        let hard = now + within;
+        let write_by = now + within.saturating_sub(grace);
+        let _ = shutdown.set(hard);
         // The writer may already have ended (every sink dropped).
-        let _ = stop.send(now + within.saturating_sub(grace));
+        let _ = stop.send(write_by);
         let abort = task.abort_handle();
-        match tokio::time::timeout_at(now + within, task).await {
+        match tokio::time::timeout_at(hard, task).await {
             Ok(Ok(())) => {}
             Ok(Err(error)) => tracing::error!(%error, "the settlement writer failed"),
             Err(_) => {
@@ -164,6 +174,8 @@ struct Writer {
     open: bool,
     /// Set at shutdown: everything must be written by then.
     deadline: Option<Instant>,
+    /// When `finish` returns, as soon as it says.
+    shutdown: Arc<OnceLock<Instant>>,
 }
 
 /// What woke the writer.
@@ -240,6 +252,14 @@ impl Writer {
     /// died. Probes are already rare: one per suspicion (taken once), one
     /// per failed write, one a second while down.
     async fn probe(&self) -> bool {
+        if let Some(&hard) = self.shutdown.get()
+            && Instant::now() + PROBE_LIMIT + CUT_MARGIN > hard
+        {
+            // Shutting down, with no time left to wait on a probe. The
+            // store counts as down, so what failed goes to the buffer,
+            // and the buffer is logged for replay when the writer stops.
+            return false;
+        }
         probe(&self.store, PROBE_LIMIT).await
     }
 
@@ -376,7 +396,7 @@ impl Writer {
             return;
         }
         // Shutting down: one attempt, so the deadline holds.
-        let retries = if self.deadline.is_some() {
+        let retries = if self.shutdown.get().is_some() {
             &[][..]
         } else {
             &RETRY_WAITS[..]
@@ -485,12 +505,19 @@ impl Writer {
         }
     }
 
-    /// `write`, bounded on the client side by the timing's write limit.
+    /// `write`, bounded on the client side by the timing's write limit,
+    /// and at shutdown by [`CUT_MARGIN`] before `finish` returns, so a
+    /// write cut short is still logged for replay (it may have committed;
+    /// the ledger's unique request IDs make a replay harmless).
     async fn limited<T>(
         &self,
         write: impl Future<Output = Result<T, sqlx::Error>>,
     ) -> Result<T, WriteFailure> {
-        match tokio::time::timeout(self.timing.write_limit(), write).await {
+        let mut until = Instant::now() + self.timing.write_limit();
+        if let Some(&hard) = self.shutdown.get() {
+            until = until.min(hard.checked_sub(CUT_MARGIN).unwrap_or(hard));
+        }
+        match tokio::time::timeout_at(until, write).await {
             Ok(result) => result.map_err(WriteFailure::Database),
             Err(_) => Err(WriteFailure::TimedOut),
         }
@@ -508,6 +535,10 @@ impl Writer {
     ) -> Result<bool, WriteFailure> {
         let mut result = self.limited(write(&self.store, &self.begin, pending)).await;
         for &wait in retries {
+            // A shutdown that began during the first attempt allows no more.
+            if self.shutdown.get().is_some() {
+                break;
+            }
             match &result {
                 Err(failure) if failure.fault() != Fault::Other => {
                     failed_before = true;
@@ -637,6 +668,7 @@ mod tests {
             queued: Arc::new(AtomicUsize::new(3)),
             outage: Arc::new(Outage::new(16)),
             stop,
+            shutdown: Arc::new(OnceLock::new()),
             grace,
         };
         (writer, stopped)
@@ -685,7 +717,7 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn after_a_full_drain_the_writer_may_still_start_writes_for_half_a_second() {
+    async fn after_a_full_drain_the_writer_may_still_start_writes_for_two_and_a_half_seconds() {
         // Arrange
         let (writer, stopped) = stalled(WriterTiming::default().finish_grace());
         let started = Instant::now();
@@ -697,7 +729,7 @@ mod tests {
 
         // Assert
         let write_by = stopped.await.expect("a deadline");
-        assert_eq!(write_by - started, Duration::from_millis(500));
+        assert_eq!(write_by - started, Duration::from_millis(2_500));
     }
 
     #[tokio::test(start_paused = true)]
