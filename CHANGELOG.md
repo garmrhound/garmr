@@ -6,8 +6,13 @@ All notable changes to Garmr are listed here. The format follows [Keep a Changel
 
 ## [Unreleased]
 
+### Added
+
+- The hold reaper. A strict hold whose settlement never arrives (the gateway crashed, or the settlement was lost and logged) is settled in the ledger at its estimate once it is 24 hours old, flagged `hold_expired`, so every strict hold it reads ends with exactly one settle. Counters don't move. Every instance runs it once a minute on a connection of its own, while its store is up; the first builds the BRIN index on `ledger_entries.at` it reads through, concurrently, at runtime. Holds already more than 8 days old at the upgrade stay open. See `docs/operations.md`, "Expired holds".
+
 ### Changed
 
+- Shutdown has one deadline, 9 s from SIGTERM: open requests drain for at most 6 s, and the settlement flush gets the rest, so Docker's default 10 s stop grace period is enough again (it was 12 s at worst). A write still running a quarter of a second before the deadline, including one already under way when the flush began, is cut short, and its settlement is logged with its replay fields and counted in `garmr_settlements_lost_total` rather than dropped unlogged. See `docs/operations.md`, "Graceful shutdown".
 - `garmr init` now suggests a `garmr check` line that passes on the file it just wrote without a database (`GARMR_ALLOW_EPHEMERAL=1 garmr check --config garmr.toml`), and says the check reads `ANTHROPIC_API_KEY`. Before, the suggested line exited 1 until `DATABASE_URL` or `GARMR_ALLOW_EPHEMERAL=1` was set.
 
 ## [0.1.0] - 2026-11-19

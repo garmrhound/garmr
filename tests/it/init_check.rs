@@ -1,0 +1,374 @@
+//! `garmr init`, `check` and `version`, through the real binary: exit
+//! codes, what goes to stdout and stderr, and that `init`'s file passes
+//! `check`. Also that the starter's commented providers parse once
+//! uncommented, as `example_config` does for the example.
+
+use std::{
+    path::{Path, PathBuf},
+    process::{Command, Output},
+};
+
+use garmr::{
+    cli::init::STARTER_CONFIG,
+    config::{ANTHROPIC_API_KEY_ENV, Config, DATABASE_URL_ENV},
+    provider::WireFormat,
+};
+
+use crate::common::coverage;
+
+const ANTHROPIC_KEY: &str = "sk-ant-integration-secret";
+const DATABASE_URL: &str =
+    "postgres://garmr:integration-secret@db.internal/garmr?sslmode=verify-full";
+
+/// A fresh, empty directory for one test.
+fn scratch() -> PathBuf {
+    let dir = std::env::temp_dir().join(format!("garmr-cli-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir(&dir).unwrap();
+    dir
+}
+
+/// Runs the binary in `dir` with only `env` set (and, under coverage, where
+/// to write its profile).
+fn garmr(dir: &Path, args: &[&str], env: &[(&str, &str)]) -> Output {
+    Command::new(env!("CARGO_BIN_EXE_garmr"))
+        .args(args)
+        .current_dir(dir)
+        .env_clear()
+        .envs(coverage::llvm_profile_file())
+        .envs(env.iter().copied())
+        .output()
+        .unwrap()
+}
+
+fn text(bytes: &[u8]) -> String {
+    String::from_utf8(bytes.to_vec()).unwrap()
+}
+
+#[test]
+fn init_writes_garmr_toml_and_its_output_passes_check() {
+    // Arrange
+    let dir = scratch();
+    let env = [
+        (ANTHROPIC_API_KEY_ENV, ANTHROPIC_KEY),
+        (DATABASE_URL_ENV, DATABASE_URL),
+    ];
+
+    // Act
+    let init = garmr(&dir, &["init"], &[]);
+    let check = garmr(&dir, &["check", "--config", "garmr.toml"], &env);
+
+    // Assert
+    assert!(init.status.success(), "{}", text(&init.stderr));
+    assert!(text(&init.stdout).contains("garmr check --config garmr.toml"));
+    assert_eq!(
+        std::fs::read_to_string(dir.join("garmr.toml")).unwrap(),
+        STARTER_CONFIG
+    );
+    let report = text(&check.stdout);
+    assert!(check.status.success(), "{}", text(&check.stderr));
+    assert!(report.starts_with("configuration is valid\n"), "{report}");
+    assert!(report.contains("claude-fable-5-1"), "{report}");
+    for secret in [ANTHROPIC_KEY, DATABASE_URL, "integration-secret"] {
+        assert!(!report.contains(secret), "{report}");
+    }
+}
+
+#[test]
+fn the_check_line_init_prints_passes_as_printed() {
+    // Arrange: run init, then take the check line it suggests, with only
+    // the provider key exported (no DATABASE_URL), as a newcomer would.
+    let dir = scratch();
+    let init = garmr(&dir, &["init"], &[]);
+    assert!(init.status.success(), "{}", text(&init.stderr));
+    let stdout = text(&init.stdout);
+    let line = stdout
+        .lines()
+        .map(str::trim)
+        .find(|line| line.contains("garmr check"))
+        .unwrap_or_else(|| panic!("no check line in: {stdout}"));
+    let mut env = vec![(ANTHROPIC_API_KEY_ENV, ANTHROPIC_KEY)];
+    let mut words = line.split_whitespace().peekable();
+    while let Some((name, value)) = words.peek().and_then(|word| word.split_once('=')) {
+        env.push((name, value));
+        words.next();
+    }
+    let args: Vec<&str> = words.collect();
+    assert_eq!(args.first(), Some(&"garmr"), "{line}");
+
+    // Act
+    let check = garmr(&dir, &args[1..], &env);
+
+    // Assert
+    assert!(check.status.success(), "{line}: {}", text(&check.stderr));
+    assert!(text(&check.stdout).starts_with("configuration is valid\n"));
+}
+
+#[test]
+fn init_refuses_to_overwrite_and_exits_1() {
+    // Arrange
+    let dir = scratch();
+    std::fs::write(dir.join("mine.toml"), "kept").unwrap();
+
+    // Act
+    let output = garmr(&dir, &["init", "--path", "mine.toml"], &[]);
+
+    // Assert
+    assert_eq!(output.status.code(), Some(1));
+    assert!(
+        text(&output.stderr).contains("never overwrites"),
+        "{}",
+        text(&output.stderr)
+    );
+    assert!(output.stdout.is_empty());
+    assert_eq!(
+        std::fs::read_to_string(dir.join("mine.toml")).unwrap(),
+        "kept"
+    );
+}
+
+#[test]
+fn check_exits_1_on_an_invalid_config_without_echoing_it() {
+    // Arrange
+    let dir = scratch();
+    std::fs::write(
+        dir.join("bad.toml"),
+        "[server]\nlisten_addr = \"sk-ant-oops\"\n",
+    )
+    .unwrap();
+
+    // Act
+    let output = garmr(&dir, &["check", "--config", "bad.toml"], &[]);
+
+    // Assert
+    let stderr = text(&output.stderr);
+    assert_eq!(output.status.code(), Some(1));
+    assert!(
+        stderr.starts_with("garmr check: invalid configuration"),
+        "{stderr}"
+    );
+    assert!(!stderr.contains("sk-ant-oops"), "{stderr}");
+    assert!(output.stdout.is_empty());
+}
+
+#[test]
+fn check_exits_1_when_a_named_key_is_missing() {
+    // Arrange
+    let dir = scratch();
+    assert!(garmr(&dir, &["init"], &[]).status.success());
+
+    // Act
+    let output = garmr(
+        &dir,
+        &["check", "--config", "garmr.toml"],
+        &[(DATABASE_URL_ENV, DATABASE_URL)],
+    );
+
+    // Assert
+    let stderr = text(&output.stderr);
+    assert_eq!(output.status.code(), Some(1));
+    assert!(stderr.contains(ANTHROPIC_API_KEY_ENV), "{stderr}");
+    assert!(!stderr.contains("integration-secret"), "{stderr}");
+}
+
+#[test]
+fn check_exits_1_for_a_remote_database_without_verified_tls_and_echoes_no_part_of_it() {
+    // Arrange: DATABASE_URL alone (no file) reaches a remote server in plain text.
+    let dir = scratch();
+    let url = "postgres://garmr:integration-secret@pg.recognisable-host.example/garmr";
+
+    // Act
+    let output = garmr(&dir, &["check"], &[(DATABASE_URL_ENV, url)]);
+
+    // Assert
+    let stderr = text(&output.stderr);
+    assert_eq!(output.status.code(), Some(1));
+    assert!(
+        stderr.starts_with("garmr check: invalid configuration"),
+        "{stderr}"
+    );
+    assert!(stderr.contains("verified TLS"), "{stderr}");
+    assert!(stderr.contains("allow_insecure_tls"), "{stderr}");
+    for part in ["integration-secret", "recognisable-host"] {
+        assert!(!stderr.contains(part), "{stderr}");
+    }
+    assert!(output.stdout.is_empty());
+}
+
+#[test]
+fn check_exits_1_for_a_database_url_it_cannot_read() {
+    // Arrange: not a URL at all; `serve` would only fail later, at connect.
+    let dir = scratch();
+
+    // Act
+    let output = garmr(&dir, &["check"], &[(DATABASE_URL_ENV, "not a url")]);
+
+    // Assert
+    let stderr = text(&output.stderr);
+    assert_eq!(output.status.code(), Some(1));
+    assert!(
+        stderr.contains("not a valid Postgres connection URL"),
+        "{stderr}"
+    );
+    assert!(output.stdout.is_empty());
+}
+
+#[test]
+fn check_passes_with_the_opt_out_in_the_file_and_warns() {
+    // Arrange
+    let dir = scratch();
+    std::fs::write(
+        dir.join("garmr.toml"),
+        "[database]\nallow_insecure_tls = true\n",
+    )
+    .unwrap();
+    let url = "postgres://garmr:integration-secret@pg.recognisable-host.example/garmr";
+
+    // Act
+    let output = garmr(
+        &dir,
+        &["check", "--config", "garmr.toml"],
+        &[(DATABASE_URL_ENV, url)],
+    );
+
+    // Assert
+    let report = text(&output.stdout);
+    assert!(output.status.success(), "{}", text(&output.stderr));
+    assert!(report.contains("verified TLS"), "{report}");
+    for part in ["integration-secret", "recognisable-host"] {
+        assert!(!report.contains(part), "{report}");
+    }
+}
+
+#[test]
+fn a_file_holding_only_the_opt_out_drops_the_openai_provider_the_environment_alone_adds() {
+    // Arrange: the migration the CHANGELOG describes. A durable setup with no
+    // file gets `openai` from OPENAI_API_KEY; adding a file for the opt-out
+    // means listing the provider in it. (A loopback URL, so no opt-out is
+    // needed here and the two runs differ only in the file.)
+    let dir = scratch();
+    std::fs::write(
+        dir.join("garmr.toml"),
+        "[database]\nallow_insecure_tls = true\n",
+    )
+    .unwrap();
+    let env = [
+        ("OPENAI_API_KEY", "sk-openai-integration"),
+        (DATABASE_URL_ENV, "postgres://garmr@127.0.0.1/garmr"),
+    ];
+
+    // Act
+    let without_file = garmr(&dir, &["check"], &env);
+    let with_file = garmr(&dir, &["check", "--config", "garmr.toml"], &env);
+
+    // Assert
+    let routed = text(&without_file.stdout);
+    let dropped = text(&with_file.stdout);
+    assert!(
+        without_file.status.success(),
+        "{}",
+        text(&without_file.stderr)
+    );
+    assert!(with_file.status.success(), "{}", text(&with_file.stderr));
+    assert!(routed.contains("/v1/chat/completions"), "{routed}");
+    assert!(!dropped.contains("/v1/chat/completions"), "{dropped}");
+    assert!(dropped.contains("no provider is configured"), "{dropped}");
+}
+
+#[test]
+fn check_without_a_flag_reads_the_file_serve_would() {
+    // Arrange: no GARMR_CONFIG and no config/gateway.toml in the directory.
+    let dir = scratch();
+
+    // Act
+    let output = garmr(&dir, &["check"], &[]);
+
+    // Assert
+    let report = text(&output.stdout);
+    assert!(output.status.success(), "{}", text(&output.stderr));
+    assert!(
+        report.contains("none (every setting defaulted)"),
+        "{report}"
+    );
+    assert!(report.contains("ephemeral"), "{report}");
+}
+
+#[test]
+fn version_prints_the_crate_version_and_catalogs() {
+    // Act
+    let output = garmr(&scratch(), &["version"], &[]);
+
+    // Assert
+    let stdout = text(&output.stdout);
+    assert!(output.status.success());
+    assert!(
+        stdout.starts_with(&format!("garmr {}\n", env!("CARGO_PKG_VERSION"))),
+        "{stdout}"
+    );
+    assert!(stdout.contains("commit"), "{stdout}");
+    assert!(stdout.contains("anthropic"), "{stdout}");
+    assert!(stdout.contains("openai"), "{stdout}");
+}
+
+#[test]
+fn a_bad_option_is_a_usage_error() {
+    // Act
+    let output = garmr(&scratch(), &["init", "--force"], &[]);
+
+    // Assert
+    assert_eq!(output.status.code(), Some(64));
+    assert!(text(&output.stderr).contains("--force"));
+}
+
+fn env(name: &str) -> Option<String> {
+    match name {
+        ANTHROPIC_API_KEY_ENV => Some(ANTHROPIC_KEY.to_owned()),
+        "OPENAI_API_KEY" => Some("sk-openai-integration".to_owned()),
+        DATABASE_URL_ENV => Some(DATABASE_URL.to_owned()),
+        _ => None,
+    }
+}
+
+#[test]
+fn the_starters_commented_providers_parse_once_uncommented() {
+    // Arrange
+    let source = STARTER_CONFIG;
+    for slug in ["openai", "ollama"] {
+        let marker = format!("# [[providers]]\n# slug = \"{slug}\"");
+        assert!(source.contains(&marker), "no commented {slug} entry");
+    }
+    let source = with_block_uncommented_in(source);
+
+    // Act
+    let config = Config::parse(&source, env).unwrap();
+
+    // Assert
+    let slugs: Vec<_> = config.providers.iter().map(|p| p.slug.as_str()).collect();
+    assert_eq!(slugs, ["openai", "ollama"]);
+    assert!(
+        config
+            .providers
+            .iter()
+            .all(|provider| provider.upstream.format == WireFormat::OpenAiChat)
+    );
+    let ollama = &config.providers[1];
+    assert!(ollama.quirks.ollama_names);
+    assert!(ollama.models.contains_key("llama3.1:latest"));
+}
+
+/// Every commented `[[providers]]` block in `source`, uncommented.
+fn with_block_uncommented_in(source: &str) -> String {
+    let first = "# [[providers]]";
+    let mut in_block = false;
+    source
+        .lines()
+        .map(|line| {
+            in_block = line == first || (in_block && line.starts_with("# "));
+            if in_block {
+                line.trim_start_matches("# ")
+            } else {
+                line
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}

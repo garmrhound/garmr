@@ -1,9 +1,6 @@
 #![forbid(unsafe_code)]
 
-use std::{
-    ffi::OsString, io::Write, net::SocketAddr, path::Path, process::ExitCode, sync::Arc,
-    time::Duration,
-};
+use std::{ffi::OsString, io::Write, net::SocketAddr, path::Path, process::ExitCode, sync::Arc};
 
 use anyhow::Context;
 use garmr::{
@@ -31,8 +28,11 @@ use garmr::{
     provider::{ANTHROPIC, Providers},
     readiness::Readiness,
     record::UsageSink,
+    shutdown::{self, ShutdownClock},
     single_port,
-    store::{Outage, PgBudgetGate, PgStore, PoolSettings, Refresher, ledger, memory_store},
+    store::{
+        HoldReaper, Outage, PgBudgetGate, PgStore, PoolSettings, Refresher, ledger, memory_store,
+    },
     store_mode::StoreMode,
 };
 use time::UtcDateTime;
@@ -41,12 +41,6 @@ use tracing_subscriber::{EnvFilter, fmt};
 
 /// Exit status for bad command-line usage (BSD `EX_USAGE`).
 const USAGE_ERROR: u8 = 64;
-/// How long open requests (including streams) may finish after a shutdown
-/// signal, then how long queued settlements may take to write. Together
-/// under the 10s grace period that `docker stop` (and most orchestrators)
-/// allow before force-killing the container.
-const SHUTDOWN_DRAIN_TIMEOUT: Duration = Duration::from_secs(7);
-const SETTLE_FLUSH_TIMEOUT: Duration = Duration::from_secs(2);
 
 fn main() -> ExitCode {
     let args: Result<Vec<String>, _> = std::env::args_os()
@@ -169,6 +163,9 @@ async fn run_durable(
     let outage = Outage::load(&store, database.outage_buffer_entries)
         .await
         .context("failed to load the spend counters from the database")?;
+    // Settles, at their estimate, holds that outlived their lifetime with no
+    // settlement (a crash, a lost settlement); stopped when `run` returns.
+    let _reaper = HoldReaper::new(&store, Arc::clone(&outage)).spawn();
     // Counted only when the metrics listener is configured.
     let metrics = config
         .metrics
@@ -267,10 +264,13 @@ async fn run_durable(
         &readiness,
     )
     .await;
-    // The writer stops taking settlements, then drains what is queued.
-    // Connection tasks the drain cut short may still hold a sink; anything
-    // they record from now on is refused and logged for replay.
-    writer.finish(SETTLE_FLUSH_TIMEOUT).await;
+    // The writer stops taking settlements, then drains what is queued in
+    // what is left of the shutdown deadline (after a server error before
+    // any signal, a deadline that starts then). Connection tasks the drain cut short may
+    // still hold a sink; anything they record from now on is refused and
+    // logged for replay.
+    let (clock, served) = served;
+    writer.finish(clock.remaining()).await;
     served
 }
 
@@ -352,6 +352,7 @@ async fn run_ephemeral(config: &Config, providers: Arc<Providers>) -> anyhow::Re
         &readiness,
     )
     .await
+    .1
 }
 
 /// `section`, when it has a listener of its own: never in single-port mode.
@@ -602,16 +603,18 @@ fn log_prices(providers: &Providers) {
 }
 
 /// Serves the gateway, and the admin API if configured, until a shutdown
-/// signal; then both drain for up to [`SHUTDOWN_DRAIN_TIMEOUT`]. Returns
-/// once both servers (with their routers and every sink) are dropped, so
-/// the caller can flush the settlement queue.
+/// signal; then both drain for up to [`shutdown::DRAIN_LIMIT`]. Returns
+/// once both servers (with their routers and every sink) are dropped, with
+/// the shutdown's clock (started at the signal, even when the drain then
+/// fails), so the caller can flush the settlement queue in
+/// what is left of [`shutdown::DEADLINE`].
 async fn serve_until_stopped(
     listener: TcpListener,
     gateway: axum::Router,
     admin: Option<(TcpListener, axum::Router)>,
     metrics: Option<(TcpListener, axum::Router)>,
     readiness: &Readiness,
-) -> anyhow::Result<()> {
+) -> (ShutdownClock, anyhow::Result<()>) {
     let (stop, stopping) = watch::channel(false);
     let stopped = |mut stopping: watch::Receiver<bool>| async move {
         let _ = stopping.wait_for(|stop| *stop).await;
@@ -650,18 +653,24 @@ async fn serve_until_stopped(
     });
 
     tokio::select! {
-        result = &mut servers => result,
+        result = &mut servers => (ShutdownClock::start(), result),
         () = shutdown_signal() => {
-            tracing::info!(timeout = ?SHUTDOWN_DRAIN_TIMEOUT, "shutdown signal received, draining");
+            let clock = ShutdownClock::start();
+            tracing::info!(
+                drain = ?shutdown::DRAIN_LIMIT,
+                deadline = ?shutdown::DEADLINE,
+                "shutdown signal received, draining"
+            );
             readiness.mark_draining();
             let _ = stop.send(true);
-            match tokio::time::timeout(SHUTDOWN_DRAIN_TIMEOUT, &mut servers).await {
+            let result = match tokio::time::timeout_at(clock.drain_ends(), &mut servers).await {
                 Ok(result) => result.context("error during shutdown"),
                 Err(_) => {
                     tracing::warn!("drain timed out, closing remaining connections");
                     Ok(())
                 }
-            }
+            };
+            (clock, result)
         }
     }
 }

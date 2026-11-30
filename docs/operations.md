@@ -192,18 +192,18 @@ sequenceDiagram
     O->>M: SIGTERM (docker stop, Kubernetes)<br/>or Ctrl-C
     M->>M: info "shutdown signal received, draining"<br/>/readyz answers 503 draining
     M->>S: every server stops accepting new connections
-    par drain (up to 7 s)
+    par drain (up to 6 s)
         R-->>R: streams keep flowing to clients
         R->>Sink: each finishing request writes its record
     end
-    alt all requests done within 7 s
+    alt all requests done within 6 s
         S-->>M: all servers finished
-    else 7 s elapsed
+    else 6 s elapsed
         M->>M: warn "drain timed out"
-        M->>Sink: dropped bodies write their records<br/>(outcome truncated, body_end client_gone)
+        M->>M: streams still open keep running<br/>(their connections are not aborted)
     end
-    M->>Sink: wait up to 2 s for queued settlements to be written<br/>(and, mid-outage, for Postgres to come back and the buffer to replay)
-    alt some still queued or buffered
+    M->>Sink: write queued settlements until 9 s after the signal,<br/>starting none in its last half second, cutting any still running<br/>(and, mid-outage, wait for Postgres to come back and the buffer to replay)
+    alt some still queued or buffered, or a stream recorded after the flush
         M->>M: error per lost write (with its replay fields),<br/>then the count and amount lost
     end
     M-->>O: exit 0
@@ -215,10 +215,10 @@ Verified with the container (Docker Desktop 29.7.2):
 | Test | Result |
 |---|---|
 | Stop during a 4 s stream | `docker stop` waited about 3 s. The stream finished, and the record was `completed`. |
-| Stop during a 16 s stream, `docker stop -t 15` (measured before settlement, with an 8 s drain; now 7 s plus up to 2 s to flush settlements) | Garmr drained for exactly 8 s, logged "drain timed out", wrote the record (`truncated`, `client_gone`, 25 input tokens) and exited 0. |
+| Stop during a 16 s stream, `docker stop -t 15` (measured before settlement, with an 8 s drain; now 6 s, then the flush, all within 9 s) | Garmr drained for exactly 8 s, logged "drain timed out", wrote the record (`truncated`, `client_gone`, 25 input tokens) and exited 0. |
 | Same, plain `docker stop` | Docker Desktop sent SIGKILL after about **3 s**, not Docker's documented 10 s default. Exit code 137, and **no record**. |
 
-**Set the stop grace period explicitly**, to 10 s or more:
+**Set the stop grace period explicitly**, to 10 s or more. Shutdown has one deadline, 9 s from the signal: the drain takes at most 6 s, so the flush always keeps at least 3 s, and every write still running a quarter of a second before the deadline is cut short. A settlement still unwritten then, or cut short, is logged with its replay fields and counted as lost, as it would be under the `SIGKILL` that follows (one cut short may in fact have committed: replaying it is harmless, since the ledger keeps one entry per request).
 - `docker run --stop-timeout 10` (or `docker stop -t 10`);
 - `stop_grace_period: 10s` in Compose;
 - `terminationGracePeriodSeconds` in Kubernetes (its default of 30 s is fine).
@@ -674,6 +674,23 @@ A large organisation is one org (one company per deployment), so every request s
 
 Requests in flight are the number to watch: streamed replies last 10–60 s, so a modest rate keeps thousands open. Raise `database.settle_queue_entries` (about 1 KB each) if long agent runs push it up.
 
+## Expired holds
+
+A strict hold whose settlement never arrives (the gateway was killed between the reservation and the settlement, or the settlement was lost and logged: a full queue, a write that failed for good, shutdown, or a `503` whose reservation commit nobody could confirm) stays counted at its estimate. After 24 hours the hold reaper closes it: a `settle` entry at the reserve's amount and tokens, with the reserve's flags plus outcome and flag `hold_expired`, and one warning per hold (`request_id`, `amount_micros`). The counters don't move, since they already hold the estimate. So every strict hold the reaper reads ends with exactly one settle.
+
+- **Every instance runs one**, once a minute, from the moment it starts, on one connection of its own (never the admission pool), and only while its store is up, so an outage's buffered settlements are replayed before their holds can be reaped; no setting. An instance can't see another's buffer, so after an outage of more than 24 hours a settlement still waiting in a slower instance's buffer can be reaped first and counted at its estimate. Two reapers, or a reaper and a late settlement, write one settle between them (the ledger's key). A settlement that arrives after its hold was reaped changes nothing: the request stays at its estimate. Garmr has no body deadline yet, so a stream open for more than 24 hours is the one ordinary way to see that.
+- **Correcting a lost settlement by hand** (from its error log) has to happen within those 24 hours: once the reaper has written the settle, the append-only ledger keeps it, and only the counters can still be adjusted.
+- **It reads the ledger by insert time**, five minutes of it per statement (5 s limit each; a window that times out is halved, down to a second, and grows back after reads that succeed), through the BRIN index `ledger_entries_at_brin`. A starting instance reads back 7 days before the 24-hour cut-off, then only what is new. A hold older than that the first time a reaper reads (one already more than 8 days old in the ledger at the upgrade that brings the reaper, or after a week with no instance running) stays open; this lists every open hold:
+
+  ```sql
+  SELECT r.request_id, r.at, r.amount_micros FROM ledger_entries r
+  WHERE r.kind = 'reserve' AND NOT EXISTS
+      (SELECT 1 FROM ledger_entries s WHERE s.request_id = r.request_id AND s.kind = 'settle')
+  ORDER BY r.at;
+  ```
+
+- **The index is built at runtime, concurrently**, by the first instance whose reaper takes the build lock (a Postgres advisory lock), not by a migration: a migration holds sqlx's migration lock, and a concurrent build waits for every older transaction, including a second replica waiting on that lock, a deadlock on any rollout of two replicas at once. Startup never waits for it, reserves and settles aren't blocked while it builds, and no reaper reads until it is valid. An invalid index left by an interrupted build is dropped and built again by the next pass. The build runs with no statement timeout; the role needs the right to create an index on `ledger_entries` (the owner, as the migrations already require).
+
 ## Running more than one instance
 
 Only one instance is tested; leases and tested scale-out come in milestone 7. Several instances against one Postgres work today, with these limits:
@@ -682,7 +699,7 @@ Only one instance is tested; leases and tested scale-out come in milestone 7. Se
 - **What grows with instances:** settlements (each has its own writer), loose admissions, and requests in flight (each has its own queue). **What doesn't:** strict admissions per org stay at about 320 a second in total at a 1 ms round trip, because every instance takes turns on the same counter rows.
 - **Use `on_store_unavailable = block`.** Each instance's in-memory counters hold its own spend only, so during an outage under `allow` each would admit against a total that leaves out the others': overshoot grows with the number of instances. `block` doesn't cover one case yet: while a settlement whose writes kept timing out waits in an instance's buffer to be retried (a counter lock held for seconds, say), that instance judges requests by its own memory with no outage (see [budget store outages](#budget-store-outages)), so it can admit past what the others spent until the retry is written.
 - **Count Postgres connections.** Each instance opens up to `database.max_connections` (16), 2 for the writer, 2 for commit lookups, 4 for the admin API and 1 for change notices: about 25. Twenty instances need more than Postgres's default 100: raise Postgres's `max_connections`, or lower `database.max_connections` per instance. Garmr uses one `DATABASE_URL` for everything, including its change listener (`LISTEN` needs a session) and the migration lock, so a transaction-mode pooler such as PgBouncer in transaction mode doesn't work yet; session mode does, but saves no connections. A separate URL for the listener is a follow-up.
-- **Scale in gently.** On SIGTERM an instance drains for 7 s, then flushes settlements for 2 s: give it at least 10 s (`terminationGracePeriodSeconds`). Streams still open after 7 s are cut and charged at their estimate (an overcount); settlements not flushed, and anything in its outage buffer, are logged as lost.
+- **Scale in gently.** On SIGTERM an instance drains for up to 6 s, then flushes settlements, and is gone within 9 s: give it at least 10 s (`terminationGracePeriodSeconds`). Streams still open after 6 s keep running: one that ends during the flush is settled, and one still open when the flush ends has its settlement logged as lost (under `strict` its hold stays at the estimate until the hold reaper closes it after 24 hours; under `loose` nothing was held). Settlements not flushed, and anything in its outage buffer, are logged as lost.
 - **Scale out freely.** A new instance loads keys, rules and current spend at startup; migrations take an advisory lock and are expand-only, so instances of two versions can run together.
 - **Expose one admin API.** Every instance serves it with the same token; reach it on one, privately.
 - **Scale on requests in flight and the 503 rate**, not CPU: Garmr is mostly waiting on Anthropic and Postgres.

@@ -4,7 +4,7 @@
     scripts/stub-upstream.py [--port 8099] [--host 127.0.0.1] [--delay-ms 0]
 
 It answers two routes, in the shapes the real APIs use (modelled on the
-fixtures in tests/fixtures and the fakes in tests/common):
+fixtures in tests/fixtures and the fakes in tests/it/common):
 
   POST /v1/messages          Anthropic Messages. JSON, or SSE when the body
                              has "stream": true: usage in message_start

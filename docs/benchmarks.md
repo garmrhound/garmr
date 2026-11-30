@@ -13,6 +13,8 @@ This is not a CI gate yet: milestone 5 adds one.
 
 The [gateway audit](audit.md) uses the same setup to measure overshoot at a cap and cost accuracy instead of latency.
 
+**To be rerun (noted 2026-11-30).** The results below come from runs made before this repository's public history begins, so one commit they name (`7eddab9`) is not in it (`4193f29`, `8c2bceb` and `c388d12` are), and "PR #22" below is a pull request on the earlier repository, not this one's #22. The method and scripts are unchanged. The benchmark will be rerun at a public commit, with the raw result files committed beside this page, and these results replaced, before they are quoted again.
+
 ## Method
 
 `scripts/bench/run.sh` runs everything on one machine, with no real provider and no real key:

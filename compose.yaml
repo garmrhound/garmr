@@ -9,7 +9,7 @@
 services:
   postgres:
     # Digest-pinned so every developer gets the same image.
-    image: postgres:17-alpine@sha256:266d3c257594e195b309ae9d1805e54c788f1d7b375f56bf6c367aac6c917e7b
+    image: postgres:17-alpine@sha256:f9cf3e1f0066f0eb0c48707d864f0ac5941e9ff454a072077d97a4d278d07d73
     environment:
       POSTGRES_USER: garmr
       POSTGRES_PASSWORD: garmr-dev-only
@@ -45,8 +45,8 @@ services:
       - "127.0.0.1:8080:8080"   # gateway
       - "127.0.0.1:8081:8081"   # admin API
       - "127.0.0.1:9464:9464"   # metrics
-    # Garmr drains open requests for up to 7 s, then flushes settlements
-    # for up to 2 s; Docker must not kill it sooner.
+    # Garmr drains open requests for up to 6 s, then flushes settlements,
+    # and is gone within 9 s of the signal; Docker must not kill it sooner.
     stop_grace_period: 10s
 
 volumes:

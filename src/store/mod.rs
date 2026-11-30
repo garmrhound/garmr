@@ -12,10 +12,12 @@ mod gate;
 mod ledger;
 mod memory;
 mod outage;
+mod reaper;
 mod refresh;
 mod rules;
 mod snapshot;
 mod spend;
+mod timing;
 mod writer;
 
 use std::{str::FromStr, time::Duration};
@@ -27,10 +29,15 @@ use sqlx::{
 };
 
 pub use gate::PgBudgetGate;
-pub use ledger::{LedgerSink, ledger};
+pub use ledger::{LedgerSink, ledger, ledger_with_timing};
 pub use memory::{MemoryBudgetGate, MemorySink, memory_store};
 pub use outage::{Health, MIN_OUTAGE_BUFFER, Outage, OutageStats};
-pub use refresh::Refresher;
+pub use reaper::{
+    HOLD_EXPIRED, HoldReaper, INDEX_LOCK, REAPER_INDEX, Reaped, ReaperHandle, ReaperTiming,
+    ensure_index,
+};
+pub use refresh::{RefreshTiming, Refresher};
+pub use timing::{GateTiming, WriterTiming};
 pub use writer::LedgerWriter;
 
 /// SQLSTATE raised when the schema refuses a change: an UPDATE, DELETE or
@@ -284,18 +291,6 @@ fn begin_with_timeouts(timeout: Duration, idle: Duration) -> String {
         "BEGIN; SET LOCAL statement_timeout = {ms}; SET LOCAL lock_timeout = {ms}; \
          SET LOCAL idle_in_transaction_session_timeout = {idle_ms}"
     )
-}
-
-/// Bounds the current transaction's statements and lock waits on the
-/// server, as `timeout` (a Postgres interval such as `250ms`).
-async fn set_timeouts(conn: &mut PgConnection, timeout: &str) -> Result<(), sqlx::Error> {
-    sqlx::query(
-        "SELECT set_config('statement_timeout', $1, true), set_config('lock_timeout', $1, true)",
-    )
-    .bind(timeout)
-    .execute(conn)
-    .await?;
-    Ok(())
 }
 
 #[cfg(test)]

@@ -68,7 +68,7 @@ while IFS= read -r file; do
   [ -n "$file" ] || continue
   echo "changed: $file"
   case "$file" in
-    # tests/admin_api/spec.rs compares the route table with it.
+    # tests/it/admin_api/spec.rs compares the route table with it.
     docs/admin-api.openapi.yaml) rust=true ;;
     docs/* | assets/* | .claude/* | *.md) ;;
     *) rust=true ;;

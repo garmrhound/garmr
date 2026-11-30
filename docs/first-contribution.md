@@ -128,7 +128,7 @@ The line numbers below were right when this was written. If one is off, search f
    }
    ```
 
-   The binary test goes in `tests/init_check.rs`, beside `a_bad_option_is_a_usage_error`. Use the file's helpers: `scratch()` makes an empty directory, `garmr(dir, args, env)` runs the binary there with only `env` set, and `text()` reads its output as a `String`.
+   The binary test goes in `tests/it/init_check.rs`, beside `a_bad_option_is_a_usage_error`. Use the file's helpers: `scratch()` makes an empty directory, `garmr(dir, args, env)` runs the binary there with only `env` set, and `text()` reads its output as a `String`.
 
    ```rust
    #[test]
@@ -152,7 +152,7 @@ The line numbers below were right when this was written. If one is off, search f
 
    ```sh
    cargo test --lib cli::tests
-   cargo test --test init_check
+   cargo test --test it init_check::
    ```
 
    The first unit test stops at the first command it tries:
@@ -176,7 +176,7 @@ The line numbers below were right when this was written. If one is off, search f
 7. **Commit, signed off.**
 
    ```sh
-   git add src/cli.rs tests/init_check.rs CHANGELOG.md
+   git add src/cli.rs tests/it/init_check.rs CHANGELOG.md
    git commit -s -m "fix: print the usage for --help after any command"
    ```
 
@@ -289,7 +289,7 @@ Write each test before the code it checks, and watch it fail.
 - **The config.** Tests in `src/config/providers_tests.rs`, beside `an_openai_provider_may_use_the_built_in_openai_catalog` and `a_provider_with_a_catalog_takes_no_models_or_default_model`.
 - **Routing.** A test in `src/provider/registry_tests.rs`, beside `catalog_models_route_to_the_provider_using_the_catalog`.
 - **Responses.** Save one plain answer and one streamed answer from your provider as fixtures in `tests/fixtures/`, named `<name>_chat_completion.json` and `<name>_chat_stream.sse`, as the OpenAI ones are. Recording them takes a live call with your key. Remove anything that identifies your account, and keep the key out of the files. If you can't record them, ask on the issue, and a maintainer does.
-- **An end-to-end test.** Add `tests/chat_<name>.rs`, modelled on `tests/chat_completions.rs`. Write your own `providers()` config and request body. Reuse the helpers in `tests/common/openai.rs`: `app`, `strict`, `chat`, `fixture`, `only_request` and `openai_answering`. The test serves your fixture from a fake upstream, then asserts the usage counts, that `usage_uncertain` is false, and the settled cost. `budget_spend(record)` gives the settled amount, as in `tests/chat_completions.rs`.
+- **An end-to-end test.** Add `tests/it/chat_<name>.rs`, modelled on `tests/it/chat_completions.rs`, and declare it in `tests/it/main.rs` (`mod chat_<name>;`): the integration tests are one binary, and a file that isn't a module there never runs. Write your own `providers()` config and request body. Reuse the helpers in `tests/it/common/openai.rs`: `app`, `strict`, `chat`, `fixture`, `only_request` and `openai_answering`. The test serves your fixture from a fake upstream, then asserts the usage counts, that `usage_uncertain` is false, and the settled cost. `budget_spend(record)` gives the settled amount, as in `tests/it/chat_completions.rs`.
 - **Uncertain usage.** If the record's `usage_uncertain` is true, stop. Don't change the parser or weaken the assertion to make the test pass. Post the fixture in your issue instead.
 
 Then run `cargo test`.

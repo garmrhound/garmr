@@ -1,0 +1,248 @@
+//! The seed file: applied once, through the admin service, as caller `seed`.
+
+use garmr::admin::seed::{Seed, SeedError, SeedOutcome};
+use sqlx::PgPool;
+
+use crate::admin::fixtures::*;
+
+const EXAMPLE: &str = include_str!("../../../config/seed.example.toml");
+
+const MINIMAL: &str = r#"
+[[orgs]]
+slug = "acme"
+name = "Acme"
+
+[[teams]]
+org = "acme"
+slug = "payments"
+name = "Payments"
+
+[[members]]
+org = "acme"
+slug = "alice"
+display_name = "Alice"
+
+[[memberships]]
+org = "acme"
+team = "payments"
+member = "alice"
+
+[[keys]]
+org = "acme"
+team = "payments"
+member = "alice"
+label = "laptop"
+key_sha256 = "aa00000000000000000000000000000000000000000000000000000000000000"
+
+[[budgets]]
+org = "acme"
+scope = "member"
+team = "payments"
+member = "alice"
+period = "daily"
+limit_usd = "12.50"
+effective_from = 2026-11-01T00:00:00Z
+"#;
+
+#[sqlx::test]
+async fn the_example_seed_applies(pool: PgPool) {
+    // Arrange
+    let seed = Seed::parse(EXAMPLE).expect("parse");
+
+    // Act
+    let outcome = seed.apply(&pool).await.expect("apply");
+
+    // Assert
+    let SeedOutcome::Applied(summary) = outcome else {
+        panic!("expected the seed to apply, got {outcome:?}");
+    };
+    assert!(
+        summary.orgs >= 1 && summary.memberships >= 1 && summary.budgets >= 1,
+        "{summary:?}"
+    );
+}
+
+#[sqlx::test]
+async fn a_seed_writes_through_the_audited_service_as_seed(pool: PgPool) {
+    // Arrange
+    let seed = Seed::parse(MINIMAL).expect("parse");
+
+    // Act
+    seed.apply(&pool).await.expect("apply");
+
+    // Assert
+    let mut conn = conn(&pool).await;
+    let rows = audit_rows(&mut conn).await;
+    assert_eq!(
+        rows.iter()
+            .map(|row| row.action.as_str())
+            .collect::<Vec<_>>(),
+        [
+            "org.create",
+            "team.create",
+            "developer.create",
+            "membership.add",
+            "key.import",
+            "budget.create"
+        ]
+    );
+    assert!(rows.iter().all(|row| row.actor == "seed"));
+    let budget: (i64, String, String) =
+        sqlx::query_as("SELECT limit_micros, scope, effective_from::text FROM budgets")
+            .fetch_one(&mut *conn)
+            .await
+            .expect("budget");
+    assert_eq!(
+        budget,
+        (
+            12_500_000,
+            "developer".into(),
+            "2026-11-01 00:00:00+00".into()
+        )
+    );
+}
+
+#[sqlx::test]
+async fn a_seed_applies_only_to_an_empty_control_plane(pool: PgPool) {
+    // Arrange
+    let seed = Seed::parse(MINIMAL).expect("parse");
+    seed.apply(&pool).await.expect("first");
+
+    // Act
+    let second = seed.apply(&pool).await.expect("second");
+
+    // Assert
+    assert!(matches!(second, SeedOutcome::Skipped), "{second:?}");
+    let mut conn = conn(&pool).await;
+    assert_eq!(count(&mut conn, "orgs").await, 1);
+}
+
+#[sqlx::test]
+async fn two_gateways_starting_together_seed_once(pool: PgPool) {
+    // Arrange
+    let seed = Seed::parse(MINIMAL).expect("parse");
+
+    // Act
+    let (first, second) = tokio::join!(seed.apply(&pool), seed.apply(&pool));
+
+    // Assert
+    let outcomes = [first.expect("first"), second.expect("second")];
+    let applied = outcomes
+        .iter()
+        .filter(|outcome| matches!(outcome, SeedOutcome::Applied(_)))
+        .count();
+    assert_eq!(applied, 1, "{outcomes:?}");
+    let mut conn = conn(&pool).await;
+    assert_eq!(count(&mut conn, "orgs").await, 1);
+}
+
+#[sqlx::test]
+async fn a_seed_that_fails_part_way_writes_nothing(pool: PgPool) {
+    // Arrange: the second team's slug is malformed, which only the database
+    // checks.
+    let source = format!(
+        "{MINIMAL}
+[[teams]]
+org = \"acme\"
+slug = \"Search Team\"
+name = \"Search\"
+"
+    );
+    let seed = Seed::parse(&source).expect("parse");
+
+    // Act
+    let error = seed.apply(&pool).await.expect_err("must fail");
+
+    // Assert
+    let message = format!("{:#}", anyhow::Error::from(error));
+    assert!(message.contains("teams[1] (acme/Search Team)"), "{message}");
+    assert!(message.contains("garmr_slug_format"), "{message}");
+    let mut conn = conn(&pool).await;
+    assert_eq!(count(&mut conn, "orgs").await, 0);
+    assert_eq!(audit_count(&mut conn).await, 0);
+}
+
+#[test]
+fn a_seed_with_a_broken_reference_names_the_entry() {
+    // Arrange
+    let cases = [
+        (
+            "[[teams]]\norg = \"nope\"\nslug = \"payments\"\nname = \"Payments\"\n",
+            "teams[0] (nope/payments): org \"nope\" is not in the seed",
+        ),
+        (
+            "[[orgs]]\nslug = \"acme\"\nname = \"Acme\"\n\
+             [[memberships]]\norg = \"acme\"\nteam = \"payments\"\nmember = \"alice\"\n",
+            "memberships[0] (acme/payments/alice): team \"payments\" is not in org \"acme\"",
+        ),
+        (
+            &format!(
+                "{}\n[[keys]]\norg = \"acme\"\nteam = \"payments\"\nmember = \"bob\"\nlabel = \"x\"\nkey_sha256 = \"{}\"\n",
+                MINIMAL,
+                "bb".repeat(32)
+            ),
+            "keys[1] (acme/payments/bob x): member \"bob\" has no membership in team \"payments\"",
+        ),
+    ];
+
+    for (source, expected) in cases {
+        // Act
+        let error = Seed::parse(source).expect_err("must fail");
+
+        // Assert
+        assert_eq!(error.to_string(), format!("invalid seed file: {expected}"));
+    }
+}
+
+#[test]
+fn a_seed_with_a_malformed_value_names_the_entry_and_never_echoes_a_hash() {
+    // Arrange
+    let budget = |extra: &str| {
+        format!(
+            "[[orgs]]\nslug = \"acme\"\nname = \"Acme\"\n\
+             [[budgets]]\norg = \"acme\"\nscope = \"org\"\nperiod = \"monthly\"\n{extra}"
+        )
+    };
+    let bad_hash = "zz".repeat(32);
+    let cases = [
+        (
+            budget("limit_usd = \"12.345678901\"\n"),
+            "budgets[0] (acme org monthly): limit_usd",
+        ),
+        (
+            budget(""),
+            "budgets[0] (acme org monthly): a budget needs limit_usd or limit_tokens",
+        ),
+        (
+            budget("limit_usd = \"1\"\nteam = \"payments\"\n"),
+            "budgets[0] (acme/payments org monthly): an org budget takes no team or member",
+        ),
+        (
+            format!(
+                "{MINIMAL}\n[[keys]]\norg = \"acme\"\nteam = \"payments\"\nmember = \"alice\"\nlabel = \"ci\"\nkey_sha256 = \"{bad_hash}\"\n"
+            ),
+            "keys[1] (acme/payments/alice ci): key_sha256 must be 64 hex characters",
+        ),
+    ];
+
+    for (source, expected) in cases {
+        // Act
+        let message = Seed::parse(&source).expect_err("must fail").to_string();
+
+        // Assert
+        assert!(message.contains(expected), "{message}");
+        assert!(!message.contains(&bad_hash), "{message}");
+    }
+}
+
+#[test]
+fn a_seed_rejects_unknown_fields() {
+    // Arrange
+    let source = "[[orgs]]\nslug = \"acme\"\nname = \"Acme\"\nowner = \"me\"\n";
+
+    // Act
+    let error = Seed::parse(source).expect_err("must fail");
+
+    // Assert
+    assert!(matches!(error, SeedError::Parse { .. }), "{error:?}");
+}
