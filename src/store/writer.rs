@@ -36,7 +36,7 @@ use std::{
 };
 
 use tokio::{
-    sync::{mpsc, oneshot},
+    sync::{Notify, mpsc, oneshot},
     task::JoinHandle,
     time::Instant,
 };
@@ -60,6 +60,11 @@ static REPLAY_BUSY_LOG: LogThrottle = LogThrottle::new();
 const RETRY_WAITS: [Duration; 2] = [Duration::from_millis(100), Duration::from_millis(500)];
 /// How long a probe may take.
 const PROBE_LIMIT: Duration = Duration::from_secs(1);
+/// When a write must give up at a shutdown that ends at `hard`.
+fn cut_at(hard: Instant) -> Instant {
+    hard.checked_sub(CUT_MARGIN).unwrap_or(hard)
+}
+
 /// The pause after a busy replay that the probe found healthy.
 const REPLAY_BACKOFF: Duration = Duration::from_millis(100);
 
@@ -74,6 +79,8 @@ pub struct LedgerWriter {
     /// When `finish` returns, set once before it wakes the writer, so a
     /// write or probe started after that sees it too.
     shutdown: Arc<OnceLock<Instant>>,
+    /// Woken once `shutdown` is set, so a write already under way sees it.
+    stopping: Arc<Notify>,
     /// How long before `finish` must return the writer stops starting
     /// writes.
     grace: Duration,
@@ -89,6 +96,7 @@ impl LedgerWriter {
     ) -> Self {
         let (stop, stopped) = oneshot::channel();
         let shutdown = Arc::new(OnceLock::new());
+        let stopping = Arc::new(Notify::new());
         let grace = timing.finish_grace();
         let writer = Writer {
             store,
@@ -100,6 +108,7 @@ impl LedgerWriter {
             open: true,
             deadline: None,
             shutdown: Arc::clone(&shutdown),
+            stopping: Arc::clone(&stopping),
         };
         let task = tokio::spawn(writer.run(stopped));
         Self {
@@ -108,6 +117,7 @@ impl LedgerWriter {
             outage,
             stop,
             shutdown,
+            stopping,
             grace,
         }
     }
@@ -122,7 +132,9 @@ impl LedgerWriter {
     /// writer is doing. It may start writing the queued settlements and
     /// replaying the outage buffer until `within` less one write's own
     /// limit (the grace), so the write under way then still ends in time;
-    /// from then it logs each one left, for replay by hand, and stops. If it
+    /// a write already under way when `finish` is called is cut short
+    /// `CUT_MARGIN` before `within` ends, whatever its own limit has left.
+    /// From then it logs each one left, for replay by hand, and stops. If it
     /// is still stuck at `within`, it is aborted: the settlements still
     /// queued are logged as lost, and a write it was in the middle of rolls
     /// back. Anything recorded afterwards (say, by a stream the drain cut
@@ -136,12 +148,15 @@ impl LedgerWriter {
             outage,
             stop,
             shutdown,
+            stopping,
             grace,
         } = self;
         let now = Instant::now();
         let hard = now + within;
         let write_by = now + within.saturating_sub(grace);
         let _ = shutdown.set(hard);
+        // A write under way is cut at the shutdown too (`Writer::limited`).
+        stopping.notify_waiters();
         // The writer may already have ended (every sink dropped).
         let _ = stop.send(write_by);
         let abort = task.abort_handle();
@@ -176,6 +191,8 @@ struct Writer {
     deadline: Option<Instant>,
     /// When `finish` returns, as soon as it says.
     shutdown: Arc<OnceLock<Instant>>,
+    /// Woken when `shutdown` is set.
+    stopping: Arc<Notify>,
 }
 
 /// What woke the writer.
@@ -239,7 +256,11 @@ impl Writer {
                 }
             }
             Health::Up if self.outage.take_suspicion() => {
-                if !self.probe().await {
+                if self.no_time_to_probe() {
+                    // `probe` would answer false without asking Postgres.
+                    self.outage
+                        .mark_down(&"shutting down with no time left to probe");
+                } else if !self.probe().await {
                     self.outage
                         .mark_down(&"a probe on a fresh connection failed");
                 }
@@ -252,15 +273,20 @@ impl Writer {
     /// died. Probes are already rare: one per suspicion (taken once), one
     /// per failed write, one a second while down.
     async fn probe(&self) -> bool {
-        if let Some(&hard) = self.shutdown.get()
-            && Instant::now() + PROBE_LIMIT + CUT_MARGIN > hard
-        {
+        if self.no_time_to_probe() {
             // Shutting down, with no time left to wait on a probe. The
             // store counts as down, so what failed goes to the buffer,
             // and the buffer is logged for replay when the writer stops.
             return false;
         }
         probe(&self.store, PROBE_LIMIT).await
+    }
+
+    /// Shutting down, with too little time left to wait on a probe.
+    fn no_time_to_probe(&self) -> bool {
+        self.shutdown
+            .get()
+            .is_some_and(|&hard| Instant::now() + PROBE_LIMIT + CUT_MARGIN > hard)
     }
 
     /// Takes `first` and whatever else is already queued (up to
@@ -508,18 +534,38 @@ impl Writer {
     /// `write`, bounded on the client side by the timing's write limit,
     /// and at shutdown by [`CUT_MARGIN`] before `finish` returns, so a
     /// write cut short is still logged for replay (it may have committed;
-    /// the ledger's unique request IDs make a replay harmless).
+    /// the ledger's unique request IDs make a replay harmless). A shutdown
+    /// that begins while the write is under way cuts it too: otherwise a
+    /// write with more of its limit left than `finish` was given would be
+    /// aborted with the task, and its settlement lost unlogged.
     async fn limited<T>(
         &self,
         write: impl Future<Output = Result<T, sqlx::Error>>,
     ) -> Result<T, WriteFailure> {
+        // Registered before `shutdown` is read, so a `finish` between the
+        // read and the wait still wakes it.
+        let stopping = self.stopping.notified();
+        tokio::pin!(stopping);
+        stopping.as_mut().enable();
         let mut until = Instant::now() + self.timing.write_limit();
+        let mut watching = true;
         if let Some(&hard) = self.shutdown.get() {
-            until = until.min(hard.checked_sub(CUT_MARGIN).unwrap_or(hard));
+            until = until.min(cut_at(hard));
+            watching = false;
         }
-        match tokio::time::timeout_at(until, write).await {
-            Ok(result) => result.map_err(WriteFailure::Database),
-            Err(_) => Err(WriteFailure::TimedOut),
+        tokio::pin!(write);
+        loop {
+            tokio::select! {
+                biased;
+                result = &mut write => return result.map_err(WriteFailure::Database),
+                () = tokio::time::sleep_until(until) => return Err(WriteFailure::TimedOut),
+                () = &mut stopping, if watching => {
+                    watching = false;
+                    if let Some(&hard) = self.shutdown.get() {
+                        until = until.min(cut_at(hard));
+                    }
+                }
+            }
         }
     }
 
@@ -669,9 +715,24 @@ mod tests {
             outage: Arc::new(Outage::new(16)),
             stop,
             shutdown: Arc::new(OnceLock::new()),
+            stopping: Arc::new(Notify::new()),
             grace,
         };
         (writer, stopped)
+    }
+
+    #[test]
+    fn a_write_started_at_the_end_of_a_full_drain_gets_its_whole_limit() {
+        // Arrange: production timing, and the flush a full drain leaves.
+        let timing = WriterTiming::default();
+        let flush = crate::shutdown::DEADLINE - crate::shutdown::DRAIN_LIMIT;
+
+        // Act
+        let needed = timing.write_limit() + CUT_MARGIN;
+
+        // Assert: such a write is never cut by the shutdown, only by its
+        // own limit (a write under way is cut either way: `limited`).
+        assert!(needed <= flush, "{needed:?} > {flush:?}");
     }
 
     #[tokio::test(start_paused = true)]

@@ -756,6 +756,60 @@ async fn a_settlement_that_keeps_timing_out_while_the_store_answers_is_written_l
     assert_eq!(org_spent(&pool, acme.org).await.1, 52, "the hold settled");
 }
 
+/// Long enough for the writer to pick a settlement up and be blocked in
+/// its write before the test calls `finish`.
+const WRITE_UNDER_WAY: Duration = Duration::from_millis(150);
+
+#[sqlx::test]
+async fn a_write_already_under_way_sees_a_shutdown_shorter_than_its_limit(pool: PgPool) {
+    // Arrange: a strict hold in Postgres; another session holds the org
+    // counter's lock, so the settlement's write blocks. The write is under
+    // way, with its own 500 ms limit, before shutdown begins.
+    org(
+        &pool,
+        "acme",
+        ALICE_KEY,
+        100_000_000,
+        Enforcement::Strict,
+        StoreUnavailable::Allow,
+    )
+    .await;
+    let rig = Rig::start(&pool, 64).await;
+    let metrics = Arc::new(garmr::metrics::Metrics::new(false));
+    rig.outage.attach_metrics(Arc::clone(&metrics));
+    let who = rig.identity(ALICE_KEY);
+    let id = RequestId::generate();
+    let admission = rig.admit(&who, &id).await.expect("held in Postgres");
+    let mut blocker = pool.begin().await.expect("blocker");
+    sqlx::query("SELECT 1 FROM spend_counters WHERE subject_kind = 'org' FOR UPDATE")
+        .execute(&mut *blocker)
+        .await
+        .expect("lock");
+    rig.sink
+        .record(completed(&who, &id, admission, usage(40, 12)));
+    tokio::time::sleep(WRITE_UNDER_WAY).await;
+
+    // Act: shut down with less time than the write under way has left.
+    let started = std::time::Instant::now();
+    drop(rig.sink);
+    rig.writer.finish(Duration::from_millis(200)).await;
+    let took = started.elapsed();
+    blocker.rollback().await.expect("release");
+
+    // Assert: the write was cut at the shutdown, not aborted with the
+    // task, so its settlement is logged and counted as lost, and nothing
+    // reached the ledger behind finish's back.
+    assert!(took <= Duration::from_millis(300), "stopped in {took:?}");
+    let text = garmr::metrics::render(&metrics, &garmr::metrics::Gauges::default());
+    assert!(text.contains("garmr_settlements_lost_total 1\n"), "{text}");
+    let settles: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM ledger_entries WHERE kind = 'settle'")
+            .fetch_one(&pool)
+            .await
+            .expect("settles");
+    assert_eq!(settles, 0, "the cut write rolled back");
+}
+
 #[sqlx::test]
 async fn a_write_stuck_on_a_lock_at_shutdown_is_logged_as_lost_in_time(pool: PgPool) {
     // Arrange: a strict hold in Postgres, then another session holds the
@@ -783,6 +837,9 @@ async fn a_write_stuck_on_a_lock_at_shutdown_is_logged_as_lost_in_time(pool: PgP
         .expect("lock");
     rig.sink
         .record(completed(&who, &id, admission, usage(40, 12)));
+    // Let the writer take the settlement and start its write: on the
+    // test's current-thread runtime nothing else runs until this await.
+    tokio::time::sleep(WRITE_UNDER_WAY).await;
 
     // Act: shut down with less time than the write's retries would take.
     let started = std::time::Instant::now();
