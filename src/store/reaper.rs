@@ -11,7 +11,7 @@
 //! hold should count, but the ledger has a reserve with no settle.
 //!
 //! [`HoldReaper`] closes those holds. Once a hold is older than its
-//! lifetime ([`ReaperTiming::ttl`], 24 hours), it writes the hold's `settle`
+//! lifetime ([`ReaperTiming::ttl`], 72 hours), it writes the hold's `settle`
 //! entry at the estimate, with outcome and flag `hold_expired`. The counters
 //! don't move (`final − held` is 0), so a reap never changes what a budget
 //! has left: it only makes the ledger say what the counters already count.
@@ -25,7 +25,7 @@
 //!   any request should take. A settlement that arrives after its hold was
 //!   reaped is a replay to the ledger and changes nothing: the request stays
 //!   counted at its estimate. Garmr has no body deadline yet (README, "Not
-//!   there yet"), so a stream that outlives 24 hours is the one way to see it.
+//!   there yet"), so a stream that outlives 72 hours is the one way to see it.
 //! - **Off the request path.** On a one-connection pool of its own, never
 //!   the admission pool. Each statement is bounded by `statement_timeout`
 //!   and `lock_timeout`. It reads the ledger one window of `at` (the insert
@@ -34,7 +34,7 @@
 //!   after reads that succeed, so one busy hour never stops the reaper.
 //!   A new reaper starts [`ReaperTiming::lookback`] (7 days) before the
 //!   lifetime's cut-off; a hold older than that when the reaper first reads
-//!   (one already in the ledger more than 8 days at the upgrade that brings
+//!   (one already in the ledger more than 10 days at the upgrade that brings
 //!   the reaper, or after a week with no instance running) stays open, and
 //!   is listed by the query in `docs/operations.md`.
 //! - **Its index, built at runtime.** It reads through the BRIN index
@@ -51,7 +51,7 @@
 //! - **Not during an outage.** It reads only while this instance's store is
 //!   up ([`Health::Up`]), so a settlement buffered by a long outage is
 //!   replayed before its hold can be reaped. Another instance's buffer is
-//!   not visible to it: an outage of more than 24 hours that one instance
+//!   not visible to it: an outage of more than 72 hours that one instance
 //!   recovers from before another can still lose that one's late settles to
 //!   the estimate.
 //! - **Postgres's clock.** The cut-off is `now()` on the server, the clock
@@ -82,7 +82,7 @@ use super::{Health, Outage, PgStore};
 use crate::metrics::{Metrics, ReaperFailure};
 
 /// How long a hold lives before the reaper settles it at its estimate.
-const HOLD_TTL: Duration = Duration::from_secs(24 * 60 * 60);
+const HOLD_TTL: Duration = Duration::from_secs(72 * 60 * 60);
 /// How often the reaper looks for expired holds.
 const REAP_EVERY: Duration = Duration::from_secs(60);
 /// How far before the cut-off a new reaper starts looking.
@@ -118,7 +118,7 @@ const QUERY_CANCELED: &str = "57014";
 /// `Default` is production's; tests pass shorter ones.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ReaperTiming {
-    /// How long a hold lives before it is settled at its estimate (24 h).
+    /// How long a hold lives before it is settled at its estimate (72 h).
     pub ttl: Duration,
     /// How often the reaper looks (60 s).
     pub every: Duration,
@@ -158,18 +158,6 @@ impl ReaperTiming {
     }
 }
 
-impl std::fmt::Display for ReapError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(self.failure_text())
-    }
-}
-
-impl std::error::Error for ReapError {
-    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
-        Some(&self.source)
-    }
-}
-
 /// Why a pass stopped short, with what it reaped before it did (those
 /// windows stay read; the rest are read again next pass).
 #[derive(Debug)]
@@ -204,6 +192,18 @@ impl ReapError {
                 "the hold reaper could not read or settle the ledger; trying again at the next pass"
             }
         }
+    }
+}
+
+impl std::fmt::Display for ReapError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.failure_text())
+    }
+}
+
+impl std::error::Error for ReapError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(&self.source)
     }
 }
 
@@ -675,7 +675,7 @@ mod tests {
     #[test]
     fn production_timing_outlives_any_request_and_reads_a_week_back() {
         let timing = ReaperTiming::default();
-        assert_eq!(timing.ttl, Duration::from_secs(86_400));
+        assert_eq!(timing.ttl, Duration::from_secs(3 * 86_400));
         assert_eq!(timing.lookback, Duration::from_secs(7 * 86_400));
         assert!(
             timing.window <= timing.ttl,

@@ -647,3 +647,71 @@ async fn a_pass_that_cannot_reach_the_database_is_counted_as_an_index_failure() 
     );
     assert!(text.contains("garmr_reaper_behind_seconds "), "{text}");
 }
+
+#[sqlx::test]
+async fn a_pass_that_reaps_some_holds_then_fails_counts_and_keeps_what_it_reaped(pool: PgPool) {
+    // Arrange: two holds in different one-second windows, and a trigger that
+    // refuses the reaper's settle for the second one only.
+    let mut conn = conn(&pool).await;
+    tenant(&mut conn, "acme", ALICE_KEY).await;
+    let gate = gate(&pool).await;
+    let who = identity(&pool, ALICE_KEY).await;
+    let (first, first_held) = orphaned_hold(&gate, &who, UtcDateTime::now()).await;
+    tokio::time::sleep(Duration::from_millis(2500)).await;
+    let (second, _) = orphaned_hold(&gate, &who, UtcDateTime::now()).await;
+    tokio::time::sleep(SHORT_TTL * 2).await;
+    for statement in [
+        "CREATE FUNCTION test_reaper_refuse_one() RETURNS trigger LANGUAGE plpgsql AS $$
+         BEGIN RAISE EXCEPTION 'refused by the test'; END $$"
+            .to_owned(),
+        format!(
+            "CREATE TRIGGER test_reaper_refuse_one BEFORE INSERT ON ledger_entries
+             FOR EACH ROW WHEN (NEW.outcome = 'hold_expired' AND NEW.request_id = '{}')
+             EXECUTE FUNCTION test_reaper_refuse_one()",
+            second.as_str()
+        ),
+    ] {
+        sqlx::query(sqlx::AssertSqlSafe(statement))
+            .execute(&pool)
+            .await
+            .expect("trigger");
+    }
+    let timing = ReaperTiming {
+        window: Duration::from_secs(1),
+        lookback: Duration::from_secs(10),
+        ..short_lived()
+    };
+    let metrics = Arc::new(Metrics::new(false));
+    let mut reaper = HoldReaper::with_timing(&PgStore::from_pool(pool.clone()), timing)
+        .with_metrics(Arc::clone(&metrics));
+
+    // Act: a pass that settles the first hold, then fails on the second;
+    // then, with the trigger gone, the next pass.
+    let failed = reaper.pass().await.expect_err("refused on the second hold");
+    let partway = scrape(&metrics);
+    sqlx::query("DROP TRIGGER test_reaper_refuse_one ON ledger_entries")
+        .execute(&pool)
+        .await
+        .expect("drop trigger");
+    let reaped = reaper.pass().await.expect("second pass");
+
+    // Assert: the failure carries the hold settled before it, and the counter
+    // counts it; the next pass settles only the second, once each.
+    assert_eq!(failed.failure, ReaperFailure::Read);
+    assert_eq!(failed.reaped.len(), 1);
+    assert_eq!(failed.reaped[0].request_id, first.as_str());
+    assert_eq!(failed.reaped[0].amount_micros, first_held);
+    assert!(
+        partway.contains("garmr_holds_expired_total 1\n"),
+        "{partway}"
+    );
+    assert!(
+        partway.contains("garmr_reaper_pass_failures_total{reason=\"read\"} 1\n"),
+        "{partway}"
+    );
+    assert_eq!(reaped.len(), 1);
+    assert_eq!(reaped[0].request_id, second.as_str());
+    assert!(scrape(&metrics).contains("garmr_holds_expired_total 2\n"));
+    assert_eq!(settles_of(&pool, &first).await.len(), 1);
+    assert_eq!(settles_of(&pool, &second).await.len(), 1);
+}
