@@ -74,7 +74,7 @@ docker run --rm -p 127.0.0.1:8080:8080 --add-host host.docker.internal:host-gate
   -e ANTHROPIC_API_KEY=stub garmr
 ```
 
-Inside the container, `127.0.0.1` is the container itself, so the config names `host.docker.internal`, and plain `http://` to anything but loopback needs `allow_cleartext`. A config file without a database needs `GARMR_ALLOW_EPHEMERAL=1`. This is the wiring [`scripts/first-run.sh`](scripts/first-run.sh) uses in CI. With a build instead of the image ([without a database](#without-a-database-ephemeral-mode) shows how), the stub can stay on loopback:
+Inside the container, `127.0.0.1` is the container itself, so the config names `host.docker.internal`, and plain `http://` to anything but loopback needs `allow_cleartext`. A config file without a database needs `GARMR_ALLOW_EPHEMERAL=1`. This is the wiring [`scripts/first-run.sh`](scripts/first-run.sh) uses in CI, and CI also runs the block above as written ([`scripts/readme-stub.sh`](scripts/readme-stub.sh), with the Linux `--host` its comment describes). With a build instead of the image ([without a database](#without-a-database-ephemeral-mode) shows how), the stub can stay on loopback:
 
 ```sh
 ./target/release/garmr init   # writes garmr.toml
