@@ -165,9 +165,10 @@ impl Event {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ReaperFailure {
     /// Its index couldn't be checked or built (a role that may not create
-    /// it, a build Postgres cancelled). The index check is a pass's first
-    /// query, on the first pass and again after any failure, so a pass that
-    /// can't reach the database at all (a lost connection) reports this too.
+    /// it, a build Postgres cancelled). The index is checked first on an
+    /// instance's first pass and on the pass after any failure, so a
+    /// database that can't be reached reports this on a fresh instance, and
+    /// on every pass after the first failure until the store is marked down.
     Index,
     /// A read timed out even at its smallest window.
     Timeout,
