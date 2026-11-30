@@ -13,6 +13,7 @@ All notable changes to Garmr are listed here. The format follows [Keep a Changel
 ### Changed
 
 - Shutdown has one deadline, 9 s from SIGTERM: open requests drain for at most 6 s, and the settlement flush gets the rest, so Docker's default 10 s stop grace period is enough again (it was 12 s at worst). A write still running a quarter of a second before the deadline, including one already under way when the flush began, is cut short, and its settlement is logged with its replay fields and counted in `garmr_settlements_lost_total` rather than dropped unlogged. See `docs/operations.md`, "Graceful shutdown".
+- The gateway audit's repeatability criterion now covers `strict` only: a `loose` burst's spend is shown for both runs side by side and not compared, since how much of a burst a soft cap lets through depends on how fast settlements land on the machine. `audit.py compare` prints them as `loose, reported`. Every `strict` criterion is unchanged. See `docs/audit.md`.
 - `garmr init` now suggests a `garmr check` line that passes on the file it just wrote without a database (`GARMR_ALLOW_EPHEMERAL=1 garmr check --config garmr.toml`), and says the check reads `ANTHROPIC_API_KEY`. Before, the suggested line exited 1 until `DATABASE_URL` or `GARMR_ALLOW_EPHEMERAL=1` was set.
 
 ## [0.1.0] - 2026-11-19
