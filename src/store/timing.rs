@@ -24,9 +24,12 @@ const WRITE_TIMEOUT: Duration = Duration::from_secs(2);
 const WRITE_MARGIN: Duration = Duration::from_millis(500);
 /// How often the writer probes a down store.
 const PROBE_EVERY: Duration = Duration::from_secs(1);
-/// How much longer than one write's client-side limit `finish` waits for
-/// the writer past its deadline: the write under way may take its limit.
+/// How long before `finish` must return a shutting-down writer stops
+/// starting writes; see [`WriterTiming::finish_grace`].
 const FINISH_MARGIN: Duration = Duration::from_millis(500);
+/// How long before `finish` must return every write is cut short, so the
+/// writer can still log what it was writing before it is stopped.
+pub(super) const CUT_MARGIN: Duration = Duration::from_millis(250);
 /// The shortest wait the `*_with_timing` constructors pass on: a zero
 /// would spin a retry loop, panic a timer, or let Postgres end a session
 /// the gateway is still waiting on.
@@ -114,10 +117,13 @@ impl WriterTiming {
         }
     }
 
-    /// How long `finish` waits for the writer past its deadline: one
-    /// write's client-side limit plus a margin.
+    /// How much of `finish`'s time is kept back from starting writes. Not
+    /// a whole write's limit: at shutdown every write is cut short
+    /// [`CUT_MARGIN`] before `finish` returns (`Writer::limited`), so a
+    /// write started late can't outlive it, and after a full drain the
+    /// flush keeps 2.5 of its 3 s for writing.
     pub(super) fn finish_grace(&self) -> Duration {
-        self.write_limit() + FINISH_MARGIN
+        FINISH_MARGIN
     }
 
     /// The longest one write may take on the client side: the server-side
@@ -162,7 +168,7 @@ mod tests {
             }
         );
         assert_eq!(writer.write_limit(), Duration::from_millis(2_500));
-        assert_eq!(writer.finish_grace(), Duration::from_secs(3));
+        assert_eq!(writer.finish_grace(), Duration::from_millis(500));
         assert_eq!(
             writer.write_begin(),
             "BEGIN; SET LOCAL statement_timeout = 2000; SET LOCAL lock_timeout = 2000"

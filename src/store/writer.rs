@@ -29,7 +29,7 @@
 use std::{
     collections::HashSet,
     sync::{
-        Arc,
+        Arc, OnceLock,
         atomic::{AtomicUsize, Ordering},
     },
     time::Duration,
@@ -49,7 +49,7 @@ use super::{
     ledger::{Pending, lost, write},
     outage::{Buffered, Health, Outage},
     probe,
-    timing::WriterTiming,
+    timing::{CUT_MARGIN, WriterTiming},
 };
 use crate::{logging::LogThrottle, metrics::Event as Metric, policy::Enforcement};
 
@@ -71,8 +71,11 @@ pub struct LedgerWriter {
     /// Tells the writer to stop taking settlements, and by when it must
     /// have written the queued and buffered ones.
     stop: oneshot::Sender<Instant>,
-    /// How much longer than that deadline `finish` waits for it: the write
-    /// under way when the deadline passes may take its own limit.
+    /// When `finish` returns, set once before it wakes the writer, so a
+    /// write or probe started after that sees it too.
+    shutdown: Arc<OnceLock<Instant>>,
+    /// How long before `finish` must return the writer stops starting
+    /// writes.
     grace: Duration,
 }
 
@@ -85,6 +88,7 @@ impl LedgerWriter {
         timing: WriterTiming,
     ) -> Self {
         let (stop, stopped) = oneshot::channel();
+        let shutdown = Arc::new(OnceLock::new());
         let grace = timing.finish_grace();
         let writer = Writer {
             store,
@@ -95,6 +99,7 @@ impl LedgerWriter {
             receiver,
             open: true,
             deadline: None,
+            shutdown: Arc::clone(&shutdown),
         };
         let task = tokio::spawn(writer.run(stopped));
         Self {
@@ -102,6 +107,7 @@ impl LedgerWriter {
             queued,
             outage,
             stop,
+            shutdown,
             grace,
         }
     }
@@ -112,24 +118,34 @@ impl LedgerWriter {
         self.queued.load(Ordering::SeqCst)
     }
 
-    /// Stops taking settlements and gives the writer `within` to write the
-    /// queued ones and replay the outage buffer; past that it logs each one
-    /// left, for replay by hand, and stops. Anything recorded afterwards
-    /// (say, by a stream the drain cut short, still held by a connection
-    /// task) is refused and logged the same way.
+    /// Stops taking settlements and returns within `within`, however the
+    /// writer is doing. It may start writing the queued settlements and
+    /// replaying the outage buffer until `within` less one write's own
+    /// limit (the grace), so the write under way then still ends in time;
+    /// from then it logs each one left, for replay by hand, and stops. If it
+    /// is still stuck at `within`, it is aborted: the settlements still
+    /// queued are logged as lost, and a write it was in the middle of rolls
+    /// back. Anything recorded afterwards (say, by a stream the drain cut
+    /// short, still held by a connection task) is refused and logged the
+    /// same way. `main` passes what is left of the shutdown deadline
+    /// (`crate::shutdown`).
     pub async fn finish(self, within: Duration) {
         let Self {
             task,
             queued,
             outage,
             stop,
+            shutdown,
             grace,
         } = self;
+        let now = Instant::now();
+        let hard = now + within;
+        let write_by = now + within.saturating_sub(grace);
+        let _ = shutdown.set(hard);
         // The writer may already have ended (every sink dropped).
-        let _ = stop.send(Instant::now() + within);
+        let _ = stop.send(write_by);
         let abort = task.abort_handle();
-        // A write already under way may take up to its own limit.
-        match tokio::time::timeout(within + grace, task).await {
+        match tokio::time::timeout_at(hard, task).await {
             Ok(Ok(())) => {}
             Ok(Err(error)) => tracing::error!(%error, "the settlement writer failed"),
             Err(_) => {
@@ -158,6 +174,8 @@ struct Writer {
     open: bool,
     /// Set at shutdown: everything must be written by then.
     deadline: Option<Instant>,
+    /// When `finish` returns, as soon as it says.
+    shutdown: Arc<OnceLock<Instant>>,
 }
 
 /// What woke the writer.
@@ -234,6 +252,14 @@ impl Writer {
     /// died. Probes are already rare: one per suspicion (taken once), one
     /// per failed write, one a second while down.
     async fn probe(&self) -> bool {
+        if let Some(&hard) = self.shutdown.get()
+            && Instant::now() + PROBE_LIMIT + CUT_MARGIN > hard
+        {
+            // Shutting down, with no time left to wait on a probe. The
+            // store counts as down, so what failed goes to the buffer,
+            // and the buffer is logged for replay when the writer stops.
+            return false;
+        }
         probe(&self.store, PROBE_LIMIT).await
     }
 
@@ -370,7 +396,7 @@ impl Writer {
             return;
         }
         // Shutting down: one attempt, so the deadline holds.
-        let retries = if self.deadline.is_some() {
+        let retries = if self.shutdown.get().is_some() {
             &[][..]
         } else {
             &RETRY_WAITS[..]
@@ -479,12 +505,19 @@ impl Writer {
         }
     }
 
-    /// `write`, bounded on the client side by the timing's write limit.
+    /// `write`, bounded on the client side by the timing's write limit,
+    /// and at shutdown by [`CUT_MARGIN`] before `finish` returns, so a
+    /// write cut short is still logged for replay (it may have committed;
+    /// the ledger's unique request IDs make a replay harmless).
     async fn limited<T>(
         &self,
         write: impl Future<Output = Result<T, sqlx::Error>>,
     ) -> Result<T, WriteFailure> {
-        match tokio::time::timeout(self.timing.write_limit(), write).await {
+        let mut until = Instant::now() + self.timing.write_limit();
+        if let Some(&hard) = self.shutdown.get() {
+            until = until.min(hard.checked_sub(CUT_MARGIN).unwrap_or(hard));
+        }
+        match tokio::time::timeout_at(until, write).await {
             Ok(result) => result.map_err(WriteFailure::Database),
             Err(_) => Err(WriteFailure::TimedOut),
         }
@@ -502,6 +535,10 @@ impl Writer {
     ) -> Result<bool, WriteFailure> {
         let mut result = self.limited(write(&self.store, &self.begin, pending)).await;
         for &wait in retries {
+            // A shutdown that began during the first attempt allows no more.
+            if self.shutdown.get().is_some() {
+                break;
+            }
             match &result {
                 Err(failure) if failure.fault() != Fault::Other => {
                     failed_before = true;
@@ -612,5 +649,102 @@ impl std::fmt::Display for WriteFailure {
             Self::Database(error) => error.fmt(f),
             Self::TimedOut => f.write_str("the write timed out"),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::future::pending;
+
+    use super::*;
+    use crate::shutdown::ShutdownClock;
+
+    /// A writer whose task never ends, as one stuck in a write would be,
+    /// and the receiver of the deadline `finish` sends it.
+    fn stalled(grace: Duration) -> (LedgerWriter, oneshot::Receiver<Instant>) {
+        let (stop, stopped) = oneshot::channel();
+        let writer = LedgerWriter {
+            task: tokio::spawn(pending()),
+            queued: Arc::new(AtomicUsize::new(3)),
+            outage: Arc::new(Outage::new(16)),
+            stop,
+            shutdown: Arc::new(OnceLock::new()),
+            grace,
+        };
+        (writer, stopped)
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn finish_returns_within_its_budget_even_when_the_writer_is_stuck() {
+        // Arrange
+        let (writer, _stopped) = stalled(Duration::from_secs(3));
+        let started = Instant::now();
+
+        // Act
+        writer.finish(Duration::from_secs(5)).await;
+
+        // Assert
+        assert_eq!(started.elapsed(), Duration::from_secs(5));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn finish_keeps_the_grace_inside_its_budget() {
+        // Arrange
+        let (writer, stopped) = stalled(Duration::from_secs(3));
+        let started = Instant::now();
+
+        // Act
+        writer.finish(Duration::from_secs(5)).await;
+
+        // Assert: new writes stop 3 s before the budget ends, so the write
+        // under way then can finish inside it.
+        let write_by = stopped.await.expect("finish sends a deadline");
+        assert_eq!(write_by - started, Duration::from_secs(2));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_budget_shorter_than_the_grace_stops_new_writes_at_once() {
+        // Arrange
+        let (writer, stopped) = stalled(Duration::from_secs(3));
+        let started = Instant::now();
+
+        // Act
+        writer.finish(Duration::from_secs(1)).await;
+
+        // Assert
+        assert_eq!(stopped.await.expect("a deadline"), started);
+        assert_eq!(started.elapsed(), Duration::from_secs(1));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn after_a_full_drain_the_writer_may_still_start_writes_for_two_and_a_half_seconds() {
+        // Arrange
+        let (writer, stopped) = stalled(WriterTiming::default().finish_grace());
+        let started = Instant::now();
+
+        // Act
+        writer
+            .finish(crate::shutdown::DEADLINE - crate::shutdown::DRAIN_LIMIT)
+            .await;
+
+        // Assert
+        let write_by = stopped.await.expect("a deadline");
+        assert_eq!(write_by - started, Duration::from_millis(2_500));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_stuck_drain_and_a_stuck_writer_end_within_the_shutdown_deadline() {
+        // Arrange: the production grace, and a drain that never finishes.
+        let (writer, _stopped) = stalled(WriterTiming::default().finish_grace());
+        let clock = ShutdownClock::start();
+        let signalled = Instant::now();
+
+        // Act
+        let drained = tokio::time::timeout_at(clock.drain_ends(), pending::<()>()).await;
+        writer.finish(clock.remaining()).await;
+
+        // Assert
+        assert!(drained.is_err(), "the drain was cut off");
+        assert!(signalled.elapsed() <= Duration::from_millis(9_500));
     }
 }

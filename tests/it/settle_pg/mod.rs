@@ -33,6 +33,7 @@ use garmr::{
     provider::Upstream,
     record::{BodyEnd, UsageRecord, UsageSink},
     request_id::RequestId,
+    shutdown,
     store::{Outage, PgBudgetGate, PgStore, ledger},
     usage::{StreamOutcome, Usage},
 };
@@ -249,6 +250,42 @@ async fn a_strict_hold_settles_down_to_the_real_cost(pool: PgPool) {
             "strict".into()
         )
     );
+}
+
+/// Shutdown's worst case for a healthy store: the drain took all of its
+/// time, so the flush has only what is left of the deadline.
+#[sqlx::test]
+async fn a_healthy_writer_loses_nothing_in_the_flush_left_after_a_full_drain(pool: PgPool) {
+    // Arrange
+    let mut conn = conn(&pool).await;
+    tenant(&mut conn, "acme", ALICE_KEY).await;
+    let gate = gate(&pool).await;
+    let who = identity(&pool, ALICE_KEY).await;
+    let now = UtcDateTime::now();
+    let mut records = Vec::new();
+    for _ in 0..50 {
+        let id = RequestId::generate();
+        let admission = admit_at(&gate, &who, &id, now).await.expect("admitted");
+        records.push(completed(&who, &id, admission, usage(40, 12)));
+    }
+    let (sink, writer) = ledger(PgStore::from_pool(pool.clone()), 64, fresh_outage());
+
+    // Act
+    for record in records {
+        sink.record(record);
+    }
+    drop(sink);
+    writer
+        .finish(shutdown::DEADLINE - shutdown::DRAIN_LIMIT)
+        .await;
+
+    // Assert
+    let settled: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM ledger_entries WHERE kind = 'settle'")
+            .fetch_one(&pool)
+            .await
+            .expect("count");
+    assert_eq!(settled, 50);
 }
 
 #[sqlx::test]

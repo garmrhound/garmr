@@ -57,8 +57,8 @@ ENV GARMR_LISTEN_ADDR=0.0.0.0:8080
 EXPOSE 8080
 USER nonroot:nonroot
 
-# SIGTERM (the default stop signal) drains open requests for up to 7 s, then
-# writes their settlements for up to 2 s, plus up to 3 s for a write already
-# under way. Run with --stop-timeout 15 (or more): Docker Desktop has been
-# seen to SIGKILL after ~3 s otherwise, losing records of cut streams.
+# SIGTERM (the default stop signal) drains open requests for up to 6 s, then
+# writes their settlements; the process is gone within 9 s of the signal.
+# Run with --stop-timeout 10 (or more): Docker Desktop has been seen to
+# SIGKILL after ~3 s otherwise, losing records of cut streams.
 ENTRYPOINT ["/usr/local/bin/garmr"]

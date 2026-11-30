@@ -757,6 +757,48 @@ async fn a_settlement_that_keeps_timing_out_while_the_store_answers_is_written_l
 }
 
 #[sqlx::test]
+async fn a_write_stuck_on_a_lock_at_shutdown_is_logged_as_lost_in_time(pool: PgPool) {
+    // Arrange: a strict hold in Postgres, then another session holds the
+    // org counter's lock, so its settlement's write blocks while the store
+    // still answers. The write starts before shutdown, with its retries.
+    org(
+        &pool,
+        "acme",
+        ALICE_KEY,
+        100_000_000,
+        Enforcement::Strict,
+        StoreUnavailable::Allow,
+    )
+    .await;
+    let rig = Rig::start(&pool, 64).await;
+    let metrics = Arc::new(garmr::metrics::Metrics::new(false));
+    rig.outage.attach_metrics(Arc::clone(&metrics));
+    let who = rig.identity(ALICE_KEY);
+    let id = RequestId::generate();
+    let admission = rig.admit(&who, &id).await.expect("held in Postgres");
+    let mut blocker = pool.begin().await.expect("blocker");
+    sqlx::query("SELECT 1 FROM spend_counters WHERE subject_kind = 'org' FOR UPDATE")
+        .execute(&mut *blocker)
+        .await
+        .expect("lock");
+    rig.sink
+        .record(completed(&who, &id, admission, usage(40, 12)));
+
+    // Act: shut down with less time than the write's retries would take.
+    let started = std::time::Instant::now();
+    drop(rig.sink);
+    rig.writer.finish(Duration::from_secs(2)).await;
+    let took = started.elapsed();
+    blocker.rollback().await.expect("release");
+
+    // Assert: back within its time, and the settlement logged as lost
+    // rather than dropped with an aborted task.
+    assert!(took <= Duration::from_millis(2_100), "stopped in {took:?}");
+    let text = garmr::metrics::render(&metrics, &garmr::metrics::Gauges::default());
+    assert!(text.contains("garmr_settlements_lost_total 1\n"), "{text}");
+}
+
+#[sqlx::test]
 async fn shutdown_while_replaying_stops_in_time_and_accounts_for_every_write(pool: PgPool) {
     // Arrange: a long buffer, and Postgres back.
     org(

@@ -45,10 +45,9 @@ services:
       - "127.0.0.1:8080:8080"   # gateway
       - "127.0.0.1:8081:8081"   # admin API
       - "127.0.0.1:9464:9464"   # metrics
-    # Garmr drains open requests for up to 7 s, then flushes settlements
-    # for up to 2 s, plus up to 3 s for a write already under way (12 s in
-    # all); Docker must not kill it sooner.
-    stop_grace_period: 15s
+    # Garmr drains open requests for up to 6 s, then flushes settlements,
+    # and is gone within 9 s of the signal; Docker must not kill it sooner.
+    stop_grace_period: 10s
 
 volumes:
   garmr-pg:
