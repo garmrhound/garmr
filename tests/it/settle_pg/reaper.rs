@@ -386,7 +386,7 @@ async fn while_another_instance_builds_the_index_a_pass_waits_for_it(pool: PgPoo
 }
 
 /// A statement limit the slowed inserts below always pass.
-const TIGHT_STATEMENT_TIMEOUT: Duration = Duration::from_millis(50);
+const TIGHT_STATEMENT_TIMEOUT: Duration = Duration::from_millis(200);
 
 /// `short_lived`, with a statement limit a slowed insert passes.
 fn tight() -> ReaperTiming {
@@ -405,7 +405,7 @@ async fn slow_reaper_inserts(pool: &PgPool, times: i64) {
         format!(
             "CREATE FUNCTION test_reaper_slow() RETURNS trigger LANGUAGE plpgsql AS $$
              BEGIN
-                 IF nextval('test_reaper_slow') <= {times} THEN PERFORM pg_sleep(0.3); END IF;
+                 IF nextval('test_reaper_slow') <= {times} THEN PERFORM pg_sleep(0.5); END IF;
                  RETURN NEW;
              END $$"
         ),
@@ -622,4 +622,28 @@ async fn a_pass_that_reads_to_the_cut_off_counts_its_holds_and_resets_its_lag(po
     assert!(before.contains("garmr_holds_expired_total 0\n"));
     assert!(after.contains("garmr_holds_expired_total 2\n"), "{after}");
     assert!(behind(&after) < behind(&before), "{before}\n{after}");
+}
+
+#[tokio::test]
+async fn a_pass_that_cannot_reach_the_database_is_counted_as_an_index_failure() {
+    // Arrange: nothing listens on port 1; the first call is the index check
+    // (this waits out the reaper's 5 s connection wait, so it lives here,
+    // not among the unit tests).
+    let pool = PgPool::connect_lazy("postgres://garmr@127.0.0.1:1/none").expect("lazy pool");
+    let metrics = Arc::new(Metrics::new(false));
+    let mut reaper = HoldReaper::with_timing(&PgStore::from_pool(pool), ReaperTiming::default())
+        .with_metrics(Arc::clone(&metrics));
+
+    // Act
+    let error = reaper.pass().await.expect_err("no database");
+
+    // Assert: the stage is named and counted, and the lag stays written.
+    assert_eq!(error.failure, ReaperFailure::Index);
+    assert!(error.reaped.is_empty());
+    let text = scrape(&metrics);
+    assert!(
+        text.contains("garmr_reaper_pass_failures_total{reason=\"index\"} 1\n"),
+        "{text}"
+    );
+    assert!(text.contains("garmr_reaper_behind_seconds "), "{text}");
 }

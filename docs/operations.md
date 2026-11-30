@@ -637,6 +637,7 @@ groups:
           summary: "{{ $labels.instance }} is near its settlement high-water mark; new requests get 503"
       - alert: GarmrReaperStalled
         expr: garmr_reaper_behind_seconds > 900 and garmr_store_health == 0
+        for: 10m
         annotations:
           summary: "{{ $labels.instance }}'s hold reaper has not caught up for 15 minutes; see garmr_reaper_pass_failures_total"
       - alert: GarmrRefusalsRising
@@ -697,8 +698,8 @@ A strict hold whose settlement never arrives (the gateway was killed between the
   ```
 
 - **The index is built at runtime, concurrently**, by the first instance whose reaper takes the build lock (a Postgres advisory lock), not by a migration: a migration holds sqlx's migration lock, and a concurrent build waits for every older transaction, including a second replica waiting on that lock, a deadlock on any rollout of two replicas at once. Startup never waits for it, reserves and settles aren't blocked while it builds, and no reaper reads until it is valid. An invalid index left by an interrupted build is dropped and built again by the next pass. The build runs with no statement timeout; the role needs the right to create an index on `ledger_entries` (the owner, as the migrations already require). A read that fails checks the index again at the next pass, so one dropped after it was built is built again.
-- **After restoring a ledger, run `ANALYZE ledger_entries`.** The reaper's read relies on the planner choosing the BRIN index, which it does once the table has statistics. A table restored and never analysed may be read by sequential scan, about fifteen times slower per window on six million rows (36 ms against 570 ms, measured while the reaper was reviewed), which on a large ledger can time every read out. Autovacuum usually analyses it on its own after a while; running it by hand avoids the wait.
-- **Watch it on `/metrics`.** `garmr_holds_expired_total` counts what it settles, `garmr_reaper_pass_failures_total{reason}` each pass that stopped short, and `garmr_reaper_behind_seconds` how long since a pass last caught up. A reaper that can't get past a window, can't build its index or keeps failing shows as that gauge growing while the store is up (the `GarmrReaperStalled` alert [above](#scrape-and-alert-examples)), with the reason on the counter and a warning in the log: `index` for the index, `timeout` or `read` for the ledger.
+- **After restoring a ledger, run `ANALYZE ledger_entries`.** The reaper's read relies on the planner choosing the BRIN index, which it does once the table has statistics. A table restored and never analysed may be read by sequential scan instead, many times slower per window, which on a large ledger can time every read out. Autovacuum usually analyses it on its own after a while; running it by hand avoids the wait.
+- **Watch it on `/metrics`.** `garmr_holds_expired_total` counts what it settles, `garmr_reaper_pass_failures_total{reason}` each pass that stopped short, and `garmr_reaper_behind_seconds` how long since a pass last caught up. A reaper that can't get past a window, can't build its index or keeps failing shows as that gauge growing while the store is up (the `GarmrReaperStalled` alert [above](#scrape-and-alert-examples); its `for` lets the gauge catch up after an outage, which it does at the first pass once the store is back, and a first index build on a large ledger can still trip it), with the reason on the counter and a warning in the log: `index` for the index, `timeout` or `read` for the ledger.
 
 ## Running more than one instance
 

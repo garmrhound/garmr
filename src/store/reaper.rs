@@ -96,6 +96,9 @@ const STATEMENT_TIMEOUT: Duration = Duration::from_secs(5);
 const LOCK_TIMEOUT: &str = "2s";
 /// The least statement limit: Postgres reads 0 as no limit at all.
 const MIN_STATEMENT_TIMEOUT: Duration = Duration::from_millis(1);
+/// The most Postgres takes (`i32::MAX` milliseconds); above it every
+/// `SET LOCAL` would fail.
+const MAX_STATEMENT_TIMEOUT: Duration = Duration::from_millis(i32::MAX as u64);
 /// How long the reaper waits for its one connection.
 const ACQUIRE_TIMEOUT: Duration = Duration::from_secs(5);
 /// The outcome and the flag of a reaped hold's settle.
@@ -147,7 +150,9 @@ impl ReaperTiming {
         Self {
             every: self.every.max(super::timing::MIN_WAIT),
             window: self.window.max(MIN_WINDOW),
-            statement_timeout: self.statement_timeout.max(MIN_STATEMENT_TIMEOUT),
+            statement_timeout: self
+                .statement_timeout
+                .clamp(MIN_STATEMENT_TIMEOUT, MAX_STATEMENT_TIMEOUT),
             ..self
         }
     }
@@ -695,6 +700,15 @@ mod tests {
             timing.statement_timeout > Duration::ZERO,
             "0 would mean no limit"
         );
+        let huge = ReaperTiming {
+            statement_timeout: Duration::MAX,
+            ..ReaperTiming::default()
+        }
+        .floored();
+        assert_eq!(
+            huge.statement_timeout, MAX_STATEMENT_TIMEOUT,
+            "Postgres's most"
+        );
     }
 
     #[test]
@@ -729,31 +743,6 @@ mod tests {
 
         // Assert: no database call was made, so no connection error.
         assert_eq!(reaped.expect("no read"), Vec::new());
-    }
-
-    #[tokio::test]
-    async fn a_pass_that_cannot_reach_the_database_is_counted_as_an_index_failure() {
-        // Arrange: nothing listens on port 1; the first call is the index check.
-        let pool = PgPool::connect_lazy("postgres://garmr@127.0.0.1:1/none").expect("lazy pool");
-        let metrics = Arc::new(Metrics::new(false));
-        let mut reaper =
-            HoldReaper::with_timing(&PgStore::from_pool(pool), ReaperTiming::default())
-                .with_metrics(Arc::clone(&metrics));
-
-        // Act
-        let error = reaper.pass().await.expect_err("no database");
-
-        // Assert: the stage is named, counted, and the lag stays written.
-        assert_eq!(error.failure, ReaperFailure::Index);
-        assert!(error.reaped.is_empty());
-        let mut out = crate::metrics::Exposition::new();
-        metrics.write(&mut out);
-        let text = out.finish();
-        assert!(
-            text.contains("garmr_reaper_pass_failures_total{reason=\"index\"} 1\n"),
-            "{text}"
-        );
-        assert!(text.contains("garmr_reaper_behind_seconds "), "{text}");
     }
 
     #[test]
