@@ -59,6 +59,15 @@
 //!   its commit, so the watermark relies on no ledger transaction staying
 //!   open anywhere near the lifetime; the gate and the writer bound theirs
 //!   to seconds (`statement_timeout`, `idle_in_transaction_session_timeout`).
+//! - **Seen on `/metrics`.** With metrics attached ([`HoldReaper::with_metrics`]),
+//!   `garmr_holds_expired_total` counts what it settles,
+//!   `garmr_reaper_pass_failures_total{reason}` each pass that stopped short
+//!   (`index`, `timeout`, `read`), and `garmr_reaper_behind_seconds` the time
+//!   since a pass last read up to the cut-off, so a reaper that stops making
+//!   progress (a window it can't get past, an index it can't build, a store
+//!   that stays down) shows as a gauge that keeps growing, not only as one
+//!   warning a minute. A failed read also checks the index again next pass,
+//!   so one dropped after it was built is rebuilt.
 //!
 //! Loose requests hold nothing in Postgres: their zero `reserve` is written
 //! with their settle, in one transaction, so only `strict` reserves are read.
@@ -70,6 +79,7 @@ use time::OffsetDateTime;
 use tokio::task::JoinHandle;
 
 use super::{Health, Outage, PgStore};
+use crate::metrics::{Metrics, ReaperFailure};
 
 /// How long a hold lives before the reaper settles it at its estimate.
 const HOLD_TTL: Duration = Duration::from_secs(24 * 60 * 60);
@@ -82,8 +92,10 @@ const WINDOW: Duration = Duration::from_secs(5 * 60);
 /// The least a timed-out window is halved to.
 const MIN_WINDOW: Duration = Duration::from_secs(1);
 /// Server-side limits on one reaping statement and its lock waits.
-const STATEMENT_TIMEOUT: &str = "5s";
+const STATEMENT_TIMEOUT: Duration = Duration::from_secs(5);
 const LOCK_TIMEOUT: &str = "2s";
+/// The least statement limit: Postgres reads 0 as no limit at all.
+const MIN_STATEMENT_TIMEOUT: Duration = Duration::from_millis(1);
 /// How long the reaper waits for its one connection.
 const ACQUIRE_TIMEOUT: Duration = Duration::from_secs(5);
 /// The outcome and the flag of a reaped hold's settle.
@@ -99,8 +111,8 @@ pub const INDEX_LOCK: i64 = 0x6761_726d_7200_0001;
 /// Postgres's SQLSTATE for a statement cancelled by `statement_timeout`.
 const QUERY_CANCELED: &str = "57014";
 
-/// The reaper's lifetime, interval, lookback and window. `Default` is
-/// production's; tests pass shorter ones.
+/// The reaper's lifetime, interval, lookback, window and statement limit.
+/// `Default` is production's; tests pass shorter ones.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ReaperTiming {
     /// How long a hold lives before it is settled at its estimate (24 h).
@@ -111,6 +123,9 @@ pub struct ReaperTiming {
     pub lookback: Duration,
     /// The most of the ledger, by insert time, one statement reads (5 min).
     pub window: Duration,
+    /// The server-side limit on one reaping statement (5 s); a window that
+    /// passes it is halved.
+    pub statement_timeout: Duration,
 }
 
 impl Default for ReaperTiming {
@@ -120,17 +135,69 @@ impl Default for ReaperTiming {
             every: REAP_EVERY,
             lookback: LOOKBACK,
             window: WINDOW,
+            statement_timeout: STATEMENT_TIMEOUT,
         }
     }
 }
 
 impl ReaperTiming {
-    /// `self` with a usable interval and window: a zero would spin.
+    /// `self` with a usable interval, window and statement limit: a zero
+    /// interval or window would spin, and a zero limit is none at all.
     fn floored(self) -> Self {
         Self {
             every: self.every.max(super::timing::MIN_WAIT),
             window: self.window.max(MIN_WINDOW),
+            statement_timeout: self.statement_timeout.max(MIN_STATEMENT_TIMEOUT),
             ..self
+        }
+    }
+}
+
+impl std::fmt::Display for ReapError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.failure_text())
+    }
+}
+
+impl std::error::Error for ReapError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(&self.source)
+    }
+}
+
+/// Why a pass stopped short, with what it reaped before it did (those
+/// windows stay read; the rest are read again next pass).
+#[derive(Debug)]
+pub struct ReapError {
+    /// The stage that failed, as `garmr_reaper_pass_failures_total` labels it.
+    pub failure: ReaperFailure,
+    /// The database error.
+    pub source: sqlx::Error,
+    /// Holds settled in the windows read before the failure.
+    pub reaped: Vec<Reaped>,
+}
+
+impl ReapError {
+    fn new(failure: ReaperFailure, source: sqlx::Error) -> Self {
+        Self {
+            failure,
+            source,
+            reaped: Vec::new(),
+        }
+    }
+
+    /// Static text for the log line; the database error goes beside it.
+    fn failure_text(&self) -> &'static str {
+        match self.failure {
+            ReaperFailure::Index => {
+                "the hold reaper could not check or build its index; trying again at the next pass"
+            }
+            ReaperFailure::Timeout => {
+                "a hold reaper read timed out at its smallest window; trying again at the next pass"
+            }
+            ReaperFailure::Read => {
+                "the hold reaper could not read or settle the ledger; trying again at the next pass"
+            }
         }
     }
 }
@@ -150,6 +217,7 @@ pub struct HoldReaper {
     pool: PgPool,
     timing: ReaperTiming,
     outage: Option<Arc<Outage>>,
+    metrics: Option<Arc<Metrics>>,
     /// Everything inserted before this has been read.
     read_to: Option<OffsetDateTime>,
     /// The window it reads next: `timing.window`, or less after a timeout.
@@ -191,6 +259,7 @@ impl HoldReaper {
             pool,
             timing,
             outage: None,
+            metrics: None,
             read_to: None,
             window: timing.window,
             indexed: false,
@@ -207,6 +276,17 @@ impl HoldReaper {
         }
     }
 
+    /// Counts what it reaps, its failures and its lag in `metrics`, and
+    /// starts the lag's clock now.
+    #[must_use]
+    pub fn with_metrics(self, metrics: Arc<Metrics>) -> Self {
+        metrics.reaper_started();
+        Self {
+            metrics: Some(metrics),
+            ..self
+        }
+    }
+
     /// The window the next read takes (shrinks after a timeout).
     #[doc(hidden)]
     #[must_use]
@@ -219,35 +299,65 @@ impl HoldReaper {
     /// up to the cut-off (`now() − ttl` on the server), one window at a
     /// time, and settles each hold it finds without a settle. Returns what
     /// it reaped; nothing while the store is not up or the index not ready.
+    /// Counted in the attached metrics either way.
     ///
     /// # Errors
     ///
-    /// The first database error that halving the window doesn't cure. The
-    /// windows read before it stay read; the rest are read again next pass.
-    pub async fn pass(&mut self) -> Result<Vec<Reaped>, sqlx::Error> {
+    /// The first database error that halving the window doesn't cure, with
+    /// what was reaped before it. The windows read before it stay read; the
+    /// rest are read again next pass, which also checks the index again.
+    pub async fn pass(&mut self) -> Result<Vec<Reaped>, ReapError> {
+        let result = self.read().await;
+        if let Some(metrics) = &self.metrics {
+            match &result {
+                Ok(Some(reaped)) => {
+                    metrics.holds_expired(reaped.len());
+                    metrics.reaper_caught_up();
+                }
+                Ok(None) => {}
+                Err(error) => {
+                    metrics.holds_expired(error.reaped.len());
+                    metrics.reaper_failed(error.failure);
+                }
+            }
+        }
+        if result.is_err() {
+            // An index dropped after it was seen valid would make every read
+            // a sequential scan: look again before the next read.
+            self.indexed = false;
+        }
+        result.map(Option::unwrap_or_default)
+    }
+
+    /// [`HoldReaper::pass`]'s work: `None` when it read nothing (store not
+    /// up, index not ready), else what it reaped up to the cut-off.
+    async fn read(&mut self) -> Result<Option<Vec<Reaped>>, ReapError> {
         if self
             .outage
             .as_ref()
             .is_some_and(|outage| outage.health() != Health::Up)
         {
-            return Ok(Vec::new());
+            return Ok(None);
         }
         if !self.indexed {
-            self.indexed = ensure_index(&self.pool).await?;
+            self.indexed = ensure_index(&self.pool)
+                .await
+                .map_err(|error| ReapError::new(ReaperFailure::Index, error))?;
             if !self.indexed {
-                return Ok(Vec::new());
+                return Ok(None);
             }
         }
         let cutoff: OffsetDateTime = sqlx::query_scalar("SELECT now() - make_interval(secs => $1)")
             .bind(self.timing.ttl.as_secs_f64())
             .fetch_one(&self.pool)
-            .await?;
+            .await
+            .map_err(|error| ReapError::new(ReaperFailure::Read, error))?;
         let mut from = self
             .read_to
             .unwrap_or_else(|| cutoff - self.timing.lookback);
         let mut reaped = Vec::new();
         while let Some((start, end)) = windows(from, cutoff, self.window).next() {
-            match reap_window(&self.pool, start, end).await {
+            match reap_window(&self.pool, start, end, self.timing.statement_timeout).await {
                 Ok(found) => {
                     reaped.extend(found);
                     from = end;
@@ -261,10 +371,21 @@ impl HoldReaper {
                         "a hold reaper read timed out; reading a smaller window"
                     );
                 }
-                Err(error) => return Err(error),
+                Err(error) => {
+                    let failure = if is_timeout(&error) {
+                        ReaperFailure::Timeout
+                    } else {
+                        ReaperFailure::Read
+                    };
+                    return Err(ReapError {
+                        failure,
+                        source: error,
+                        reaped,
+                    });
+                }
             }
         }
-        Ok(reaped)
+        Ok(Some(reaped))
     }
 
     /// Runs a pass every [`ReaperTiming::every`] until the handle is
@@ -279,10 +400,14 @@ impl HoldReaper {
                 tick.tick().await;
                 match self.pass().await {
                     Ok(reaped) => log_reaped(&reaped),
-                    Err(error) => tracing::warn!(
-                        error = %error,
-                        "the hold reaper could not read the ledger; trying again at the next pass"
-                    ),
+                    Err(error) => {
+                        log_reaped(&error.reaped);
+                        tracing::warn!(
+                            reason = error.failure.as_str(),
+                            error = %error.source,
+                            "{error}"
+                        );
+                    }
                 }
             }
         });
@@ -435,16 +560,19 @@ fn windows(
 }
 
 /// Settles, at their estimate, the strict holds inserted in `[from, to)`
-/// that have no settle. One transaction, bounded by [`STATEMENT_TIMEOUT`]
+/// that have no settle. One transaction, bounded by `statement_timeout`
 /// and [`LOCK_TIMEOUT`].
 async fn reap_window(
     pool: &PgPool,
     from: OffsetDateTime,
     to: OffsetDateTime,
+    statement_timeout: Duration,
 ) -> Result<Vec<Reaped>, sqlx::Error> {
     let mut tx: Transaction<'_, Postgres> = pool.begin().await?;
+    // A whole number of milliseconds, from a `Duration`: nothing to quote.
+    let statement_ms = statement_timeout.as_millis().max(1);
     sqlx::query(sqlx::AssertSqlSafe(format!(
-        "SET LOCAL statement_timeout = '{STATEMENT_TIMEOUT}'"
+        "SET LOCAL statement_timeout = {statement_ms}"
     )))
     .execute(&mut *tx)
     .await?;
@@ -548,6 +676,7 @@ mod tests {
             timing.window <= timing.ttl,
             "a window never spans a whole lifetime"
         );
+        assert_eq!(timing.statement_timeout, Duration::from_secs(5));
     }
 
     #[test]
@@ -557,10 +686,15 @@ mod tests {
             every: Duration::ZERO,
             lookback: Duration::ZERO,
             window: Duration::ZERO,
+            statement_timeout: Duration::ZERO,
         }
         .floored();
         assert!(timing.every > Duration::ZERO);
         assert!(timing.window > Duration::ZERO);
+        assert!(
+            timing.statement_timeout > Duration::ZERO,
+            "0 would mean no limit"
+        );
     }
 
     #[test]
@@ -595,6 +729,41 @@ mod tests {
 
         // Assert: no database call was made, so no connection error.
         assert_eq!(reaped.expect("no read"), Vec::new());
+    }
+
+    #[tokio::test]
+    async fn a_pass_that_cannot_reach_the_database_is_counted_as_an_index_failure() {
+        // Arrange: nothing listens on port 1; the first call is the index check.
+        let pool = PgPool::connect_lazy("postgres://garmr@127.0.0.1:1/none").expect("lazy pool");
+        let metrics = Arc::new(Metrics::new(false));
+        let mut reaper =
+            HoldReaper::with_timing(&PgStore::from_pool(pool), ReaperTiming::default())
+                .with_metrics(Arc::clone(&metrics));
+
+        // Act
+        let error = reaper.pass().await.expect_err("no database");
+
+        // Assert: the stage is named, counted, and the lag stays written.
+        assert_eq!(error.failure, ReaperFailure::Index);
+        assert!(error.reaped.is_empty());
+        let mut out = crate::metrics::Exposition::new();
+        metrics.write(&mut out);
+        let text = out.finish();
+        assert!(
+            text.contains("garmr_reaper_pass_failures_total{reason=\"index\"} 1\n"),
+            "{text}"
+        );
+        assert!(text.contains("garmr_reaper_behind_seconds "), "{text}");
+    }
+
+    #[test]
+    fn each_failure_has_its_own_warning() {
+        let texts: Vec<_> = ReaperFailure::ALL
+            .map(|failure| ReapError::new(failure, sqlx::Error::PoolTimedOut).to_string())
+            .into();
+        assert!(texts[0].contains("index"));
+        assert!(texts[1].contains("timed out"));
+        assert!(texts[2].contains("read or settle"));
     }
 
     #[test]

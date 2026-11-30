@@ -34,6 +34,9 @@ use crate::{
 pub const DURING_OUTAGE_FLAG: &str = "during_outage";
 
 /// How a settled request ended, as stored in `ledger_entries.outcome`.
+/// One more value is written outside this type: `hold_expired`
+/// ([`crate::store::HOLD_EXPIRED`]), by the hold reaper, for a strict hold
+/// settled at its estimate because its own settlement never came.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SettleOutcome {
     /// Complete, with usage the gateway trusts.

@@ -163,14 +163,19 @@ async fn run_durable(
     let outage = Outage::load(&store, database.outage_buffer_entries)
         .await
         .context("failed to load the spend counters from the database")?;
-    // Settles, at their estimate, holds that outlived their lifetime with no
-    // settlement (a crash, a lost settlement); stopped when `run` returns.
-    let _reaper = HoldReaper::new(&store, Arc::clone(&outage)).spawn();
     // Counted only when the metrics listener is configured.
     let metrics = config
         .metrics
         .as_ref()
         .map(|metrics| Arc::new(Metrics::new(metrics.per_developer)));
+    // Settles, at their estimate, holds that outlived their lifetime with no
+    // settlement (a crash, a lost settlement); stopped when `run` returns.
+    let reaper = HoldReaper::new(&store, Arc::clone(&outage));
+    let reaper = match &metrics {
+        Some(metrics) => reaper.with_metrics(Arc::clone(metrics)),
+        None => reaper,
+    };
+    let _reaper = reaper.spawn();
     if let Some(metrics) = &metrics {
         outage.attach_metrics(Arc::clone(metrics));
         cache.attach_metrics(Arc::clone(metrics));
