@@ -67,6 +67,7 @@ python3 -I -c 'import sys; sys.exit(sys.version_info < (3, 11))' \
 [[ "$BURST" =~ ^[1-9][0-9]*$ ]] || fail "DEMO_BURST must be a positive number"
 
 work="$(mktemp -d)"
+# shellcheck disable=SC2034 # read by the commands show evaluates
 WORK="$work"
 stub_pid=""
 garmr_pid=""
@@ -205,6 +206,7 @@ echo "The stub's answers before and after: $before, $after: it never reached the
 [[ "$after" == "$before" ]] || fail "the refused request reached the stub"
 
 beat "4. The burst: $BURST requests at once against the same \$$CAP_USD cap"
+# shellcheck disable=SC2034 # read by the command show evaluates
 BEFORE="$(answers)"
 show 'DEMO_KEY=$KEY python3 -I scripts/demo-burst.py --port $PORT --burst $BURST \
   --truth $WORK/truth.jsonl --answers-before $BEFORE   # the burst code of scripts/audit/audit.py'
