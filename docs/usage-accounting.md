@@ -134,8 +134,9 @@ Admission keeps room in the queue for every request it lets in (`store::backlog`
 | 2xx, complete, usage certain, model and every price dimension known | the priced actual, flagged `exceeded_estimate` if above the estimate, `assumed_service_tier` if an OpenAI tier was missing or unknown, and `assumed_model` if a self-hosted response model wasn't listed (see [OpenAI Chat pricing](#openai-chat-pricing)) |
 | Anything else: cut short, errored mid-stream, client gone, usage missing or uncertain, unpriceable | the larger of the estimate and the priced known part, flagged with the reasons and `counted_estimate` |
 | A forwarded model nothing prices | See [forwarded unlisted models](#forwarded-unlisted-models): the one flagged $0 settlement. |
+| A strict hold with no settlement after 24 hours (the gateway crashed, the settlement was lost and logged, or a `503` whose reservation commit nobody could confirm) | its estimate, which the counters already held, flagged `hold_expired` (beside the reserve's own flags) by the hold reaper. An unpriced model's hold stays at its dollar estimate, not the $0 of an unpriced settle. See [expired holds](operations.md#expired-holds) |
 
-A replayed settlement changes nothing (the ledger's key), spend counts against the periods the request started in, and the price is as of its start.
+A replayed settlement changes nothing (the ledger's key), including one that arrives after its hold was reaped: that request stays at its estimate. Spend counts against the periods the request started in, and the price is as of its start.
 
 ### Failed calls
 

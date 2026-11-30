@@ -674,6 +674,23 @@ A large organisation is one org (one company per deployment), so every request s
 
 Requests in flight are the number to watch: streamed replies last 10–60 s, so a modest rate keeps thousands open. Raise `database.settle_queue_entries` (about 1 KB each) if long agent runs push it up.
 
+## Expired holds
+
+A strict hold whose settlement never arrives (the gateway was killed between the reservation and the settlement, or the settlement was lost and logged: a full queue, a write that failed for good, shutdown, or a `503` whose reservation commit nobody could confirm) stays counted at its estimate. After 24 hours the hold reaper closes it: a `settle` entry at the reserve's amount and tokens, with the reserve's flags plus outcome and flag `hold_expired`, and one warning per hold (`request_id`, `amount_micros`). The counters don't move, since they already hold the estimate. So every strict hold the reaper reads ends with exactly one settle.
+
+- **Every instance runs one**, once a minute, from the moment it starts, on one connection of its own (never the admission pool), and only while its store is up, so an outage's buffered settlements are replayed before their holds can be reaped; no setting. An instance can't see another's buffer, so after an outage of more than 24 hours a settlement still waiting in a slower instance's buffer can be reaped first and counted at its estimate. Two reapers, or a reaper and a late settlement, write one settle between them (the ledger's key). A settlement that arrives after its hold was reaped changes nothing: the request stays at its estimate. Garmr has no body deadline yet, so a stream open for more than 24 hours is the one ordinary way to see that.
+- **Correcting a lost settlement by hand** (from its error log) has to happen within those 24 hours: once the reaper has written the settle, the append-only ledger keeps it, and only the counters can still be adjusted.
+- **It reads the ledger by insert time**, five minutes of it per statement (5 s limit each; a window that times out is halved, down to a second, and grows back after reads that succeed), through the BRIN index `ledger_entries_at_brin`. A starting instance reads back 7 days before the 24-hour cut-off, then only what is new. A hold older than that the first time a reaper reads (one already more than 8 days old in the ledger at the upgrade that brings the reaper, or after a week with no instance running) stays open; this lists every open hold:
+
+  ```sql
+  SELECT r.request_id, r.at, r.amount_micros FROM ledger_entries r
+  WHERE r.kind = 'reserve' AND NOT EXISTS
+      (SELECT 1 FROM ledger_entries s WHERE s.request_id = r.request_id AND s.kind = 'settle')
+  ORDER BY r.at;
+  ```
+
+- **The index is built at runtime, concurrently**, by the first instance whose reaper takes the build lock (a Postgres advisory lock), not by a migration: a migration holds sqlx's migration lock, and a concurrent build waits for every older transaction, including a second replica waiting on that lock, a deadlock on any rollout of two replicas at once. Startup never waits for it, reserves and settles aren't blocked while it builds, and no reaper reads until it is valid. An invalid index left by an interrupted build is dropped and built again by the next pass. The build runs with no statement timeout; the role needs the right to create an index on `ledger_entries` (the owner, as the migrations already require).
+
 ## Running more than one instance
 
 Only one instance is tested; leases and tested scale-out come in milestone 7. Several instances against one Postgres work today, with these limits:
