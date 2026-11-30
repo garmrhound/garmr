@@ -24,6 +24,7 @@ mod budget_pg;
 mod chat_completions;
 mod chat_metrics;
 mod chat_unlisted;
+mod ci_images;
 mod common;
 mod control;
 mod cost_header;
