@@ -2,7 +2,7 @@
 
 *Status: approved by Product on 2026-11-30 (stream B of the fast plan, after step B). Engineering may object on correctness or safety; anything else changes by a pull request to this file.*
 
-Sources: the PRD's milestone 5 row; the Apigee directive's item (1), taken and widened (d20261121-2050-ceo-prod, 2026-11-21: this closes the open question "Rate limits in tokens"); the portal decision's item A (product-20261127-portal); the 4b plan's carried item "per-key endpoint limiting".
+Sources: the PRD's milestone 5 row; the competitor check of Apigee's AI gateway, item (1), taken and widened on 2026-11-21 (this closes the open question "Rate limits in tokens"); the self-serve portal decision of 2026-11-27, item A; the 4b plan's carried item "per-key endpoint limiting".
 
 ## Summary
 
