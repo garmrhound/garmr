@@ -23,8 +23,10 @@ fn run_demo(burst: &str) -> Output {
         .env("DEMO_PORT", free_port().to_string())
         .env("DEMO_BURST", burst)
         .env("DEMO_PAUSE", "0")
-        .env_remove("GARMR_CONFIG")
-        .env_remove("DATABASE_URL")
+        // A contributor's own settings must not reach the demo's gateway:
+        // with either of these it would refuse to start in ephemeral mode.
+        .env("GARMR_CONFIG", "/nonexistent/garmr.toml")
+        .env("DATABASE_URL", "postgres://nobody@127.0.0.1:1/none")
         .output()
         .expect("bash runs scripts/demo.sh")
 }
@@ -52,7 +54,11 @@ fn the_demo_runs_every_beat_and_each_matches_what_it_claims() {
         "x-garmr-reason: budget_exhausted",
         "\"resets_at\": ",
         "it never reached the provider",
+        "GARMR_DEV_KEY=$KEY GARMR_CONFIG=$WORK/garmr.toml",
+        "--truth $WORK/truth.jsonl --answers-before $BEFORE",
         "sent at once     200 requests",
+        "stub's answers   ",
+        ": 1 before the burst, ",
         "Garmr counted    $",
         "garmr_store_mode{mode=\"ephemeral\"} 1",
         "Every beat matched what the demo says.",

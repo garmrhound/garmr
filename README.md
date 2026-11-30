@@ -46,7 +46,7 @@ This calls Anthropic for real, for a fraction of a cent. The response headers sh
 
 ![Garmr in front of a stub provider: one request with its cost and budget headers, then one refused at the cap](assets/demo.gif)
 
-The recording runs against a stub provider, with no real API. [`scripts/demo.tape`](scripts/demo.tape) re-records it with [VHS](https://github.com/charmbracelet/vhs).
+The recording runs against a stub provider, with no real API. It is the earlier two-beat recording: [`scripts/demo.tape`](scripts/demo.tape) now records [`scripts/demo.sh`](scripts/demo.sh), the five-beat demo that checks its own output, with [VHS](https://github.com/charmbracelet/vhs), and the picture changes when that is re-recorded.
 
 ### Try it without a key
 

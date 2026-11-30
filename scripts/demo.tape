@@ -3,7 +3,9 @@
 # it runs, nothing typed into it and nothing edited afterwards, so every
 # line on screen is the output that tests/it/stub_upstream/demo.rs checks
 # in CI. It runs against scripts/stub-upstream.py, a fake provider: no real
-# API, no key, no cost. Re-record it from the repository root:
+# API, no key, no cost. Until it is re-recorded, assets/demo.gif is still the
+# earlier two-beat recording, not this tape's. Re-record it from the
+# repository root (VHS 0.8 or later, for Wait):
 #
 #   cargo build --release && vhs scripts/demo.tape
 #
@@ -26,4 +28,7 @@ Set TypingSpeed 25ms
 
 Type "DEMO_PAUSE=4 scripts/demo.sh"
 Enter
-Sleep 40s
+# The run's last line, however long the start or the burst takes; a failed
+# run never prints it, so the recording fails rather than showing a FAIL.
+Wait+Screen@180s /Every beat matched/
+Sleep 5s

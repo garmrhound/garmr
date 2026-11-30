@@ -1,7 +1,9 @@
 #!/usr/bin/env bash
 # Garmr's demo, in five beats, against scripts/stub-upstream.py: no real
-# provider, no key, no cost. Every line it prints is the real output of the
-# command shown above it, and it exits 1 the moment any beat's output is not
+# provider, no key, no cost. Every command it shows is the one it runs, with
+# the generated key, the scratch directory and the ports left as variables
+# ($KEY, $WORK, $PORT, $GW, $STUB), and every other line is that command's
+# real output (or a caption). It exits 1 the moment any beat's output is not
 # what the demo says it is, so it can't drift from the product (a test,
 # tests/it/stub_upstream/demo.rs, runs it in CI). scripts/demo.tape records
 # it for the README.
@@ -30,11 +32,18 @@
 # openssl, and DEMO_PORT free; the stub takes a port the system picks. The
 # dev key is generated per run, kept in the environment and never printed.
 # The gateway, the stub and the scratch directory are removed on every exit.
+# Settings that would change the gateway it starts (a database, another
+# config, a seed, a listen address) are cleared from its environment first.
 # shellcheck disable=SC2016 # show's commands: literal text, expanded by eval
 set -euo pipefail
 umask 077
 
 cd "$(dirname "$0")/.."
+
+# The demo's gateway is ephemeral and configured only by this script.
+unset DATABASE_URL DATABASE_URL_FILE GARMR_CONFIG GATEWAY_CONFIG GARMR_SEED_FILE \
+  GARMR_LISTEN_ADDR PORT GARMR_DEV_KEY_FILE GARMR_METRICS_TOKEN GARMR_METRICS_TOKEN_FILE \
+  GARMR_ADMIN_TOKEN GARMR_ADMIN_TOKEN_FILE OPENAI_API_KEY ANTHROPIC_API_KEY_FILE
 
 GARMR_BIN="${GARMR_BIN:-target/release/garmr}"
 PORT="${DEMO_PORT:-8080}"
@@ -58,6 +67,7 @@ python3 -I -c 'import sys; sys.exit(sys.version_info < (3, 11))' \
 [[ "$BURST" =~ ^[1-9][0-9]*$ ]] || fail "DEMO_BURST must be a positive number"
 
 work="$(mktemp -d)"
+WORK="$work"
 stub_pid=""
 garmr_pid=""
 
@@ -86,13 +96,21 @@ beat() { # $1 = the beat's caption
   printf '\n%s%s%s\n' "$bold" "$1" "$plain"
 }
 
-# show CMD [OUT]: prints the command as typed ($KEY stays $KEY), then runs
+# show CMD [OUT [ERR]]: prints the command as typed ($KEY stays $KEY), then runs
 # it, its output to OUT if given (the beat then prints the lines it needs).
 # CMD comes only from this file, single-quoted so the viewer reads $GW and
 # $KEY rather than their values (hence SC2016, off for the file).
+# A CMD ending in " &" runs in the background (its pid in $!), its stdout to
+# OUT and its stderr to ERR.
 show() {
   printf '%s$ %s%s\n' "$dim" "$1" "$plain"
-  if [[ -n "${2:-}" ]]; then eval "$1" > "$2"; else eval "$1"; fi
+  if [[ "$1" == *" &" ]]; then
+    eval "${1% &}"' > "$2" 2> "$3" &'
+  elif [[ -n "${2:-}" ]]; then
+    eval "$1" > "$2"
+  else
+    eval "$1"
+  fi
 }
 
 # header NAME FILE: the value of response header NAME in FILE (curl -si).
@@ -120,6 +138,7 @@ for _ in $(seq 1 50); do
 done
 stub_addr="$(sed -n 's/^stub-upstream listening on //p' "$work/stub.out")"
 [[ -n "$stub_addr" ]] || fail "the stub did not start: $(cat "$work/stub.err")"
+STUB="$stub_addr"
 
 cat > "$work/garmr.toml" <<EOF
 [server]
@@ -131,7 +150,7 @@ single_port = true
 [[providers]]
 slug = "anthropic"
 format = "anthropic_messages"
-base_url = "http://$stub_addr"
+base_url = "http://$STUB"
 api_key_env = "ANTHROPIC_API_KEY"
 catalog = "anthropic"
 EOF
@@ -142,12 +161,10 @@ GW="localhost:$PORT"
 export GW
 
 beat "1. One command starts Garmr: in memory, with a \$$CAP_USD daily cap"
-printf '%s$ %s%s\n' "$dim" "GARMR_DEV_DAILY_USD=$CAP_USD garmr &   # its provider: the local stub" "$plain"
-# The line above is what it runs, less the scratch config, the generated
-# key and the stub's address, which the viewer needn't read.
-ANTHROPIC_API_KEY=stub-not-a-real-key GARMR_CONFIG="$work/garmr.toml" GARMR_ALLOW_EPHEMERAL=1 \
-  GARMR_DEV_KEY="$KEY" GARMR_DEV_DAILY_USD="$CAP_USD" \
-  "$GARMR_BIN" > "$work/garmr.log" 2> "$work/banner" &
+# $WORK/garmr.toml points the anthropic provider at the stub ($STUB).
+show 'GARMR_DEV_DAILY_USD=1.00 GARMR_DEV_KEY=$KEY GARMR_CONFIG=$WORK/garmr.toml \
+  GARMR_ALLOW_EPHEMERAL=1 ANTHROPIC_API_KEY=stub-not-a-real-key "$GARMR_BIN" &' \
+  "$work/garmr.log" "$work/banner"
 garmr_pid=$!
 ready=""
 for _ in $(seq 1 $((READY_SECONDS * 10))); do
@@ -188,9 +205,9 @@ echo "The stub's answers before and after: $before, $after: it never reached the
 [[ "$after" == "$before" ]] || fail "the refused request reached the stub"
 
 beat "4. The burst: $BURST requests at once against the same \$$CAP_USD cap"
-printf '%s$ %s%s\n' "$dim" "python3 -I scripts/demo-burst.py --burst $BURST   # the audit's burst code" "$plain"
-DEMO_KEY="$KEY" python3 -I scripts/demo-burst.py --port "$PORT" --burst "$BURST" \
-  --truth "$work/truth.jsonl"
+BEFORE="$(answers)"
+show 'DEMO_KEY=$KEY python3 -I scripts/demo-burst.py --port $PORT --burst $BURST \
+  --truth $WORK/truth.jsonl --answers-before $BEFORE   # the burst code of scripts/audit/audit.py'
 echo "The audit runs this burst with Postgres, strict and loose, in four usage"
 echo "scenarios and both wire formats: scripts/audit/run.sh (results: docs/audit.md)."
 

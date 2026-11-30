@@ -1,14 +1,17 @@
 #!/usr/bin/env python3
 """The demo's burst (scripts/demo.sh, beat 4): stdlib only, Python 3.11+.
 
-    demo-burst.py --port PORT --truth TRUTH.jsonl [--burst 200] [--scenario cache-heavy]
+    demo-burst.py --port PORT --truth TRUTH.jsonl --answers-before N
+                  [--burst 200] [--scenario cache-heavy]
 
 Sends `--burst` requests at once, from the dev member whose key is in the
 environment as DEMO_KEY (never argv, never printed), to a Garmr in
 ephemeral mode on 127.0.0.1:PORT. The requests are the gateway audit's own
 (scripts/audit/scenarios.toml's Messages table for `--scenario`), sent by
 the audit's own burst code (scripts/audit/audit.py: every connection open
-before any request leaves), so the demo and the audit measure one thing.
+before any request leaves), so the demo sends the same burst the audit
+does. The audit measures it with Postgres, through the ledger; this measures
+one gateway in memory, through the budget endpoint.
 
 Then it reads the member's daily budget from GET /garmr/v1/budget (what
 Garmr counted: the limit less what remains) and the true cost of every
@@ -16,9 +19,12 @@ answer the stub gave from its truth file, prints them against the cap, and
 exits 0 only if all of these hold:
 
   - every request was answered 200 or 403 (none failed);
+  - the stub answered exactly the admitted ones: its answer count after the
+    burst is `--answers-before` plus the admitted requests, so every refused
+    request was refused before it reached the provider;
   - the cap refused some of them (otherwise the burst proved nothing);
   - what Garmr counted is at most the cap;
-  - the true cost is at most what Garmr counted (Garmr never under-counts).
+  - the true cost is at most what Garmr counted (no under-count in this run).
 
 Any other outcome exits 1 with one line on stderr saying which.
 """
@@ -70,9 +76,12 @@ def micros(text):
 
 def usd(value):
     """Micro-dollars as dollars, six decimal places, rounded up: a figure
-    shown against the cap is never smaller than the one checked."""
-    whole = -(-value // 1) if isinstance(value, Fraction) else value
-    return f"${Fraction(whole) / MICROS_PER_USD:.6f}"
+    shown against the cap is never smaller than the one checked. Integer
+    maths only (formatting a Fraction needs Python 3.12; this runs on 3.11)."""
+    whole = int(-(-value // 1))
+    if whole < 0:
+        raise DemoError(f"a negative amount: {whole} micro-dollars")
+    return f"${whole // MICROS_PER_USD}.{whole % MICROS_PER_USD:06d}"
 
 
 def member_budget(port, key):
@@ -124,12 +133,19 @@ def run(args):
           f"({args.scenario} scenario, {len(bodies[0]):,}-byte prompts)")
     print(f"  admitted         {counts['admitted']}")
     print(f"  refused (403)    {counts['refused']}, before reaching the provider")
+    print(f"  stub's answers   {answers}: {args.answers_before} before the burst, "
+          f"{answers - args.answers_before} during it, one per admitted request")
     print(f"  daily cap        {usd(cap)}")
     print(f"  Garmr counted    {usd(counted)}  ({float(counted / cap):.3f}x the cap)")
-    print(f"  true cost        {usd(truth)}  (the stub's own price for its {answers} answers)")
+    print(f"  true cost        {usd(truth)}  (the stub's own price for all {answers} answers)")
 
     if counts["failed"]:
         raise DemoError(f"{counts['failed']} requests failed (neither 200 nor 403)")
+    if answers != args.answers_before + counts["admitted"]:
+        raise DemoError(
+            f"the stub gave {answers - args.answers_before} answers during the burst, "
+            f"not one per admitted request ({counts['admitted']}): "
+            "a refused request reached it, or an admitted one did not")
     if not counts["refused"]:
         raise DemoError("the cap refused nothing: the burst is too small to test it")
     if counted > cap:
@@ -143,11 +159,14 @@ def main(argv):
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--port", type=int, required=True)
     parser.add_argument("--truth", required=True)
+    parser.add_argument("--answers-before", type=int, required=True)
     parser.add_argument("--burst", type=int, default=200)
     parser.add_argument("--scenario", default="cache-heavy")
     args = parser.parse_args(argv)
     if args.burst < 1:
         parser.error("--burst must be at least 1")
+    if args.answers_before < 0:
+        parser.error("--answers-before must be 0 or more")
     try:
         return run(args)
     except (DemoError, OSError, ValueError, KeyError) as error:
