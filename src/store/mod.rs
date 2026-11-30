@@ -8,6 +8,7 @@ mod batch;
 mod check;
 mod counters;
 mod detail;
+mod failpoint;
 mod gate;
 mod ledger;
 mod memory;
@@ -28,6 +29,7 @@ use sqlx::{
     postgres::{PgConnectOptions, PgPoolOptions},
 };
 
+pub use failpoint::{Failpoint, Failpoints};
 pub use gate::PgBudgetGate;
 pub use ledger::{LedgerSink, ledger, ledger_with_timing};
 pub use memory::{MemoryBudgetGate, MemorySink, memory_store};
