@@ -12,6 +12,7 @@ mod gate;
 mod ledger;
 mod memory;
 mod outage;
+mod reaper;
 mod refresh;
 mod rules;
 mod snapshot;
@@ -31,6 +32,10 @@ pub use gate::PgBudgetGate;
 pub use ledger::{LedgerSink, ledger, ledger_with_timing};
 pub use memory::{MemoryBudgetGate, MemorySink, memory_store};
 pub use outage::{Health, MIN_OUTAGE_BUFFER, Outage, OutageStats};
+pub use reaper::{
+    HOLD_EXPIRED, HoldReaper, INDEX_LOCK, REAPER_INDEX, Reaped, ReaperHandle, ReaperTiming,
+    ensure_index,
+};
 pub use refresh::{RefreshTiming, Refresher};
 pub use timing::{GateTiming, WriterTiming};
 pub use writer::LedgerWriter;

@@ -7,6 +7,7 @@
 use crate::control::fixtures;
 
 mod detail;
+mod reaper;
 mod unpriced;
 
 use std::{sync::Arc, time::Duration};

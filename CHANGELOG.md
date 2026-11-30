@@ -6,6 +6,10 @@ All notable changes to Garmr are listed here. The format follows [Keep a Changel
 
 ## [Unreleased]
 
+### Added
+
+- The hold reaper. A strict hold whose settlement never arrives (the gateway crashed, or the settlement was lost and logged) is settled in the ledger at its estimate once it is 24 hours old, flagged `hold_expired`, so every strict hold it reads ends with exactly one settle. Counters don't move. Every instance runs it once a minute on a connection of its own, while its store is up; the first builds the BRIN index on `ledger_entries.at` it reads through, concurrently, at runtime. Holds already more than 8 days old at the upgrade stay open. See `docs/operations.md`, "Expired holds".
+
 ### Changed
 
 - `garmr init` now suggests a `garmr check` line that passes on the file it just wrote without a database (`GARMR_ALLOW_EPHEMERAL=1 garmr check --config garmr.toml`), and says the check reads `ANTHROPIC_API_KEY`. Before, the suggested line exited 1 until `DATABASE_URL` or `GARMR_ALLOW_EPHEMERAL=1` was set.

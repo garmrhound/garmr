@@ -30,7 +30,9 @@ use garmr::{
     record::UsageSink,
     shutdown::{self, ShutdownClock},
     single_port,
-    store::{Outage, PgBudgetGate, PgStore, PoolSettings, Refresher, ledger, memory_store},
+    store::{
+        HoldReaper, Outage, PgBudgetGate, PgStore, PoolSettings, Refresher, ledger, memory_store,
+    },
     store_mode::StoreMode,
 };
 use time::UtcDateTime;
@@ -161,6 +163,9 @@ async fn run_durable(
     let outage = Outage::load(&store, database.outage_buffer_entries)
         .await
         .context("failed to load the spend counters from the database")?;
+    // Settles, at their estimate, holds that outlived their lifetime with no
+    // settlement (a crash, a lost settlement); stopped when `run` returns.
+    let _reaper = HoldReaper::new(&store, Arc::clone(&outage)).spawn();
     // Counted only when the metrics listener is configured.
     let metrics = config
         .metrics
