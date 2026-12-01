@@ -9,8 +9,9 @@
 # jobs: `changes` decides, from the pull request's diff or the push's, and
 # `ci` counts a skipped job as passed. It runs `docs-scans` instead, the two
 # tests that scan the docs (tests/it/vocabulary.rs, tests/it/deployment_docs.rs)
-# and the README's quickstart against the one First run tests
-# (scripts/first-run.sh --check-readme), so a documentation change is checked
+# and the README's quickstart and "Try it without a key" block against the
+# ones First run tests (scripts/first-run.sh --check-readme,
+# scripts/readme-stub.sh --check-readme), so a documentation change is checked
 # before it merges and again on main. The Mermaid diagrams are checked either
 # way. Anything `changes` can't classify runs everything. So a green `ci` on
 # a docs-only push to main does not mean the full suite ran on that commit:
@@ -81,6 +82,8 @@ jobs:
       # skips docs-scans, and this job always runs.
       - name: Test the README check
         run: scripts/first-run-test.sh
+      - name: Test the README stub-block check
+        run: scripts/readme-stub-test.sh
       - name: Decide which jobs run
         id: diff
         env:
@@ -311,6 +314,8 @@ jobs:
       # The First run job, skipped here, makes the same comparison.
       - name: The README's quickstart is the tested one
         run: scripts/first-run.sh --check-readme
+      - name: The README's "Try it without a key" block is the tested one
+        run: scripts/readme-stub.sh --check-readme
       - run: "cargo test --locked --test it -- vocabulary:: deployment_docs::"
 
   diagrams:
@@ -344,6 +349,8 @@ jobs:
   # The README quickstart from a fresh clone of this commit: docker build,
   # docker run, one request to scripts/stub-upstream.py (no real API, no
   # key). The image build is cold here, so it is timed but not counted.
+  # Then the README's "Try it without a key" block, run as written against
+  # the image the quickstart just built, so it costs no second build.
   first-run:
     name: First run
     needs: changes
@@ -357,6 +364,7 @@ jobs:
         with:
           persist-credentials: false
       - run: scripts/first-run.sh
+      - run: scripts/readme-stub.sh
 
   # One status for branch protection to require: green only when every
   # check above is, a skipped one (a documentation-only change skips the
