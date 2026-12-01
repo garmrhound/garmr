@@ -62,6 +62,7 @@ Every pull request must pass these. The database tests need the local Postgres f
 docker compose up -d --wait postgres          # needed by the database tests
 cargo fmt --check
 cargo clippy --all-targets -- -D warnings
+cargo clippy --lib --bins -- -D warnings      # the release build, without the test-only feature
 cargo nextest run                             # the fast full run; `cargo test` runs the same tests, only slower
 cargo llvm-cov nextest --ignore-filename-regex 'src/main\.rs' --fail-under-lines 80
 cargo deny check
