@@ -29,6 +29,7 @@ use sqlx::{
     postgres::{PgConnectOptions, PgPoolOptions},
 };
 
+#[cfg(feature = "failpoints")]
 pub use failpoint::{Failpoint, Failpoints};
 pub use gate::PgBudgetGate;
 #[cfg(feature = "failpoints")]

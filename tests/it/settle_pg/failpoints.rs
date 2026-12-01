@@ -13,10 +13,11 @@
 use std::time::Duration;
 
 use garmr::{
+    period::Period,
     policy::StoreUnavailable,
     store::{
         Failpoint, Failpoints, HOLD_EXPIRED, HoldReaper, ReaperTiming, WriterTiming,
-        ledger_with_timing,
+        ledger_with_failpoints,
     },
 };
 
@@ -44,6 +45,16 @@ struct Left {
     reserves: i64,
     /// The member's daily counter, in micro-dollars (0 if never created).
     counted: i64,
+    /// The same counter in memory, which admission judges by during an
+    /// outage.
+    in_memory: i64,
+}
+
+/// The member's daily counter in `outage`'s memory, in micro-dollars.
+fn in_memory(outage: &Outage, who: &Identity, at: UtcDateTime) -> i64 {
+    outage
+        .spent_in_memory(who.membership_id, Period::Daily, at.date())
+        .0
 }
 
 /// Admits one request under `block` through a gate that fails `points`,
@@ -75,6 +86,7 @@ async fn admit_failing_under(
         .await
         .expect("policy");
     let failpoints = Failpoints::once(points);
+    let memory = Arc::clone(&outage);
     let gate = PgBudgetGate::new(
         PgStore::from_pool(pool.clone()),
         cache(pool).await,
@@ -100,6 +112,7 @@ async fn admit_failing_under(
     let counted = spent_on(pool, &who, now)
         .await
         .map_or(0, |(micros, _)| micros);
+    let in_memory = in_memory(&memory, &who, now);
     Left {
         admitted,
         who,
@@ -107,6 +120,7 @@ async fn admit_failing_under(
         now,
         reserves,
         counted,
+        in_memory,
     }
 }
 
@@ -132,6 +146,7 @@ async fn assert_nothing_held(pool: PgPool, point: Failpoint) {
     assert!(left.admitted.is_none(), "{point:?}: admitted");
     assert_eq!(left.reserves, 0, "{point:?}: a reserve was written");
     assert_eq!(left.counted, 0, "{point:?}: the counter holds something");
+    assert_eq!(left.in_memory, 0, "{point:?}: memory holds something");
 }
 
 #[sqlx::test]
@@ -170,6 +185,11 @@ async fn a_commit_whose_answer_was_lost_is_admitted_and_settles_once(pool: PgPoo
         .expect("admitted once the lookup saw the commit");
     assert_eq!(left.reserves, 1);
     assert_eq!(left.counted, admission.held.get());
+    assert_eq!(
+        left.in_memory,
+        admission.held.get(),
+        "memory counts it once"
+    );
     let used = usage(40, 12);
     let cost = actual(&admission, &used);
     let (sink, writer) = ledger(PgStore::from_pool(pool.clone()), 16, fresh_outage());
@@ -209,6 +229,10 @@ async fn a_committed_hold_nobody_can_confirm_is_refused_then_reaped_once(pool: P
         left.counted > 0,
         "the hold is counted (over-count, never under)"
     );
+    assert_eq!(
+        left.in_memory, left.counted,
+        "memory keeps counting what Postgres may hold, once"
+    );
     tokio::time::sleep(SHORT_TTL * 2).await;
     let store = PgStore::from_pool(pool.clone());
 
@@ -246,19 +270,36 @@ const REPLAY_TIMING: WriterTiming = WriterTiming {
 /// hold and settlement are replayed: one reserve, one settle at the real
 /// cost, and the counter moved to that cost exactly once.
 async fn admitted_and_settled_once(pool: PgPool, points: &[Failpoint], from_memory: bool) {
+    admitted_and_replayed_once(pool, points, from_memory, Failpoints::default()).await;
+}
+
+/// As [`admitted_and_settled_once`], through a writer that fails
+/// `replay`'s points.
+async fn admitted_and_replayed_once(
+    pool: PgPool,
+    points: &[Failpoint],
+    from_memory: bool,
+    replay: Failpoints,
+) {
     // Arrange
     let outage = fresh_outage();
     let left =
         admit_failing_under(&pool, StoreUnavailable::Allow, Arc::clone(&outage), points).await;
     let admission = left.admitted.expect("admitted under allow");
     assert_eq!(admission.during_outage, from_memory, "{points:?}");
+    assert_eq!(
+        left.in_memory,
+        admission.held.get(),
+        "{points:?}: memory holds the estimate other than once"
+    );
     let used = usage(40, 12);
     let cost = actual(&admission, &used);
-    let (sink, writer) = ledger_with_timing(
+    let (sink, writer) = ledger_with_failpoints(
         PgStore::from_pool(pool.clone()),
         16,
         Arc::clone(&outage),
         REPLAY_TIMING,
+        replay.clone(),
     );
 
     // Act
@@ -291,6 +332,12 @@ async fn admitted_and_settled_once(pool: PgPool, points: &[Failpoint], from_memo
         Some(cost),
         "{points:?}: the counter moved other than once"
     );
+    assert_eq!(
+        in_memory(&outage, &left.who, left.now),
+        cost,
+        "{points:?}: memory moved other than once"
+    );
+    assert!(replay.all_fired(), "{replay:?} never reached");
 }
 
 #[sqlx::test]
@@ -335,6 +382,61 @@ async fn under_allow_a_committed_hold_nobody_can_confirm_is_replayed_without_dou
         pool,
         &[Failpoint::AdmitCommitAnswerLost, Failpoint::AdmitLookup],
         true,
+    )
+    .await;
+}
+
+/// A request admitted from memory whose buffered hold fails at `point` as
+/// it is replayed: replayed again, it ends with one reserve, one settle,
+/// and the counters, in Postgres and in memory, moved once.
+async fn replayed_hold_failing_once(pool: PgPool, point: Failpoint) {
+    admitted_and_replayed_once(
+        pool,
+        &[Failpoint::AdmitConnect],
+        true,
+        Failpoints::once(&[point]),
+    )
+    .await;
+}
+
+#[sqlx::test]
+async fn a_replayed_hold_failing_at_begin_is_replayed_again_once(pool: PgPool) {
+    replayed_hold_failing_once(pool, Failpoint::ReplayHoldBegin).await;
+}
+
+#[sqlx::test]
+async fn a_replayed_hold_failing_to_lock_its_counters_is_replayed_again_once(pool: PgPool) {
+    replayed_hold_failing_once(pool, Failpoint::ReplayHoldLock).await;
+}
+
+#[sqlx::test]
+async fn a_replayed_hold_failing_to_reserve_is_replayed_again_once(pool: PgPool) {
+    replayed_hold_failing_once(pool, Failpoint::ReplayHoldReserve).await;
+}
+
+#[sqlx::test]
+async fn a_replayed_hold_whose_commit_never_left_is_replayed_again_once(pool: PgPool) {
+    replayed_hold_failing_once(pool, Failpoint::ReplayHoldCommitUnsent).await;
+}
+
+#[sqlx::test]
+async fn a_replayed_hold_whose_commit_answer_was_lost_counts_once(pool: PgPool) {
+    // The hold is in: the next replay finds its reserve and adds nothing.
+    replayed_hold_failing_once(pool, Failpoint::ReplayHoldCommitAnswerLost).await;
+}
+
+#[sqlx::test]
+async fn a_replayed_hold_whose_answer_was_lost_then_whose_retry_failed_counts_once(pool: PgPool) {
+    // Two failures in a row of one write: the commit applies and its answer
+    // is lost, then the retry dies before its reserve.
+    admitted_and_replayed_once(
+        pool,
+        &[Failpoint::AdmitConnect],
+        true,
+        Failpoints::in_order(&[
+            Failpoint::ReplayHoldCommitAnswerLost,
+            Failpoint::ReplayHoldReserve,
+        ]),
     )
     .await;
 }

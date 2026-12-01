@@ -50,7 +50,7 @@ use super::{
     check::{Charge, Check, Judged, exhausted},
     counters::{Counters, Spent, SpentBy},
     failpoint::{Failpoint, Failpoints},
-    fault,
+    fault, ledger,
     outage::{Counted, Health, Outage, OutageHold},
     timing::GateTiming,
 };
@@ -863,6 +863,7 @@ pub(super) async fn write_hold(
     store: &PgStore,
     begin: &str,
     hold: &OutageHold,
+    failpoints: &Failpoints,
 ) -> Result<(), sqlx::Error> {
     let admission = &hold.admission;
     let mut flags = vec![DURING_OUTAGE_FLAG];
@@ -877,15 +878,26 @@ pub(super) async fn write_hold(
         flags: &flags,
     };
     let counters = Counters::of(&hold.identity, PeriodStarts::at(admission.started_at));
+    failpoints.hit(Failpoint::ReplayHoldBegin)?;
     let mut tx = store.pool().begin_with(AssertSqlSafe(begin)).await?;
+    failpoints.hit(Failpoint::ReplayHoldLock)?;
     counters.lock(&mut tx).await?;
+    failpoints.hit(Failpoint::ReplayHoldReserve)?;
     if hold_and_reserve(&mut tx, &counters, &reserve)
         .await?
         .is_none()
     {
+        // Already written (an earlier replay's answer was lost, or the
+        // reservation's own commit applied): nothing moves twice.
         tx.rollback().await
     } else {
-        tx.commit().await
+        ledger::commit(
+            tx,
+            failpoints,
+            Failpoint::ReplayHoldCommitUnsent,
+            Failpoint::ReplayHoldCommitAnswerLost,
+        )
+        .await
     }
 }
 
