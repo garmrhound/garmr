@@ -13,7 +13,7 @@ This is not a CI gate yet: milestone 5 adds one.
 
 The [gateway audit](audit.md) uses the same setup to measure overshoot at a cap and cost accuracy instead of latency.
 
-**To be rerun (noted 2026-11-30).** The results below come from runs made before this repository's public history begins, so one commit they name (`7eddab9`) is not in it (`4193f29`, `8c2bceb` and `c388d12` are), and "PR #22" below is a pull request on the earlier repository, not this one's #22. The method and scripts are unchanged. The benchmark will be rerun at a public commit, with the raw result files committed beside this page, and these results replaced, before they are quoted again.
+**Rerun at a public commit (2026-12-01).** The current results come from five runs at `c0894d8` on a small cloud machine, named below, with the raw result files in [`benchmarks/runs/2026-12-01-c0894d8/`](benchmarks/runs/2026-12-01-c0894d8/). They are not comparable with the earlier results further down: those were taken on another machine, before this repository's public history begins (one commit they name, `7eddab9`, is not in it; `4193f29`, `8c2bceb` and `c388d12` are, and "PR #22" there is a pull request on the earlier repository), and are kept as they were recorded.
 
 ## Method
 
@@ -59,7 +59,40 @@ For numbers worth comparing, run it on an otherwise idle machine, twice, and che
 
 ## Results
 
-### 2026-11-16, Apple M1 Max, both modes, two runs with nothing else running
+### 2026-12-01, 2-core cloud machine, both modes, five runs
+
+- **Machine:** Intel Xeon at 2.10 GHz, 2 cores, 7 GiB, Linux 6.18 (a cloud sandbox). The load client, the stub, the gateway and Postgres share the 2 cores. Load averages 1.9 before the first run and 3.6 after the fifth: the runs' own load, nothing else was running.
+- **Software:** Garmr at `c0894d8` (main), with the stub fix below, release build. **Built with rustc 1.97.0 under `--ignore-rust-version`, below the crate's minimum of 1.98**, because this machine cannot download 1.98. Postgres 16.15 on the same machine, over TCP on 127.0.0.1 (the compose file and CI use 17). Python 3.13.
+- **Defaults:** 4 threads, 3,000 timed requests per side and format, 3 rounds; run five times, back to back.
+- **Raw files:** `run1.jsonl` to `run5.jsonl` in [`benchmarks/runs/2026-12-01-c0894d8/`](benchmarks/runs/2026-12-01-c0894d8/); `python3 scripts/bench/load.py report <file>` prints any one of them as a table. The gateways' logs are not kept (about 7 MB a run).
+
+Five runs, not two, because the first three's p99 overheads differed by more than 25% between runs in some rows (all of them the sub-millisecond ephemeral ones). The table gives the median of the five and, in brackets, the lowest and highest.
+
+| Run | Format | Overhead p50 (ms), median [range] | Overhead p99 (ms), median [range] | Target | Met (all five) |
+|---|---|---|---|---|---|
+| durable, strict | messages | 7.76 [7.59 to 8.25] | 17.13 [15.19 to 17.48] | < 50 | yes |
+| durable, strict | chat | 7.97 [7.74 to 8.38] | 17.16 [16.44 to 18.51] | < 50 | yes |
+| durable, loose | messages | 1.90 [1.80 to 1.93] | 4.20 [3.69 to 5.31] | < 10 | yes |
+| durable, loose | chat | 1.96 [1.70 to 2.12] | 5.02 [4.32 to 5.69] | < 10 | yes |
+| ephemeral, strict | messages | 0.47 [0.38 to 0.56] | 1.00 [0.67 to 2.25] | < 50 | yes |
+| ephemeral, strict | chat | 0.41 [0.36 to 0.53] | 1.14 [0.42 to 1.34] | < 50 | yes |
+| ephemeral, loose | messages | 0.49 [0.47 to 0.55] | 1.03 [0.78 to 1.61] | < 10 | yes |
+| ephemeral, loose | chat | 0.41 [0.41 to 0.52] | 1.03 [0.53 to 1.46] | < 10 | yes |
+
+No request failed in any run. The stub's own p99 was 1.8 to 3.0 ms.
+
+- **Every target was met in all five runs**, on this machine. The highest p99 overhead of any run was 18.5 ms under `strict` (target 50 ms) and 5.7 ms under `loose` (target 10 ms).
+- **Durable strict adds about 8 ms at p50:** the hold's transaction against a Postgres on the same two cores. Its p99 stayed between 15.2 and 18.5 ms across the five runs.
+- **Ephemeral mode adds about 0.4 to 0.5 ms at p50** here. On two shared cores the gateway's work competes with the client and the stub; the ranges show how much that moves the p99.
+- **This is one small machine.** It shows the targets met there, not how Garmr runs on yours: rerun it on your own hardware.
+
+**The stub fix.** Until this run, `scripts/stub-upstream.py` wrote each answer's headers and body in two writes with Nagle's algorithm on. On Linux the body then waited for the client's delayed acknowledgement, about 40 ms per answer (macOS does not show it). Every request to the stub took about 44 ms, so each durable strict measurement took 68 s instead of 7 s, and the gateway saw about a tenth of the load: under `strict` its requests rarely queued on the same counter rows, which is most of what the hard cap's p99 measures. The stub now turns Nagle's algorithm off (`TCP_NODELAY`). The one run taken before the fix, at the same commit and on the same machine, is kept as `stalled-stub.jsonl` beside the others: its stub p50 was 44.0 ms and its durable strict p99 overhead 6.5 ms, against 17.1 ms with the fix. Earlier sandbox runs of the same kind, never published, had the same flaw. The [gateway audit](audit.md)'s runs of 2026-11-30 used the stub before the fix.
+
+### Earlier results, from before the public history
+
+Kept as they were recorded, with the commits and machines they name. They are not comparable with the run above: another machine, Postgres in Docker Desktop, and a stub that on macOS answered without the delay described above.
+
+#### 2026-11-16, Apple M1 Max, both modes, two runs with nothing else running
 
 - **Machine:** Apple M1 Max (8 performance and 2 efficiency cores), 64 GiB, macOS 26.6.2 (Darwin 25.6.0). **Software:** Garmr at `8c2bceb`, release build, rustc 1.100.0; Postgres 17 (`postgres:17-alpine`) in the compose container under Docker Desktop.
 - **Nothing else was building or testing.** The load averages the script printed (14.5, 8.7, 6.7 before the first run; 11.0, 8.6, 6.8 after the second) are mostly the run's own release build and its load: the client, the gateway, the stub and Postgres.
@@ -84,11 +117,11 @@ No request failed in either run. The stub's own p99 was 0.8 to 1.4 ms.
 - **Ephemeral mode adds about 0.05 ms** and nothing measurable at p99. A negative overhead is noise: the stub's and the gateway's p99 come from separate rounds.
 - **Postgres belongs beside the gateway.** These numbers have it on the same machine. With a 15 ms round trip (the Cloud SQL run below), strict adds about 120 ms.
 
-### Earlier runs, taken under load
+#### Earlier runs, taken under load
 
 Kept for comparison. Other builds and agents were running, so these are not a baseline.
 
-#### 2026-11-16, Apple M1 Max, both modes, one run at moderate load
+##### 2026-11-16, Apple M1 Max, both modes, one run at moderate load
 
 - **Machine and software:** as below, with Garmr at `c388d12` (milestone 4b's last pull request), rustc 1.100.0 and the same Postgres container. Load averages 7.3, 8.4, 9.5 before and 7.7, 8.4, 9.4 after: a review agent, CI watchers and a browser were running, but no build or test suite.
 - **Defaults:** 4 threads, 3,000 timed requests per side and format, 3 rounds.
@@ -111,7 +144,7 @@ No request failed.
 - **Durable, strict** adds about 7 ms at p50: the hold's transaction, with every round trip crossing Docker Desktop's VM. Its p99 was 11.4 ms for Messages and 21.5 ms for Chat, both under the 50 ms target (Chat missed the old 20 ms target by 1.5 ms). That is below the heavily loaded runs of 2026-11-15 (22 to 42 ms), but it is one run, on a machine that wasn't idle.
 - **Not shown yet:** two runs agreeing on a quiet machine. That, and a CI gate on the targets, come with milestone 5.
 
-#### 2026-11-15, Apple M1 Max, taken under heavy load
+##### 2026-11-15, Apple M1 Max, taken under heavy load
 
 **These numbers were taken on a busy machine and are not a clean baseline.** Seven other builds and test suites were running on the same machine, and their `#[sqlx::test]` databases shared the same Postgres. The load averages are given with each run, on a machine with 10 cores.
 
@@ -162,7 +195,7 @@ No request failed in runs A, B or C, and the gateway logged no warning or error.
 
 An earlier run at about 4 times the load (load averages 75 to 95) showed what happens past that point. Some `strict` reservations took longer than `reserve_timeout_ms` (250 ms by default) and were refused with a retryable 503 ("budget store unavailable"): 76 of 3,000 timed requests, and 23 of 300 warmup ones. The `loose` p99 overhead rose to about 100 ms. Those numbers are not tabled.
 
-### 2026-11-16, Apple M1 Max, Cloud SQL (Postgres 16.15, Sydney) through the Auth Proxy
+#### 2026-11-16, Apple M1 Max, Cloud SQL (Postgres 16.15, Sydney) through the Auth Proxy
 
 **These runs used a database about 15 ms away, not the 1 ms or less the PRD assumes.** They show how the overhead grows with the database round trip. They do not show whether Garmr meets its targets. The machine was not idle: other agents' reviews and builds were running on it, and the load averages are given with each run (on 10 cores).
 

@@ -100,7 +100,7 @@ The code is in three files: `audit.py` (the command line, the workloads and the 
 
 ## Findings
 
-From two runs of 2026-11-30 at `f79e775`, one after the other on the machine named below (a 2-core x86_64 Linux machine, Postgres 16, Rust 1.97): the one shown under Results, and the one it is checked against. Both raw files are linked above.
+From two runs of 2026-11-30 at `f79e775`, one after the other on the machine named below (a 2-core x86_64 Linux machine, Postgres 16, Rust 1.97): the one shown under Results, and the one it is checked against. Both raw files are linked above. Both used the stub as it was before 2026-12-01, which on Linux answered each request about 40 ms late ([benchmarks](benchmarks.md#2026-12-01-2-core-cloud-machine-both-modes-five-runs)). A rerun uses the fixed stub.
 
 - **The hard cap held in every scenario, in both runs**, counted and true alike: at most 0.999 times the cap as counted (the `no-final-usage` Messages burst, counted at its estimate) and 0.78 times it in true spend (`over-estimate` Chat), with no request counted below its true cost. It leaves much of the cap unused under a burst: each hold is the estimate at the dearest rates, and a `cache-heavy` request holds about ten times what it costs.
 - **Accuracy is exact where usage is reported.** In `cache-heavy`, `reasoning` and `over-estimate`, all 12,000 steady requests of each run (both formats, both strategies, JSON and streamed) were recorded at exactly their true cost, to the micro-dollar, and none was flagged. As the note at the top says, that is Garmr against its own documented rules, at counts chosen so it never rounds.
