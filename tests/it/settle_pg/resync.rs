@@ -1,0 +1,198 @@
+//! The spend resync (milestone 5a slice 2): each gateway rereads every
+//! gateway's spend into memory, and the soft cap admits from that copy
+//! while it is fresh, with no Postgres on its path.
+
+use std::time::Instant;
+
+use garmr::store::{STALE_AFTER, SpendResync};
+use sqlx::postgres::PgPoolOptions;
+
+use super::*;
+
+const INTERVAL: Duration = Duration::from_millis(100);
+
+/// A gate whose own pool is already closed: any admission that asks
+/// Postgres fails as if the store were down. The control snapshot is read
+/// beforehand on the live pool.
+async fn gate_without_postgres(pool: &PgPool, outage: Arc<Outage>) -> PgBudgetGate {
+    let closed = PgPoolOptions::new()
+        .max_connections(1)
+        .connect_lazy_with((*pool.connect_options()).clone());
+    closed.close().await;
+    PgBudgetGate::new(
+        PgStore::from_pool(closed),
+        cache(pool).await,
+        10,
+        Duration::from_secs(5),
+        outage,
+    )
+}
+
+/// Waits until `outage`'s copy has been replaced by a resync.
+async fn resynced(outage: &Outage) {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while outage.stats().resync_age.is_none() {
+        assert!(Instant::now() < deadline, "no resync within 5 s");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+}
+
+#[sqlx::test]
+async fn loose_admits_from_memory_with_no_postgres_on_its_path(pool: PgPool) {
+    // Arrange: a loose org with a budget (with none, nothing is read at
+    // all); the gate's own pool can't reach Postgres, the resync's can.
+    let mut conn = conn(&pool).await;
+    let t = tenant(&mut conn, "acme", ALICE_KEY).await;
+    loose(&pool, t.org).await;
+    budget(&pool, t.org, 1_000_000_000).await;
+    let outage = fresh_outage();
+    let _resync = SpendResync::new(
+        &PgStore::from_pool(pool.clone()),
+        Arc::clone(&outage),
+        INTERVAL,
+    )
+    .spawn();
+    resynced(&outage).await;
+    let gate = gate_without_postgres(&pool, Arc::clone(&outage)).await;
+    let who = identity(&pool, ALICE_KEY).await;
+
+    // Act
+    let admission = admit_at(&gate, &who, &RequestId::generate(), UtcDateTime::now()).await;
+
+    // Assert: admitted, and not by the outage path.
+    let admission = admission.expect("admitted from memory");
+    assert_eq!(admission.enforcement, Enforcement::Loose);
+    assert!(!admission.during_outage);
+    assert_eq!(outage.health(), garmr::store::Health::Up);
+}
+
+#[sqlx::test]
+async fn a_stale_resync_sends_loose_admission_back_to_postgres(pool: PgPool) {
+    // Arrange: one resync, then the task stops and the copy goes stale.
+    let mut conn = conn(&pool).await;
+    let t = tenant(&mut conn, "acme", ALICE_KEY).await;
+    loose(&pool, t.org).await;
+    budget(&pool, t.org, 1_000_000_000).await;
+    let outage = fresh_outage();
+    let resync = SpendResync::new(
+        &PgStore::from_pool(pool.clone()),
+        Arc::clone(&outage),
+        INTERVAL,
+    )
+    .spawn();
+    resynced(&outage).await;
+    drop(resync);
+    tokio::time::sleep(INTERVAL * (STALE_AFTER + 1)).await;
+    let gate = gate_without_postgres(&pool, Arc::clone(&outage)).await;
+    let who = identity(&pool, ALICE_KEY).await;
+
+    // Act
+    let admission = admit_at(&gate, &who, &RequestId::generate(), UtcDateTime::now()).await;
+
+    // Assert: it asked Postgres (whose closed pool answers with an error,
+    // a 503) rather than judging by the stale copy, which had room.
+    assert_eq!(admission.map(|_| ()), Err(AdmitError::StoreUnavailable));
+}
+
+#[sqlx::test]
+async fn two_gateways_see_each_others_spend_within_two_resync_intervals(pool: PgPool) {
+    // Arrange: a loose org capped at three requests' real cost, and two
+    // gateways on one Postgres, each with its own memory and resync.
+    let mut conn = conn(&pool).await;
+    let t = tenant(&mut conn, "acme", ALICE_KEY).await;
+    loose(&pool, t.org).await;
+    let who = identity(&pool, ALICE_KEY).await;
+    let probe = admit_at(
+        &gate(&pool).await,
+        &who,
+        &RequestId::generate(),
+        UtcDateTime::now(),
+    )
+    .await
+    .expect("probe");
+    let cost = actual(&probe, &usage(40, 12));
+    budget(&pool, t.org, cost * 3).await;
+    let store = PgStore::from_pool(pool.clone());
+    let (outage_a, outage_b) = (fresh_outage(), fresh_outage());
+    let _resync_a = SpendResync::new(&store, Arc::clone(&outage_a), INTERVAL).spawn();
+    let _resync_b = SpendResync::new(&store, Arc::clone(&outage_b), INTERVAL).spawn();
+    resynced(&outage_a).await;
+    resynced(&outage_b).await;
+    let gate_a = PgBudgetGate::new(
+        store.clone(),
+        cache(&pool).await,
+        10,
+        Duration::from_secs(5),
+        Arc::clone(&outage_a),
+    );
+    let gate_b = gate_without_postgres(&pool, Arc::clone(&outage_b)).await;
+    let (sink_a, writer_a) = ledger(store.clone(), 16, Arc::clone(&outage_a));
+    let now = UtcDateTime::now();
+    let before = admit_at(&gate_b, &who, &RequestId::generate(), now).await;
+
+    // Act: gateway A uses the whole cap; its settlements are committed when
+    // its writer finishes. Gateway B then waits two resync intervals.
+    for _ in 0..3 {
+        let id = RequestId::generate();
+        let admission = admit_at(&gate_a, &who, &id, now).await.expect("room on A");
+        sink_a.record(completed(&who, &id, admission, usage(40, 12)));
+    }
+    drop(sink_a);
+    writer_a.finish(Duration::from_secs(5)).await;
+    let spent = Instant::now();
+    let mut after = admit_at(&gate_b, &who, &RequestId::generate(), now).await;
+    while after.is_ok() && spent.elapsed() < Duration::from_secs(5) {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        after = admit_at(&gate_b, &who, &RequestId::generate(), now).await;
+    }
+    let seen_after = spent.elapsed();
+
+    // Assert: B admitted before A spent, and refuses after, from memory
+    // alone (its own pool never reached Postgres).
+    assert!(before.is_ok(), "room before A spent: {before:?}");
+    // Two intervals, plus the read's own time; a loaded machine may take
+    // longer, so this is reported rather than asserted tightly.
+    assert!(
+        seen_after < Duration::from_secs(5),
+        "B saw A's spend after {seen_after:?}"
+    );
+    eprintln!("B saw A's spend {seen_after:?} after A's writes committed");
+    assert_eq!(
+        after.map(|_| ()),
+        Err(AdmitError::Exhausted {
+            scope: BudgetScope::Org,
+            period: Period::Daily,
+        })
+    );
+    let (b_micros, _) = outage_b.spent_in_memory(t.org, Period::Daily, now.date());
+    assert_eq!(b_micros, cost * 3, "B's memory has A's spend");
+    assert_eq!(outage_b.health(), garmr::store::Health::Up);
+}
+
+#[sqlx::test]
+async fn every_resync_writes_the_gateways_heartbeat(pool: PgPool) {
+    // Arrange
+    let resync = SpendResync::new(&PgStore::from_pool(pool.clone()), fresh_outage(), INTERVAL);
+
+    // Act
+    resync.once().await.expect("first resync");
+    let first: OffsetDateTime =
+        sqlx::query_scalar("SELECT last_seen FROM gateway_heartbeats WHERE gateway_id = $1")
+            .bind(resync.gateway_id())
+            .fetch_one(&pool)
+            .await
+            .expect("heartbeat");
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    resync.once().await.expect("second resync");
+    let (rows, second): (i64, OffsetDateTime) = sqlx::query_as(
+        "SELECT count(*) OVER (), last_seen FROM gateway_heartbeats WHERE gateway_id = $1",
+    )
+    .bind(resync.gateway_id())
+    .fetch_one(&pool)
+    .await
+    .expect("heartbeat");
+
+    // Assert
+    assert_eq!(rows, 1);
+    assert!(second > first, "last seen moves on");
+}

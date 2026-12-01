@@ -27,6 +27,9 @@ const DEFAULT_OUTAGE_BUFFER_ENTRIES: usize = 50_000;
 /// How long a budget check may take before the store counts as down.
 const RESERVE_TIMEOUT_MS: std::ops::RangeInclusive<u64> = 10..=10_000;
 const DEFAULT_RESERVE_TIMEOUT_MS: u64 = 250;
+/// How often each gateway rereads every gateway's spend (milestone 5a).
+const SPEND_RESYNC_INTERVAL_MS: std::ops::RangeInclusive<u64> = 100..=60_000;
+const DEFAULT_SPEND_RESYNC_INTERVAL_MS: u64 = 1_000;
 /// The timer is the backstop for a missed notice, so it bounds how long a
 /// revocation can take while the listener is reconnecting.
 const REFRESH_INTERVAL_SECS: std::ops::RangeInclusive<u64> = 1..=300;
@@ -47,6 +50,10 @@ pub struct DatabaseConfig {
     /// The longest a request's budget check (strict reservation or loose
     /// read) may take; past it, the store counts as unavailable.
     pub reserve_timeout: Duration,
+    /// How often the spend resync rereads every gateway's spend from
+    /// Postgres; the soft cap admits from memory while the last resync is
+    /// younger than three of these.
+    pub spend_resync_interval: Duration,
     /// Room for settlements waiting to be written.
     pub settle_queue_entries: usize,
     /// Room for ledger writes waiting for Postgres during an outage, under
@@ -79,6 +86,7 @@ pub(super) struct FileDatabase {
     refresh_interval_secs: Option<u64>,
     migrate_on_start: Option<bool>,
     reserve_timeout_ms: Option<u64>,
+    spend_resync_interval_ms: Option<u64>,
     settle_queue_entries: Option<usize>,
     outage_buffer_entries: Option<usize>,
     seed_file: Option<PathBuf>,
@@ -127,6 +135,12 @@ pub(super) fn validate_database(
             "database.reserve_timeout_ms",
             raw.reserve_timeout_ms.unwrap_or(DEFAULT_RESERVE_TIMEOUT_MS),
             RESERVE_TIMEOUT_MS,
+        )?),
+        spend_resync_interval: Duration::from_millis(in_range(
+            "database.spend_resync_interval_ms",
+            raw.spend_resync_interval_ms
+                .unwrap_or(DEFAULT_SPEND_RESYNC_INTERVAL_MS),
+            SPEND_RESYNC_INTERVAL_MS,
         )?),
         settle_queue_entries: in_range(
             "database.settle_queue_entries",

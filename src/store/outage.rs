@@ -9,6 +9,16 @@
 //! writes the counters and the copy stays exact. Changes are added, never
 //! overwritten, so their order doesn't matter.
 //!
+//! **Resync (milestone 5a).** Several gateways share one Postgres, so
+//! each one's copy misses the others' spend. The resync task
+//! ([`super::resync`]) reads every current counter about once a second and
+//! replaces the copy with it; a change this gateway makes while the read is
+//! under way is added again on top, so the copy may over-count until the
+//! next resync, never under-count. It replaces nothing unless the store is
+//! up: while down or recovering, the copy holds buffered spend Postgres
+//! lacks. Loose admission judges by the copy while the last resync is
+//! fresh, and by Postgres otherwise.
+//!
 //! **Health.** `Up`: Postgres serves every request. `Down`: a connection
 //! failed (or a busy error was followed by a failed probe); admission uses
 //! the in-memory counters (under `allow`) or refuses (under `block`), and
@@ -29,7 +39,7 @@
 //! before Postgres is back; each entry is logged for replay by hand.
 
 use std::{
-    collections::VecDeque,
+    collections::{HashMap, VecDeque},
     fmt::Display,
     sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError, atomic::AtomicUsize},
     time::{Duration, Instant},
@@ -141,6 +151,9 @@ pub struct OutageStats {
     pub settle_in_flight: usize,
     /// Queued plus in flight at which admission pushes back.
     pub settle_high_water: usize,
+    /// Since the last resync replaced the in-memory counters; `None`
+    /// before the first, or with no resync task.
+    pub resync_age: Option<Duration>,
 }
 
 struct Inner {
@@ -158,9 +171,79 @@ struct Inner {
     /// A busy error asked the writer to probe the store.
     suspected: bool,
     mirror: SpendCounters,
+    /// The resync, once its task has started.
+    resync: Option<ResyncState>,
+    /// Strict holds counted in memory whose reservation's commit isn't
+    /// answered yet, by ticket: a resync's read may miss them, so each read
+    /// adds them again on top.
+    uncommitted: HashMap<u64, Uncommitted>,
+    next_hold: u64,
+}
+
+/// A strict hold counted in memory before its commit is answered.
+#[derive(Clone)]
+struct Uncommitted {
+    counters: Vec<CounterKey>,
+    micros: i64,
+    tokens: i64,
+}
+
+/// A strict hold counted in memory ahead of its commit
+/// ([`Outage::count_hold`]): settled by [`Outage::hold_committed`] or
+/// [`Outage::hold_rolled_back`].
+#[derive(Debug, PartialEq, Eq)]
+#[must_use]
+pub(super) struct HoldTicket(u64);
+
+/// Where the resync stands.
+struct ResyncState {
+    /// Past this age, the copy is stale and loose admission asks Postgres.
+    deadline: Duration,
+    /// When the last resync replaced the copy.
+    last: Option<Instant>,
+    /// Changes made while a read is under way, by counter, added again
+    /// once the read replaces the copy. `None` between reads, and dropped
+    /// (spoiling the read) when the store leaves `Up` during one: memory
+    /// then takes changes Postgres may not have yet, outside this record.
+    during_read: Option<HashMap<CounterKey, Spent>>,
+    /// When the read under way began: the copy it gives is as old as that.
+    read_began: Option<Instant>,
 }
 
 impl Inner {
+    /// The store left `Up` while a read may be under way: that read must
+    /// not replace the copy, which from now on takes outage admissions and
+    /// buffered writes that Postgres may not have when it answers.
+    fn spoil_resync_read(&mut self) {
+        if let Some(resync) = self.resync.as_mut() {
+            resync.during_read = None;
+        }
+    }
+
+    /// During a resync's read, keeps a change to add again once the read
+    /// replaces the copy. Only increases: the read may or may not include
+    /// the change, and adding an increase twice over-counts, while adding a
+    /// decrease twice would under-count. A decrease the read missed is
+    /// over-counted until the next resync.
+    fn keep_for_read(&mut self, keys: &[CounterKey], micros: i64, tokens: i64) {
+        let Some(during) = self
+            .resync
+            .as_mut()
+            .and_then(|resync| resync.during_read.as_mut())
+        else {
+            return;
+        };
+        let (micros, tokens) = (micros.max(0), tokens.max(0));
+        if micros == 0 && tokens == 0 {
+            return;
+        }
+        for key in keys {
+            let change = during.entry(*key).or_default();
+            change.micros = change.micros.saturating_add(micros);
+            change.tokens = change.tokens.saturating_add(tokens);
+        }
+    }
+
     fn used(&self) -> usize {
         self.buffer.len() + self.in_flight + self.promised
     }
@@ -181,6 +264,9 @@ impl Outage {
                 full: false,
                 suspected: false,
                 mirror: SpendCounters::default(),
+                resync: None,
+                uncommitted: HashMap::new(),
+                next_hold: 0,
             }),
             wake: Notify::new(),
             capacity: capacity.max(MIN_OUTAGE_BUFFER),
@@ -227,6 +313,11 @@ impl Outage {
             settle_queued,
             settle_in_flight,
             settle_high_water,
+            resync_age: inner
+                .resync
+                .as_ref()
+                .and_then(|resync| resync.last)
+                .map(|last| last.elapsed()),
         }
     }
 
@@ -341,6 +432,7 @@ impl Outage {
             return;
         }
         inner.health = Health::Down;
+        inner.spoil_resync_read();
         inner.down_since.get_or_insert_with(Instant::now);
         let buffered = inner.buffer.len();
         drop(inner);
@@ -371,9 +463,133 @@ impl Outage {
     }
 
     /// Moves the in-memory counters, for a change committed (or about to
-    /// be) to Postgres.
+    /// be) to Postgres. During a resync's read, also kept to add again.
     pub(super) fn counted(&self, counters: &Counters, micros: i64, tokens: i64) {
-        self.lock().mirror.add(counters, micros, tokens);
+        let mut inner = self.lock();
+        inner.mirror.add(counters, micros, tokens);
+        inner.keep_for_read(counters.entries(), micros, tokens);
+    }
+
+    /// Counts a strict hold in memory before its reservation commits, so
+    /// the next request on these counters sees it. Until its commit is
+    /// answered, every resync read adds it again on top (the read may or
+    /// may not include it: over, never under).
+    pub(super) fn count_hold(&self, counters: &Counters, micros: i64, tokens: i64) -> HoldTicket {
+        let mut inner = self.lock();
+        inner.mirror.add(counters, micros, tokens);
+        inner.keep_for_read(counters.entries(), micros, tokens);
+        let ticket = inner.next_hold;
+        inner.next_hold = inner.next_hold.wrapping_add(1);
+        inner.uncommitted.insert(
+            ticket,
+            Uncommitted {
+                counters: counters.entries().to_vec(),
+                micros,
+                tokens,
+            },
+        );
+        HoldTicket(ticket)
+    }
+
+    /// Nobody can say whether the hold's reservation committed: it may
+    /// still commit after any later read, so it stays among the unanswered
+    /// holds every resync adds again, counted in memory until restart (as
+    /// `docs/limitations.md` says of such a hold).
+    pub(super) fn hold_unanswered(&self, ticket: HoldTicket) {
+        let HoldTicket(_kept) = ticket;
+    }
+
+    /// The hold's reservation committed.
+    pub(super) fn hold_committed(&self, ticket: HoldTicket) {
+        self.lock().uncommitted.remove(&ticket.0);
+    }
+
+    /// The hold's reservation rolled back: it leaves memory.
+    pub(super) fn hold_rolled_back(&self, ticket: HoldTicket, counters: &Counters) {
+        let mut inner = self.lock();
+        if let Some(hold) = inner.uncommitted.remove(&ticket.0) {
+            inner.mirror.add(counters, -hold.micros, -hold.tokens);
+        }
+    }
+
+    /// The resync task has started: from now on loose admission may judge
+    /// by memory while the last resync is younger than `deadline`.
+    pub(super) fn start_resync(&self, deadline: Duration) {
+        self.lock().resync = Some(ResyncState {
+            deadline,
+            last: None,
+            during_read: None,
+            read_began: None,
+        });
+    }
+
+    /// A resync's read is about to start: keep every change from now on.
+    /// Returns whether a read may start: only while the store is up (the
+    /// copy otherwise holds buffered spend Postgres lacks).
+    pub(super) fn begin_resync_read(&self) -> bool {
+        let mut inner = self.lock();
+        if inner.health != Health::Up {
+            return false;
+        }
+        let Some(resync) = inner.resync.as_mut() else {
+            return false;
+        };
+        resync.during_read = Some(HashMap::new());
+        resync.read_began = Some(Instant::now());
+        // Holds counted before the read whose commit may land after it.
+        let holds: Vec<Uncommitted> = inner.uncommitted.values().cloned().collect();
+        for hold in holds {
+            inner.keep_for_read(&hold.counters, hold.micros, hold.tokens);
+        }
+        true
+    }
+
+    /// The read failed: forget the changes kept for it.
+    pub(super) fn abandon_resync_read(&self) {
+        if let Some(resync) = self.lock().resync.as_mut() {
+            resync.during_read = None;
+        }
+    }
+
+    /// A resync's read came back with `spent`, every counter of the
+    /// periods `starts` names: replaces the copy with it, plus the changes
+    /// made since the read began. Only while the store is up, or the copy
+    /// would lose buffered spend; returns whether it replaced the copy.
+    pub(super) fn finish_resync_read(
+        &self,
+        starts: PeriodStarts,
+        spent: impl IntoIterator<Item = (CounterKey, Spent)>,
+    ) -> bool {
+        let mut inner = self.lock();
+        let health = inner.health;
+        let Some(during) = inner
+            .resync
+            .as_mut()
+            .and_then(|resync| resync.during_read.take())
+        else {
+            return false;
+        };
+        if health != Health::Up {
+            return false;
+        }
+        inner.mirror.replace(starts, spent);
+        for (key, change) in during {
+            inner.mirror.add_to(key, change.micros, change.tokens);
+        }
+        if let Some(resync) = inner.resync.as_mut() {
+            resync.last = resync.read_began.take().or_else(|| Some(Instant::now()));
+        }
+        true
+    }
+
+    /// Whether the copy is fresh enough to admit loose requests from: a
+    /// resync replaced it within its deadline.
+    pub(super) fn resync_fresh(&self) -> bool {
+        self.lock().resync.as_ref().is_some_and(|resync| {
+            resync
+                .last
+                .is_some_and(|last| last.elapsed() <= resync.deadline)
+        })
     }
 
     /// Admits a request from memory: if the buffer has room for its writes
@@ -561,6 +777,7 @@ impl Outage {
         inner.buffer.push_back(entry);
         if inner.health == Health::Up {
             inner.health = Health::Recovering;
+            inner.spoil_resync_read();
             inner.down_since.get_or_insert_with(Instant::now);
             self.wake.notify_one();
         }
@@ -1153,5 +1370,221 @@ mod tests {
             .collect();
         assert_eq!(amounts, [1, 2]);
         assert_eq!(outage.buffered(), 0);
+    }
+
+    /// Alice's daily developer counter, as Postgres might report it.
+    fn alice_daily(micros: i64) -> (CounterKey, Spent) {
+        let starts = PeriodStarts::at(AT);
+        (
+            (
+                alice().membership_id,
+                Period::Daily,
+                starts.get(Period::Daily),
+            ),
+            Spent { micros, tokens: 0 },
+        )
+    }
+
+    #[test]
+    fn loose_never_judges_by_memory_without_a_resync_task() {
+        // Arrange
+        let outage = Outage::new(8);
+
+        // Act
+        outage.begin_resync_read();
+        let replaced = outage.finish_resync_read(PeriodStarts::at(AT), [alice_daily(9)]);
+
+        // Assert
+        assert!(!replaced);
+        assert!(!outage.resync_fresh());
+        assert_eq!(outage.stats().resync_age, None);
+    }
+
+    #[test]
+    fn a_resync_replaces_memory_with_postgres_and_is_fresh_until_its_deadline() {
+        // Arrange: memory counted 7 of this gateway's; Postgres has 50 from
+        // every gateway.
+        let outage = Outage::new(8);
+        outage.counted(&counters(), 7, 0);
+        outage.start_resync(Duration::from_millis(300));
+        let before = outage.resync_fresh();
+
+        // Act
+        outage.begin_resync_read();
+        let replaced = outage.finish_resync_read(PeriodStarts::at(AT), [alice_daily(50)]);
+        let fresh = outage.resync_fresh();
+        std::thread::sleep(Duration::from_millis(350));
+        let stale = outage.resync_fresh();
+
+        // Assert
+        assert!(!before, "not before the first resync");
+        assert!(replaced);
+        assert_eq!(daily_spent(&outage), 50);
+        assert!(fresh);
+        assert!(!stale, "past the deadline the copy is stale");
+        assert!(outage.stats().resync_age.is_some());
+    }
+
+    #[test]
+    fn a_change_made_during_the_read_is_added_on_top_of_it() {
+        // Arrange
+        let outage = Outage::new(8);
+        outage.start_resync(Duration::from_secs(60));
+        outage.begin_resync_read();
+
+        // Act: a settlement lands while the read is under way; the read may
+        // or may not include it, so it is added again (over, never under).
+        outage.counted(&counters(), 5, 0);
+        outage.finish_resync_read(PeriodStarts::at(AT), [alice_daily(50)]);
+        // The next read starts clean.
+        outage.begin_resync_read();
+        outage.finish_resync_read(PeriodStarts::at(AT), [alice_daily(55)]);
+
+        // Assert
+        assert_eq!(daily_spent(&outage), 55);
+    }
+
+    #[test]
+    fn a_change_made_during_the_read_is_added_once_after_it() {
+        // Arrange
+        let outage = Outage::new(8);
+        outage.start_resync(Duration::from_secs(60));
+        outage.begin_resync_read();
+        outage.counted(&counters(), 5, 0);
+
+        // Act
+        outage.finish_resync_read(PeriodStarts::at(AT), [alice_daily(50)]);
+
+        // Assert
+        assert_eq!(daily_spent(&outage), 55);
+    }
+
+    #[test]
+    fn a_resync_replaces_nothing_unless_the_store_is_up() {
+        // Arrange: down, with a buffered hold of 7 that Postgres lacks.
+        let outage = Outage::new(8);
+        outage.start_resync(Duration::from_secs(60));
+        outage.counted(&counters(), 7, 0);
+        outage.mark_down(&"down");
+
+        // Act
+        outage.begin_resync_read();
+        let replaced = outage.finish_resync_read(PeriodStarts::at(AT), [alice_daily(0)]);
+
+        // Assert
+        assert!(!replaced);
+        assert_eq!(daily_spent(&outage), 7);
+        assert!(!outage.resync_fresh());
+    }
+
+    #[test]
+    fn an_abandoned_read_keeps_no_changes() {
+        // Arrange
+        let outage = Outage::new(8);
+        outage.start_resync(Duration::from_secs(60));
+        outage.begin_resync_read();
+        outage.counted(&counters(), 5, 0);
+        outage.abandon_resync_read();
+
+        // Act: the next read starts after the change and includes it.
+        outage.begin_resync_read();
+        outage.finish_resync_read(PeriodStarts::at(AT), [alice_daily(50)]);
+
+        // Assert
+        assert_eq!(daily_spent(&outage), 50);
+    }
+
+    #[test]
+    fn a_hold_counted_before_the_read_and_committed_after_it_is_kept() {
+        // Arrange: a strict hold of 7 is counted, its commit not answered,
+        // when the read starts; Postgres's answer doesn't include it.
+        let outage = Outage::new(8);
+        outage.start_resync(Duration::from_secs(60));
+        let hold = outage.count_hold(&counters(), 7, 0);
+        outage.begin_resync_read();
+
+        // Act: the commit lands after the read's snapshot.
+        outage.hold_committed(hold);
+        outage.finish_resync_read(PeriodStarts::at(AT), [alice_daily(50)]);
+
+        // Assert
+        assert_eq!(daily_spent(&outage), 57);
+    }
+
+    #[test]
+    fn a_decrease_during_the_read_is_never_added_twice() {
+        // Arrange: Postgres already shows a settlement that gave 5 back.
+        let outage = Outage::new(8);
+        outage.start_resync(Duration::from_secs(60));
+        outage.counted(&counters(), 50, 0);
+        outage.begin_resync_read();
+
+        // Act
+        outage.counted(&counters(), -5, 0);
+        outage.finish_resync_read(PeriodStarts::at(AT), [alice_daily(45)]);
+
+        // Assert: 45, not 40.
+        assert_eq!(daily_spent(&outage), 45);
+    }
+
+    #[test]
+    fn a_rolled_back_hold_leaves_memory_once() {
+        // Arrange
+        let outage = Outage::new(8);
+        let hold = outage.count_hold(&counters(), 7, 0);
+
+        // Act
+        outage.hold_rolled_back(hold, &counters());
+
+        // Assert
+        assert_eq!(daily_spent(&outage), 0);
+        assert!(outage.lock().uncommitted.is_empty());
+    }
+
+    #[test]
+    fn a_read_during_which_the_store_left_up_replaces_nothing() {
+        // Arrange: a read starts; the store goes down, an outage hold of 7
+        // is admitted from memory and buffered, the buffer replays and the
+        // store is up again, all before the read answers without the hold.
+        let outage = Outage::new(8);
+        outage.start_resync(Duration::from_secs(60));
+        outage.counted(&counters(), 50, 0);
+        assert!(outage.begin_resync_read());
+        outage.mark_down(&"down");
+        outage
+            .admit(
+                &check(1_000),
+                Enforcement::Strict,
+                charge(7),
+                Some(hold(ticket(7, true))),
+            )
+            .expect("admitted from memory");
+        outage.recovering();
+        let entry = outage.next().expect("the buffered hold");
+        outage.replayed();
+        drop(entry);
+        let up = outage.try_up();
+
+        // Act
+        let replaced = outage.finish_resync_read(PeriodStarts::at(AT), [alice_daily(50)]);
+
+        // Assert
+        assert!(up);
+        assert!(!replaced, "the read is spoiled");
+        assert_eq!(daily_spent(&outage), 57, "the hold stays counted");
+    }
+
+    #[test]
+    fn a_read_never_starts_unless_the_store_is_up() {
+        // Arrange
+        let outage = Outage::new(8);
+        outage.start_resync(Duration::from_secs(60));
+        outage.mark_down(&"down");
+
+        // Act
+        let began = outage.begin_resync_read();
+
+        // Assert
+        assert!(!began);
     }
 }

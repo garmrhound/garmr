@@ -1,0 +1,199 @@
+//! The spend resync (milestone 5a, ADR 0007 point 2): about once a second,
+//! each gateway rereads every current spend counter from Postgres into its
+//! in-memory copy ([`Outage`]), so it sees what the other gateways on the
+//! same database have spent, and writes its heartbeat in the same statement.
+//!
+//! While the last resync is fresh (younger than [`STALE_AFTER`] intervals),
+//! the soft cap (`loose`) admits from memory, with no Postgres on its
+//! request path; past that it asks Postgres again, as before. A failed or
+//! slow resync therefore only sends loose admission back to Postgres. The
+//! hard cap (`strict`) is unchanged: it still reserves in Postgres.
+//!
+//! **What the copy may miss.** A gateway sees another's spend at most one
+//! resync later (plus the read's own time), so with several gateways the
+//! soft cap can be passed by what the others admit in that window, on top
+//! of what is in flight, as `docs/limitations.md` says. A change this
+//! gateway makes while a read is under way is added again on top of it:
+//! over-counted until the next resync, never under.
+//!
+//! **Heartbeat.** The same statement upserts this gateway's row in
+//! `gateway_heartbeats` (last seen on Postgres's clock) and deletes rows
+//! unseen for a week. Two-zone strict (5a slice 3) reads them.
+//!
+//! The resync never changes `/readyz`: a store outage doesn't make a
+//! gateway unready. Its age is the gauge `garmr_spend_resync_age_seconds`.
+
+use std::{sync::Arc, time::Duration};
+
+use sqlx::{PgPool, postgres::PgPoolOptions};
+use time::{Date, UtcDateTime};
+use tokio::task::JoinHandle;
+use uuid::Uuid;
+
+use super::{PgStore, counters::Spent, outage::Outage};
+use crate::period::{Period, PeriodStarts};
+
+/// The copy is stale, and loose admission asks Postgres, once the last
+/// resync is older than this many intervals.
+pub const STALE_AFTER: u32 = 3;
+/// The resync's own connections: one, so it never takes the gateway's.
+const RESYNC_CONNECTIONS: u32 = 1;
+/// The longest one resync may take, at the least; an interval longer than
+/// this bounds it instead.
+const MIN_RESYNC_TIMEOUT: Duration = Duration::from_secs(1);
+/// The client waits this much longer than the server-side timeout.
+const CLIENT_MARGIN: Duration = Duration::from_millis(50);
+
+/// Abandons the read under way when dropped (see [`SpendResync::once`]).
+struct ReadGuard<'a>(&'a Outage);
+
+impl Drop for ReadGuard<'_> {
+    fn drop(&mut self) {
+        self.0.abandon_resync_read();
+    }
+}
+
+/// Rereads every gateway's spend into this gateway's memory, and keeps its
+/// heartbeat. [`SpendResync::spawn`] runs it.
+pub struct SpendResync {
+    pool: PgPool,
+    outage: Arc<Outage>,
+    gateway: Uuid,
+    interval: Duration,
+}
+
+impl SpendResync {
+    /// A resync for `outage`'s copy every `interval` (from now on, loose
+    /// admission may judge by that copy once a read has replaced it), on a one-connection
+    /// pool of its own on `store`'s database (connects lazily). The gateway
+    /// gets a new id.
+    #[must_use]
+    pub fn new(store: &PgStore, outage: Arc<Outage>, interval: Duration) -> Self {
+        let timeout = interval.max(MIN_RESYNC_TIMEOUT);
+        let options = (*store.pool().connect_options())
+            .clone()
+            .options([("statement_timeout", format!("{}ms", timeout.as_millis()))]);
+        let pool = PgPoolOptions::new()
+            .max_connections(RESYNC_CONNECTIONS)
+            .acquire_timeout(timeout)
+            .connect_lazy_with(options);
+        outage.start_resync(interval * STALE_AFTER);
+        Self {
+            pool,
+            outage,
+            gateway: Uuid::new_v4(),
+            interval,
+        }
+    }
+
+    /// This gateway's id in `gateway_heartbeats`.
+    #[must_use]
+    pub fn gateway_id(&self) -> Uuid {
+        self.gateway
+    }
+
+    /// How long one resync may take.
+    fn timeout(&self) -> Duration {
+        self.interval.max(MIN_RESYNC_TIMEOUT)
+    }
+
+    /// One resync: the heartbeat, then the copy replaced, unless the store
+    /// isn't up (the copy then holds buffered spend Postgres lacks). Returns
+    /// whether it replaced the copy. Run by the task; public for tests.
+    ///
+    /// # Errors
+    ///
+    /// Any database error, or a read past the timeout (as `PoolTimedOut`).
+    #[doc(hidden)]
+    pub async fn once(&self) -> Result<bool, sqlx::Error> {
+        let starts = PeriodStarts::at(UtcDateTime::now());
+        let (periods, dates): (Vec<&str>, Vec<Date>) = Period::ALL
+            .iter()
+            .map(|&period| (period.as_str(), starts.get(period)))
+            .unzip();
+        if !self.outage.begin_resync_read() {
+            return Ok(false);
+        }
+        // Forgets the changes kept for the read if it fails, or if this
+        // future is dropped (the task aborted) before it finishes.
+        let read_guard = ReadGuard(&self.outage);
+        let read = sqlx::query_as::<_, (Uuid, String, Date, i64, i64)>(
+            "WITH beat AS (
+                 INSERT INTO gateway_heartbeats (gateway_id) VALUES ($3)
+                 ON CONFLICT (gateway_id) DO UPDATE
+                     SET last_seen = greatest(now(), gateway_heartbeats.last_seen)
+             ), gone AS (
+                 DELETE FROM gateway_heartbeats
+                 WHERE last_seen < now() - interval '7 days' AND gateway_id <> $3
+             )
+             SELECT subject_id, period, period_start, spent_micros, spent_tokens
+             FROM spend_counters
+             WHERE period_start >= (SELECT min(d) FROM unnest($2::date[]) AS d)
+               AND (period, period_start) IN (SELECT * FROM unnest($1::text[], $2::date[]))",
+        )
+        .bind(&periods)
+        .bind(&dates)
+        .bind(self.gateway)
+        .fetch_all(&self.pool);
+        // A little longer than the server's own statement timeout, so the
+        // server ends the statement first and the connection stays usable.
+        let rows = match tokio::time::timeout(self.timeout() + CLIENT_MARGIN, read).await {
+            Ok(Ok(rows)) => rows,
+            Ok(Err(error)) => return Err(error),
+            Err(_) => return Err(sqlx::Error::PoolTimedOut),
+        };
+        std::mem::forget(read_guard);
+        Ok(self.outage.finish_resync_read(
+            starts,
+            rows.into_iter()
+                .filter_map(|(subject, period, start, micros, tokens)| {
+                    let period = Period::from_stored(&period)?;
+                    Some(((subject, period, start), Spent { micros, tokens }))
+                }),
+        ))
+    }
+
+    /// Runs the resync every interval until the handle is dropped. Loose
+    /// admission judges by memory only from the first resync that succeeds.
+    #[must_use]
+    pub fn spawn(self) -> ResyncHandle {
+        let task = tokio::spawn(async move {
+            let mut tick = tokio::time::interval(self.interval);
+            tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            let mut failing = false;
+            loop {
+                tick.tick().await;
+                match self.once().await {
+                    Ok(_) if failing => {
+                        failing = false;
+                        tracing::info!("spend resync working again");
+                    }
+                    Ok(_) => {}
+                    Err(error) if !failing => {
+                        failing = true;
+                        tracing::warn!(
+                            %error,
+                            "spend resync failed: the soft cap asks Postgres per request \
+                             until it works again"
+                        );
+                    }
+                    Err(_) => {}
+                }
+            }
+        });
+        ResyncHandle { task }
+    }
+}
+
+/// The running resync. Dropping it stops the task; the copy then goes
+/// stale and loose admission asks Postgres again.
+#[derive(Debug)]
+pub struct ResyncHandle {
+    task: JoinHandle<()>,
+}
+
+impl Drop for ResyncHandle {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}

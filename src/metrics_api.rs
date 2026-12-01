@@ -123,6 +123,7 @@ fn gauges(state: &MetricsState) -> Gauges {
         settle_in_flight: count(stats.settle_in_flight),
         settle_high_water: count(stats.settle_high_water),
         snapshot_age_seconds,
+        spend_resync_age_seconds: stats.resync_age.map(|age| age.as_secs_f64()),
     }
 }
 

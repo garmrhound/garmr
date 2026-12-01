@@ -114,6 +114,9 @@ catalog = "anthropic"
 # How long a request's budget check may take (10 to 10000 ms) before the
 # budget store counts as unavailable.
 # reserve_timeout_ms = 250
+# How often each gateway rereads every gateway's spend into memory (100 to
+# 60000 ms). The soft cap (loose) admits from that copy while it is fresh.
+# spend_resync_interval_ms = 1000
 # Settlements (the real cost of finished requests) waiting to be written
 # (64 to 1000000; about 1 KB each). Requests in flight count against it too:
 # past three quarters, new requests get 503 until the writer catches up, so

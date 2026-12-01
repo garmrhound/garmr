@@ -36,6 +36,9 @@ pub struct Gauges {
     pub settle_in_flight: u64,
     pub settle_high_water: u64,
     pub snapshot_age_seconds: f64,
+    /// Seconds since the spend resync last replaced the in-memory
+    /// counters; `None` before the first, or with no resync (ephemeral).
+    pub spend_resync_age_seconds: Option<f64>,
 }
 
 /// The whole scrape: every counter, then the live gauges.
@@ -109,6 +112,15 @@ pub fn render(metrics: &Metrics, gauges: &Gauges) -> String {
             gauge(&mut out, name, help, Value::Int(value));
         }
     }
+    if let Some(age) = gauges.spend_resync_age_seconds {
+        gauge(
+            &mut out,
+            "garmr_spend_resync_age_seconds",
+            "Seconds since this gateway last reread every gateway's spend from Postgres; \
+             the soft cap asks Postgres per request once it passes three resync intervals.",
+            Value::Float(age),
+        );
+    }
     gauge(
         &mut out,
         "garmr_snapshot_age_seconds",
@@ -138,6 +150,7 @@ mod tests {
             settle_in_flight: 2,
             settle_high_water: 12_288,
             snapshot_age_seconds: 4.0,
+            spend_resync_age_seconds: Some(0.5),
         };
 
         // Act
@@ -155,6 +168,7 @@ mod tests {
             "garmr_settle_in_flight 2\n",
             "garmr_settle_high_water 12288\n",
             "garmr_snapshot_age_seconds 4\n",
+            "garmr_spend_resync_age_seconds 0.5\n",
             "garmr_store_mode{mode=\"durable\"} 1\n",
             "# TYPE garmr_requests_total counter\n",
         ] {
@@ -171,6 +185,7 @@ mod tests {
         // Assert
         assert!(!text.contains("garmr_store_health"));
         assert!(!text.contains("garmr_store_mode"));
+        assert!(!text.contains("garmr_spend_resync_age_seconds"));
         assert!(text.contains("garmr_snapshot_age_seconds 0\n"));
     }
 }

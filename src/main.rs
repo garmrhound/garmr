@@ -31,7 +31,8 @@ use garmr::{
     shutdown::{self, ShutdownClock},
     single_port,
     store::{
-        HoldReaper, Outage, PgBudgetGate, PgStore, PoolSettings, Refresher, ledger, memory_store,
+        HoldReaper, Outage, PgBudgetGate, PgStore, PoolSettings, Refresher, SpendResync, ledger,
+        memory_store,
     },
     store_mode::StoreMode,
 };
@@ -176,6 +177,10 @@ async fn run_durable(
         None => reaper,
     };
     let _reaper = reaper.spawn();
+    // Rereads every gateway's spend into memory about once a second, so the
+    // soft cap admits without asking Postgres; stopped when `run` returns.
+    let _resync =
+        SpendResync::new(&store, Arc::clone(&outage), database.spend_resync_interval).spawn();
     if let Some(metrics) = &metrics {
         outage.attach_metrics(Arc::clone(metrics));
         cache.attach_metrics(Arc::clone(metrics));
