@@ -5,7 +5,8 @@
 # in CI. It runs against scripts/stub-upstream.py, a fake provider: no real
 # API, no key, no cost. Until it is re-recorded, assets/demo.gif is still the
 # earlier two-beat recording, not this tape's. Re-record it from the
-# repository root (VHS 0.8 or later, for Wait):
+# repository root with VHS 0.9.0 or later (Wait arrived in 0.9.0); the
+# commit that adds the GIF names the exact VHS version it was recorded with:
 #
 #   cargo build --release && vhs scripts/demo.tape
 #

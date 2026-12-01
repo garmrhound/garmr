@@ -1,8 +1,9 @@
 #!/usr/bin/env bash
 # Garmr's demo, in five beats, against scripts/stub-upstream.py: no real
 # provider, no key, no cost. Every command it shows is the one it runs, with
-# the generated key, the scratch directory and the ports left as variables
-# ($KEY, $WORK, $PORT, $GW, $STUB), and every other line is that command's
+# the generated key, the scratch directory, the ports, the binary and the
+# burst's sizes left as variables ($KEY, $WORK, $PORT, $GW, $GARMR_BIN,
+# $BURST, $BEFORE), and every other line is that command's
 # real output (or a caption). It exits 1 the moment any beat's output is not
 # what the demo says it is, so it can't drift from the product (a test,
 # tests/it/stub_upstream/demo.rs, runs it in CI). scripts/demo.tape records
