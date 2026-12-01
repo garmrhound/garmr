@@ -14,7 +14,7 @@ use std::{
         Mutex, MutexGuard, PoisonError,
         atomic::{AtomicU64, Ordering},
     },
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use super::exposition::{Exposition, HistogramSample, Kind, Value};
@@ -160,6 +160,39 @@ impl Event {
     }
 }
 
+/// Why a hold reaper pass stopped short: the `reason` label of
+/// `garmr_reaper_pass_failures_total`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReaperFailure {
+    /// Its index couldn't be checked or built (a role that may not create
+    /// it, a build Postgres cancelled).
+    Index,
+    /// A read timed out even at its smallest window.
+    Timeout,
+    /// A read or a settle failed for any other reason (a lost connection,
+    /// a row the ledger refused).
+    Read,
+}
+
+impl ReaperFailure {
+    /// In declaration order, so a variant's index is `self as usize`.
+    pub const ALL: [Self; 3] = [Self::Index, Self::Timeout, Self::Read];
+
+    /// The `reason` label.
+    #[must_use]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Index => "index",
+            Self::Timeout => "timeout",
+            Self::Read => "read",
+        }
+    }
+
+    fn index(self) -> usize {
+        self as usize
+    }
+}
+
 /// The labels of one request's series, already safe and bounded: the
 /// provider and model from [`super::ModelLabels`], the team and member
 /// (`developer` here, the schema's name for it) from the snapshot.
@@ -215,7 +248,9 @@ impl SpendKey {
     }
 }
 
-/// Every counter, gauge-free: the live gauges are read at scrape time.
+/// Every counter. The live gauges are read at scrape time (`super::render`),
+/// except the hold reaper's lag, kept here because the reaper task shares
+/// nothing else with a scrape.
 pub struct Metrics {
     per_developer: bool,
     max_series: usize,
@@ -226,6 +261,12 @@ pub struct Metrics {
     unpriced: Mutex<BTreeMap<String, u64>>,
     refusals: [AtomicU64; Refusal::ALL.len()],
     events: [AtomicU64; Event::ALL.len()],
+    /// Strict holds the reaper settled at their estimate (`hold_expired`).
+    holds_expired: AtomicU64,
+    reaper_failures: [AtomicU64; ReaperFailure::ALL.len()],
+    /// When the hold reaper last read up to its cut-off, or started; `None`
+    /// with no reaper (ephemeral mode, tests).
+    reaper_caught_up: Mutex<Option<Instant>>,
     admission: Histogram,
     request_duration: Histogram,
 }
@@ -256,6 +297,9 @@ impl Metrics {
             unpriced: Mutex::default(),
             refusals: Default::default(),
             events: Default::default(),
+            holds_expired: AtomicU64::new(0),
+            reaper_failures: Default::default(),
+            reaper_caught_up: Mutex::new(None),
             admission: Histogram::new(ADMISSION_BOUNDS),
             request_duration: Histogram::new(REQUEST_BOUNDS),
         }
@@ -324,6 +368,28 @@ impl Metrics {
         self.events[event.index()].fetch_add(1, Ordering::Relaxed);
     }
 
+    /// `count` strict holds settled at their estimate by the reaper.
+    pub fn holds_expired(&self, count: usize) {
+        let count = u64::try_from(count).unwrap_or(u64::MAX);
+        self.holds_expired.fetch_add(count, Ordering::Relaxed);
+    }
+
+    /// A hold reaper pass that stopped short.
+    pub fn reaper_failed(&self, failure: ReaperFailure) {
+        self.reaper_failures[failure.index()].fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// A hold reaper exists: its lag counts from now until its first pass
+    /// reads up to the cut-off. A second call changes nothing.
+    pub fn reaper_started(&self) {
+        lock(&self.reaper_caught_up).get_or_insert_with(Instant::now);
+    }
+
+    /// A hold reaper pass read the ledger up to its cut-off.
+    pub fn reaper_caught_up(&self) {
+        *lock(&self.reaper_caught_up) = Some(Instant::now());
+    }
+
     pub fn admission_took(&self, took: Duration) {
         self.admission.observe(took);
     }
@@ -371,6 +437,7 @@ impl Metrics {
             let count = self.events[event.index()].load(Ordering::Relaxed);
             out.family(name, Kind::Counter, help, [(vec![], Value::Int(count))]);
         }
+        self.write_reaper(out);
         out.histogram(
             "garmr_admission_duration_seconds",
             "Time to admit or refuse a request (the budget check).",
@@ -381,6 +448,38 @@ impl Metrics {
             "Time from request to the end of the response, streams included.",
             &self.request_duration.sample(),
         );
+    }
+
+    fn write_reaper(&self, out: &mut Exposition) {
+        out.family(
+            "garmr_holds_expired_total",
+            Kind::Counter,
+            "Strict holds the reaper settled at their estimate after they outlived their \
+             lifetime with no settlement (hold_expired).",
+            [(
+                vec![],
+                Value::Int(self.holds_expired.load(Ordering::Relaxed)),
+            )],
+        );
+        out.family(
+            "garmr_reaper_pass_failures_total",
+            Kind::Counter,
+            "Hold reaper passes that stopped short, by reason; the ledger they didn't read is \
+             read again at the next pass.",
+            ReaperFailure::ALL.map(|failure| {
+                let count = self.reaper_failures[failure.index()].load(Ordering::Relaxed);
+                (vec![("reason", failure.as_str())], Value::Int(count))
+            }),
+        );
+        if let Some(since) = *lock(&self.reaper_caught_up) {
+            out.family(
+                "garmr_reaper_behind_seconds",
+                Kind::Gauge,
+                "Seconds since the hold reaper last read the ledger up to its cut-off (or \
+                 started); a pass a minute keeps it under about a minute.",
+                [(vec![], Value::Float(since.elapsed().as_secs_f64()))],
+            );
+        }
     }
 
     fn write_spend(&self, out: &mut Exposition) {
@@ -690,12 +789,69 @@ mod tests {
     }
 
     #[test]
+    fn the_reaper_s_counters_are_written_from_the_first_scrape() {
+        // Arrange
+        let metrics = Metrics::new(false);
+
+        // Act
+        let before = scrape(&metrics);
+        metrics.holds_expired(3);
+        metrics.holds_expired(0);
+        metrics.reaper_failed(ReaperFailure::Timeout);
+        let after = scrape(&metrics);
+
+        // Assert
+        assert!(before.contains("garmr_holds_expired_total 0\n"), "{before}");
+        for failure in ReaperFailure::ALL {
+            assert!(
+                before.contains(&format!(
+                    "garmr_reaper_pass_failures_total{{reason=\"{}\"}} 0\n",
+                    failure.as_str()
+                )),
+                "{failure:?} in\n{before}"
+            );
+        }
+        assert!(after.contains("garmr_holds_expired_total 3\n"), "{after}");
+        assert!(after.contains("garmr_reaper_pass_failures_total{reason=\"timeout\"} 1\n"));
+        assert!(after.contains("garmr_reaper_pass_failures_total{reason=\"read\"} 0\n"));
+    }
+
+    /// The value of the reaper's lag gauge in `text`, if written.
+    fn behind(text: &str) -> Option<f64> {
+        text.lines()
+            .find_map(|line| line.strip_prefix("garmr_reaper_behind_seconds "))
+            .map(|value| value.parse().expect("a number"))
+    }
+
+    #[test]
+    fn the_reaper_s_lag_is_written_only_once_a_reaper_starts_and_resets_when_it_catches_up() {
+        // Arrange
+        let metrics = Metrics::new(false);
+        assert_eq!(behind(&scrape(&metrics)), None, "no reaper, no gauge");
+
+        // Act: started, then a while with no complete pass.
+        metrics.reaper_started();
+        std::thread::sleep(Duration::from_millis(30));
+        metrics.reaper_started();
+        let lagging = behind(&scrape(&metrics)).expect("written once started");
+        metrics.reaper_caught_up();
+        let caught_up = behind(&scrape(&metrics)).expect("still written");
+
+        // Assert: a second start doesn't reset it; catching up does.
+        assert!(lagging >= 0.03, "{lagging}");
+        assert!(caught_up < lagging, "{caught_up} < {lagging}");
+    }
+
+    #[test]
     fn every_variant_s_index_is_its_place_in_all() {
         for (place, reason) in Refusal::ALL.iter().enumerate() {
             assert_eq!(reason.index(), place, "{reason:?}");
         }
         for (place, event) in Event::ALL.iter().enumerate() {
             assert_eq!(event.index(), place, "{event:?}");
+        }
+        for (place, failure) in ReaperFailure::ALL.iter().enumerate() {
+            assert_eq!(failure.index(), place, "{failure:?}");
         }
     }
 

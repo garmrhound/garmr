@@ -9,6 +9,7 @@ All notable changes to Garmr are listed here. The format follows [Keep a Changel
 ### Added
 
 - The hold reaper. A strict hold whose settlement never arrives (the gateway crashed, or the settlement was lost and logged) is settled in the ledger at its estimate once it is 24 hours old, flagged `hold_expired`, so every strict hold it reads ends with exactly one settle. Counters don't move. Every instance runs it once a minute on a connection of its own, while its store is up; the first builds the BRIN index on `ledger_entries.at` it reads through, concurrently, at runtime. Holds already more than 8 days old at the upgrade stay open. See `docs/operations.md`, "Expired holds".
+- The hold reaper on `/metrics`: `garmr_holds_expired_total`, `garmr_reaper_pass_failures_total{reason}` (`index`, `timeout`, `read`) and the gauge `garmr_reaper_behind_seconds`, so a reaper that stops making progress shows as a growing gauge, not only as a warning a minute. Each failure stage logs its own warning, and a failed read checks the index again, so one dropped after it was built is rebuilt.
 
 ### Changed
 
