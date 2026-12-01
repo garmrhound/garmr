@@ -63,3 +63,14 @@ jobs:
           path: assets/demo.gif
           if-no-files-found: error
           retention-days: 14
+      # The checksum ties a committed GIF to this run. The base64 copy is
+      # for a reader who can fetch the job's log but not the artifact
+      # storage it redirects to (the sandbox that commits the GIF).
+      - name: Print the GIF's checksum, then the GIF as base64
+        run: |
+          sha256sum assets/demo.gif
+          echo "::group::assets/demo.gif as base64"
+          echo "BEGIN-DEMO-GIF"
+          base64 -w 76 assets/demo.gif
+          echo "END-DEMO-GIF"
+          echo "::endgroup::"
