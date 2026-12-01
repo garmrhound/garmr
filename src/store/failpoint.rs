@@ -1,13 +1,14 @@
 //! Failure injection for the settlement guarantee's tests: a plan that
-//! fails one await point of one gate instance, once.
+//! fails chosen await points of one gate or one writer, each once.
 //!
 //! Compiled only with the `failpoints` feature, which the crate's own
 //! dev-dependency turns on for tests; a release build has [`Failpoints`] as
 //! an empty type whose [`Failpoints::hit`] always passes. The plan belongs
-//! to one gate (`PgBudgetGate::with_failpoints`), never to the process, so
-//! the other tests in `tests/it`, which share one process, never see it.
+//! to one gate (`PgBudgetGate::with_failpoints`) or one writer
+//! (`ledger_with_failpoints`), never to the process, so the other tests in
+//! `tests/it`, which share one process, never see it.
 
-/// An await point of admission that a test can make fail.
+/// An await point of admission or settlement that a test can make fail.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Failpoint {
     /// Waiting for a pool connection.
@@ -26,6 +27,30 @@ pub enum Failpoint {
     /// Asking another connection whether an unanswered `COMMIT` went
     /// through.
     AdmitLookup,
+    /// One settlement's `BEGIN` (`ledger::write`).
+    SettleBegin,
+    /// A loose ticket's zero `reserve`, written with its settle.
+    SettleLooseReserve,
+    /// The `settle` entry.
+    SettleInsert,
+    /// Locking the spend counters the settlement moves.
+    SettleLock,
+    /// Moving the counters by `final − held`.
+    SettleCount,
+    /// The `COMMIT`, never sent: Postgres rolls the settlement back.
+    SettleCommitUnsent,
+    /// The `COMMIT`, sent and applied, its answer lost.
+    SettleCommitAnswerLost,
+    /// A batch's `BEGIN` (`batch::write_batch`).
+    BatchBegin,
+    /// A batch's `settle` entries.
+    BatchInsert,
+    /// A batch's counter moves.
+    BatchCount,
+    /// A batch's `COMMIT`, never sent.
+    BatchCommitUnsent,
+    /// A batch's `COMMIT`, sent and applied, its answer lost.
+    BatchCommitAnswerLost,
 }
 
 impl Failpoint {
@@ -38,6 +63,26 @@ impl Failpoint {
         Failpoint::AdmitCommitUnsent,
         Failpoint::AdmitCommitAnswerLost,
         Failpoint::AdmitLookup,
+    ];
+
+    /// Every point of one strict settlement's write, in order (a loose
+    /// one also reaches [`Failpoint::SettleLooseReserve`] after `BEGIN`).
+    pub const SETTLE: [Failpoint; 6] = [
+        Failpoint::SettleBegin,
+        Failpoint::SettleInsert,
+        Failpoint::SettleLock,
+        Failpoint::SettleCount,
+        Failpoint::SettleCommitUnsent,
+        Failpoint::SettleCommitAnswerLost,
+    ];
+
+    /// Every point of a strict batch's write, in order.
+    pub const BATCH: [Failpoint; 5] = [
+        Failpoint::BatchBegin,
+        Failpoint::BatchInsert,
+        Failpoint::BatchCount,
+        Failpoint::BatchCommitUnsent,
+        Failpoint::BatchCommitAnswerLost,
     ];
 }
 

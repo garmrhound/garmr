@@ -9,6 +9,7 @@ use crate::control::fixtures;
 mod detail;
 mod failpoints;
 mod reaper;
+mod settle_failpoints;
 mod unpriced;
 
 use std::{sync::Arc, time::Duration};

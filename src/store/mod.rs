@@ -31,6 +31,8 @@ use sqlx::{
 
 pub use failpoint::{Failpoint, Failpoints};
 pub use gate::PgBudgetGate;
+#[cfg(feature = "failpoints")]
+pub use ledger::ledger_with_failpoints;
 pub use ledger::{LedgerSink, ledger, ledger_with_timing};
 pub use memory::{MemoryBudgetGate, MemorySink, memory_store};
 pub use outage::{Health, MIN_OUTAGE_BUFFER, Outage, OutageStats};

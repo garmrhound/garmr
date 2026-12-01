@@ -33,7 +33,12 @@ use time::UtcOffset;
 use tokio::sync::mpsc::{self, error::TrySendError};
 
 use super::{
-    PgStore, counters::Counters, detail::usage_detail, outage::Outage, timing::WriterTiming,
+    PgStore,
+    counters::Counters,
+    detail::usage_detail,
+    failpoint::{Failpoint, Failpoints},
+    outage::Outage,
+    timing::WriterTiming,
     writer::LedgerWriter,
 };
 use crate::{
@@ -110,6 +115,31 @@ pub fn ledger_with_timing(
     outage: Arc<Outage>,
     timing: WriterTiming,
 ) -> (LedgerSink, LedgerWriter) {
+    spawn_ledger(store, capacity, outage, timing, Failpoints::default())
+}
+
+/// As [`ledger_with_timing`], with a writer that fails the points
+/// `failpoints` plans (tests only).
+#[cfg(feature = "failpoints")]
+#[doc(hidden)]
+#[must_use]
+pub fn ledger_with_failpoints(
+    store: PgStore,
+    capacity: usize,
+    outage: Arc<Outage>,
+    timing: WriterTiming,
+    failpoints: Failpoints,
+) -> (LedgerSink, LedgerWriter) {
+    spawn_ledger(store, capacity, outage, timing, failpoints)
+}
+
+fn spawn_ledger(
+    store: PgStore,
+    capacity: usize,
+    outage: Arc<Outage>,
+    timing: WriterTiming,
+    failpoints: Failpoints,
+) -> (LedgerSink, LedgerWriter) {
     let (queue, receiver) = mpsc::channel(capacity.max(1));
     let queued = Arc::new(AtomicUsize::new(0));
     outage.watch_settle_queue(Arc::clone(&queued), capacity.max(1));
@@ -119,6 +149,7 @@ pub fn ledger_with_timing(
         Arc::clone(&outage),
         Arc::clone(&queued),
         timing.floored(),
+        failpoints,
     );
     (
         LedgerSink {
@@ -220,23 +251,29 @@ pub(super) fn lost(outage: &Outage, pending: &Pending, why: &'static str) {
 
 /// Writes one settlement in one transaction, opened by `begin` (the
 /// writer's, with its timeouts). Returns whether it was new (a replay
-/// writes nothing and moves no counter).
+/// writes nothing and moves no counter). `failpoints` is empty outside
+/// the settlement guarantee's tests.
 pub(super) async fn write(
     store: &PgStore,
     begin: &str,
     pending: &Pending,
+    failpoints: &Failpoints,
 ) -> Result<bool, sqlx::Error> {
+    failpoints.hit(Failpoint::SettleBegin)?;
     let mut tx = store.pool().begin_with(AssertSqlSafe(begin)).await?;
     let admission = &pending.admission;
     if admission.enforcement == Enforcement::Loose {
+        failpoints.hit(Failpoint::SettleLooseReserve)?;
         insert_loose_reserve(&mut tx, pending).await?;
     }
+    failpoints.hit(Failpoint::SettleInsert)?;
     if insert_settle(&mut tx, pending).await? == 0 {
         // Already settled: a replay changes nothing.
         tx.rollback().await?;
         return Ok(false);
     }
     let counters = pending.counters();
+    failpoints.hit(Failpoint::SettleLock)?;
     let spent = counters.lock(&mut tx).await?;
     let (micros, tokens) = pending.delta();
     if spent.would_go_negative(micros, tokens) {
@@ -247,9 +284,33 @@ pub(super) async fn write(
             "a settlement would take a spend counter below zero; stopping it at zero"
         );
     }
+    failpoints.hit(Failpoint::SettleCount)?;
     counters.add(&mut tx, micros, tokens).await?;
-    tx.commit().await?;
+    commit(
+        tx,
+        failpoints,
+        Failpoint::SettleCommitUnsent,
+        Failpoint::SettleCommitAnswerLost,
+    )
+    .await?;
     Ok(true)
+}
+
+/// Commits `tx`, unless the plan fails `unsent` (the connection dies before
+/// the `COMMIT` leaves, so Postgres rolls it back) or `answer_lost` (it
+/// commits, and its answer never arrives).
+pub(super) async fn commit(
+    tx: Transaction<'static, Postgres>,
+    failpoints: &Failpoints,
+    unsent: Failpoint,
+    answer_lost: Failpoint,
+) -> Result<(), sqlx::Error> {
+    if let Err(injected) = failpoints.hit(unsent) {
+        drop(tx);
+        return Err(injected);
+    }
+    tx.commit().await?;
+    failpoints.hit(answer_lost)
 }
 
 /// A loose ticket's `reserve`, written with its settle: amount zero, the

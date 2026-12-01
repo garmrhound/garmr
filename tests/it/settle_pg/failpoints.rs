@@ -4,16 +4,20 @@
 //! or, if nobody is left to settle it, by the reaper.
 //!
 //! Each test fails one point of one gate instance (`Failpoints`, a
-//! test-only feature), so no other test in this process sees it. These run
-//! under `on_store_unavailable = "block"`, so a failure refuses; under
-//! `allow` the request is admitted from memory and its hold replayed (the
-//! outage tests), which the next part of this work injects into as well.
+//! test-only feature), so no other test in this process sees it. Under
+//! `on_store_unavailable = "block"` a failure refuses; under `allow` the
+//! request is admitted from memory, its hold buffered, and the writer
+//! replays the hold and then the settlement once the store answers again.
+//! The settle side's own await points are in `settle_failpoints`.
 
 use std::time::Duration;
 
 use garmr::{
     policy::StoreUnavailable,
-    store::{Failpoint, Failpoints, HOLD_EXPIRED, HoldReaper, ReaperTiming},
+    store::{
+        Failpoint, Failpoints, HOLD_EXPIRED, HoldReaper, ReaperTiming, WriterTiming,
+        ledger_with_timing,
+    },
 };
 
 use super::*;
@@ -42,14 +46,26 @@ struct Left {
     counted: i64,
 }
 
-/// Admits one request through a gate that fails `points`, each once.
+/// Admits one request under `block` through a gate that fails `points`,
+/// each once.
 async fn admit_failing(pool: &PgPool, points: &[Failpoint]) -> Left {
+    admit_failing_under(pool, StoreUnavailable::Block, fresh_outage(), points).await
+}
+
+/// Admits one request under `on_outage` through a gate that fails
+/// `points`, each once, sharing `outage` with whoever settles it.
+async fn admit_failing_under(
+    pool: &PgPool,
+    on_outage: StoreUnavailable,
+    outage: Arc<Outage>,
+    points: &[Failpoint],
+) -> Left {
     let mut conn = conn(pool).await;
     let org = tenant(&mut conn, "acme", ALICE_KEY).await.org;
     let policy = NewPolicy {
         org_id: org,
         team_id: None,
-        on_store_unavailable: Some(StoreUnavailable::Block),
+        on_store_unavailable: Some(on_outage),
         on_budget_exhausted: None,
         on_unknown_model: None,
         enforcement: None,
@@ -59,7 +75,14 @@ async fn admit_failing(pool: &PgPool, points: &[Failpoint]) -> Left {
         .await
         .expect("policy");
     let failpoints = Failpoints::once(points);
-    let gate = gate(pool).await.with_failpoints(failpoints.clone());
+    let gate = PgBudgetGate::new(
+        PgStore::from_pool(pool.clone()),
+        cache(pool).await,
+        10,
+        Duration::from_secs(5),
+        outage,
+    )
+    .with_failpoints(failpoints.clone());
     let who = identity(pool, ALICE_KEY).await;
     let id = RequestId::generate();
     let now = UtcDateTime::now();
@@ -210,4 +233,108 @@ async fn a_committed_hold_nobody_can_confirm_is_refused_then_reaped_once(pool: P
         spent_on(&pool, &left.who, left.now).await.map(|(m, _)| m),
         Some(left.counted)
     );
+}
+
+/// The writer probes a down store every 50 ms, so a replay starts soon.
+const REPLAY_TIMING: WriterTiming = WriterTiming {
+    write_timeout: Duration::from_millis(500),
+    probe_every: Duration::from_millis(50),
+};
+
+/// Under `allow`: a request whose reservation fails at `points` is
+/// admitted (from memory if `from_memory`), and once the store answers its
+/// hold and settlement are replayed: one reserve, one settle at the real
+/// cost, and the counter moved to that cost exactly once.
+async fn admitted_and_settled_once(pool: PgPool, points: &[Failpoint], from_memory: bool) {
+    // Arrange
+    let outage = fresh_outage();
+    let left =
+        admit_failing_under(&pool, StoreUnavailable::Allow, Arc::clone(&outage), points).await;
+    let admission = left.admitted.expect("admitted under allow");
+    assert_eq!(admission.during_outage, from_memory, "{points:?}");
+    let used = usage(40, 12);
+    let cost = actual(&admission, &used);
+    let (sink, writer) = ledger_with_timing(
+        PgStore::from_pool(pool.clone()),
+        16,
+        Arc::clone(&outage),
+        REPLAY_TIMING,
+    );
+
+    // Act
+    sink.record(completed(&left.who, &left.id, admission, used));
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    while settles(&pool, &left.id).await.is_empty() {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "{points:?}: never settled"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    drop(sink);
+    writer.finish(Duration::from_secs(5)).await;
+
+    // Assert
+    let reserves: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM ledger_entries WHERE request_id = $1 AND kind = 'reserve'",
+    )
+    .bind(left.id.as_str())
+    .fetch_one(&pool)
+    .await
+    .expect("reserves");
+    assert_eq!(reserves, 1, "{points:?}");
+    let settled = settles(&pool, &left.id).await;
+    assert_eq!(settled.len(), 1, "{points:?}");
+    assert_eq!(settled[0].0, cost, "{points:?}");
+    assert_eq!(
+        spent_on(&pool, &left.who, left.now).await.map(|(m, _)| m),
+        Some(cost),
+        "{points:?}: the counter moved other than once"
+    );
+}
+
+#[sqlx::test]
+async fn under_allow_a_failure_waiting_for_a_connection_is_replayed_once(pool: PgPool) {
+    admitted_and_settled_once(pool, &[Failpoint::AdmitConnect], true).await;
+}
+
+#[sqlx::test]
+async fn under_allow_a_failure_at_begin_is_replayed_once(pool: PgPool) {
+    admitted_and_settled_once(pool, &[Failpoint::AdmitBegin], true).await;
+}
+
+#[sqlx::test]
+async fn under_allow_a_failure_locking_the_counters_is_replayed_once(pool: PgPool) {
+    admitted_and_settled_once(pool, &[Failpoint::AdmitLock], true).await;
+}
+
+#[sqlx::test]
+async fn under_allow_a_failure_writing_the_reserve_is_replayed_once(pool: PgPool) {
+    admitted_and_settled_once(pool, &[Failpoint::AdmitReserve], true).await;
+}
+
+#[sqlx::test]
+async fn under_allow_a_commit_that_never_left_is_replayed_once(pool: PgPool) {
+    // Rolled back, as the lookup finds: the replayed hold is the only one.
+    admitted_and_settled_once(pool, &[Failpoint::AdmitCommitUnsent], true).await;
+}
+
+#[sqlx::test]
+async fn under_allow_a_commit_whose_answer_was_lost_is_admitted_normally(pool: PgPool) {
+    // The lookup sees the commit: no outage, nothing replayed.
+    admitted_and_settled_once(pool, &[Failpoint::AdmitCommitAnswerLost], false).await;
+}
+
+#[sqlx::test]
+async fn under_allow_a_committed_hold_nobody_can_confirm_is_replayed_without_doubling(
+    pool: PgPool,
+) {
+    // The hold is in Postgres and in memory; the replayed hold adds
+    // nothing, and the settlement moves the counter once.
+    admitted_and_settled_once(
+        pool,
+        &[Failpoint::AdmitCommitAnswerLost, Failpoint::AdmitLookup],
+        true,
+    )
+    .await;
 }
