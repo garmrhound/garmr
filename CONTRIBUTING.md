@@ -67,15 +67,16 @@ cargo llvm-cov nextest --ignore-filename-regex 'src/main\.rs' --fail-under-lines
 cargo deny check
 scripts/check-dco.sh main HEAD                # every commit signed off
 scripts/first-run.sh                          # the README quickstart from a fresh clone (needs Docker)
+scripts/readme-stub.sh                        # then the README's "Try it without a key" block, against the image it built
 ```
 
 - On Windows, the build needs Microsoft's C++ build tools (Visual Studio Build Tools, with "Desktop development with C++"): a `link.exe` error means they are missing. Building under WSL2 works too. CI runs on Linux only.
 - `cargo nextest` needs `cargo install --locked cargo-nextest`. `cargo llvm-cov` needs `cargo install cargo-llvm-cov`. `cargo deny` needs `cargo install cargo-deny`.
-- A pull request that changes only documentation (`docs/`, `*.md`, `assets/`, `.claude/`) skips the full Rust checks in CI and runs only the two tests that scan the docs (`cargo test --test it -- vocabulary:: deployment_docs::`), the check that the README's quickstart is the tested one (`scripts/first-run.sh --check-readme`, no Docker needed), plus the diagrams.
+- A pull request that changes only documentation (`docs/`, `*.md`, `assets/`, `.claude/`) skips the full Rust checks in CI and runs only the two tests that scan the docs (`cargo test --test it -- vocabulary:: deployment_docs::`), the checks that the README's quickstart and its "Try it without a key" block are the tested ones (`scripts/first-run.sh --check-readme` and `scripts/readme-stub.sh --check-readme`, no Docker needed), plus the diagrams.
 - A draft pull request runs no Rust checks. Marking it ready for review starts the full run.
 - `DATABASE_URL` comes from `.cargo/config.toml` for local runs, or from the environment.
 - If you changed a diagram in `docs/`, run `scripts/check-diagrams.sh`. It needs Node, and the first run downloads Chromium. In a sequence diagram, a `;` in message text ends the statement, so use `,`.
-- Changed `scripts/check-dco.sh`? Run `scripts/check-dco-test.sh`. Changed `scripts/ci-changes.sh`, which decides which CI jobs run? Run `scripts/ci-changes-test.sh`. Changed the README check in `scripts/first-run.sh`? Run `scripts/first-run-test.sh`.
+- Changed `scripts/check-dco.sh`? Run `scripts/check-dco-test.sh`. Changed `scripts/ci-changes.sh`, which decides which CI jobs run? Run `scripts/ci-changes-test.sh`. Changed the README check in `scripts/first-run.sh`? Run `scripts/first-run-test.sh`. Changed the one in `scripts/readme-stub.sh`? Run `scripts/readme-stub-test.sh`.
 
 Other commands you may want:
 

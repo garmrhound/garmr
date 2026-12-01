@@ -28,7 +28,8 @@ throwaway database dropped.
 `report` (audit_report.py) prints the tables, writes them into the doc
 between its markers, and exits 0 if every acceptance criterion was met, 2
 if one was not. `compare` checks that two runs agree: the same accuracy
-figures exactly, and overshoot within one request. Any failure exits 1
+figures exactly, and strict overshoot within one request (loose bursts are
+reported side by side, not compared). Any failure exits 1
 with one line on stderr. Keys are generated per run, kept in memory and the
 seed's SHA-256 only, and never printed.
 """
@@ -447,12 +448,14 @@ def report(args):
 
 
 def compare(args):
-    agreed, notes, under = compare_lines(load(args.first), load(args.second)[1])
+    agreed, notes, under, loose = compare_lines(load(args.first), load(args.second)[1])
     print("the runs agree" if agreed else "the runs differ:")
     for note in notes:
         print(f"- {note}")
     for note in under:
         print(f"- not overshoot: {note}")
+    for note in loose:
+        print(f"- loose, reported: {note}")
     return 0 if agreed else 2
 
 

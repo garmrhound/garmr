@@ -316,6 +316,90 @@ fn two_runs_agree_when_overshoot_moves_by_less_than_one_request() {
 }
 
 #[test]
+fn a_loose_burst_that_moved_by_many_requests_is_reported_side_by_side_not_failed() {
+    if !python3_reads_toml() {
+        return;
+    }
+    // Arrange: a soft-cap burst let 184 then 200 through, $1.40 apart as
+    // counted, far more than one request's $0.019.
+    let dir = scratch_dir();
+    let mut first = clean_run();
+    let mut second = clean_run();
+    for (lines, admitted, micros, usd) in [
+        (&mut first, 184, 2_000_000, "2"),
+        (&mut second, 200, 3_400_000, "3.4"),
+    ] {
+        let loose = line(lines, "burst", "loose");
+        loose["admitted"] = json!(admitted);
+        loose["refused"] = json!(200 - admitted);
+        loose["spent_micros"] = json!(micros);
+        loose["true_usd"] = json!(usd);
+    }
+    let first = write_results(&dir, "first.jsonl", &first);
+    let second = write_results(&dir, "second.jsonl", &second);
+
+    // Act
+    let ran = audit(&["compare", &first, &second]);
+
+    // Assert: the runs agree, and the loose burst is shown in both runs.
+    let _ = std::fs::remove_dir_all(&dir);
+    assert_eq!(ran.code, Some(0), "{}{}", ran.stdout, ran.stderr);
+    let reported: Vec<&str> = ran
+        .stdout
+        .lines()
+        .filter(|line| line.starts_with("- loose, reported"))
+        .collect();
+    assert_eq!(
+        reported,
+        [
+            "- loose, reported: cache-heavy loose messages: spend 2.0000 then 3.4000, \
+             as counted and true (184 then 200 admitted)"
+        ]
+    );
+}
+
+#[test]
+fn the_report_meets_repeatability_and_lists_loose_bursts_side_by_side() {
+    if !python3_reads_toml() {
+        return;
+    }
+    // Arrange: the loose burst moved by many requests between the runs.
+    let dir = scratch_dir();
+    let previous = clean_run();
+    let mut current = clean_run();
+    let loose = line(&mut current, "burst", "loose");
+    loose["admitted"] = json!(200);
+    loose["refused"] = json!(0);
+    loose["spent_micros"] = json!(3_400_000);
+    loose["true_usd"] = json!("3.4");
+    let previous = write_results(&dir, "previous.jsonl", &previous);
+    let current = write_results(&dir, "current.jsonl", &current);
+
+    // Act
+    let ran = audit(&["report", &current, "--previous", &previous]);
+
+    // Assert: met, with the loose burst shown for both runs.
+    let _ = std::fs::remove_dir_all(&dir);
+    assert_eq!(ran.code, Some(0), "{}{}", ran.stdout, ran.stderr);
+    assert!(
+        ran.stdout.contains(
+            "- **Two runs agree (accuracy exactly, and under `strict` overshoot past the cap, \
+             as counted and true, within one request):** met"
+        ),
+        "{}",
+        ran.stdout
+    );
+    assert!(
+        ran.stdout.contains(
+            "  - cache-heavy loose messages: spend 0.4532 then 3.4000, as counted and true \
+             (25 then 200 admitted)"
+        ),
+        "{}",
+        ran.stdout
+    );
+}
+
+#[test]
 fn a_strict_spend_that_moved_under_the_cap_is_noted_once_when_counted_and_true_agree() {
     if !python3_reads_toml() {
         return;
