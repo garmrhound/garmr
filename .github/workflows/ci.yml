@@ -128,6 +128,9 @@ jobs:
           save-if: ${{ github.ref == 'refs/heads/main' }}
       # sqlx's runtime queries need no database to compile.
       - run: cargo clippy --all-targets --locked -- -D warnings
+      # The release build, without the test-only `failpoints` feature that
+      # the tests' dev-dependency turns on above.
+      - run: cargo clippy --lib --bins --locked -- -D warnings
 
   # Every test but the overshoot load scenarios (the next job runs those),
   # under coverage, run by nextest (parallel across the test binaries), so
