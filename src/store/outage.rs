@@ -314,6 +314,21 @@ impl Outage {
         self.lock().mirror.extend(spent);
     }
 
+    /// One in-memory counter's spend, as (micro-dollars, tokens): what
+    /// admission judges by during an outage. Tests only, so the settlement
+    /// guarantee's tests can check memory as well as Postgres.
+    #[cfg(feature = "failpoints")]
+    #[must_use]
+    pub fn spent_in_memory(
+        &self,
+        subject: uuid::Uuid,
+        period: crate::period::Period,
+        start: time::Date,
+    ) -> (i64, i64) {
+        let spent = self.lock().mirror.get(&(subject, period, start));
+        (spent.micros, spent.tokens)
+    }
+
     /// The in-memory spend of the nine counters.
     pub(super) fn spent(&self, counters: &Counters) -> SpentBy {
         self.lock().mirror.spent(counters)
