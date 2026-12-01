@@ -15,6 +15,7 @@ mod memory;
 mod outage;
 mod reaper;
 mod refresh;
+mod resync;
 mod rules;
 mod snapshot;
 mod spend;
@@ -42,6 +43,7 @@ pub use reaper::{
     ReaperTiming, ensure_index,
 };
 pub use refresh::{RefreshTiming, Refresher};
+pub use resync::{ResyncHandle, STALE_AFTER, SpendResync};
 pub use timing::{GateTiming, WriterTiming};
 pub use writer::LedgerWriter;
 

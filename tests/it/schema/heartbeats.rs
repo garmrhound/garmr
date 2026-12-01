@@ -1,0 +1,50 @@
+//! Gateway heartbeats (milestone 5a): one row per running gateway, written
+//! with each spend resync.
+
+use sqlx::PgPool;
+use uuid::Uuid;
+
+use crate::schema::fixtures::*;
+
+#[sqlx::test]
+async fn a_gateway_has_one_heartbeat_row(pool: PgPool) {
+    // Arrange
+    let gateway = Uuid::new_v4();
+    sqlx::query("INSERT INTO gateway_heartbeats (gateway_id) VALUES ($1)")
+        .bind(gateway)
+        .execute(&pool)
+        .await
+        .expect("first heartbeat");
+
+    // Act
+    let result = sqlx::query("INSERT INTO gateway_heartbeats (gateway_id) VALUES ($1)")
+        .bind(gateway)
+        .execute(&pool)
+        .await;
+
+    // Assert
+    assert_violates(result, UNIQUE, "gateway_heartbeats_pkey", "same gateway");
+}
+
+#[sqlx::test]
+async fn a_heartbeat_is_never_seen_before_its_gateway_started(pool: PgPool) {
+    // Arrange
+    let gateway = Uuid::new_v4();
+
+    // Act
+    let result = sqlx::query(
+        "INSERT INTO gateway_heartbeats (gateway_id, started_at, last_seen)
+         VALUES ($1, now(), now() - interval '1 second')",
+    )
+    .bind(gateway)
+    .execute(&pool)
+    .await;
+
+    // Assert
+    assert_violates(
+        result,
+        CHECK,
+        "gateway_heartbeats_seen_after_start",
+        "seen before start",
+    );
+}

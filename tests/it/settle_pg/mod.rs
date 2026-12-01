@@ -9,6 +9,7 @@ use crate::control::fixtures;
 mod detail;
 mod failpoints;
 mod reaper;
+mod resync;
 mod settle_failpoints;
 mod unpriced;
 
