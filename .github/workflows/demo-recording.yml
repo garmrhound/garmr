@@ -1,0 +1,65 @@
+# Records the README's demo (assets/demo.gif) from scripts/demo.tape with
+# VHS, on a GitHub runner, and uploads the GIF as a run artifact. It never
+# writes to the repository: whoever re-records looks at the artifact and
+# commits it by hand, so a picture only reaches the README through a pull
+# request.
+#
+# It runs when started by hand (workflow_dispatch, from a branch where this
+# file exists) and on pushes to the branch `demo-recording`, so it costs
+# nothing on other pull requests or on main. The recording is the real run
+# of scripts/demo.sh, which exits 1 if any beat's output is not what it
+# claims; the tape then never sees its last line and VHS fails, so a failed
+# demo uploads no GIF.
+#
+# Third-party actions are pinned by full commit SHA, the release in a comment.
+name: Demo recording
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [demo-recording]
+
+permissions: {}
+
+concurrency:
+  group: demo-recording-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: "0"
+  # The components rust-toolchain.toml asks for, as in ci.yml, so cargo
+  # finds the toolchain file's "stable" complete.
+  RUST_COMPONENTS: rustfmt,clippy,llvm-tools-preview
+
+jobs:
+  record:
+    name: record
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install the toolchain
+        run: rustup toolchain install stable --profile minimal --component "$RUST_COMPONENTS"
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          # Only main writes the cache (ci.yml); this job only reads it.
+          save-if: false
+      - name: Build the release binary
+        run: cargo build --release --locked --bin garmr
+      # Installs VHS with ttyd and ffmpeg, then runs the tape from the
+      # repository root, writing assets/demo.gif.
+      - uses: charmbracelet/vhs-action@f6d7db07a432fcd3b06772628d36a57f96d95dcf # v2.1.1
+        with:
+          version: v0.12.1
+          path: scripts/demo.tape
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: demo-gif
+          path: assets/demo.gif
+          if-no-files-found: error
+          retention-days: 14
