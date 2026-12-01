@@ -10,6 +10,10 @@
 #
 #   cargo build --release && vhs scripts/demo.tape
 #
+# or on a GitHub runner with .github/workflows/demo-recording.yml (started by
+# hand, or by a push to the demo-recording branch), which uploads the GIF as a
+# run artifact for whoever commits it.
+#
 # Needs what scripts/demo.sh needs (python3 3.11 or later, curl, openssl,
 # port 8080 free). DEMO_PAUSE spaces the five beats out for a viewer.
 
@@ -32,4 +36,4 @@ Enter
 # The run's last line, however long the start or the burst takes; a failed
 # run never prints it, so the recording fails rather than showing a FAIL.
 Wait+Screen@180s /Every beat matched/
-Sleep 5s
+Sleep 8s

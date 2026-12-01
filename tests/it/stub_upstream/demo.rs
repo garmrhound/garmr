@@ -62,6 +62,10 @@ fn the_demo_runs_every_beat_and_each_matches_what_it_claims() {
         "Garmr counted    $",
         "garmr_store_mode{mode=\"ephemeral\"} 1",
         "Every beat matched what the demo says.",
+        "x-should-retry: false",
+        "# No API key, nothing billed: the provider here is a local stub",
+        "# The provider never saw it: the stub's count did not move",
+        "# Run it yourself: scripts/demo.sh, in github.com/garmrhound/garmr",
     ] {
         assert!(
             stdout.contains(line),
