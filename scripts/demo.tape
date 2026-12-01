@@ -33,10 +33,10 @@ Set TypingSpeed 25ms
 
 Type "DEMO_PAUSE=4 scripts/demo.sh"
 Enter
-# The run's last line (the end card's second caption, held 2 s), however
-# long the start or the burst takes; a failed run never prints it, so the
-# recording fails rather than showing a FAIL. Wait+Line, not Wait+Screen:
-# on a runner VHS 0.12.1's Screen stayed on the first screenful once the
-# output scrolled, and the wait timed out on a run that went on.
+# The run's last line (the end card's second caption, held 2 s with the
+# cursor on it), however long the start or the burst takes; a failed run
+# never prints it, so the recording fails rather than showing a FAIL.
+# Wait+Line, not Wait+Screen: VHS 0.12.1's Screen reads the buffer's first
+# rows, scrollback included, so once the output scrolls it never changes.
 Wait+Line@180s /lists what it doesn't do yet/
 Sleep 4s

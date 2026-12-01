@@ -100,11 +100,14 @@ beat() { # $1 = the beat's caption
 }
 
 # caption TEXT: a dim comment line saying what to look at next. A caption
-# states no figure of its own: the figures on screen are the run's.
+# states no figure of its own: the figures on screen are the run's. Its line
+# ends after the hold, so the cursor stays on it meanwhile: the tape's
+# Wait+Line reads the cursor's line, and waits for the last caption.
 if [[ "$PAUSE" == 0 ]]; then CAPTION_PAUSE=0; else CAPTION_PAUSE=2; fi
 caption() {
-  printf '%s# %s%s\n' "$dim" "$1" "$plain"
+  printf '%s# %s%s' "$dim" "$1" "$plain"
   sleep "$CAPTION_PAUSE"
+  printf '\n'
 }
 
 # show CMD [OUT [ERR]]: prints the command as typed ($KEY stays $KEY), then runs
