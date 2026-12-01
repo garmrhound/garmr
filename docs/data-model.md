@@ -166,7 +166,7 @@ sequenceDiagram
         G->>L: insert reserve (amount 0) and settle together
         G->>C: add final to the same 9 counters
     end
-    opt strict, no settle within 24 hours (a crash, a lost settlement)
+    opt strict, no settle within 72 hours (a crash, a lost settlement)
         G->>L: hold reaper: insert settle at the reserve's amount, outcome and flag hold_expired
         Note over C: counters unchanged: final − held is 0
     end
@@ -174,7 +174,7 @@ sequenceDiagram
 
 Both inserts are idempotent: `(request_id, kind)` is the primary key, so a replayed reserve or settle is ignored and its counter change skipped. Spend counts against the periods the request **started** in. A strict hold stays at its estimate until settlement, when the difference is applied; a loose request's reserve is 0, and its settle adds the real amount.
 
-A strict hold that never gets its settle (the gateway crashed between the two, or its settlement was lost and logged) is closed by the hold reaper (`store::reaper`) once it is 24 hours old: a settle at the reserve's amount and tokens, outcome and flag `hold_expired`, so every strict reserve it reads ends with exactly one settle. The counters already hold the estimate, so nothing moves. The reaper reads the ledger by insert time through the BRIN index `ledger_entries_at_brin`, the one index not built by a migration: the reaper builds it concurrently at runtime, so no rollout deadlocks on it (see [operations](operations.md#expired-holds)).
+A strict hold that never gets its settle (the gateway crashed between the two, or its settlement was lost and logged) is closed by the hold reaper (`store::reaper`) once it is 72 hours old: a settle at the reserve's amount and tokens, outcome and flag `hold_expired`, so every strict reserve it reads ends with exactly one settle. The counters already hold the estimate, so nothing moves. The reaper reads the ledger by insert time through the BRIN index `ledger_entries_at_brin`, the one index not built by a migration: the reaper builds it concurrently at runtime, so no rollout deadlocks on it (see [operations](operations.md#expired-holds)).
 
 ## Rules the database enforces
 
