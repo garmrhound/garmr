@@ -331,10 +331,11 @@ def render(header, lines, previous):
         *acceptance(kinds),
     ]
     if previous is not None:
-        agreed, notes, under = compare_lines(previous, lines)
+        agreed, notes, under, loose = compare_lines(previous, lines)
         parts.append(
-            "- **Two runs agree (accuracy exactly, overshoot past the cap, as counted and true, "
-            f"within one request):** {'met' if agreed else 'NOT met'}, against the run of "
+            "- **Two runs agree (accuracy exactly, and under `strict` overshoot past the cap, "
+            "as counted and true, within one request):** "
+            f"{'met' if agreed else 'NOT met'}, against the run of "
             f"{previous[0].get('date', '?')} (`{previous[0].get('commit', '?')}`)."
         )
         parts += [f"  - {note}" for note in notes]
@@ -345,6 +346,14 @@ def render(header, lines, previous):
                 "holds) while the burst is still being admitted:"
             )
             parts += [f"    - {note}" for note in under]
+        if loose:
+            parts.append(
+                "- **Soft cap, burst, both runs side by side (reported, not a criterion):** "
+                "how much of a burst `loose` lets through depends on how many settlements "
+                "land while the burst is still being admitted, so it varies from machine "
+                "to machine and run to run:"
+            )
+            parts += [f"  - {note}" for note in loose]
         met = met and agreed
     return "\n".join(parts), met
 
@@ -394,16 +403,30 @@ def compare_burst(name, line, other):
     return notes, under
 
 
+def loose_side_by_side(name, line, other):
+    """A soft-cap burst's spend in both runs, as counted and true: reported,
+    never a criterion, since how much of a burst `loose` lets through
+    depends on how fast settlements land on the machine."""
+    before, after = spends(other), spends(line)
+    admitted = f"{other['admitted']} then {line['admitted']} admitted"
+    if all(spend["counted"] == spend["true"] for spend in (before, after)):
+        return (f"{name}: spend {usd(before['counted'])} then {usd(after['counted'])}, "
+                f"as counted and true ({admitted})")
+    return (f"{name}: spend {usd(before['counted'])} then {usd(after['counted'])} as counted, "
+            f"{usd(before['true'])} then {usd(after['true'])} true ({admitted})")
+
+
 def compare_lines(previous, lines):
-    """Whether two runs agree, how they differ, and where a burst's spend
-    moved by more than one request without its overshoot doing so."""
+    """Whether two runs agree, how they differ, where a strict burst's spend
+    moved by more than one request without its overshoot doing so, and each
+    loose burst's spend in both runs (reported, not compared)."""
     _, before = previous
 
     def key(line):
         return (line["kind"], line["scenario"], line["strategy"], line.get("format"))
 
     old = {key(line): line for line in before}
-    notes, under = [], []
+    notes, under, loose = [], [], []
     for line in lines:
         other = old.get(key(line))
         name = " ".join(str(part) for part in key(line)[1:] if part)
@@ -412,11 +435,13 @@ def compare_lines(previous, lines):
         elif line["kind"] == "steady":
             notes += [f"{name}: {field} {other[field]} then {line[field]}"
                       for field in ACCURACY_FIELDS if other[field] != line[field]]
+        elif line["kind"] == "burst" and line["strategy"] == "loose":
+            loose.append(loose_side_by_side(name, line, other))
         elif line["kind"] == "burst":
             moved, within = compare_burst(name, line, other)
             notes += moved
             under += within
-    return not notes, notes, under
+    return not notes, notes, under, loose
 
 
 # --- The doc ---

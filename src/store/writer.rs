@@ -60,13 +60,13 @@ static REPLAY_BUSY_LOG: LogThrottle = LogThrottle::new();
 const RETRY_WAITS: [Duration; 2] = [Duration::from_millis(100), Duration::from_millis(500)];
 /// How long a probe may take.
 const PROBE_LIMIT: Duration = Duration::from_secs(1);
+/// The pause after a busy replay that the probe found healthy.
+const REPLAY_BACKOFF: Duration = Duration::from_millis(100);
+
 /// When a write must give up at a shutdown that ends at `hard`.
 fn cut_at(hard: Instant) -> Instant {
     hard.checked_sub(CUT_MARGIN).unwrap_or(hard)
 }
-
-/// The pause after a busy replay that the probe found healthy.
-const REPLAY_BACKOFF: Duration = Duration::from_millis(100);
 
 /// The task that writes settlements; see [`LedgerWriter::finish`].
 pub struct LedgerWriter {

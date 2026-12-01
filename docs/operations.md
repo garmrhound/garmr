@@ -200,10 +200,10 @@ sequenceDiagram
         S-->>M: all servers finished
     else 6 s elapsed
         M->>M: warn "drain timed out"
-        M->>M: streams still open keep running<br/>(their connections are not aborted)
+        M->>M: streams still open keep running until the process exits<br/>(their connections are not aborted)
     end
     M->>Sink: write queued settlements until 9 s after the signal,<br/>starting none in its last half second, cutting any still running<br/>(and, mid-outage, wait for Postgres to come back and the buffer to replay)
-    alt some still queued or buffered, or a stream recorded after the flush
+    alt some still queued or buffered, or a stream recorded after the flush began
         M->>M: error per lost write (with its replay fields),<br/>then the count and amount lost
     end
     M-->>O: exit 0
@@ -709,7 +709,7 @@ Only one instance is tested; leases and tested scale-out come in milestone 7. Se
 - **What grows with instances:** settlements (each has its own writer), loose admissions, and requests in flight (each has its own queue). **What doesn't:** strict admissions per org stay at about 320 a second in total at a 1 ms round trip, because every instance takes turns on the same counter rows.
 - **Use `on_store_unavailable = block`.** Each instance's in-memory counters hold its own spend only, so during an outage under `allow` each would admit against a total that leaves out the others': overshoot grows with the number of instances. `block` doesn't cover one case yet: while a settlement whose writes kept timing out waits in an instance's buffer to be retried (a counter lock held for seconds, say), that instance judges requests by its own memory with no outage (see [budget store outages](#budget-store-outages)), so it can admit past what the others spent until the retry is written.
 - **Count Postgres connections.** Each instance opens up to `database.max_connections` (16), 2 for the writer, 2 for commit lookups, 4 for the admin API and 1 for change notices: about 25. Twenty instances need more than Postgres's default 100: raise Postgres's `max_connections`, or lower `database.max_connections` per instance. Garmr uses one `DATABASE_URL` for everything, including its change listener (`LISTEN` needs a session) and the migration lock, so a transaction-mode pooler such as PgBouncer in transaction mode doesn't work yet; session mode does, but saves no connections. A separate URL for the listener is a follow-up.
-- **Scale in gently.** On SIGTERM an instance drains for up to 6 s, then flushes settlements, and is gone within 9 s: give it at least 10 s (`terminationGracePeriodSeconds`). Streams still open after 6 s keep running: one that ends during the flush is settled, and one still open when the flush ends has its settlement logged as lost (under `strict` its hold stays at the estimate until the hold reaper closes it after 24 hours; under `loose` nothing was held). Settlements not flushed, and anything in its outage buffer, are logged as lost.
+- **Scale in gently.** On SIGTERM an instance drains for up to 6 s, then flushes settlements, and is gone within 9 s: give it at least 10 s (`terminationGracePeriodSeconds`). Streams still open after 6 s keep running until the process exits, but they are not settled: when one ends, or the process exits first, its settlement is logged as lost (under `strict` its hold stays at the estimate until the [hold reaper](#expired-holds) closes it; under `loose` that spend is not counted). Settlements not flushed, and anything in its outage buffer, are logged as lost.
 - **Scale out freely.** A new instance loads keys, rules and current spend at startup; migrations take an advisory lock and are expand-only, so instances of two versions can run together.
 - **Expose one admin API.** Every instance serves it with the same token; reach it on one, privately.
 - **Scale on requests in flight and the 503 rate**, not CPU: Garmr is mostly waiting on Anthropic and Postgres.

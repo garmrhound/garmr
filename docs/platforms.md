@@ -23,7 +23,7 @@ Garmr uses one `DATABASE_URL` for everything, including its change listener (`LI
 
 ## Give shutdown more than 9 seconds
 
-On `SIGTERM`, Garmr drains open requests for up to 6 seconds, then writes their settlements, and is gone within 9 seconds. A platform that kills it sooner loses the records of cut streams.
+On `SIGTERM`, Garmr drains open requests for up to 6 seconds, then writes their settlements, and is gone within 9 seconds. A platform that kills it sooner loses the settlements still queued and the log lines that record them as lost.
 
 - **Docker:** `--stop-timeout 10`, or `stop_grace_period: 10s` in Compose. Docker Desktop was seen killing after about 3 seconds without it.
 - **Kubernetes:** the default `terminationGracePeriodSeconds` of 30 is enough.
