@@ -1,13 +1,15 @@
 //! `scripts/stub-upstream.py`, the stdlib-only fake Anthropic and OpenAI
 //! that the first-run check and the benchmark put behind Garmr: the real
 //! binary, in durable mode with a seed, meters what the stub reports for
-//! both wire formats, streamed and not.
+//! both wire formats, streamed and not. `demo.rs` runs `scripts/demo.sh`,
+//! the binary in ephemeral mode, with no database.
 //!
 //! Skipped, with a message, where `python3` is missing. Each
 //! `#[sqlx::test]` gets a fresh database (migrations applied), which the
 //! spawned gateway then uses. Needs the compose Postgres.
 
 mod audit_report;
+mod demo;
 mod harness;
 mod scenarios;
 

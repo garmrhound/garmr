@@ -1,13 +1,16 @@
 # The README's demo recording (assets/demo.gif), made with VHS
-# (https://github.com/charmbracelet/vhs). It runs against
-# scripts/stub-upstream.py, a fake provider: no real API, no key, no cost.
-# Re-record it from the repository root:
+# (https://github.com/charmbracelet/vhs): a recording of scripts/demo.sh as
+# it runs, nothing typed into it and nothing edited afterwards, so every
+# line on screen is the output that tests/it/stub_upstream/demo.rs checks
+# in CI. It runs against scripts/stub-upstream.py, a fake provider: no real
+# API, no key, no cost. Until it is re-recorded, assets/demo.gif is still the
+# earlier two-beat recording, not this tape's. Re-record it from the
+# repository root (VHS 0.8 or later, for Wait):
 #
 #   cargo build --release && vhs scripts/demo.tape
 #
-# Needs python3, curl and openssl, and ports 8080 and 8099 free. Garmr runs
-# in ephemeral mode with a pinned dev key and a $0.05 daily cap, so the second
-# request is refused. Everything it starts is stopped at the end.
+# Needs what scripts/demo.sh needs (python3 3.11 or later, curl, openssl,
+# port 8080 free). DEMO_PAUSE spaces the five beats out for a viewer.
 
 Output assets/demo.gif
 
@@ -18,55 +21,14 @@ Require openssl
 Set Shell "bash"
 Set FontSize 14
 Set Width 1280
-Set Height 540
+Set Height 720
 Set Padding 16
 Set Framerate 12
 Set TypingSpeed 25ms
 
-Hide
-Type `demo="$(mktemp -d)" && printf '[server]\nlisten_addr = "127.0.0.1:8080"\n\n[[providers]]\nslug = "anthropic"\nformat = "anthropic_messages"\nbase_url = "http://127.0.0.1:8099"\ncatalog = "anthropic"\n' > "$demo/garmr.toml"`
+Type "DEMO_PAUSE=4 scripts/demo.sh"
 Enter
-Type `python3 scripts/stub-upstream.py --port 8099 > "$demo/stub.log" 2>&1 & stub=$!`
-Enter
-Type `export PATH="$PWD/target/release:$PATH" GARMR_CONFIG="$demo/garmr.toml" GARMR_ALLOW_EPHEMERAL=1 GARMR_DEV_DAILY_USD=0.05`
-Enter
-Type `export KEY="sk-garmr-$(openssl rand -hex 32)" && export GARMR_DEV_KEY="$KEY"`
-Enter
-Type "clear"
-Enter
-Show
-
-Type "# Garmr in front of a stub provider, with a $0.05 daily cap (logs to /dev/null)"
-Enter
-Type "garmr > /dev/null &"
-Enter
-Sleep 2s
-
-Type "# One request: what it cost, and what is left today"
-Enter
-Type `curl -si localhost:8080/v1/messages -H "x-api-key: $KEY" \`
-Enter
-Type `  -H "anthropic-version: 2023-06-01" -H "content-type: application/json" \`
-Enter
-Type `  -d '{"model":"claude-haiku-5-5","max_tokens":64,"messages":[{"role":"user","content":"Hi"}]}' \`
-Enter
-Type `  | grep -iE '^(HTTP|x-garmr-(cost|budget))'`
-Enter
-Sleep 3s
-
-Type "# A request that could cost more than is left is refused before it is sent"
-Enter
-Type `curl -si localhost:8080/v1/messages -H "x-api-key: $KEY" \`
-Enter
-Type `  -H "anthropic-version: 2023-06-01" -H "content-type: application/json" \`
-Enter
-Type `  -d '{"model":"claude-opus-5-5","max_tokens":32000,"messages":[{"role":"user","content":"Hi"}]}' \`
-Enter
-Type `  | grep -iE '^(HTTP|x-garmr-reason)|error'`
-Enter
+# The run's last line, however long the start or the burst takes; a failed
+# run never prints it, so the recording fails rather than showing a FAIL.
+Wait+Screen@180s /Every beat matched/
 Sleep 5s
-
-Hide
-Type `kill %garmr; kill "$stub"; wait; rm -r "$demo"`
-Enter
-Sleep 1s
