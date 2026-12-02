@@ -17,8 +17,9 @@
 //! over-counted until the next resync, never under.
 //!
 //! **Heartbeat.** The same statement upserts this gateway's row in
-//! `gateway_heartbeats` (last seen on Postgres's clock) and deletes rows
-//! unseen for a week. Two-zone strict (5a slice 3) reads them.
+//! `gateway_heartbeats` (last seen on Postgres's clock, and how long it
+//! stays live for budget claims) and deletes rows unseen for a week; a
+//! heartbeat that had lapsed voids its gateway's claims as it comes back. Two-zone strict (5a slice 3) reads them.
 //!
 //! The resync never changes `/readyz`: a store outage doesn't make a
 //! gateway unready. Its age is the gauge `garmr_spend_resync_age_seconds`.
@@ -43,6 +44,19 @@ const RESYNC_CONNECTIONS: u32 = 1;
 const MIN_RESYNC_TIMEOUT: Duration = Duration::from_secs(1);
 /// The client waits this much longer than the server-side timeout.
 const CLIENT_MARGIN: Duration = Duration::from_millis(50);
+
+/// How many resync intervals a heartbeat stays live for budget claims: the
+/// gateway fences itself after [`STALE_AFTER`] without a resync, and the
+/// others stop counting its claims two intervals after that.
+pub const LIVE_FOR_INTERVALS: u32 = STALE_AFTER + 2;
+
+/// The window a heartbeat is written with, in whole milliseconds (at least
+/// one, and never past a day: Postgres's interval arithmetic must not
+/// overflow).
+pub(super) fn live_for_ms(interval: std::time::Duration) -> i64 {
+    let window = interval.saturating_mul(LIVE_FOR_INTERVALS).as_millis();
+    i64::try_from(window.clamp(1, 86_400_000)).unwrap_or(86_400_000)
+}
 
 /// Abandons the read under way when dropped (see [`SpendResync::once`]).
 struct ReadGuard<'a>(&'a Outage);
@@ -119,9 +133,20 @@ impl SpendResync {
         let read_guard = ReadGuard(&self.outage);
         let read = sqlx::query_as::<_, (Uuid, String, Date, i64, i64)>(
             "WITH beat AS (
-                 INSERT INTO gateway_heartbeats (gateway_id) VALUES ($3)
+                 INSERT INTO gateway_heartbeats (gateway_id, live_for_ms) VALUES ($3, $4)
                  ON CONFLICT (gateway_id) DO UPDATE
-                     SET last_seen = greatest(now(), gateway_heartbeats.last_seen)
+                     SET last_seen = greatest(now(), gateway_heartbeats.last_seen),
+                         live_for_ms = EXCLUDED.live_for_ms
+             ), lapsed AS (
+                 -- Every part of the statement sees the row as it was, so
+                 -- a heartbeat past its window voids its gateway's claims
+                 -- as it comes back: others may have used that room.
+                 DELETE FROM budget_claims
+                 WHERE gateway_id = $3
+                   AND EXISTS (SELECT 1 FROM gateway_heartbeats
+                               WHERE gateway_id = $3
+                                 AND (live_for_ms IS NULL
+                                      OR last_seen < now() - live_for_ms * interval '1 millisecond'))
              ), gone AS (
                  DELETE FROM gateway_heartbeats
                  WHERE last_seen < now() - interval '7 days' AND gateway_id <> $3
@@ -134,6 +159,7 @@ impl SpendResync {
         .bind(&periods)
         .bind(&dates)
         .bind(self.gateway)
+        .bind(live_for_ms(self.interval))
         .fetch_all(&self.pool);
         // A little longer than the server's own statement timeout, so the
         // server ends the statement first and the connection stays usable.

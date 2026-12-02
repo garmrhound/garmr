@@ -6,6 +6,7 @@
 mod backlog;
 mod batch;
 mod check;
+mod claims;
 mod counters;
 mod detail;
 mod failpoint;
@@ -30,6 +31,7 @@ use sqlx::{
     postgres::{PgConnectOptions, PgPoolOptions},
 };
 
+pub use claims::{BudgetClaims, BudgetKey, Claim, ClaimTotal, Held};
 #[cfg(feature = "failpoints")]
 pub use failpoint::{Failpoint, Failpoints};
 pub use gate::PgBudgetGate;
