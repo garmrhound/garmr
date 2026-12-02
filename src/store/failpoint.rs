@@ -18,6 +18,9 @@ pub enum Failpoint {
     AdmitBegin,
     /// Locking the request's spend counters.
     AdmitLock,
+    /// Reading the live budget claims on the locked counters (and deleting
+    /// dead ones).
+    AdmitClaims,
     /// Holding the charge and writing the `reserve` entry.
     AdmitReserve,
     /// The `COMMIT`, never sent: the connection dies first, so Postgres
@@ -68,10 +71,11 @@ pub enum Failpoint {
 #[cfg(feature = "failpoints")]
 impl Failpoint {
     /// Every admission point, in the order a reservation reaches them.
-    pub const ADMIT: [Failpoint; 7] = [
+    pub const ADMIT: [Failpoint; 8] = [
         Failpoint::AdmitConnect,
         Failpoint::AdmitBegin,
         Failpoint::AdmitLock,
+        Failpoint::AdmitClaims,
         Failpoint::AdmitReserve,
         Failpoint::AdmitCommitUnsent,
         Failpoint::AdmitCommitAnswerLost,

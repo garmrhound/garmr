@@ -778,10 +778,26 @@ async fn prepare_reservation(
     };
     failpoints.hit(Failpoint::AdmitLock)?;
     let locked = check.counters.lock(tx).await?;
+    // Strict's near zone: every live budget claim counts beside the
+    // counters, so what gateways may admit from memory within their claims
+    // and what is admitted here never pass a cap together (ADR 0007).
+    failpoints.hit(Failpoint::AdmitClaims)?;
+    let claims = check.counters.live_claims(tx).await?;
+    if let Some(limit) = check.unbounded_by(&claims) {
+        tracing::warn!(
+            scope = limit.scope.as_str(),
+            period = limit.period.as_str(),
+            "a live budget claim predates this budget's cap; refusing until it is renewed"
+        );
+        return Err(Failure::Broken(
+            "a live budget claim is unbounded in a capped measure".into(),
+        ));
+    }
     let spent = match in_memory {
         Some(outage) => outage.spent(&check.counters),
         None => locked,
-    };
+    }
+    .with_claims(&claims);
     let judged = check
         .assess(Enforcement::Strict, charge, &spent)
         .map_err(Failure::Refused)?;

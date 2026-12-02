@@ -23,9 +23,11 @@
 //! lapsed heartbeat comes back, so a claim whose room others may have used
 //! never counts again.
 //!
-//! Admission does not use claims yet: this part adds the table and the rule,
-//! and the far zone that admits within a claim comes in the next part of
-//! slice 3.
+//! Strict admission through Postgres (the near zone) counts every live
+//! claim beside the counters (`Counters::live_claims`, inside the
+//! reservation's transaction). The far zone, which admits within a claim
+//! from memory, comes in the next part of slice 3; until then no gateway
+//! writes a claim, so admission behaves as before.
 
 use std::time::Duration;
 
