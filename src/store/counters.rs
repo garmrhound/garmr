@@ -83,6 +83,20 @@ impl SpentBy {
         self.0.get(&(subject, period)).copied().unwrap_or_default()
     }
 
+    /// This spend with every live budget claim on each counter added, as
+    /// strict's near zone judges it (`counters + every live claim +
+    /// estimate <= cap`). A measure some live claim left unbounded adds
+    /// nothing here: [`ClaimsBy::unbounded`] must be checked first.
+    pub(super) fn with_claims(&self, claims: &ClaimsBy) -> Self {
+        let mut spent = self.0.clone();
+        for (&key, claimed) in &claims.0 {
+            let entry = spent.entry(key).or_default();
+            entry.micros = entry.micros.saturating_add(claimed.micros.unwrap_or(0));
+            entry.tokens = entry.tokens.saturating_add(claimed.tokens.unwrap_or(0));
+        }
+        Self(spent)
+    }
+
     /// The spend before a charge of `micros` and `tokens` that is already
     /// counted in every counter, never below zero.
     pub(super) fn without(&self, micros: i64, tokens: i64) -> Self {
@@ -96,6 +110,39 @@ impl SpentBy {
                 (key, before)
             })
             .collect()
+    }
+}
+
+/// Every live budget claim on one counter, summed per measure. `None`: a
+/// live claim didn't claim that measure (it was uncapped when the claim was
+/// written), so that gateway's exposure in it is unbounded.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(super) struct Claimed {
+    pub(super) micros: Option<i64>,
+    pub(super) tokens: Option<i64>,
+}
+
+/// Live claims by (subject, period); a counter with none is absent.
+#[derive(Debug, Default)]
+pub(super) struct ClaimsBy(HashMap<(Uuid, Period), Claimed>);
+
+impl FromIterator<((Uuid, Period), Claimed)> for ClaimsBy {
+    fn from_iter<I: IntoIterator<Item = ((Uuid, Period), Claimed)>>(claims: I) -> Self {
+        Self(claims.into_iter().collect())
+    }
+}
+
+impl ClaimsBy {
+    /// Whether some live claim on `subject`'s `period` counter is unbounded
+    /// in a measure `limit` caps: then the near zone can't tell how much
+    /// that gateway may admit there, and refuses for now (a retryable 503)
+    /// rather than pass the cap. The claim is resized at its gateway's next
+    /// renewal, or goes when its heartbeat lapses.
+    pub(super) fn unbounded(&self, subject: Uuid, limit: &Limit) -> bool {
+        self.0.get(&(subject, limit.period)).is_some_and(|claimed| {
+            (limit.micros.is_some() && claimed.micros.is_none())
+                || (limit.tokens.is_some() && claimed.tokens.is_none())
+        })
     }
 }
 
@@ -208,6 +255,79 @@ impl Counters {
             // an outage isn't assumed: the request gets a 503.
             Err(sqlx::Error::RowNotFound)
         }
+    }
+
+    /// Every live budget claim on the nine counters, summed per counter,
+    /// after deleting the dead ones on them (their gateway's heartbeat is
+    /// past its window: that room is free, and they must never count
+    /// again; a dead row another session has locked, such as a resync
+    /// voiding its gateway's claims, is skipped rather than waited for, so
+    /// this never queues or deadlocks behind it while holding the counter
+    /// locks, and the liveness filter leaves it out anyway). One statement
+    /// over the nine keys, inside the caller's
+    /// transaction and after [`Counters::lock`]: a claim is written only
+    /// under its counter's lock, so a new statement here sees every claim
+    /// committed while this transaction waited for the locks, and none can
+    /// be written until it ends.
+    ///
+    /// Liveness is judged on Postgres's clock at the transaction's start
+    /// (`now()`), as [`BudgetClaims`](super::BudgetClaims) judges it: a
+    /// claim whose gateway lapsed while this transaction waited still
+    /// counts, which only over-counts.
+    pub(super) async fn live_claims(
+        &self,
+        conn: &mut PgConnection,
+    ) -> Result<ClaimsBy, sqlx::Error> {
+        let rows: Vec<(Uuid, String, i64, bool, i64, bool)> = sqlx::query_as(
+            "WITH keys AS (
+                 SELECT * FROM unnest($1::text[], $2::uuid[], $3::text[], $4::date[])
+                     AS k(kind, id, period, start)
+             ),
+             dead AS (
+                 DELETE FROM budget_claims
+                 WHERE ctid IN (
+                     SELECT c.ctid FROM budget_claims c JOIN keys k
+                         ON (c.subject_kind, c.subject_id, c.period, c.period_start)
+                            = (k.kind, k.id, k.period, k.start)
+                     WHERE NOT EXISTS (SELECT 1 FROM gateway_heartbeats h
+                                       WHERE h.gateway_id = c.gateway_id
+                                         AND h.live_for_ms IS NOT NULL
+                                         AND h.last_seen >= now() - h.live_for_ms * interval '1 millisecond')
+                     FOR UPDATE OF c SKIP LOCKED
+                 )
+             )
+             SELECT c.subject_id, c.period,
+                    LEAST(coalesce(sum(c.claim_micros), 0), 9223372036854775807)::bigint,
+                    coalesce(bool_or(c.claim_micros IS NULL), false),
+                    LEAST(coalesce(sum(c.claim_tokens), 0), 9223372036854775807)::bigint,
+                    coalesce(bool_or(c.claim_tokens IS NULL), false)
+             FROM budget_claims c
+             JOIN keys k ON (c.subject_kind, c.subject_id, c.period, c.period_start)
+                            = (k.kind, k.id, k.period, k.start)
+             JOIN gateway_heartbeats h ON h.gateway_id = c.gateway_id
+             WHERE h.live_for_ms IS NOT NULL
+               AND h.last_seen >= now() - h.live_for_ms * interval '1 millisecond'
+             GROUP BY c.subject_kind, c.subject_id, c.period, c.period_start",
+        )
+        .bind(&self.kinds)
+        .bind(&self.ids)
+        .bind(&self.periods)
+        .bind(&self.starts)
+        .fetch_all(conn)
+        .await?;
+        rows.into_iter()
+            .map(
+                |(subject, period, micros, micros_unbounded, tokens, tokens_unbounded)| {
+                    let period = Period::from_stored(&period)
+                        .ok_or_else(|| sqlx::Error::Decode("an unknown claim period".into()))?;
+                    let claimed = Claimed {
+                        micros: (!micros_unbounded).then_some(micros),
+                        tokens: (!tokens_unbounded).then_some(tokens),
+                    };
+                    Ok(((subject, period), claimed))
+                },
+            )
+            .collect()
     }
 
     /// Adds `micros` and `tokens` (either may be negative) to all nine,
