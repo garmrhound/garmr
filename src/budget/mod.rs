@@ -234,7 +234,7 @@ impl PartialEq for Admission {
 impl Eq for Admission {}
 
 /// Whose budget refused a request.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum BudgetScope {
     Org,
     Team,

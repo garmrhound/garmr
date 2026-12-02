@@ -10,6 +10,7 @@ mod claims;
 mod counters;
 mod detail;
 mod failpoint;
+mod far_zone;
 mod gate;
 mod ledger;
 mod memory;
@@ -34,6 +35,7 @@ use sqlx::{
 pub use claims::{BudgetClaims, BudgetKey, Claim, ClaimTotal, Held};
 #[cfg(feature = "failpoints")]
 pub use failpoint::{Failpoint, Failpoints};
+pub use far_zone::{ClaimOutcome, FarHold, FarZone, Renewal};
 pub use gate::PgBudgetGate;
 #[cfg(feature = "failpoints")]
 pub use ledger::ledger_with_failpoints;
