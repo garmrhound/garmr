@@ -66,7 +66,7 @@ pub struct ClaimTotal {
 }
 
 /// One budget: the counter a [`Limit`] is checked against.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct BudgetKey {
     pub scope: BudgetScope,
     pub subject: Uuid,
