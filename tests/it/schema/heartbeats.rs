@@ -48,3 +48,21 @@ async fn a_heartbeat_is_never_seen_before_its_gateway_started(pool: PgPool) {
         "seen before start",
     );
 }
+
+#[sqlx::test]
+async fn a_heartbeats_window_is_positive(pool: PgPool) {
+    // Act
+    let result =
+        sqlx::query("INSERT INTO gateway_heartbeats (gateway_id, live_for_ms) VALUES ($1, 0)")
+            .bind(Uuid::new_v4())
+            .execute(&pool)
+            .await;
+
+    // Assert
+    assert_violates(
+        result,
+        CHECK,
+        "gateway_heartbeats_live_for_positive",
+        "zero window",
+    );
+}

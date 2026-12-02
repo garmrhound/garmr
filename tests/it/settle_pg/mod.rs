@@ -6,6 +6,7 @@
 
 use crate::control::fixtures;
 
+mod claims;
 mod detail;
 mod failpoints;
 mod reaper;
