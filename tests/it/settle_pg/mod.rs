@@ -205,6 +205,33 @@ async fn budget(pool: &PgPool, org: Uuid, micros: i64) {
         .expect("budget");
 }
 
+/// A daily dollar cap on `team`, the budgets the `x-garmr-budget-*`
+/// headers show (never the org's).
+async fn team_budget(pool: &PgPool, org: Uuid, team: Uuid, micros: i64) {
+    let mut conn = conn(pool).await;
+    let limit = BudgetLimit::new(Some(Micros::new(micros)), None).expect("limit");
+    let new = NewBudget {
+        org_id: org,
+        target: BudgetTarget::Team(team),
+        period: Period::Daily,
+        limit,
+        effective_from: already_in_force(),
+    };
+    admin::create_budget(&mut conn, &ctx(), new)
+        .await
+        .expect("team budget");
+}
+
+/// What the response headers would show left of the tightest dollar budget.
+fn headers_left(admission: &Admission) -> i64 {
+    admission
+        .view
+        .tightest_usd()
+        .expect("a dollar budget is shown")
+        .remaining
+        .get()
+}
+
 async fn loose(pool: &PgPool, org: Uuid) {
     let mut conn = conn(pool).await;
     let new = NewPolicy {

@@ -97,6 +97,22 @@ impl SpentBy {
         Self(spent)
     }
 
+    /// This spend with `held` added on each counter named: a gateway's own
+    /// far-zone holds, which Postgres (and so the resync's copy) doesn't
+    /// count until their settlements commit.
+    pub(super) fn with_held(
+        &self,
+        held: impl IntoIterator<Item = ((Uuid, Period), super::claims::Held)>,
+    ) -> Self {
+        let mut spent = self.0.clone();
+        for (key, held) in held {
+            let entry = spent.entry(key).or_default();
+            entry.micros = entry.micros.saturating_add(held.micros);
+            entry.tokens = entry.tokens.saturating_add(held.tokens);
+        }
+        Self(spent)
+    }
+
     /// The spend before a charge of `micros` and `tokens` that is already
     /// counted in every counter, never below zero.
     pub(super) fn without(&self, micros: i64, tokens: i64) -> Self {

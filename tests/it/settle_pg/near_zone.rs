@@ -343,3 +343,41 @@ async fn a_claim_unbounded_only_in_a_measure_the_budget_does_not_cap_counts_its_
         "{second:?}"
     );
 }
+
+#[sqlx::test]
+async fn the_budget_headers_count_spend_and_holds_but_never_a_live_claim(pool: PgPool) {
+    // Arrange: a team cap (the headers show team budgets, never the org's),
+    // one request held on it, and another gateway's live claim of $3 on the
+    // team's counter. A claim is room a gateway may spend, not spend.
+    let mut conn = conn(&pool).await;
+    let t = tenant(&mut conn, "acme", ALICE_KEY).await;
+    team_budget(&pool, t.org, t.team, CAP).await;
+    let gate = gate(&pool).await;
+    let who = identity(&pool, ALICE_KEY).await;
+    let now = UtcDateTime::now();
+    let first = admit_at(&gate, &who, &RequestId::generate(), now)
+        .await
+        .expect("the first request fits");
+    let other = heartbeat(&pool, Duration::ZERO).await;
+    claim(
+        &pool,
+        other,
+        ("team", t.team),
+        now.date(),
+        Some(3_000_000),
+        None,
+    )
+    .await;
+
+    // Act
+    let second = admit_at(&gate, &who, &RequestId::generate(), now)
+        .await
+        .expect("the second request fits beside the claim");
+
+    // Assert: the cap less both holds; the claim judged the request but
+    // is not subtracted from what the headers show.
+    assert_eq!(
+        headers_left(&second),
+        CAP - first.held.get() - second.held.get()
+    );
+}
