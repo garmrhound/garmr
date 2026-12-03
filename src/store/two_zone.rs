@@ -125,6 +125,12 @@ impl TwoZone {
             .iter()
             .map(|(limit, _)| key_of(limit, identity, starts))
             .collect();
+        let now = Instant::now();
+        if !self.fresh(now) {
+            // Nothing to claim while the resync isn't working; and nothing
+            // noted, so a long outage doesn't collect every budget seen.
+            return false;
+        }
         {
             let mut state = self.state();
             for key in &keys {
@@ -133,7 +139,7 @@ impl TwoZone {
                 }
             }
         }
-        self.fresh(Instant::now()) && self.zone.admit_request(request_id, &keys, amount)
+        self.zone.admit_request(request_id, &keys, amount)
     }
 
     /// After one resync, begun at `began`: `replaced` is whether it read
@@ -170,11 +176,12 @@ impl TwoZone {
         };
         if ready && windows_ok.await {
             self.zone.unfence();
+            self.renew(claims, cache).await;
         } else {
             self.zone.fence();
-            return;
         }
-        self.renew(claims, cache).await;
+        // Fenced or not, the store answers: claims with nothing held go, so
+        // other gateways' near zones stop counting room this one can't use.
         self.release_idle(claims).await;
     }
 

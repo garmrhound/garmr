@@ -281,3 +281,70 @@ async fn an_alert_budget_takes_the_postgres_path(pool: PgPool) {
     assert!(!admission.far_zone);
     assert_eq!(claims(&pool).await, 0, "nothing to claim for");
 }
+
+/// A heartbeat from a gateway from before budget claims: no window.
+async fn gateway_without_window(pool: &PgPool) {
+    sqlx::query("INSERT INTO gateway_heartbeats (gateway_id, live_for_ms) VALUES ($1, NULL)")
+        .bind(Uuid::new_v4())
+        .execute(pool)
+        .await
+        .expect("heartbeat");
+}
+
+#[sqlx::test]
+async fn a_gateway_without_a_window_keeps_the_far_zone_closed(pool: PgPool) {
+    // Arrange
+    let gw = gateway(&pool).await;
+    gateway_without_window(&pool).await;
+
+    // Act
+    gw.open().await;
+    let admission = gw.admit().await;
+
+    // Assert
+    assert!(!admission.far_zone);
+    assert_eq!(claims(&pool).await, 0);
+}
+
+#[sqlx::test]
+async fn a_fenced_gateway_releases_its_idle_claims(pool: PgPool) {
+    // Arrange
+    let gw = gateway(&pool).await;
+    gw.open().await;
+    assert!(claims(&pool).await >= 1);
+    gateway_without_window(&pool).await;
+
+    // Act: the next pass fences.
+    tokio::time::sleep(INTERVAL).await;
+    gw.pass().await;
+
+    // Assert: no room left claimed that this gateway can't use.
+    assert!(!gw.admit().await.far_zone);
+    assert_eq!(claims(&pool).await, 0);
+}
+
+#[sqlx::test]
+async fn a_good_resync_after_a_gap_voids_claims_others_may_have_deleted(pool: PgPool) {
+    // Arrange: a far-zone hold left open, its claim renewed since.
+    let gw = gateway(&pool).await;
+    gw.open().await;
+    assert!(gw.admit().await.far_zone);
+    tokio::time::sleep(INTERVAL).await;
+    gw.pass().await;
+
+    // Act: no resync for longer than the far zone trusts its claims; in the
+    // gap another gateway deleted them as dead.
+    tokio::time::sleep(INTERVAL * (garmr::store::STALE_AFTER + 1)).await;
+    sqlx::query("DELETE FROM budget_claims")
+        .execute(&pool)
+        .await
+        .expect("delete");
+    gw.pass().await;
+    let admission = gw.admit().await;
+
+    // Assert
+    assert!(
+        !admission.far_zone,
+        "a claim Postgres no longer has admits nothing"
+    );
+}
