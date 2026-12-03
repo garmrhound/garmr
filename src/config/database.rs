@@ -54,6 +54,12 @@ pub struct DatabaseConfig {
     /// Postgres; the soft cap admits from memory while the last resync is
     /// younger than three of these.
     pub spend_resync_interval: Duration,
+    /// `[database] two_zone_strict`: the hard cap admits from memory within
+    /// this gateway's budget claims while far from a cap (ADR 0007 Decision
+    /// 3), and asks Postgres per request near one. Off by default: turn it
+    /// on only once every gateway on the database runs a version that
+    /// counts claims, since an older one admits near a cap without them.
+    pub two_zone_strict: bool,
     /// Room for settlements waiting to be written.
     pub settle_queue_entries: usize,
     /// Room for ledger writes waiting for Postgres during an outage, under
@@ -87,6 +93,7 @@ pub(super) struct FileDatabase {
     migrate_on_start: Option<bool>,
     reserve_timeout_ms: Option<u64>,
     spend_resync_interval_ms: Option<u64>,
+    two_zone_strict: Option<bool>,
     settle_queue_entries: Option<usize>,
     outage_buffer_entries: Option<usize>,
     seed_file: Option<PathBuf>,
@@ -142,6 +149,7 @@ pub(super) fn validate_database(
                 .unwrap_or(DEFAULT_SPEND_RESYNC_INTERVAL_MS),
             SPEND_RESYNC_INTERVAL_MS,
         )?),
+        two_zone_strict: raw.two_zone_strict.unwrap_or(false),
         settle_queue_entries: in_range(
             "database.settle_queue_entries",
             raw.settle_queue_entries

@@ -219,6 +219,114 @@ async fn durable_gateway_meters_the_stubs_usage_for_both_formats_streamed_and_no
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// The metrics line `name value`, as a number; `None` if absent.
+fn metric(text: &str, name: &str) -> Option<f64> {
+    text.lines()
+        .find_map(|line| line.strip_prefix(name)?.strip_prefix(' '))
+        .and_then(|value| value.parse().ok())
+}
+
+#[sqlx::test]
+async fn two_zone_strict_admits_from_memory_in_the_real_binary_and_says_so_on_metrics(
+    pool: PgPool,
+) {
+    if !python3_available() {
+        return;
+    }
+    // Arrange: the switch on, a fast resync, and a metrics listener.
+    let dir = scratch_dir();
+    let (stub, stub_port) = spawn_stub(&dir.join("stub.log"), &[]);
+    let key = GeneratedKey::generate().expect("key");
+    let gateway_port = free_port();
+    let metrics_port = free_port();
+    let config = write_config(&dir, stub_port, gateway_port, &seed(&key));
+    let mut text = std::fs::read_to_string(&config).expect("config");
+    text.push_str(&format!(
+        "two_zone_strict = true\nspend_resync_interval_ms = 100\n\n\
+         [metrics]\nlisten_addr = \"127.0.0.1:{metrics_port}\"\n"
+    ));
+    std::fs::write(&config, text).expect("config written");
+    let database: String = sqlx::query_scalar("SELECT current_database()")
+        .fetch_one(&pool)
+        .await
+        .expect("database name");
+    let gateway_log = dir.join("gateway.log");
+    let gateway = spawn_gateway(&config, &database_url(&database), &gateway_log);
+    let client = reqwest::Client::new();
+    wait_healthy(&client, gateway_port, &gateway_log).await;
+    let scrape = || async {
+        client
+            .get(format!("http://127.0.0.1:{metrics_port}/metrics"))
+            .send()
+            .await
+            .expect("metrics answer")
+            .text()
+            .await
+            .expect("metrics text")
+    };
+
+    // Act: requests until one is admitted from memory (the far zone opens
+    // two intervals after the first resync, and claims a budget the resync
+    // after a request first wants it).
+    let deadline = Instant::now() + SETTLE_TIMEOUT;
+    let mut sent = 0;
+    let mut metrics = scrape().await;
+    while metric(&metrics, "garmr_far_zone_admissions_total").unwrap_or(0.0) < 1.0
+        && Instant::now() < deadline
+    {
+        send_messages(&client, gateway_port, key.key(), false).await;
+        sent += 1;
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        metrics = scrape().await;
+    }
+    let rows = settles(&pool, sent).await;
+    let far_reserves: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM ledger_entries
+         WHERE kind = 'reserve' AND 'far_zone' = ANY (flags)",
+    )
+    .fetch_one(&pool)
+    .await
+    .expect("ledger readable");
+    let gateway_exit = gateway.terminate();
+    let stub_exit = stub.terminate();
+
+    // Assert: admitted from memory, settled with its own reserve, every
+    // request metered, and the far zone shown open with a claim.
+    assert!(
+        metric(&metrics, "garmr_far_zone_admissions_total").unwrap_or(0.0) >= 1.0,
+        "no far-zone admission after {sent} requests:\n{metrics}"
+    );
+    assert_eq!(
+        metric(&metrics, "garmr_far_zone_open"),
+        Some(1.0),
+        "{metrics}"
+    );
+    assert!(
+        metric(&metrics, "garmr_far_zone_claims").unwrap_or(0.0) >= 1.0,
+        "{metrics}"
+    );
+    assert_eq!(
+        metric(&metrics, "garmr_budget_claim_failures_total"),
+        Some(0.0),
+        "{metrics}"
+    );
+    assert_eq!(rows.len(), sent, "every request settled");
+    assert!(
+        rows.iter()
+            .all(|row| *row == metered("anthropic", ANTHROPIC_INPUT, ANTHROPIC_OUTPUT)),
+        "{rows:?}"
+    );
+    assert!(
+        far_reserves >= 1,
+        "a far-zone ticket writes its reserve with its settle"
+    );
+    let log = std::fs::read_to_string(&gateway_log).expect("log");
+    assert!(log.contains("two_zone_strict is on"), "{log}");
+    assert!(gateway_exit.success(), "gateway exit: {gateway_exit:?}");
+    assert!(stub_exit.success(), "stub exit: {stub_exit:?}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 #[tokio::test]
 async fn stub_sends_a_chat_usage_chunk_only_when_include_usage_is_true() {
     if !python3_available() {

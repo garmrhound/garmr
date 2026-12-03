@@ -697,3 +697,35 @@ fn the_key_alone_and_an_anthropic_entry_warn_of_nothing_deprecated() {
         );
     }
 }
+
+#[test]
+fn two_zone_strict_is_shown_in_the_store_line_and_warns_about_older_gateways() {
+    // Arrange
+    let on = file("[database]\ntwo_zone_strict = true\n");
+    let off = file("");
+    let env_of = || env(&[(DATABASE_URL_ENV, DATABASE_URL)]);
+
+    // Act
+    let report_on = check(Some(&on), env_of(), no_default_file).unwrap();
+    let report_off = check(Some(&off), env_of(), no_default_file).unwrap();
+
+    // Assert
+    assert!(
+        report_on.store.contains("two_zone_strict"),
+        "{}",
+        report_on.store
+    );
+    let warned = |report: &CheckReport| {
+        report
+            .warnings
+            .iter()
+            .any(|warning| warning.contains("two_zone_strict"))
+    };
+    assert!(warned(&report_on), "{:?}", report_on.warnings);
+    assert!(
+        !report_off.store.contains("two_zone_strict"),
+        "{}",
+        report_off.store
+    );
+    assert!(!warned(&report_off), "{:?}", report_off.warnings);
+}

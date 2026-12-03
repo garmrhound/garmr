@@ -36,7 +36,7 @@ use sqlx::{
 pub use claims::{BudgetClaims, BudgetKey, Claim, ClaimTotal, Held};
 #[cfg(feature = "failpoints")]
 pub use failpoint::{Failpoint, Failpoints};
-pub use far_zone::{ClaimOutcome, FarHold, FarZone, Renewal};
+pub use far_zone::{ClaimOutcome, FarHold, FarZone, FarZoneStats, Renewal};
 pub use gate::PgBudgetGate;
 #[cfg(feature = "failpoints")]
 pub use ledger::ledger_with_failpoints;
