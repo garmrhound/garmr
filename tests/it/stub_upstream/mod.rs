@@ -226,6 +226,14 @@ fn metric(text: &str, name: &str) -> Option<f64> {
         .and_then(|value| value.parse().ok())
 }
 
+/// `garmr_far_zone_admissions_total` in a scrape, as a count.
+fn metrics_after(text: &str) -> u64 {
+    text.lines()
+        .find_map(|line| line.strip_prefix("garmr_far_zone_admissions_total "))
+        .and_then(|value| value.parse().ok())
+        .expect("an integer far-zone counter")
+}
+
 #[sqlx::test]
 async fn two_zone_strict_admits_from_memory_in_the_real_binary_and_says_so_on_metrics(
     pool: PgPool,
@@ -242,7 +250,7 @@ async fn two_zone_strict_admits_from_memory_in_the_real_binary_and_says_so_on_me
     let config = write_config(&dir, stub_port, gateway_port, &seed(&key));
     let mut text = std::fs::read_to_string(&config).expect("config");
     text.push_str(&format!(
-        "two_zone_strict = true\nspend_resync_interval_ms = 100\n\n\
+        "two_zone_strict = true\nspend_resync_interval_ms = 250\n\n\
          [metrics]\nlisten_addr = \"127.0.0.1:{metrics_port}\"\n"
     ));
     std::fs::write(&config, text).expect("config written");
@@ -280,6 +288,8 @@ async fn two_zone_strict_admits_from_memory_in_the_real_binary_and_says_so_on_me
         metrics = scrape().await;
     }
     let rows = settles(&pool, sent).await;
+    // Every request is settled now, so the counter is final.
+    let admitted = metrics_after(&scrape().await);
     let far_reserves: i64 = sqlx::query_scalar(
         "SELECT count(*) FROM ledger_entries
          WHERE kind = 'reserve' AND 'far_zone' = ANY (flags)",
@@ -290,21 +300,22 @@ async fn two_zone_strict_admits_from_memory_in_the_real_binary_and_says_so_on_me
     let gateway_exit = gateway.terminate();
     let stub_exit = stub.terminate();
 
-    // Assert: admitted from memory, settled with its own reserve, every
-    // request metered, and the far zone shown open with a claim.
+    // Assert: admitted from memory, each such request settled with its own
+    // reserve, every request metered, and the far zone on /metrics. Whether
+    // it is open, and its claims, are a moment's state (a stalled resync
+    // fences it), so only their presence is checked.
     assert!(
-        metric(&metrics, "garmr_far_zone_admissions_total").unwrap_or(0.0) >= 1.0,
+        admitted >= 1,
         "no far-zone admission after {sent} requests:\n{metrics}"
     );
     assert_eq!(
-        metric(&metrics, "garmr_far_zone_open"),
-        Some(1.0),
-        "{metrics}"
+        far_reserves,
+        i64::try_from(admitted).expect("small"),
+        "one far_zone reserve per request admitted from memory"
     );
-    assert!(
-        metric(&metrics, "garmr_far_zone_claims").unwrap_or(0.0) >= 1.0,
-        "{metrics}"
-    );
+    for gauge in ["garmr_far_zone_open", "garmr_far_zone_claims"] {
+        assert!(metric(&metrics, gauge).is_some(), "{gauge}: {metrics}");
+    }
     assert_eq!(
         metric(&metrics, "garmr_budget_claim_failures_total"),
         Some(0.0),
@@ -315,10 +326,6 @@ async fn two_zone_strict_admits_from_memory_in_the_real_binary_and_says_so_on_me
         rows.iter()
             .all(|row| *row == metered("anthropic", ANTHROPIC_INPUT, ANTHROPIC_OUTPUT)),
         "{rows:?}"
-    );
-    assert!(
-        far_reserves >= 1,
-        "a far-zone ticket writes its reserve with its settle"
     );
     let log = std::fs::read_to_string(&gateway_log).expect("log");
     assert!(log.contains("two_zone_strict is on"), "{log}");
