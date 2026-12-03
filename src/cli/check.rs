@@ -167,11 +167,11 @@ fn durable_store(
 ) -> anyhow::Result<StoreSummary> {
     dev::refuse_in_durable_mode(env).context("invalid configuration")?;
     let mut mode = format!("durable: Postgres from {DATABASE_URL_ENV} (not contacted)");
-    if database.two_zone_strict {
-        mode.push_str(
-            "; two_zone_strict: the hard cap admits from memory within budget claims far from a cap",
-        );
-    }
+    mode.push_str(if database.two_zone_strict {
+        "; two_zone_strict on: the hard cap admits from memory within budget claims far from a cap"
+    } else {
+        "; two_zone_strict off: the hard cap reserves every request in Postgres"
+    });
     let Some(path) = &database.seed_file else {
         return Ok(StoreSummary {
             mode,

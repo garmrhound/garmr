@@ -60,6 +60,8 @@ For numbers worth comparing, run it on an otherwise idle machine, twice, and che
 
 ## Results
 
+Every result on this page is the default path, `database.two_zone_strict` off (each hard-cap request reserved in Postgres), except the rows labelled **with two_zone_strict on**.
+
 ### 2026-12-01, 2-core cloud machine, both modes, five runs
 
 - **Machine:** Intel Xeon at 2.10 GHz, 2 cores, 7 GiB, Linux 6.18 (a cloud sandbox). The load client, the stub, the gateway and Postgres share the 2 cores. Load averages 1.9 before the first run and 3.6 after the fifth: the runs' own load, nothing else was running.
@@ -89,7 +91,7 @@ No request failed in any run. The stub's own p99 was 1.8 to 3.0 ms.
 
 **The stub fix.** Until this run, `scripts/stub-upstream.py` wrote each answer's headers and body in two writes with Nagle's algorithm on. On Linux the body then waited for the client's delayed acknowledgement, about 40 ms per answer (macOS does not show it). Every request to the stub took about 44 ms, so each durable strict measurement took 68 s instead of 7 s, and the gateway saw about a tenth of the load: under `strict` its requests rarely queued on the same counter rows, which is most of what the hard cap's p99 measures. The stub now turns Nagle's algorithm off (`TCP_NODELAY`). The one run taken before the fix, at the same commit and on the same machine, is kept as `stalled-stub.jsonl` beside the others: its stub p50 was 44.0 ms and its durable strict p99 overhead 6.5 ms, against 17.1 ms with the fix. Earlier sandbox runs of the same kind, never published, had the same flaw. The [gateway audit](audit.md)'s runs of 2026-11-30 used the stub before the fix.
 
-### 2026-12-04, two-zone strict on its branch (5a slice 3), sandbox, three interleaved pairs
+### 2026-12-04, `two_zone_strict` off (default) and with two_zone_strict on, on its branch (5a slice 3), sandbox, three interleaved pairs
 
 What `database.two_zone_strict` changes for the hard cap far from its caps, measured before slice 3's pull request. This is a comparison of the setting off and on, on one machine, not a result to set against the other runs on this page.
 
@@ -98,13 +100,13 @@ What `database.two_zone_strict` changes for the hard cap far from its caps, meas
 
 | Run | Overhead p50 (ms) | Overhead p99 (ms) | Reserves admitted from memory |
 |---|---|---|---|
-| off, 1 | 7.73 | 16.81 | - |
-| on, 1 | 1.62 | 11.04 | 2,611 of 3,300 |
-| off, 2 | 8.48 | 19.05 | - |
-| on, 2 | 1.84 | 14.81 | 2,122 of 3,300 |
-| off, 3 | 8.70 | 16.98 | - |
-| on, 3 | 0.82 | 9.69 | 2,620 of 3,300 |
-| **Median, off / on** | **8.48 / 1.62** | **16.98 / 11.04** | |
+| off (default), 1 | 7.73 | 16.81 | - |
+| with two_zone_strict on, 1 | 1.62 | 11.04 | 2,611 of 3,300 |
+| off (default), 2 | 8.48 | 19.05 | - |
+| with two_zone_strict on, 2 | 1.84 | 14.81 | 2,122 of 3,300 |
+| off (default), 3 | 8.70 | 16.98 | - |
+| with two_zone_strict on, 3 | 0.82 | 9.69 | 2,620 of 3,300 |
+| **Median, off (default) / with two_zone_strict on** | **8.48 / 1.62** | **16.98 / 11.04** | |
 
 - **The median moves most.** A request admitted from memory makes no Postgres round trip before it is sent, so its overhead is the gateway's own; the p50 falls by about 7 ms. Every run met the 50 ms target either way.
 - **The p99 still includes the Postgres path.** 64% to 79% of requests were admitted from memory. The rest went through Postgres: every request in the first two resync intervals, while a new gateway's far zone stays shut, and those arriving while a claim was being renewed. A gateway that has been running longer sends a larger share from memory; this run doesn't measure how large.

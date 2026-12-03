@@ -245,6 +245,7 @@ async fn run_durable(
             metrics_bound.as_ref(),
             config.metrics.as_ref().map(|m| m.listen_addr),
         ),
+        two_zone_strict: Some(two_zone.is_some()),
     };
 
     let (sink, writer) = ledger(
@@ -354,6 +355,7 @@ async fn run_ephemeral(config: &Config, providers: Arc<Providers>) -> anyhow::Re
             metrics_bound.as_ref(),
             config.metrics.as_ref().map(|m| m.listen_addr),
         ),
+        two_zone_strict: None,
     };
 
     let sink = counted(Arc::new(sink), metrics.as_ref(), &providers);
