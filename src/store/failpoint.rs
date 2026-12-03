@@ -33,7 +33,8 @@ pub enum Failpoint {
     AdmitLookup,
     /// One settlement's `BEGIN` (`ledger::write`).
     SettleBegin,
-    /// A loose ticket's zero `reserve`, written with its settle.
+    /// A `reserve` written with its settle: a loose ticket's zero one, or
+    /// a far-zone one (the name predates the far zone).
     SettleLooseReserve,
     /// The `settle` entry.
     SettleInsert,

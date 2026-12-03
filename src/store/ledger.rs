@@ -7,11 +7,15 @@
 //! task (`writer`) drains the queue. For each settlement, in one
 //! transaction ([`write`], bounded by the writer's timeouts):
 //! - a loose ticket gets its `reserve` entry now, with amount zero (the
-//!   ledger requires one before a settle);
+//!   ledger requires one before a settle), and so does a strict one
+//!   admitted from memory in the far zone, with the amount it held there,
+//!   flagged `far_zone` (Postgres held nothing for it);
 //! - the `settle` entry is inserted; a replay inserts nothing and stops;
 //! - the nine counters are locked in key order (as admission locks them)
 //!   and moved by the difference: `final − held` for strict (negative when
-//!   the request cost less than its estimate), `final` for loose.
+//!   the request cost less than its estimate), `final` for loose and for
+//!   the far zone. Once it commits, a far-zone hold leaves memory
+//!   (`Outage::settlement_committed`); a lost one stays held there.
 //!
 //! While the store is down, settlements go to the outage buffer (`outage`)
 //! and are replayed in order when it is back. A full queue, a full buffer,
@@ -56,6 +60,19 @@ use crate::{
 /// The ledger's cap on amounts and token counts (`migrations/0002`).
 pub(super) const LEDGER_MAX: i64 = 1_000_000_000_000_000;
 
+/// The flag on a strict `reserve` admitted from memory in the far zone
+/// (milestone 5a slice 3), written with its settle.
+pub const FAR_ZONE_FLAG: &str = "far_zone";
+
+/// A `reserve` entry written in the settlement's own transaction: for a
+/// loose ticket, and for a strict one admitted in the far zone.
+pub(super) struct OwnReserve {
+    pub(super) micros: i64,
+    pub(super) tokens: i64,
+    pub(super) enforcement: &'static str,
+    pub(super) flags: Vec<&'static str>,
+}
+
 /// One settlement waiting to be written.
 #[derive(Debug)]
 pub(super) struct Pending {
@@ -74,10 +91,11 @@ impl Pending {
     }
 
     /// How far it moves them, in micros and tokens: `final − held` for
-    /// strict, `final` for loose.
+    /// strict held in Postgres, `final` for loose and the far zone.
     pub(super) fn delta(&self) -> (i64, i64) {
         let admission = &self.admission;
         let (held, held_tokens) = match admission.enforcement {
+            Enforcement::Strict if admission.far_zone => (0, 0),
             Enforcement::Strict => (
                 admission.held.get().min(LEDGER_MAX),
                 capped(admission.held_tokens),
@@ -88,6 +106,36 @@ impl Pending {
             self.settlement.amount.get().min(LEDGER_MAX) - held,
             capped(self.settlement.tokens) - held_tokens,
         )
+    }
+
+    /// The `reserve` entry to write with the settle, if admission wrote
+    /// none: a loose ticket's (zero) and a far-zone one's (what it held in
+    /// memory, flagged `far_zone`). Both carry `during_outage` if the
+    /// settlement does.
+    pub(super) fn own_reserve(&self) -> Option<OwnReserve> {
+        let admission = &self.admission;
+        let mut flags = Vec::new();
+        if self.settlement.flags.contains(&DURING_OUTAGE_FLAG) {
+            flags.push(DURING_OUTAGE_FLAG);
+        }
+        match admission.enforcement {
+            Enforcement::Loose => Some(OwnReserve {
+                micros: 0,
+                tokens: 0,
+                enforcement: Enforcement::Loose.as_str(),
+                flags,
+            }),
+            Enforcement::Strict if admission.far_zone => {
+                flags.push(FAR_ZONE_FLAG);
+                Some(OwnReserve {
+                    micros: admission.held.get().min(LEDGER_MAX),
+                    tokens: capped(admission.held_tokens),
+                    enforcement: Enforcement::Strict.as_str(),
+                    flags,
+                })
+            }
+            Enforcement::Strict => None,
+        }
     }
 }
 
@@ -241,6 +289,7 @@ pub(super) fn lost(outage: &Outage, pending: &Pending, why: &'static str) {
         provider = admission.provider(),
         held_micros = admission.held.get(),
         held_tokens = admission.held_tokens,
+        far_zone = admission.far_zone,
         amount_micros = pending.settlement.amount.get(),
         tokens = pending.settlement.tokens,
         outcome = pending.settlement.outcome.as_str(),
@@ -261,10 +310,9 @@ pub(super) async fn write(
 ) -> Result<bool, sqlx::Error> {
     failpoints.hit(Failpoint::SettleBegin)?;
     let mut tx = store.pool().begin_with(AssertSqlSafe(begin)).await?;
-    let admission = &pending.admission;
-    if admission.enforcement == Enforcement::Loose {
+    if let Some(reserve) = pending.own_reserve() {
         failpoints.hit(Failpoint::SettleLooseReserve)?;
-        insert_loose_reserve(&mut tx, pending).await?;
+        insert_own_reserve(&mut tx, pending, &reserve).await?;
     }
     failpoints.hit(Failpoint::SettleInsert)?;
     if insert_settle(&mut tx, pending).await? == 0 {
@@ -313,26 +361,22 @@ pub(super) async fn commit(
     failpoints.hit(answer_lost)
 }
 
-/// A loose ticket's `reserve`, written with its settle: amount zero, the
-/// fields every ledger entry has, and the `during_outage` flag if its
-/// settlement has it.
-async fn insert_loose_reserve(
+/// A `reserve` written with its settle ([`Pending::own_reserve`]): the
+/// fields every ledger entry has, and the reserve's own amount, strategy
+/// and flags.
+async fn insert_own_reserve(
     tx: &mut Transaction<'static, Postgres>,
     pending: &Pending,
+    reserve: &OwnReserve,
 ) -> Result<(), sqlx::Error> {
     let record = &pending.record;
     let admission = &pending.admission;
     let identity = &record.identity;
-    let flags: &[&str] = if pending.settlement.flags.contains(&DURING_OUTAGE_FLAG) {
-        &[DURING_OUTAGE_FLAG]
-    } else {
-        &[]
-    };
     sqlx::query(
         "INSERT INTO ledger_entries (request_id, kind, started_at, org_id, team_id,
              membership_id, key_id, amount_micros, tokens, requested_model, catalog_version,
              provider, enforcement, flags)
-         VALUES ($1, 'reserve', $2, $3, $4, $5, $6, 0, 0, $7, $8, $9, 'loose', $10)
+         VALUES ($1, 'reserve', $2, $3, $4, $5, $6, $11, $12, $7, $8, $9, $13, $10)
          ON CONFLICT (request_id, kind) DO NOTHING",
     )
     .bind(record.request_id.as_str())
@@ -344,7 +388,10 @@ async fn insert_loose_reserve(
     .bind(record.model.as_deref())
     .bind(admission.prices.catalog().version())
     .bind(admission.provider())
-    .bind(flags)
+    .bind(&reserve.flags)
+    .bind(reserve.micros)
+    .bind(reserve.tokens)
+    .bind(reserve.enforcement)
     .execute(&mut **tx)
     .await?;
     Ok(())
