@@ -143,7 +143,8 @@ pub fn render(metrics: &Metrics, gauges: &Gauges) -> String {
             (
                 "garmr_far_zone_open",
                 "1 while the hard cap may admit from memory within this gateway's budget claims; \
-                 0 while fenced (a failed or late resync, or a gateway that counts no claims).",
+                 0 while fenced (the first two resync intervals, a failed or late resync, or a gateway \
+                 that counts no claims).",
                 u64::from(far.open),
             ),
             (
