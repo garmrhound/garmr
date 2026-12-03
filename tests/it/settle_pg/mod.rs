@@ -14,6 +14,7 @@ mod near_zone;
 mod reaper;
 mod resync;
 mod settle_failpoints;
+mod two_zone;
 mod unpriced;
 
 use std::{sync::Arc, time::Duration};

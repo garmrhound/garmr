@@ -119,6 +119,17 @@ pub struct ControlCache {
     current: RwLock<Arc<ControlSnapshot>>,
     /// Where the refresher counts its failures, once `main` attaches it.
     metrics: OnceLock<Arc<Metrics>>,
+    /// Called after each [`ControlCache::replace`], once set.
+    on_replace: OnceLock<ReloadHook>,
+}
+
+/// What [`ControlCache::on_replace`] calls.
+struct ReloadHook(Box<dyn Fn() + Send + Sync>);
+
+impl std::fmt::Debug for ReloadHook {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("ReloadHook")
+    }
 }
 
 impl ControlCache {
@@ -127,6 +138,15 @@ impl ControlCache {
         Self {
             current: RwLock::new(Arc::new(snapshot)),
             metrics: OnceLock::new(),
+            on_replace: OnceLock::new(),
+        }
+    }
+
+    /// Calls `hook` after every snapshot replaced from now on, once the new
+    /// one is current (strict's far zone voids its claims there). Set once.
+    pub fn on_replace(&self, hook: Box<dyn Fn() + Send + Sync>) {
+        if self.on_replace.set(ReloadHook(hook)).is_err() {
+            tracing::error!("a reload hook was set on the control cache twice; keeping the first");
         }
     }
 
@@ -161,6 +181,9 @@ impl ControlCache {
             let mut current = self.current.write().unwrap_or_else(PoisonError::into_inner);
             std::mem::replace(&mut *current, snapshot)
         };
+        if let Some(ReloadHook(hook)) = self.on_replace.get() {
+            hook();
+        }
         // Freed (if this was the last reference) after the lock is released,
         // so readers never wait for a large map to be deallocated.
         drop(old);

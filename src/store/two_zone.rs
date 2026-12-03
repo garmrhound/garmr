@@ -1,0 +1,286 @@
+//! Two-zone strict, wired (milestone 5a slice 3, part 3b-ii; ADR 0007
+//! Decision 3): what the gate and the resync task do with one gateway's
+//! [`FarZone`].
+//!
+//! - **The gate** ([`TwoZone::admit`]) admits a strict request from memory
+//!   when the store is up, the last good resync began less than
+//!   [`STALE_AFTER`] intervals ago, every limit in force blocks (an `alert`
+//!   budget takes the Postgres path, which flags it), and the request fits
+//!   the claim on every one of its budgets. Otherwise it takes the Postgres
+//!   path (the near zone) as before. Either way it notes the budgets it
+//!   wanted, so the resync task can claim them.
+//! - **The resync task** ([`TwoZone::after_resync`]), after each resync:
+//!   fences the far zone if the resync failed, or if the last good one began
+//!   too long ago for its claims to be trusted (others may have deleted them
+//!   as dead); unfences it only once every live heartbeat carries a window
+//!   and two intervals have passed since this gateway's first good resync;
+//!   then claims or renews each budget wanted (the limit read from the
+//!   control snapshot *after* the renewal began, so a reload in between voids
+//!   it), and releases idle claims.
+//! - **A reload** voids every claim ([`FarZone::close_all`], through
+//!   `ControlCache::on_replace`), so no budget is admitted past a cap added
+//!   or lowered since its claim was written.
+//!
+//! Freshness is judged from when the last good resync *began*, on this
+//! gateway's clock: its heartbeat was written after that, so it stays live
+//! for others at least [`LIVE_FOR_INTERVALS`] intervals from then, and the
+//! far zone stops [`LIVE_FOR_INTERVALS`] − [`STALE_AFTER`] intervals before
+//! any other gateway may stop counting its claims.
+
+use std::{
+    collections::HashMap,
+    sync::{Arc, Mutex, PoisonError},
+    time::{Duration, Instant},
+};
+
+use time::UtcDateTime;
+
+use super::{
+    claims::{BudgetClaims, BudgetKey, Held},
+    far_zone::{ClaimOutcome, FarZone},
+    gate::check_for,
+    resync::{LIVE_FOR_INTERVALS, STALE_AFTER},
+};
+use crate::{
+    budget::{BudgetScope, rules::Limit},
+    control::ControlCache,
+    identity::Identity,
+    period::PeriodStarts,
+};
+
+// The far zone must stop before others stop counting its claims.
+const _: () = assert!(STALE_AFTER < LIVE_FOR_INTERVALS);
+
+/// One gateway's far zone, as the gate and the resync task share it.
+#[derive(Debug)]
+pub struct TwoZone {
+    zone: Arc<FarZone>,
+    interval: Duration,
+    state: Mutex<State>,
+}
+
+#[derive(Debug, Default)]
+struct State {
+    /// When the last good resync began.
+    last_good: Option<Instant>,
+    /// When the first good resync began.
+    first_good: Option<Instant>,
+    /// Budgets a request wanted since the resync task last looked, each
+    /// with an identity it applies to (to find its limit again).
+    wanted: HashMap<BudgetKey, Arc<Identity>>,
+    /// Every budget this gateway may hold a claim on, with an identity it
+    /// applies to: renewed while used, until the sweep releases it.
+    known: HashMap<BudgetKey, Arc<Identity>>,
+}
+
+impl TwoZone {
+    /// A far zone for a gateway resyncing every `interval`. It admits
+    /// nothing until the resync task opens it.
+    #[must_use]
+    pub fn new(interval: Duration) -> Arc<Self> {
+        Arc::new(Self {
+            zone: Arc::new(FarZone::new()),
+            interval,
+            state: Mutex::new(State::default()),
+        })
+    }
+
+    /// The allowances themselves.
+    #[must_use]
+    pub fn zone(&self) -> &Arc<FarZone> {
+        &self.zone
+    }
+
+    fn state(&self) -> std::sync::MutexGuard<'_, State> {
+        self.state.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Whether the last good resync began recently enough for the far zone
+    /// to admit.
+    fn fresh(&self, now: Instant) -> bool {
+        self.state().last_good.is_some_and(|at| {
+            now.saturating_duration_since(at) < self.interval.saturating_mul(STALE_AFTER)
+        })
+    }
+
+    /// Admits request `request_id` from memory, holding `amount` under
+    /// every limit in `limits` (each with whether its policy is `alert`) for
+    /// `identity` at `at`, or returns `false` for the Postgres path. Notes
+    /// the budgets wanted either way.
+    pub(super) fn admit(
+        &self,
+        request_id: &str,
+        identity: &Identity,
+        limits: &[(Limit, bool)],
+        at: UtcDateTime,
+        amount: Held,
+    ) -> bool {
+        // An alert budget admits past its cap, flagged: only the Postgres
+        // path judges and flags it. No budget at all: nothing to claim.
+        if limits.is_empty() || limits.iter().any(|(_, alert)| *alert) {
+            return false;
+        }
+        let starts = PeriodStarts::at(at);
+        let keys: Vec<BudgetKey> = limits
+            .iter()
+            .map(|(limit, _)| key_of(limit, identity, starts))
+            .collect();
+        {
+            let mut state = self.state();
+            for key in &keys {
+                if !state.wanted.contains_key(key) {
+                    state.wanted.insert(*key, Arc::new(identity.clone()));
+                }
+            }
+        }
+        self.fresh(Instant::now()) && self.zone.admit_request(request_id, &keys, amount)
+    }
+
+    /// After one resync, begun at `began`: `replaced` is whether it read
+    /// the counters (and wrote the heartbeat); `windows_ok` whether every
+    /// live heartbeat carries a window (asked only after a good resync).
+    /// Then claims, renews and releases. Run by the resync task.
+    pub(super) async fn after_resync<W>(
+        &self,
+        replaced: bool,
+        began: Instant,
+        windows_ok: W,
+        claims: &BudgetClaims,
+        cache: &ControlCache,
+    ) where
+        W: Future<Output = bool>,
+    {
+        if !replaced {
+            self.zone.fence();
+            return;
+        }
+        let ready = {
+            let mut state = self.state();
+            // A gap long enough to have stopped the far zone: its claims may
+            // have been deleted as dead and their room used.
+            let lapsed = state.last_good.is_none_or(|at| {
+                began.saturating_duration_since(at) >= self.interval.saturating_mul(STALE_AFTER)
+            });
+            if lapsed {
+                self.zone.fence();
+            }
+            state.last_good = Some(began);
+            let first = *state.first_good.get_or_insert(began);
+            began.saturating_duration_since(first) >= self.interval.saturating_mul(2)
+        };
+        if ready && windows_ok.await {
+            self.zone.unfence();
+        } else {
+            self.zone.fence();
+            return;
+        }
+        self.renew(claims, cache).await;
+        self.release_idle(claims).await;
+    }
+
+    /// Claims or renews every budget that is due.
+    async fn renew(&self, claims: &BudgetClaims, cache: &ControlCache) {
+        // Each budget once: asked for since the last look (claimed if it
+        // has no usable claim), or only known (renewed if used since its
+        // claim was written).
+        let due: Vec<(BudgetKey, Arc<Identity>, bool)> = {
+            let mut state = self.state();
+            let wanted = std::mem::take(&mut state.wanted);
+            let mut due: Vec<_> = state
+                .known
+                .iter()
+                .filter(|(key, _)| !wanted.contains_key(key))
+                .map(|(key, identity)| (*key, Arc::clone(identity), false))
+                .collect();
+            for (key, identity) in wanted {
+                state.known.insert(key, Arc::clone(&identity));
+                due.push((key, identity, true));
+            }
+            due
+        };
+        for (key, identity, asked) in due {
+            let now = Instant::now();
+            let renewal = if asked {
+                self.zone.begin_renewal(key, now, self.interval)
+            } else {
+                self.zone.begin_renewal_if_used(key, now, self.interval)
+            };
+            let Some(renewal) = renewal else {
+                continue;
+            };
+            // Read after the renewal began: a reload from here on voids it.
+            let outcome = match limit_now(cache, &identity, key) {
+                Some(limit) => match claims.claim(key, &limit, renewal.held()).await {
+                    Ok(claim) => ClaimOutcome::Written(claim),
+                    Err(error) => {
+                        tracing::warn!(%error, "cannot write a budget claim; that budget takes the Postgres path");
+                        ClaimOutcome::Failed
+                    }
+                },
+                // The budget is gone, now alerts, or its period has ended:
+                // no claim. Its row, if any, goes; failing that, the sweep
+                // tries again.
+                None => {
+                    if let Err(error) = claims.release(key).await {
+                        tracing::warn!(%error, "cannot release a budget claim");
+                    }
+                    ClaimOutcome::Failed
+                }
+            };
+            self.zone.finish_renewal(renewal, outcome);
+        }
+    }
+
+    /// Releases the claims the sweep finds idle.
+    async fn release_idle(&self, claims: &BudgetClaims) {
+        for key in self.zone.sweep(Instant::now(), self.interval) {
+            let deleted = match claims.release(key).await {
+                Ok(()) => true,
+                Err(error) => {
+                    tracing::warn!(%error, "cannot release a budget claim; trying again later");
+                    false
+                }
+            };
+            self.zone.finish_release(key, deleted);
+        }
+        // Whatever the zone no longer keeps needs no renewal.
+        let zone = &self.zone;
+        self.state().known.retain(|key, _| zone.tracks(*key));
+    }
+
+    /// The control snapshot was replaced: void every claim.
+    pub fn reloaded(&self) {
+        self.zone.close_all();
+    }
+}
+
+/// The budget `limit` checks for `identity`, in the period that holds
+/// `starts`.
+fn key_of(limit: &Limit, identity: &Identity, starts: PeriodStarts) -> BudgetKey {
+    let subject = match limit.scope {
+        BudgetScope::Org => identity.org_id,
+        BudgetScope::Team => identity.team_id,
+        BudgetScope::Developer => identity.membership_id,
+    };
+    BudgetKey {
+        scope: limit.scope,
+        subject,
+        period: limit.period,
+        start: starts.get(limit.period),
+    }
+}
+
+/// The blocking limit on `key` for `identity` in the current snapshot,
+/// now; `None` if there is none (removed, `alert`, or a period since
+/// ended).
+fn limit_now(cache: &ControlCache, identity: &Identity, key: BudgetKey) -> Option<Limit> {
+    let snapshot = cache.snapshot();
+    let rules = snapshot.rules(identity.org_id)?;
+    let now = UtcDateTime::now();
+    let starts = PeriodStarts::at(now);
+    check_for(rules, identity, now)
+        .limits
+        .into_iter()
+        .find(|(limit, alert)| !alert && key_of(limit, identity, starts) == key)
+        .map(|(limit, _)| limit)
+}

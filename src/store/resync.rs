@@ -31,8 +31,11 @@ use time::{Date, UtcDateTime};
 use tokio::task::JoinHandle;
 use uuid::Uuid;
 
-use super::{PgStore, counters::Spent, outage::Outage};
-use crate::period::{Period, PeriodStarts};
+use super::{PgStore, claims::BudgetClaims, counters::Spent, outage::Outage, two_zone::TwoZone};
+use crate::{
+    control::ControlCache,
+    period::{Period, PeriodStarts},
+};
 
 /// The copy is stale, and loose admission asks Postgres, once the last
 /// resync is older than this many intervals.
@@ -74,6 +77,14 @@ pub struct SpendResync {
     outage: Arc<Outage>,
     gateway: Uuid,
     interval: Duration,
+    far: Option<Far>,
+}
+
+/// Strict's far zone, kept by the resync task (5a slice 3).
+struct Far {
+    two_zone: Arc<TwoZone>,
+    claims: BudgetClaims,
+    cache: Arc<ControlCache>,
 }
 
 impl SpendResync {
@@ -97,7 +108,75 @@ impl SpendResync {
             outage,
             gateway: Uuid::new_v4(),
             interval,
+            far: None,
         }
+    }
+
+    /// This resync, keeping `two_zone`'s claims after each pass (fencing,
+    /// claims, renewals and releases, [`TwoZone`]), on `store`'s pool, with
+    /// limits read from `cache`; and voiding them on each reload of `cache`
+    /// (its one reload hook). Give the same `two_zone` to the gate
+    /// (`PgBudgetGate::with_two_zone`).
+    #[must_use]
+    pub fn with_two_zone(
+        mut self,
+        store: &PgStore,
+        two_zone: Arc<TwoZone>,
+        cache: Arc<ControlCache>,
+    ) -> Self {
+        let reloaded = Arc::clone(&two_zone);
+        cache.on_replace(Box::new(move || reloaded.reloaded()));
+        self.far = Some(Far {
+            two_zone,
+            claims: BudgetClaims::new(store, self.gateway),
+            cache,
+        });
+        self
+    }
+
+    /// Whether every heartbeat seen within a window carries one: no gateway
+    /// from before budget claims (which would admit near a cap without
+    /// counting them) has resynced lately. Any error: no.
+    async fn windows_ok(&self) -> bool {
+        let read = sqlx::query_scalar::<_, bool>(
+            "SELECT NOT EXISTS (SELECT 1 FROM gateway_heartbeats
+                                WHERE live_for_ms IS NULL
+                                  AND last_seen >= now() - $1 * interval '1 millisecond')",
+        )
+        .bind(live_for_ms(self.interval))
+        .fetch_one(&self.pool);
+        match tokio::time::timeout(self.timeout() + CLIENT_MARGIN, read).await {
+            Ok(Ok(ok)) => ok,
+            Ok(Err(error)) => {
+                tracing::warn!(%error, "cannot read the heartbeats' windows; the far zone stays closed");
+                false
+            }
+            Err(_) => false,
+        }
+    }
+
+    /// One resync, then the far zone's upkeep if this gateway has one.
+    /// Public for tests.
+    ///
+    /// # Errors
+    ///
+    /// As [`SpendResync::once`]; the far zone is fenced then.
+    #[doc(hidden)]
+    pub async fn pass(&self) -> Result<bool, sqlx::Error> {
+        let began = std::time::Instant::now();
+        let result = self.once().await;
+        if let Some(far) = &self.far {
+            far.two_zone
+                .after_resync(
+                    matches!(result, Ok(true)),
+                    began,
+                    self.windows_ok(),
+                    &far.claims,
+                    &far.cache,
+                )
+                .await;
+        }
+        result
     }
 
     /// This gateway's id in `gateway_heartbeats`.
@@ -189,7 +268,7 @@ impl SpendResync {
             let mut failing = false;
             loop {
                 tick.tick().await;
-                match self.once().await {
+                match self.pass().await {
                     Ok(_) if failing => {
                         failing = false;
                         tracing::info!("spend resync working again");

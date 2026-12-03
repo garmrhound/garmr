@@ -22,6 +22,7 @@ mod rules;
 mod snapshot;
 mod spend;
 mod timing;
+mod two_zone;
 mod writer;
 
 use std::{str::FromStr, time::Duration};
@@ -49,6 +50,7 @@ pub use reaper::{
 pub use refresh::{RefreshTiming, Refresher};
 pub use resync::{ResyncHandle, STALE_AFTER, SpendResync};
 pub use timing::{GateTiming, WriterTiming};
+pub use two_zone::TwoZone;
 pub use writer::LedgerWriter;
 
 /// SQLSTATE raised when the schema refuses a change: an UPDATE, DELETE or

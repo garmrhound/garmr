@@ -1,0 +1,283 @@
+//! Two-zone strict, wired (milestone 5a slice 3, part 3b-ii): the gate
+//! admits strict requests far from the cap from memory within this
+//! gateway's budget claim, and the resync task keeps those claims, fencing
+//! the far zone whenever its claims can't be trusted.
+//!
+//! Each test drives the resync by hand (`SpendResync::pass`), so its timing
+//! is the test's.
+
+use garmr::store::{SpendResync, TwoZone};
+use sqlx::postgres::PgPoolOptions;
+
+use super::*;
+
+const INTERVAL: Duration = Duration::from_millis(100);
+
+/// One gateway with a far zone, on `pool`.
+struct Gateway {
+    gate: PgBudgetGate,
+    resync: SpendResync,
+    two_zone: Arc<TwoZone>,
+    cache: Arc<ControlCache>,
+    who: Arc<Identity>,
+}
+
+/// A strict org with a $1,000 daily cap, and one gateway with a far zone.
+async fn gateway(pool: &PgPool) -> Gateway {
+    let mut conn = conn(pool).await;
+    let t = tenant(&mut conn, "acme", ALICE_KEY).await;
+    budget(pool, t.org, 1_000_000_000).await;
+    let store = PgStore::from_pool(pool.clone());
+    let outage = fresh_outage();
+    let cache = cache(pool).await;
+    let two_zone = TwoZone::new(INTERVAL);
+    let resync = SpendResync::new(&store, Arc::clone(&outage), INTERVAL).with_two_zone(
+        &store,
+        Arc::clone(&two_zone),
+        Arc::clone(&cache),
+    );
+    let gate = PgBudgetGate::new(
+        store,
+        Arc::clone(&cache),
+        10,
+        Duration::from_secs(5),
+        outage,
+    )
+    .with_two_zone(Arc::clone(&two_zone));
+    Gateway {
+        gate,
+        resync,
+        two_zone,
+        cache,
+        who: identity(pool, ALICE_KEY).await,
+    }
+}
+
+impl Gateway {
+    async fn admit(&self) -> Admission {
+        admit_at(
+            &self.gate,
+            &self.who,
+            &RequestId::generate(),
+            UtcDateTime::now(),
+        )
+        .await
+        .expect("admitted")
+    }
+
+    async fn pass(&self) {
+        assert!(self.resync.pass().await.expect("resync"), "resynced");
+    }
+
+    /// First resync, a request that asks for the far zone (and takes the
+    /// Postgres path), two intervals, then the resync that opens the far
+    /// zone and claims.
+    async fn open(&self) {
+        self.pass().await;
+        assert!(!self.admit().await.far_zone, "a new gateway waits");
+        tokio::time::sleep(INTERVAL * 2).await;
+        self.pass().await;
+    }
+}
+
+async fn claims(pool: &PgPool) -> i64 {
+    count(pool, "SELECT count(*) FROM budget_claims").await
+}
+
+async fn reserves(pool: &PgPool) -> i64 {
+    count(
+        pool,
+        "SELECT count(*) FROM ledger_entries WHERE kind = 'reserve'",
+    )
+    .await
+}
+
+#[sqlx::test]
+async fn strict_admits_from_memory_within_its_claim_once_the_far_zone_opens(pool: PgPool) {
+    // Arrange
+    let gw = gateway(&pool).await;
+    gw.open().await;
+    let reserved_before = reserves(&pool).await;
+
+    // Act
+    let admission = gw.admit().await;
+
+    // Assert
+    assert!(admission.far_zone, "admitted from memory");
+    assert_eq!(
+        reserves(&pool).await,
+        reserved_before,
+        "nothing written to Postgres at admission"
+    );
+    assert!(claims(&pool).await >= 1, "the org's budget is claimed");
+    assert_eq!(
+        gw.two_zone.zone().held(garmr::store::BudgetKey {
+            scope: garmr::budget::BudgetScope::Org,
+            subject: gw.who.org_id,
+            period: Period::Daily,
+            start: UtcDateTime::now().date(),
+        }),
+        garmr::store::Held {
+            micros: admission.held.get(),
+            tokens: i64::try_from(admission.held_tokens).expect("tokens"),
+        }
+    );
+}
+
+#[sqlx::test]
+async fn a_new_gateway_admits_nothing_from_memory_for_two_intervals(pool: PgPool) {
+    // Arrange
+    let gw = gateway(&pool).await;
+    gw.pass().await;
+    gw.admit().await;
+
+    // Act: the next resync comes sooner than two intervals after the first.
+    gw.pass().await;
+    let admission = gw.admit().await;
+
+    // Assert
+    assert!(!admission.far_zone);
+    assert_eq!(claims(&pool).await, 0, "nothing claimed while fenced");
+}
+
+#[sqlx::test]
+async fn a_stale_resync_sends_strict_back_to_postgres(pool: PgPool) {
+    // Arrange
+    let gw = gateway(&pool).await;
+    gw.open().await;
+    assert!(gw.admit().await.far_zone);
+
+    // Act: no resync for longer than the far zone trusts its last one.
+    tokio::time::sleep(INTERVAL * (garmr::store::STALE_AFTER + 1)).await;
+    let admission = gw.admit().await;
+
+    // Assert
+    assert!(!admission.far_zone);
+}
+
+#[sqlx::test]
+async fn a_failed_resync_fences_the_far_zone(pool: PgPool) {
+    // Arrange: a second resync for the same far zone, against a database
+    // that doesn't exist, so its pass fails.
+    let gw = gateway(&pool).await;
+    gw.open().await;
+    assert!(gw.admit().await.far_zone);
+    let nowhere = PgPoolOptions::new()
+        .max_connections(1)
+        .connect_lazy_with((*pool.connect_options()).clone().database("garmr_nowhere"));
+    let broken = SpendResync::new(
+        &PgStore::from_pool(nowhere.clone()),
+        fresh_outage(),
+        INTERVAL,
+    )
+    .with_two_zone(
+        &PgStore::from_pool(nowhere),
+        Arc::clone(&gw.two_zone),
+        Arc::clone(&gw.cache),
+    );
+
+    // Act
+    assert!(broken.pass().await.is_err());
+    let admission = gw.admit().await;
+
+    // Assert
+    assert!(!admission.far_zone, "fenced at once, though still fresh");
+}
+
+#[sqlx::test]
+async fn a_reload_voids_every_claim_until_claimed_again(pool: PgPool) {
+    // Arrange
+    let gw = gateway(&pool).await;
+    gw.open().await;
+    assert!(gw.admit().await.far_zone);
+    let snapshot = PgStore::from_pool(pool.clone())
+        .load_snapshot(&catalog())
+        .await
+        .expect("snapshot");
+
+    // Act
+    gw.cache.replace(snapshot);
+    let after_reload = gw.admit().await;
+    tokio::time::sleep(INTERVAL).await;
+    gw.pass().await;
+    let after_claim = gw.admit().await;
+
+    // Assert
+    assert!(!after_reload.far_zone, "no claim survives a reload");
+    assert!(after_claim.far_zone, "claimed again under the new limits");
+}
+
+#[sqlx::test]
+async fn an_idle_claim_is_released(pool: PgPool) {
+    // Arrange
+    let gw = gateway(&pool).await;
+    gw.open().await;
+    assert!(claims(&pool).await >= 1);
+
+    // Act: no request for an interval.
+    tokio::time::sleep(INTERVAL).await;
+    gw.pass().await;
+
+    // Assert
+    assert_eq!(claims(&pool).await, 0);
+}
+
+#[sqlx::test]
+async fn a_used_claim_is_renewed_while_its_hold_is_open(pool: PgPool) {
+    // Arrange
+    let gw = gateway(&pool).await;
+    gw.open().await;
+    let admission = gw.admit().await;
+    assert!(admission.far_zone);
+    let written: (OffsetDateTime,) = sqlx::query_as("SELECT max(written_at) FROM budget_claims")
+        .fetch_one(&pool)
+        .await
+        .expect("claim");
+
+    // Act
+    tokio::time::sleep(INTERVAL).await;
+    gw.pass().await;
+
+    // Assert: renewed (a later write), not released: a hold is open.
+    let renewed: (OffsetDateTime,) = sqlx::query_as("SELECT max(written_at) FROM budget_claims")
+        .fetch_one(&pool)
+        .await
+        .expect("claim");
+    assert!(renewed.0 > written.0);
+    assert!(gw.admit().await.far_zone, "the renewed claim admits");
+}
+
+#[sqlx::test]
+async fn an_alert_budget_takes_the_postgres_path(pool: PgPool) {
+    // Arrange
+    let gw = gateway(&pool).await;
+    let mut conn = conn(&pool).await;
+    admin::set_policy(
+        &mut conn,
+        &ctx(),
+        NewPolicy {
+            org_id: gw.who.org_id,
+            team_id: None,
+            on_store_unavailable: None,
+            on_budget_exhausted: Some(garmr::policy::BudgetExhausted::Alert),
+            on_unknown_model: None,
+            enforcement: None,
+            effective_from: already_in_force(),
+        },
+    )
+    .await
+    .expect("policy");
+    let snapshot = PgStore::from_pool(pool.clone())
+        .load_snapshot(&catalog())
+        .await
+        .expect("snapshot");
+    gw.cache.replace(snapshot);
+
+    // Act
+    gw.open().await;
+    let admission = gw.admit().await;
+
+    // Assert
+    assert!(!admission.far_zone);
+    assert_eq!(claims(&pool).await, 0, "nothing to claim for");
+}
