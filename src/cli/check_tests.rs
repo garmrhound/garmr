@@ -699,7 +699,7 @@ fn the_key_alone_and_an_anthropic_entry_warn_of_nothing_deprecated() {
 }
 
 #[test]
-fn two_zone_strict_is_shown_in_the_store_line_and_warns_about_older_gateways() {
+fn the_store_line_says_whether_two_zone_strict_is_on_and_on_warns_about_older_gateways() {
     // Arrange
     let on = file("[database]\ntwo_zone_strict = true\n");
     let off = file("");
@@ -711,7 +711,7 @@ fn two_zone_strict_is_shown_in_the_store_line_and_warns_about_older_gateways() {
 
     // Assert
     assert!(
-        report_on.store.contains("two_zone_strict"),
+        report_on.store.contains("two_zone_strict on"),
         "{}",
         report_on.store
     );
@@ -723,7 +723,7 @@ fn two_zone_strict_is_shown_in_the_store_line_and_warns_about_older_gateways() {
     };
     assert!(warned(&report_on), "{:?}", report_on.warnings);
     assert!(
-        !report_off.store.contains("two_zone_strict"),
+        report_off.store.contains("two_zone_strict off"),
         "{}",
         report_off.store
     );

@@ -60,7 +60,9 @@ For numbers worth comparing, run it on an otherwise idle machine, twice, and che
 
 ## Results
 
-### 2026-12-04, two-zone strict on its branch (5a slice 3), sandbox, three interleaved pairs
+Every result on this page is the default path, `database.two_zone_strict` off (each hard-cap request reserved in Postgres), except the rows labelled **with two_zone_strict on**.
+
+### 2026-12-04, `two_zone_strict` off (default) and with two_zone_strict on, on its branch (5a slice 3), sandbox, three interleaved pairs
 
 What `database.two_zone_strict` changes for the hard cap far from its caps, measured before slice 3's pull request. This is a comparison of the setting off and on, on one machine, not a result to set against the other runs on this page.
 
@@ -69,13 +71,13 @@ What `database.two_zone_strict` changes for the hard cap far from its caps, meas
 
 | Run | Overhead p50 (ms) | Overhead p99 (ms) | Reserves admitted from memory |
 |---|---|---|---|
-| off, 1 | 7.73 | 16.81 | - |
-| on, 1 | 1.62 | 11.04 | 2,611 of 3,300 |
-| off, 2 | 8.48 | 19.05 | - |
-| on, 2 | 1.84 | 14.81 | 2,122 of 3,300 |
-| off, 3 | 8.70 | 16.98 | - |
-| on, 3 | 0.82 | 9.69 | 2,620 of 3,300 |
-| **Median, off / on** | **8.48 / 1.62** | **16.98 / 11.04** | |
+| off (default), 1 | 7.73 | 16.81 | - |
+| with two_zone_strict on, 1 | 1.62 | 11.04 | 2,611 of 3,300 |
+| off (default), 2 | 8.48 | 19.05 | - |
+| with two_zone_strict on, 2 | 1.84 | 14.81 | 2,122 of 3,300 |
+| off (default), 3 | 8.70 | 16.98 | - |
+| with two_zone_strict on, 3 | 0.82 | 9.69 | 2,620 of 3,300 |
+| **Median, off (default) / with two_zone_strict on** | **8.48 / 1.62** | **16.98 / 11.04** | |
 
 - **The median moves most.** A request admitted from memory makes no Postgres round trip before it is sent, so its overhead is the gateway's own; the p50 falls by about 7 ms. Every run met the 50 ms target either way.
 - **The p99 still includes the Postgres path.** 64% to 79% of requests were admitted from memory. The rest went through Postgres: every request in the first two resync intervals, while a new gateway's far zone stays shut, and those arriving while a claim was being renewed. A gateway that has been running longer sends a larger share from memory; this run doesn't measure how large.
