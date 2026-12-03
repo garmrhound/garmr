@@ -51,6 +51,7 @@ It needs `python3`, `psql`, `curl` and `cargo`; only durable mode uses Postgres.
 | `BENCH_WARMUP` | `300` | Untimed requests per side first |
 | `BENCH_ROUNDS` | `3` | Alternating direct and gateway rounds |
 | `BENCH_DELAY_MS` | `0` | The stub's wait before each answer |
+| `BENCH_TWO_ZONE` | `0` | `1`: durable runs set `[database] two_zone_strict`, so the hard cap admits from memory within its claims; the run's label gains `/two-zone`, and the script prints how many reserves the far zone admitted |
 | `BENCH_OUT` | `target/bench/results-<time>.jsonl` | One JSON line per measurement. Each run's gateway log is kept beside it, for diagnosis (Garmr's logs never hold keys or prompts). |
 
 It prints the machine (CPU, cores, memory, OS), the load averages before and after, and a table. It exits 0 if every run met its target, 2 if one missed, and 1 if something failed. To report a single results file again: `python3 scripts/bench/load.py report target/bench/<file>.jsonl`.
@@ -58,6 +59,27 @@ It prints the machine (CPU, cores, memory, OS), the load averages before and aft
 For numbers worth comparing, run it on an otherwise idle machine, twice, and check that the two runs agree.
 
 ## Results
+
+### 2026-12-04, two-zone strict on its branch (5a slice 3), sandbox, three interleaved pairs
+
+What `database.two_zone_strict` changes for the hard cap far from its caps, measured before slice 3's pull request. This is a comparison of the setting off and on, on one machine, not a result to set against the other runs on this page.
+
+- **Machine:** a 2-core cloud sandbox (Intel Xeon @ 2.30 GHz, Linux 6.18), shared, not idle. **Software:** Garmr at `2422493` on `m05a-task-03-far-zone-allowances`, release build with rustc 1.97 under `--ignore-rust-version` (1.98 couldn't be installed there); Postgres 16 on the same machine. The stub had #41's change (Nagle's algorithm off) applied without committing it: without it every answer waited about 40 ms, which swamped a difference of a few ms.
+- **Run:** `BENCH_MODES=durable BENCH_STRATEGIES=strict BENCH_FORMATS=messages`, with `BENCH_TWO_ZONE=0` and `1` alternated three times; everything else at its default (3,000 timed requests per side, 4 threads, 300 warmup, 1 s resync interval). Raw lines: [`docs/benchmarks/runs/2026-12-04-two-zone/`](benchmarks/runs/2026-12-04-two-zone/).
+
+| Run | Overhead p50 (ms) | Overhead p99 (ms) | Reserves admitted from memory |
+|---|---|---|---|
+| off, 1 | 7.73 | 16.81 | - |
+| on, 1 | 1.62 | 11.04 | 2,611 of 3,300 |
+| off, 2 | 8.48 | 19.05 | - |
+| on, 2 | 1.84 | 14.81 | 2,122 of 3,300 |
+| off, 3 | 8.70 | 16.98 | - |
+| on, 3 | 0.82 | 9.69 | 2,620 of 3,300 |
+| **Median, off / on** | **8.48 / 1.62** | **16.98 / 11.04** | |
+
+- **The median moves most.** A request admitted from memory makes no Postgres round trip before it is sent, so its overhead is the gateway's own; the p50 falls by about 7 ms. Every run met the 50 ms target either way.
+- **The p99 still includes the Postgres path.** 64% to 79% of requests were admitted from memory. The rest went through Postgres: every request in the first two resync intervals, while a new gateway's far zone stays shut, and those arriving while a claim was being renewed. A gateway that has been running longer sends a larger share from memory; this run doesn't measure how large.
+- **Not measured yet:** hard-cap admissions per second for one org with the far zone on (the capacity sweep, `tests/overshoot/capacity.rs`, has no two-zone setting), and several gateways (the three-gateway acceptance tests check the cap, not latency).
 
 ### 2026-11-16, Apple M1 Max, both modes, two runs with nothing else running
 

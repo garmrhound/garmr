@@ -21,6 +21,9 @@
 #   BENCH_WARMUP      untimed requests per side first            [300]
 #   BENCH_ROUNDS      alternating direct/gateway rounds          [3]
 #   BENCH_DELAY_MS    the stub's delay before each answer        [0]
+#   BENCH_TWO_ZONE    1: durable runs set [database] two_zone_strict, so
+#                     strict admits from memory within its claims; the
+#                     label gains /two-zone                     [0]
 #   BENCH_OUT         where the JSON lines go [target/bench/results-<time>.jsonl]
 #                     (each run's gateway log is kept beside it)
 #
@@ -44,6 +47,8 @@ CONCURRENCY="${BENCH_CONCURRENCY:-4}"
 WARMUP="${BENCH_WARMUP:-300}"
 ROUNDS="${BENCH_ROUNDS:-3}"
 DELAY_MS="${BENCH_DELAY_MS:-0}"
+TWO_ZONE="${BENCH_TWO_ZONE:-0}"
+case "$TWO_ZONE" in 0 | 1) ;; *) echo "FAIL: BENCH_TWO_ZONE is 0 or 1" >&2; exit 1 ;; esac
 mkdir -p target/bench
 OUT="${BENCH_OUT:-target/bench/results-$(date +%Y%m%dT%H%M%S).jsonl}"
 : >"$OUT"
@@ -230,6 +235,9 @@ EOF
   # Durable mode reads the seed from the config, ephemeral from GARMR_SEED_FILE.
   if [[ "$2" == durable ]]; then
     printf '\n[database]\nseed_file = "%s"\n' "$work/seed.toml" >>"$work/garmr.toml"
+    if [[ "$TWO_ZONE" == 1 ]]; then
+      printf 'two_zone_strict = true\n' >>"$work/garmr.toml"
+    fi
   fi
 }
 
@@ -261,15 +269,26 @@ for mode in $MODES; do
     echo "== $mode, $strategy"
     case "$mode" in durable | ephemeral) ;; *) fail "unknown mode $mode" ;; esac
     start_gateway "$mode" "$strategy"
+    label="$mode/$strategy"
+    if [[ "$TWO_ZONE" == 1 && "$mode" == durable ]]; then
+      label="$label/two-zone"
+    fi
     for format in $FORMATS; do
       python3 scripts/bench/load.py measure --stub "$stub" \
         --gateway "http://127.0.0.1:$gateway_port" --format "$format" \
         --key-file "$work/key" --requests "$REQUESTS" --concurrency "$CONCURRENCY" \
-        --warmup "$WARMUP" --rounds "$ROUNDS" --label "$mode/$strategy" >>"$OUT" \
+        --warmup "$WARMUP" --rounds "$ROUNDS" --label "$label" >>"$OUT" \
         || fail "the $format load against $mode/$strategy failed"
     done
     stop "$gateway_pid"
     gateway_pid=""
+    if [[ "$label" == */two-zone ]]; then
+      # How many timed and warmup requests the far zone admitted from memory.
+      far="$(DATABASE_URL="$(database_url "$database")" psql_admin -tAc \
+        "SELECT count(*) FILTER (WHERE 'far_zone' = ANY(flags)) || ' of ' || count(*)
+           FROM ledger_entries WHERE kind = 'reserve'")"
+      echo "far zone: $far reserves admitted from memory"
+    fi
     # Garmr's log holds no keys or prompts; kept for a run that failed.
     cp "$work/gateway.log" "${OUT%.jsonl}.$mode-$strategy.gateway.log"
     drop_database
