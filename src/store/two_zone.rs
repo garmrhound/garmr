@@ -142,6 +142,26 @@ impl TwoZone {
         self.zone.admit_request(request_id, &keys, amount)
     }
 
+    /// What this gateway holds unsettled from memory on each of `limits`'
+    /// budgets for `identity` at `at`, keyed as the counters are: what the
+    /// budget headers add to the resync's copy, which doesn't count a
+    /// far-zone hold until its settlement commits.
+    pub(super) fn own_holds(
+        &self,
+        identity: &Identity,
+        limits: &[(Limit, bool)],
+        at: UtcDateTime,
+    ) -> Vec<((uuid::Uuid, crate::period::Period), Held)> {
+        let starts = PeriodStarts::at(at);
+        limits
+            .iter()
+            .map(|(limit, _)| {
+                let key = key_of(limit, identity, starts);
+                ((key.subject, key.period), self.zone.held(key))
+            })
+            .collect()
+    }
+
     /// After one resync, begun at `began`: `replaced` is whether it read
     /// the counters (and wrote the heartbeat); `windows_ok` whether every
     /// live heartbeat carries a window (asked only after a good resync).

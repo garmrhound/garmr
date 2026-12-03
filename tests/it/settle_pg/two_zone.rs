@@ -348,3 +348,46 @@ async fn a_good_resync_after_a_gap_voids_claims_others_may_have_deleted(pool: Pg
         "a claim Postgres no longer has admits nothing"
     );
 }
+
+#[sqlx::test]
+async fn far_zone_headers_count_this_gateways_unsettled_holds(pool: PgPool) {
+    // Arrange: a team cap beside the org's (the headers show team budgets),
+    // loaded before the far zone opens. Opening takes one request through
+    // Postgres; then two are admitted from memory and neither settles.
+    const TEAM_CAP: i64 = 1_000_000_000;
+    let gw = gateway(&pool).await;
+    team_budget(&pool, gw.who.org_id, gw.who.team_id, TEAM_CAP).await;
+    let snapshot = PgStore::from_pool(pool.clone())
+        .load_snapshot(&catalog())
+        .await
+        .expect("snapshot");
+    gw.cache.replace(snapshot);
+    let in_postgres = admit_at(
+        &gw.gate,
+        &gw.who,
+        &RequestId::generate(),
+        UtcDateTime::now(),
+    )
+    .await
+    .expect("admitted");
+    gw.open().await;
+    let first = gw.admit().await;
+
+    // Act
+    let second = gw.admit().await;
+
+    // Assert: the cap less every hold this gateway knows of, the first
+    // far-zone request's included though Postgres hasn't seen it yet.
+    assert!(first.far_zone && second.far_zone, "both from memory");
+    let opening = spent_on(&pool, &gw.who, UtcDateTime::now())
+        .await
+        .map_or(0, |(micros, _)| micros);
+    assert!(
+        opening >= in_postgres.held.get(),
+        "Postgres holds the first"
+    );
+    assert_eq!(
+        headers_left(&second),
+        TEAM_CAP - opening - first.held.get() - second.held.get()
+    );
+}

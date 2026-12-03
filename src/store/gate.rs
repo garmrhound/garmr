@@ -184,10 +184,15 @@ impl PgBudgetGate {
         ) {
             return None;
         }
+        // The headers' rule (docs/usage-accounting.md): spend and holds,
+        // never claims. The resync's copy lacks this gateway's unsettled
+        // far-zone holds, this request's included, so they are added and
+        // nothing is charged again.
+        let own = two_zone.own_holds(request.identity, &check.limits, request.started_at);
         let view = check.view(
             Enforcement::Strict,
-            charge,
-            &self.outage.spent(&check.counters),
+            Charge::NOTHING,
+            &self.outage.spent(&check.counters).with_held(own),
         );
         Some(Admission {
             far_zone: true,
@@ -853,11 +858,16 @@ async fn prepare_reservation(
     let spent = match in_memory {
         Some(outage) => outage.spent(&check.counters),
         None => locked,
-    }
-    .with_claims(&claims);
-    let judged = check
-        .assess(Enforcement::Strict, charge, &spent)
+    };
+    // Claims judge the request but never show in its headers: a claim is
+    // room a gateway may spend, not spend (docs/usage-accounting.md).
+    let over_limit = check
+        .judge(Enforcement::Strict, charge, &spent.with_claims(&claims))
         .map_err(Failure::Refused)?;
+    let judged = Judged {
+        over_limit,
+        view: check.view(Enforcement::Strict, charge, &spent),
+    };
     let flags: &[&str] = if judged.over_limit {
         &[OVER_LIMIT_FLAG]
     } else {
