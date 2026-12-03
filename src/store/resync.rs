@@ -113,22 +113,22 @@ impl SpendResync {
     }
 
     /// This resync, keeping `two_zone`'s claims after each pass (fencing,
-    /// claims, renewals and releases, [`TwoZone`]), on `store`'s pool, with
+    /// claims, renewals and releases, [`TwoZone`]), on the resync's own
+    /// connection, with
     /// limits read from `cache`; and voiding them on each reload of `cache`
     /// (its one reload hook). Give the same `two_zone` to the gate
     /// (`PgBudgetGate::with_two_zone`).
     #[must_use]
-    pub fn with_two_zone(
-        mut self,
-        store: &PgStore,
-        two_zone: Arc<TwoZone>,
-        cache: Arc<ControlCache>,
-    ) -> Self {
+    pub fn with_two_zone(mut self, two_zone: Arc<TwoZone>, cache: Arc<ControlCache>) -> Self {
         let reloaded = Arc::clone(&two_zone);
         cache.on_replace(Box::new(move || reloaded.reloaded()));
         self.far = Some(Far {
             two_zone,
-            claims: BudgetClaims::new(store, self.gateway),
+            // On the resync's own connection: a claim taken from the
+            // gateway's pool waited behind a burst's admissions for longer
+            // than the heartbeat's window, and a gateway that saw itself
+            // lapse dropped the claim covering its open far-zone holds.
+            claims: BudgetClaims::on_pool(self.pool.clone(), self.gateway, self.interval),
             cache,
         });
         self

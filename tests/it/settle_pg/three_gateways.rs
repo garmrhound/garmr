@@ -111,11 +111,8 @@ async fn gateway(pool: &PgPool, tally: &Arc<Tally>) -> (Gateway, LedgerWriter) {
     let outage = fresh_outage();
     let cache = cache(pool).await;
     let two_zone = TwoZone::new(INTERVAL);
-    let resync = SpendResync::new(&store, Arc::clone(&outage), INTERVAL).with_two_zone(
-        &store,
-        Arc::clone(&two_zone),
-        Arc::clone(&cache),
-    );
+    let resync = SpendResync::new(&store, Arc::clone(&outage), INTERVAL)
+        .with_two_zone(Arc::clone(&two_zone), Arc::clone(&cache));
     let gateway_id = resync.gateway_id();
     let gate = PgBudgetGate::new(
         store.clone(),

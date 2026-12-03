@@ -119,6 +119,20 @@ impl BudgetClaims {
         }
     }
 
+    /// Claims for `gateway` on `pool`, whose statements and lock waits take
+    /// at most `timeout` (and never longer than [`CLAIM_TIMEOUT`]): the
+    /// resync task's own connection, so a claim never waits for one behind
+    /// the admissions on the gateway's pool, and the heartbeat written by
+    /// the next pass isn't held up past its window by a claim's lock wait.
+    #[must_use]
+    pub(super) fn on_pool(pool: PgPool, gateway: Uuid, timeout: Duration) -> Self {
+        Self {
+            pool,
+            gateway,
+            timeout: timeout.min(CLAIM_TIMEOUT),
+        }
+    }
+
     /// Writes, renews or shrinks this gateway's claim on `key`, capped by
     /// `limit`, while it holds `held` unsettled from memory there, in one
     /// transaction that locks the budget's counter. A claim with nothing

@@ -24,18 +24,21 @@ struct Gateway {
 
 /// A strict org with a $1,000 daily cap, and one gateway with a far zone.
 async fn gateway(pool: &PgPool) -> Gateway {
+    gateway_on(pool, pool.clone()).await
+}
+
+/// As [`gateway`], with `own` as the gateway's pool (admission and
+/// settlement), as a separate process would have.
+async fn gateway_on(pool: &PgPool, own: PgPool) -> Gateway {
     let mut conn = conn(pool).await;
     let t = tenant(&mut conn, "acme", ALICE_KEY).await;
     budget(pool, t.org, 1_000_000_000).await;
-    let store = PgStore::from_pool(pool.clone());
+    let store = PgStore::from_pool(own);
     let outage = fresh_outage();
     let cache = cache(pool).await;
     let two_zone = TwoZone::new(INTERVAL);
-    let resync = SpendResync::new(&store, Arc::clone(&outage), INTERVAL).with_two_zone(
-        &store,
-        Arc::clone(&two_zone),
-        Arc::clone(&cache),
-    );
+    let resync = SpendResync::new(&store, Arc::clone(&outage), INTERVAL)
+        .with_two_zone(Arc::clone(&two_zone), Arc::clone(&cache));
     let gate = PgBudgetGate::new(
         store,
         Arc::clone(&cache),
@@ -165,16 +168,8 @@ async fn a_failed_resync_fences_the_far_zone(pool: PgPool) {
     let nowhere = PgPoolOptions::new()
         .max_connections(1)
         .connect_lazy_with((*pool.connect_options()).clone().database("garmr_nowhere"));
-    let broken = SpendResync::new(
-        &PgStore::from_pool(nowhere.clone()),
-        fresh_outage(),
-        INTERVAL,
-    )
-    .with_two_zone(
-        &PgStore::from_pool(nowhere),
-        Arc::clone(&gw.two_zone),
-        Arc::clone(&gw.cache),
-    );
+    let broken = SpendResync::new(&PgStore::from_pool(nowhere), fresh_outage(), INTERVAL)
+        .with_two_zone(Arc::clone(&gw.two_zone), Arc::clone(&gw.cache));
 
     // Act
     assert!(broken.pass().await.is_err());
@@ -390,4 +385,44 @@ async fn far_zone_headers_count_this_gateways_unsettled_holds(pool: PgPool) {
         headers_left(&second),
         TEAM_CAP - opening - first.held.get() - second.held.get()
     );
+}
+
+#[sqlx::test]
+async fn a_renewal_never_waits_for_the_gateways_own_pool(pool: PgPool) {
+    // Arrange: a gateway whose own pool a burst of admissions has used up.
+    // Its claims must not queue there: while the renewal waits, the
+    // resync's next heartbeat waits too, and a gateway whose heartbeat
+    // lapsed drops the claim covering its open far-zone holds (seen as
+    // the three-gateway burst passing the cap).
+    let own = PgPoolOptions::new()
+        .max_connections(2)
+        .acquire_timeout(Duration::from_secs(5))
+        .connect_with((*pool.connect_options()).clone())
+        .await
+        .expect("gateway pool");
+    let gw = gateway_on(&pool, own.clone()).await;
+    gw.open().await;
+    assert!(gw.admit().await.far_zone, "used since its claim");
+    let written: OffsetDateTime = sqlx::query_scalar("SELECT max(written_at) FROM budget_claims")
+        .fetch_one(&pool)
+        .await
+        .expect("written_at");
+    let _busy = (
+        own.acquire().await.expect("first"),
+        own.acquire().await.expect("second"),
+    );
+    tokio::time::sleep(INTERVAL).await;
+
+    // Act
+    let started = std::time::Instant::now();
+    gw.pass().await;
+    let took = started.elapsed();
+
+    // Assert
+    let renewed: OffsetDateTime = sqlx::query_scalar("SELECT max(written_at) FROM budget_claims")
+        .fetch_one(&pool)
+        .await
+        .expect("written_at");
+    assert!(renewed > written, "the used claim was renewed");
+    assert!(took < INTERVAL * 5, "the pass took {took:?}");
 }

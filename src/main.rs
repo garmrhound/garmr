@@ -186,7 +186,7 @@ async fn run_durable(
         .two_zone_strict
         .then(|| TwoZone::new(database.spend_resync_interval));
     let resync = match &two_zone {
-        Some(two_zone) => resync.with_two_zone(&store, Arc::clone(two_zone), Arc::clone(&cache)),
+        Some(two_zone) => resync.with_two_zone(Arc::clone(two_zone), Arc::clone(&cache)),
         None => resync,
     };
     let _resync = resync.spawn();
