@@ -587,6 +587,7 @@ pub(super) fn plan(
             prices: Arc::clone(prices),
             over_limit: false,
             during_outage: false,
+            far_zone: false,
             view: BudgetView::default(),
         },
         charge,

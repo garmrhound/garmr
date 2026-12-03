@@ -177,6 +177,12 @@ pub struct Admission {
     /// down (the `allow` outage policy); the ledger flags it
     /// `during_outage`.
     pub during_outage: bool,
+    /// Admitted from memory within this gateway's budget claim (strict's
+    /// far zone, milestone 5a slice 3): nothing was held in Postgres, so
+    /// the settlement writes its `reserve` entry (the amount held, flagged
+    /// `far_zone`) with its `settle`, and moves the counters by the final
+    /// amount. The gateway keeps the hold in memory until that commits.
+    pub far_zone: bool,
     /// What the caller has left of their own and team budgets once this
     /// request is held (never the org's), for the response headers.
     pub view: BudgetView,
@@ -397,6 +403,7 @@ impl BudgetGate for AllowAll {
                 unpriced: costed.unpriced,
                 over_limit: false,
                 during_outage: false,
+                far_zone: false,
                 view: BudgetView::default(),
                 prices: Arc::clone(&self.prices),
             })
@@ -456,6 +463,7 @@ pub(crate) mod test_support {
             unpriced: false,
             over_limit: false,
             during_outage: false,
+            far_zone: false,
             view: BudgetView::default(),
             prices: Arc::new(PriceBook::new(
                 Arc::new(Catalog::built_in().expect("catalog")),

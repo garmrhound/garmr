@@ -2,8 +2,9 @@
 //! waiting: the same rows and counter moves `ledger::write` makes one by
 //! one, in a fixed number of round trips whatever the batch size.
 //!
-//! - loose tickets' zero `reserve` entries, then every `settle` entry, each
-//!   in one multi-row insert; a settle already written (a replay) inserts
+//! - the `reserve` entries written with their settles (loose tickets' zero
+//!   ones and far-zone ones, `Pending::own_reserve`), then every `settle`
+//!   entry, each in one multi-row insert; a settle already written (a replay) inserts
 //!   nothing and moves nothing;
 //! - the moves of the settles that were new, summed per counter, so a
 //!   counter the whole batch shares (the org's) is updated once;
@@ -24,13 +25,9 @@ use super::{
     PgStore,
     detail::usage_detail,
     failpoint::{Failpoint, Failpoints},
-    ledger::{LEDGER_MAX, Pending, capped, commit},
+    ledger::{LEDGER_MAX, OwnReserve, Pending, capped, commit},
 };
-use crate::{
-    budget::settle::DURING_OUTAGE_FLAG,
-    policy::Enforcement,
-    usage::{AnthropicUsage, InferenceGeo, ServiceTier, Speed, Usage},
-};
+use crate::usage::{AnthropicUsage, InferenceGeo, ServiceTier, Speed, Usage};
 
 /// The most settlements written in one transaction. Bigger batches add
 /// little throughput and hold the org's counter locks longer, which strict
@@ -50,13 +47,12 @@ pub(super) async fn write_batch(
 ) -> Result<Vec<bool>, sqlx::Error> {
     failpoints.hit(Failpoint::BatchBegin)?;
     let mut tx = store.pool().begin_with(AssertSqlSafe(begin)).await?;
-    let loose: Vec<&Pending> = batch
+    let own: Vec<(&Pending, OwnReserve)> = batch
         .iter()
-        .map(AsRef::as_ref)
-        .filter(|pending| pending.admission.enforcement == Enforcement::Loose)
+        .filter_map(|pending| Some((pending.as_ref(), pending.own_reserve()?)))
         .collect();
-    if !loose.is_empty() {
-        insert_loose_reserves(&mut tx, &loose).await?;
+    if !own.is_empty() {
+        insert_own_reserves(&mut tx, &own).await?;
     }
     failpoints.hit(Failpoint::BatchInsert)?;
     let written = insert_settles(&mut tx, batch).await?;
@@ -99,36 +95,41 @@ fn utc(at: time::UtcDateTime) -> OffsetDateTime {
     at.to_offset(UtcOffset::UTC)
 }
 
-async fn insert_loose_reserves(
+async fn insert_own_reserves(
     tx: &mut Transaction<'static, Postgres>,
-    loose: &[&Pending],
+    own: &[(&Pending, OwnReserve)],
 ) -> Result<(), sqlx::Error> {
-    let column = |pick: fn(&Pending) -> Uuid| loose.iter().map(|p| pick(p)).collect::<Vec<_>>();
-    let ids: Vec<&str> = loose.iter().map(|p| p.record.request_id.as_str()).collect();
-    let started: Vec<OffsetDateTime> = loose.iter().map(|p| utc(p.admission.started_at)).collect();
-    let models: Vec<Option<&str>> = loose.iter().map(|p| p.record.model.as_deref()).collect();
-    let catalogs: Vec<&str> = loose
+    let column = |pick: fn(&Pending) -> Uuid| own.iter().map(|(p, _)| pick(p)).collect::<Vec<_>>();
+    let ids: Vec<&str> = own
         .iter()
-        .map(|p| p.admission.prices.catalog().version())
+        .map(|(p, _)| p.record.request_id.as_str())
         .collect();
-    let providers: Vec<&str> = loose.iter().map(|p| p.admission.provider()).collect();
-    let flags: Vec<String> = loose
+    let started: Vec<OffsetDateTime> = own
         .iter()
-        .map(|p| {
-            let outage = p.settlement.flags.contains(&DURING_OUTAGE_FLAG);
-            joined(if outage { &[DURING_OUTAGE_FLAG] } else { &[] })
-        })
+        .map(|(p, _)| utc(p.admission.started_at))
         .collect();
+    let models: Vec<Option<&str>> = own.iter().map(|(p, _)| p.record.model.as_deref()).collect();
+    let catalogs: Vec<&str> = own
+        .iter()
+        .map(|(p, _)| p.admission.prices.catalog().version())
+        .collect();
+    let providers: Vec<&str> = own.iter().map(|(p, _)| p.admission.provider()).collect();
+    let flags: Vec<String> = own.iter().map(|(_, r)| joined(&r.flags)).collect();
+    let amounts: Vec<i64> = own.iter().map(|(_, r)| r.micros).collect();
+    let tokens: Vec<i64> = own.iter().map(|(_, r)| r.tokens).collect();
+    let strategies: Vec<&str> = own.iter().map(|(_, r)| r.enforcement).collect();
     sqlx::query(
         "INSERT INTO ledger_entries (request_id, kind, started_at, org_id, team_id,
              membership_id, key_id, amount_micros, tokens, requested_model, catalog_version,
              provider, enforcement, flags)
          SELECT r.id, 'reserve', r.started_at, r.org_id, r.team_id, r.membership_id, r.key_id,
-                0, 0, r.model, r.catalog, r.provider, 'loose', string_to_array(r.flags, ',')
+                r.amount, r.tokens, r.model, r.catalog, r.provider, r.enforcement,
+                string_to_array(r.flags, ',')
          FROM unnest($1::text[], $2::timestamptz[], $3::uuid[], $4::uuid[], $5::uuid[],
-                     $6::uuid[], $7::text[], $8::text[], $9::text[], $10::text[])
+                     $6::uuid[], $7::text[], $8::text[], $9::text[], $10::text[],
+                     $11::bigint[], $12::bigint[], $13::text[])
              AS r(id, started_at, org_id, team_id, membership_id, key_id, model, catalog,
-                  provider, flags)
+                  provider, flags, amount, tokens, enforcement)
          ON CONFLICT (request_id, kind) DO NOTHING",
     )
     .bind(&ids)
@@ -141,6 +142,9 @@ async fn insert_loose_reserves(
     .bind(&catalogs)
     .bind(&providers)
     .bind(&flags)
+    .bind(&amounts)
+    .bind(&tokens)
+    .bind(&strategies)
     .execute(&mut **tx)
     .await?;
     Ok(())

@@ -54,6 +54,7 @@ use super::{
     backlog::{Backlog, Slot},
     check::{Charge, Check, Judged},
     counters::{CounterKey, Counters, Spent, SpentBy},
+    far_zone::FarZone,
     ledger::Pending,
     spend::SpendCounters,
 };
@@ -130,6 +131,9 @@ pub struct Outage {
     /// Everything that shares this outage state (the gate, the ledger sink
     /// and the writer) counts through it.
     metrics: OnceLock<Arc<Metrics>>,
+    /// Strict's far zone, once the gate has one: the writer settles a
+    /// far-zone request's hold there after its settlement commits.
+    far_zone: OnceLock<Arc<FarZone>>,
 }
 
 /// The outage state and the settlement backlog at one instant, for metrics.
@@ -272,6 +276,26 @@ impl Outage {
             capacity: capacity.max(MIN_OUTAGE_BUFFER),
             backlog: OnceLock::new(),
             metrics: OnceLock::new(),
+            far_zone: OnceLock::new(),
+        }
+    }
+
+    /// Settles far-zone holds in `zone` from now on: the gate admits from
+    /// it, and the writer settles there. Called once.
+    pub fn attach_far_zone(&self, zone: Arc<FarZone>) {
+        if self.far_zone.set(zone).is_err() {
+            tracing::error!("a far zone was attached to the outage state twice; keeping the first");
+        }
+    }
+
+    /// A settlement is in Postgres (written now, or found already
+    /// written): a far-zone request's hold leaves memory. Never call it for
+    /// one that is lost or still buffered.
+    pub(super) fn settlement_committed(&self, admission: &Admission, request_id: &str) {
+        if admission.far_zone
+            && let Some(zone) = self.far_zone.get()
+        {
+            zone.settle_request(request_id);
         }
     }
 

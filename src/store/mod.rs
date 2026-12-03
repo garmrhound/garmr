@@ -39,7 +39,7 @@ pub use far_zone::{ClaimOutcome, FarHold, FarZone, Renewal};
 pub use gate::PgBudgetGate;
 #[cfg(feature = "failpoints")]
 pub use ledger::ledger_with_failpoints;
-pub use ledger::{LedgerSink, ledger, ledger_with_timing};
+pub use ledger::{FAR_ZONE_FLAG, LedgerSink, ledger, ledger_with_timing};
 pub use memory::{MemoryBudgetGate, MemorySink, memory_store};
 pub use outage::{Health, MIN_OUTAGE_BUFFER, Outage, OutageStats};
 pub use reaper::{
