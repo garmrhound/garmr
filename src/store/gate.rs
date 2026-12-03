@@ -864,10 +864,10 @@ async fn prepare_reservation(
     let over_limit = check
         .judge(Enforcement::Strict, charge, &spent.with_claims(&claims))
         .map_err(Failure::Refused)?;
-    let judged = Judged {
-        over_limit,
-        view: check.view(Enforcement::Strict, charge, &spent),
-    };
+    let mut view = check.view(Enforcement::Strict, charge, &spent);
+    // The over-limit header follows the decision, which counted claims.
+    view.over_limit = over_limit;
+    let judged = Judged { over_limit, view };
     let flags: &[&str] = if judged.over_limit {
         &[OVER_LIMIT_FLAG]
     } else {
