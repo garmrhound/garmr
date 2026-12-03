@@ -14,6 +14,7 @@ mod near_zone;
 mod reaper;
 mod resync;
 mod settle_failpoints;
+mod three_gateways;
 mod two_zone;
 mod unpriced;
 
