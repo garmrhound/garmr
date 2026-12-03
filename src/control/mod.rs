@@ -142,8 +142,10 @@ impl ControlCache {
         }
     }
 
-    /// Calls `hook` after every snapshot replaced from now on, once the new
-    /// one is current (strict's far zone voids its claims there). Set once.
+    /// Calls `hook` on every snapshot replaced from now on, just before the
+    /// swap and again once the new one is current (strict's far zone voids
+    /// its claims there: a renewal begun between the two reads the new
+    /// limits or is voided). Set once.
     pub fn on_replace(&self, hook: Box<dyn Fn() + Send + Sync>) {
         if self.on_replace.set(ReloadHook(hook)).is_err() {
             tracing::error!("a reload hook was set on the control cache twice; keeping the first");
@@ -177,6 +179,11 @@ impl ControlCache {
     /// with it.
     pub fn replace(&self, snapshot: ControlSnapshot) {
         let snapshot = Arc::new(snapshot);
+        // Before the swap too: a request planned on the new snapshot must
+        // find no claim written under the old one.
+        if let Some(ReloadHook(hook)) = self.on_replace.get() {
+            hook();
+        }
         let old = {
             let mut current = self.current.write().unwrap_or_else(PoisonError::into_inner);
             std::mem::replace(&mut *current, snapshot)

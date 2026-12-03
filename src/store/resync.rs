@@ -134,16 +134,16 @@ impl SpendResync {
         self
     }
 
-    /// Whether every heartbeat seen within a window carries one: no gateway
-    /// from before budget claims (which would admit near a cap without
-    /// counting them) has resynced lately. Any error: no.
+    /// Whether no heartbeat without a window was seen in the last day: no
+    /// gateway from before budget claims (which would admit near a cap
+    /// without counting them) is running, whatever its own resync interval
+    /// (a day is the longest window a heartbeat may carry). Any error: no.
     async fn windows_ok(&self) -> bool {
         let read = sqlx::query_scalar::<_, bool>(
             "SELECT NOT EXISTS (SELECT 1 FROM gateway_heartbeats
                                 WHERE live_for_ms IS NULL
-                                  AND last_seen >= now() - $1 * interval '1 millisecond')",
+                                  AND last_seen >= now() - interval '1 day')",
         )
-        .bind(live_for_ms(self.interval))
         .fetch_one(&self.pool);
         match tokio::time::timeout(self.timeout() + CLIENT_MARGIN, read).await {
             Ok(Ok(ok)) => ok,
