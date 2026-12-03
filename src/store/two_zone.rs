@@ -37,7 +37,7 @@ use time::UtcDateTime;
 
 use super::{
     claims::{BudgetClaims, BudgetKey, Held},
-    far_zone::{ClaimOutcome, FarZone},
+    far_zone::{ClaimOutcome, FarZone, FarZoneStats},
     gate::check_for,
     resync::{LIVE_FOR_INTERVALS, STALE_AFTER},
 };
@@ -231,7 +231,7 @@ impl TwoZone {
                     if let Err(error) = claims.release(key).await {
                         tracing::warn!(%error, "cannot release a budget claim");
                     }
-                    ClaimOutcome::Failed
+                    ClaimOutcome::NoLimit
                 }
             };
             self.zone.finish_renewal(renewal, outcome);
@@ -253,6 +253,12 @@ impl TwoZone {
         // Whatever the zone no longer keeps needs no renewal.
         let zone = &self.zone;
         self.state().known.retain(|key, _| zone.tracks(*key));
+    }
+
+    /// What the metrics show of the far zone, now.
+    #[must_use]
+    pub fn stats(&self) -> FarZoneStats {
+        self.zone.stats()
     }
 
     /// The control snapshot was replaced: void every claim.

@@ -31,8 +31,8 @@ use garmr::{
     shutdown::{self, ShutdownClock},
     single_port,
     store::{
-        HoldReaper, Outage, PgBudgetGate, PgStore, PoolSettings, Refresher, SpendResync, ledger,
-        memory_store,
+        HoldReaper, Outage, PgBudgetGate, PgStore, PoolSettings, Refresher, SpendResync, TwoZone,
+        ledger, memory_store,
     },
     store_mode::StoreMode,
 };
@@ -179,19 +179,39 @@ async fn run_durable(
     let _reaper = reaper.spawn();
     // Rereads every gateway's spend into memory about once a second, so the
     // soft cap admits without asking Postgres; stopped when `run` returns.
-    let _resync =
-        SpendResync::new(&store, Arc::clone(&outage), database.spend_resync_interval).spawn();
+    let resync = SpendResync::new(&store, Arc::clone(&outage), database.spend_resync_interval);
+    // `[database] two_zone_strict`: the hard cap also admits from memory
+    // within this gateway's budget claims, which the resync task keeps.
+    let two_zone = database
+        .two_zone_strict
+        .then(|| TwoZone::new(database.spend_resync_interval));
+    let resync = match &two_zone {
+        Some(two_zone) => resync.with_two_zone(&store, Arc::clone(two_zone), Arc::clone(&cache)),
+        None => resync,
+    };
+    let _resync = resync.spawn();
+    if two_zone.is_some() {
+        tracing::info!(
+            "two_zone_strict is on: hard-cap requests far from their caps are admitted from \
+             memory within this gateway's budget claims; every gateway on this database must \
+             run a version that counts claims"
+        );
+    }
     if let Some(metrics) = &metrics {
         outage.attach_metrics(Arc::clone(metrics));
         cache.attach_metrics(Arc::clone(metrics));
     }
-    let budget = Arc::new(PgBudgetGate::new(
+    let budget = PgBudgetGate::new(
         store.clone(),
         Arc::clone(&cache),
         config.budget.default_server_tool_uses,
         database.reserve_timeout,
         Arc::clone(&outage),
-    ));
+    );
+    let budget = Arc::new(match &two_zone {
+        Some(two_zone) => budget.with_two_zone(Arc::clone(two_zone)),
+        None => budget,
+    });
 
     let listener = TcpListener::bind(config.listen_addr)
         .await
@@ -239,6 +259,7 @@ async fn run_durable(
         Some(&outage),
         &cache,
         StoreMode::Durable,
+        two_zone.as_ref(),
     );
     let admin_app = config.admin.as_ref().map(|admin| {
         let state = AdminState::new(
@@ -336,7 +357,14 @@ async fn run_ephemeral(config: &Config, providers: Arc<Providers>) -> anyhow::Re
     };
 
     let sink = counted(Arc::new(sink), metrics.as_ref(), &providers);
-    let metrics_app = metrics_app(config, metrics.as_ref(), None, &cache, StoreMode::Ephemeral);
+    let metrics_app = metrics_app(
+        config,
+        metrics.as_ref(),
+        None,
+        &cache,
+        StoreMode::Ephemeral,
+        None,
+    );
     let state = AppState::from_providers(cache, providers, Arc::new(budget))
         .with_usage_sink(sink)
         .with_store_mode(StoreMode::Ephemeral);
@@ -524,19 +552,22 @@ fn metrics_app(
     outage: Option<&Arc<Outage>>,
     cache: &Arc<ControlCache>,
     mode: StoreMode,
+    two_zone: Option<&Arc<TwoZone>>,
 ) -> Option<axum::Router> {
     metrics
         .zip(config.metrics.as_ref())
         .map(|(metrics, settings)| {
-            build_metrics_app(
-                MetricsState::new(
-                    Arc::clone(metrics),
-                    outage.map(Arc::clone),
-                    Arc::clone(cache),
-                    settings.token.as_ref(),
-                )
-                .with_store_mode(mode),
+            let state = MetricsState::new(
+                Arc::clone(metrics),
+                outage.map(Arc::clone),
+                Arc::clone(cache),
+                settings.token.as_ref(),
             )
+            .with_store_mode(mode);
+            build_metrics_app(match two_zone {
+                Some(two_zone) => state.with_two_zone(Arc::clone(two_zone)),
+                None => state,
+            })
         })
 }
 

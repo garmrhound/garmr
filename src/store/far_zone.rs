@@ -60,7 +60,10 @@
 
 use std::{
     collections::HashMap,
-    sync::{Mutex, MutexGuard, PoisonError},
+    sync::{
+        Mutex, MutexGuard, PoisonError,
+        atomic::{AtomicU64, Ordering},
+    },
     time::{Duration, Instant},
 };
 
@@ -77,6 +80,27 @@ pub struct FarZone {
     /// keeps its hold, which keeps its room out of this gateway's next
     /// claims: the safe side, as Postgres never counts that spend.
     requests: Mutex<HashMap<String, FarHold>>,
+    /// Requests admitted from memory, ever.
+    admitted: AtomicU64,
+    /// Claims whose write failed (committed or not, unknown), ever.
+    claim_failures: AtomicU64,
+}
+
+/// What the metrics show of a far zone, read at scrape time.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct FarZoneStats {
+    /// Whether it may admit at all (unfenced).
+    pub open: bool,
+    /// Budgets with a usable claim now.
+    pub claims: usize,
+    /// Requests admitted from memory whose settlement isn't in Postgres
+    /// yet. One that never settles (its settlement lost) stays here for the
+    /// process's life, keeping its room out of the next claims.
+    pub unsettled_requests: usize,
+    /// Requests admitted from memory, ever.
+    pub admitted_total: u64,
+    /// Claim writes that failed, ever.
+    pub claim_failures_total: u64,
 }
 
 #[derive(Debug, Default)]
@@ -202,6 +226,10 @@ pub enum ClaimOutcome {
     Written(Claim),
     /// It failed: committed or not, unknown.
     Failed,
+    /// None was written: the budget no longer has a blocking limit
+    /// (removed, now `alert`, or its period ended), and its row was
+    /// released. Leaves no usable claim, and is not a failure.
+    NoLimit,
 }
 
 impl FarZone {
@@ -291,6 +319,7 @@ impl FarZone {
             "a request admitted from memory twice"
         );
         requests.insert(request_id.to_owned(), hold);
+        self.admitted.fetch_add(1, Ordering::Relaxed);
         true
     }
 
@@ -378,6 +407,9 @@ impl FarZone {
     /// small, or fenced or reloaded since it began) leaves the budget with
     /// no usable claim. Returns whether the budget now admits from memory.
     pub fn finish_renewal(&self, renewal: Renewal, outcome: ClaimOutcome) -> bool {
+        if matches!(outcome, ClaimOutcome::Failed) {
+            self.claim_failures.fetch_add(1, Ordering::Relaxed);
+        }
         let mut inner = self.lock();
         let current = inner.generation == renewal.generation;
         let Some(budget) = inner.budgets.get_mut(&renewal.key) else {
@@ -393,10 +425,35 @@ impl FarZone {
                 };
                 limits.covers(renewal.held).then_some(limits)
             }
-            ClaimOutcome::Written(_) | ClaimOutcome::Failed => None,
+            ClaimOutcome::Written(_) | ClaimOutcome::Failed | ClaimOutcome::NoLimit => None,
         };
         budget.spent = renewal.held;
         budget.claim.is_some()
+    }
+
+    /// What the metrics show, now.
+    pub fn stats(&self) -> FarZoneStats {
+        let (open, claims) = {
+            let inner = self.lock();
+            let claims = inner
+                .budgets
+                .values()
+                .filter(|budget| budget.claim.is_some())
+                .count();
+            (inner.unfenced, claims)
+        };
+        let unsettled_requests = self
+            .requests
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .len();
+        FarZoneStats {
+            open,
+            claims,
+            unsettled_requests,
+            admitted_total: self.admitted.load(Ordering::Relaxed),
+            claim_failures_total: self.claim_failures.load(Ordering::Relaxed),
+        }
     }
 
     /// Closes the far zone and voids every claim: after a failed or late
@@ -1195,5 +1252,49 @@ mod tests {
 
         // Assert
         assert_eq!(renewal.expect("used since written").held(), usd(10));
+    }
+
+    #[test]
+    fn stats_count_what_the_metrics_show() {
+        // Arrange
+        let start = Instant::now();
+        let fenced = FarZone::new();
+        let zone = open_zone();
+        claimed(&zone, key(1), 100, start);
+        let failing = zone
+            .begin_renewal(key(2), start, INTERVAL)
+            .expect("a first claim is due");
+        zone.finish_renewal(failing, ClaimOutcome::Failed);
+
+        // Act
+        assert!(zone.admit_request("req-1", &[key(1)], usd(10)));
+        assert!(zone.admit_request("req-2", &[key(1)], usd(10)));
+        assert!(!zone.admit_request("req-3", &[key(2)], usd(10)));
+        zone.settle_request("req-1");
+        let stats = zone.stats();
+
+        // Assert
+        assert_eq!(
+            stats,
+            FarZoneStats {
+                open: true,
+                claims: 1,
+                unsettled_requests: 1,
+                admitted_total: 2,
+                claim_failures_total: 1,
+            }
+        );
+        assert_eq!(
+            fenced.stats(),
+            FarZoneStats {
+                open: false,
+                ..FarZoneStats::default()
+            }
+        );
+        zone.fence();
+        let after = zone.stats();
+        assert!(!after.open);
+        assert_eq!(after.claims, 0, "a fence voids every claim");
+        assert_eq!(after.admitted_total, 2, "counters never go down");
     }
 }

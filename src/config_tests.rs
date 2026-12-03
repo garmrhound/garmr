@@ -106,6 +106,7 @@ fn parses_valid_config_with_defaults() {
     assert_eq!(database.settle_queue_entries, 16_384);
     assert_eq!(database.outage_buffer_entries, 50_000);
     assert_eq!(database.seed_file, None);
+    assert!(!database.two_zone_strict);
     assert_eq!(config.budget.default_server_tool_uses, 10);
 }
 
@@ -129,6 +130,7 @@ fn database_settings_override_defaults() {
         "[database]\nmax_connections = 4\nconnect_timeout_secs = 2\n\
          refresh_interval_secs = 7\nmigrate_on_start = false\n\
          spend_resync_interval_ms = 250\n\
+         two_zone_strict = true\n\
          seed_file = \"config/seed.toml\"\n",
     );
 
@@ -140,6 +142,7 @@ fn database_settings_override_defaults() {
     assert_eq!(database.refresh_interval, Duration::from_secs(7));
     assert!(!database.migrate_on_start);
     assert_eq!(database.spend_resync_interval, Duration::from_millis(250));
+    assert!(database.two_zone_strict);
     assert_eq!(database.seed_file, Some(PathBuf::from("config/seed.toml")));
 }
 
