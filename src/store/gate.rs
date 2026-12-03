@@ -50,11 +50,13 @@ use time::{UtcDateTime, UtcOffset};
 use super::{
     Fault, PgStore, begin_with_timeouts,
     check::{Charge, Check, Judged, exhausted},
+    claims::Held,
     counters::{Counters, Spent, SpentBy},
     failpoint::{Failpoint, Failpoints},
     fault, ledger,
     outage::{Counted, Health, HoldTicket, Outage, OutageHold},
     timing::GateTiming,
+    two_zone::TwoZone,
 };
 use crate::{
     budget::{
@@ -99,6 +101,8 @@ pub struct PgBudgetGate {
     /// Test-only failure injection; empty, and always passing, in a
     /// release build.
     failpoints: Failpoints,
+    /// Strict's far zone, if this gateway has one ([`TwoZone`]).
+    two_zone: Option<Arc<TwoZone>>,
 }
 
 impl PgBudgetGate {
@@ -143,7 +147,53 @@ impl PgBudgetGate {
             outage,
             timing,
             failpoints: Failpoints::default(),
+            two_zone: None,
         }
+    }
+
+    /// This gate, admitting strict requests far from their caps from memory
+    /// within this gateway's budget claims ([`TwoZone`]); its settlements
+    /// release their holds there. The resync task keeps the claims.
+    #[must_use]
+    pub fn with_two_zone(mut self, two_zone: Arc<TwoZone>) -> Self {
+        self.outage.attach_far_zone(Arc::clone(two_zone.zone()));
+        self.two_zone = Some(two_zone);
+        self
+    }
+
+    /// Strict's far zone: `admission`, admitted from memory, if the store is
+    /// up and the request fits this gateway's claim on every budget.
+    fn far_admit(
+        &self,
+        request: &AdmitRequest<'_>,
+        admission: &Admission,
+        charge: Charge,
+        check: &Check,
+    ) -> Option<Admission> {
+        let two_zone = self.two_zone.as_ref()?;
+        let amount = Held {
+            micros: charge.micros.get(),
+            tokens: charge.tokens_stored(),
+        };
+        if !two_zone.admit(
+            request.request_id.as_str(),
+            request.identity,
+            &check.limits,
+            request.started_at,
+            amount,
+        ) {
+            return None;
+        }
+        let view = check.view(
+            Enforcement::Strict,
+            charge,
+            &self.outage.spent(&check.counters),
+        );
+        Some(Admission {
+            far_zone: true,
+            view,
+            ..admission.clone()
+        })
     }
 
     /// This gate, failing the points `failpoints` plans (tests only).
@@ -169,6 +219,12 @@ impl PgBudgetGate {
         // Recovering: Postgres answers but lacks the buffered spend, so the
         // in-memory counters judge; the request is written to Postgres.
         let judge_in_memory = health == Health::Recovering;
+        if admission.enforcement == Enforcement::Strict
+            && health == Health::Up
+            && let Some(far) = self.far_admit(&request, &admission, charge, &check)
+        {
+            return Ok(far);
+        }
         let attempt = match admission.enforcement {
             Enforcement::Strict => {
                 self.reserve(&request, &admission, charge, &check, judge_in_memory)

@@ -319,13 +319,42 @@ impl FarZone {
         now: Instant,
         interval: Duration,
     ) -> Option<Renewal> {
+        self.begin(key, now, interval, true)
+    }
+
+    /// As [`begin_renewal`](Self::begin_renewal), but only for a budget
+    /// admitted to from memory since its claim was written: no request
+    /// asked for this budget lately, so one with no usable claim is left
+    /// alone (and the sweep releases it once idle).
+    pub fn begin_renewal_if_used(
+        &self,
+        key: BudgetKey,
+        now: Instant,
+        interval: Duration,
+    ) -> Option<Renewal> {
+        self.begin(key, now, interval, false)
+    }
+
+    /// Whether this zone keeps anything for `key`.
+    #[must_use]
+    pub fn tracks(&self, key: BudgetKey) -> bool {
+        self.lock().budgets.contains_key(&key)
+    }
+
+    fn begin(
+        &self,
+        key: BudgetKey,
+        now: Instant,
+        interval: Duration,
+        asked: bool,
+    ) -> Option<Renewal> {
         let mut inner = self.lock();
-        if !inner.unfenced {
+        if !inner.unfenced || (!asked && !inner.budgets.contains_key(&key)) {
             return None;
         }
         let generation = inner.generation;
         let budget = inner.budgets.entry(key).or_default();
-        let wanted = budget.claim.is_none() || budget.admitted_since_write;
+        let wanted = (asked && budget.claim.is_none()) || budget.admitted_since_write;
         let rested = budget
             .attempted_at
             .is_none_or(|at| now.saturating_duration_since(at) >= interval);
@@ -1129,5 +1158,42 @@ mod tests {
         // Assert: req-b took the Postgres path, and req-a's hold stands.
         assert!(!admitted);
         assert_eq!(zone.held(key(1)), usd(100));
+    }
+
+    #[test]
+    fn an_unused_budget_is_renewed_only_when_asked_for() {
+        // Arrange: a claim voided by a reload, and no request since.
+        let zone = open_zone();
+        let now = Instant::now();
+        claimed(&zone, key(1), 1_000, now);
+        zone.close_all();
+        let later = now + INTERVAL;
+
+        // Act
+        let unasked = zone.begin_renewal_if_used(key(1), later, INTERVAL);
+        let never_seen = zone.begin_renewal_if_used(key(2), later, INTERVAL);
+        let asked = zone.begin_renewal(key(1), later, INTERVAL);
+
+        // Assert
+        assert!(unasked.is_none());
+        assert!(never_seen.is_none());
+        assert!(!zone.tracks(key(2)));
+        let renewal = asked.expect("a request asked for it");
+        assert!(!zone.finish_renewal(renewal, ClaimOutcome::Failed));
+    }
+
+    #[test]
+    fn a_used_budget_is_renewed_unasked() {
+        // Arrange
+        let zone = open_zone();
+        let now = Instant::now();
+        claimed(&zone, key(1), 1_000, now);
+        assert!(zone.try_admit(&[key(1)], usd(10)).is_some());
+
+        // Act
+        let renewal = zone.begin_renewal_if_used(key(1), now + INTERVAL, INTERVAL);
+
+        // Assert
+        assert_eq!(renewal.expect("used since written").held(), usd(10));
     }
 }
