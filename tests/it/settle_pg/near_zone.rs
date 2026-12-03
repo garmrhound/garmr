@@ -369,15 +369,31 @@ async fn the_budget_headers_count_spend_and_holds_but_never_a_live_claim(pool: P
     )
     .await;
 
-    // Act
+    // Act: a second request fits beside the claim. Then a third gateway
+    // claims all but one micro-dollar less than a third hold needs, so a
+    // third request fits the counters alone but not with the claims.
     let second = admit_at(&gate, &who, &RequestId::generate(), now)
         .await
         .expect("the second request fits beside the claim");
+    let held = first.held.get();
+    let third_gateway = heartbeat(&pool, Duration::ZERO).await;
+    claim(
+        &pool,
+        third_gateway,
+        ("team", t.team),
+        now.date(),
+        Some(CAP - 3 * held - 3_000_000 + 1),
+        None,
+    )
+    .await;
+    let third = admit_at(&gate, &who, &RequestId::generate(), now).await;
 
-    // Assert: the cap less both holds; the claim judged the request but
-    // is not subtracted from what the headers show.
-    assert_eq!(
-        headers_left(&second),
-        CAP - first.held.get() - second.held.get()
+    // Assert: the cap less both holds; the claim is not subtracted from
+    // what the headers show, but it still judges the request.
+    assert_eq!(second.held.get(), held, "the same request holds the same");
+    assert_eq!(headers_left(&second), CAP - 2 * held);
+    assert!(
+        matches!(third, Err(AdmitError::Exhausted { .. })),
+        "the claims still refuse: {third:?}"
     );
 }
