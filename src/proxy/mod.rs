@@ -397,6 +397,7 @@ impl AdmissionTask {
     ) -> Result<(UsageRecorder, BudgetView), Box<Response>> {
         let shape = self.shape;
         let request_id = self.request_id.clone();
+        let provider = self.provider.clone();
         // In the request's span, so the gate's log lines carry its ID, and
         // its request-ID scope, so a refusal's body does.
         let task = tokio::spawn(tracing::Instrument::instrument(
@@ -438,7 +439,9 @@ impl AdmissionTask {
         task.await.unwrap_or_else(|error| {
             // The recorder was dropped in the task, writing the record.
             tracing::error!(%error, "budget admission task failed");
-            Err(Box::new(GatewayError::Internal.into_response_as(shape)))
+            let failure = GatewayError::Internal;
+            Decision::refused(Phase::Admit, Some(&provider), failure.reason()).write();
+            Err(Box::new(failure.into_response_as(shape)))
         })
     }
 }

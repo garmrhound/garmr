@@ -193,6 +193,9 @@ impl io::Write for Captured {
 impl Captured {
     /// A JSON subscriber writing here, with decision records on and the
     /// request's span (info) kept, so each record carries its request ID.
+    /// Set with `set_default`, it reaches the admission task only because
+    /// `#[tokio::test]` runs every task on the test's own thread: a
+    /// `multi_thread` flavour would lose the admit records.
     fn subscriber(&self) -> impl tracing::Subscriber + Send + Sync {
         let writer = self.clone();
         tracing_subscriber::fmt()
@@ -358,5 +361,29 @@ async fn a_budget_refusal_records_the_admit_phase_refusing_it() {
     assert!(
         decisions.iter().all(|decision| decision[0] != "send"),
         "nothing was sent: {decisions:?}"
+    );
+}
+
+#[tokio::test]
+async fn an_operator_key_the_provider_rejects_records_the_send_phase_failing_with_its_status() {
+    // Arrange: the provider answers 401, which Garmr turns into a 502.
+    let ollama = openai::openai_answering(ResponseTemplate::new(401)).await;
+    let providers = openai::providers("http://127.0.0.1:9", &ollama.uri());
+    let gate = openai::allow_all_for(&providers, "ollama");
+    let (app, _) = openai::app(providers, gate);
+    let body = json!({"model": OLLAMA_MODEL, "messages": []});
+    let captured = Captured::default();
+    let _guard = tracing::subscriber::set_default(captured.subscriber());
+
+    // Act
+    let response = app.oneshot(chat(&body)).await.unwrap();
+
+    // Assert
+    assert_eq!(response.status(), StatusCode::BAD_GATEWAY);
+    let reason = response.headers()["x-garmr-reason"].to_str().unwrap();
+    let decisions = summary(&captured.decisions());
+    assert_eq!(
+        decisions.last(),
+        Some(&json!(["send", "failed", "ollama", reason, 401]))
     );
 }

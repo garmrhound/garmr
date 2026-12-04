@@ -6,8 +6,9 @@
 //! values, each built by the one phase that owns it and lent read-only to
 //! the phases after it: the identity (`Arc<Identity>`, from
 //! authentication), the request facts (`AdmitFacts`, from read), the route
-//! (`Routed`, from route), and the usage and outcome (the `UsageRecord`,
-//! from observe and complete). This module states that contract as data,
+//! (`Routed`, from route), the admission (the `Admission` ticket, from
+//! admit), and the usage and outcome (the `UsageRecord`, from observe and
+//! complete). This module states that contract as data,
 //! so a module that reads a section nobody provides before its slot runs
 //! (a budget reading usage at admission, say) stops the gateway at startup
 //! rather than reading nothing at request time. Milestone 5c's
@@ -204,6 +205,9 @@ pub enum Section {
     Facts,
     /// The provider chosen, and whether the model was forwarded unlisted.
     Route,
+    /// The budget gate's ticket: the strategy, the estimate, the amount
+    /// held and the prices it was taken at, which settlement uses.
+    Admission,
     /// The tokens the provider reported, or that they are uncertain.
     Usage,
     /// The status, and what the request settles at.
@@ -212,10 +216,11 @@ pub enum Section {
 
 impl Section {
     /// Every section.
-    pub const ALL: [Self; 5] = [
+    pub const ALL: [Self; 6] = [
         Self::Identity,
         Self::Facts,
         Self::Route,
+        Self::Admission,
         Self::Usage,
         Self::Outcome,
     ];
@@ -227,6 +232,7 @@ impl Section {
             Self::Identity => "identity",
             Self::Facts => "facts",
             Self::Route => "route",
+            Self::Admission => "admission",
             Self::Usage => "usage",
             Self::Outcome => "outcome",
         }
@@ -254,8 +260,9 @@ pub struct Module {
     pub reads: &'static [Section],
 }
 
-/// The modules every gateway runs today, in phase order. A test holds each
-/// declaration to what the code reads.
+/// The modules every gateway runs today, in phase order, as the code reads
+/// them: the record (and so the ledger and metrics) carries the model label
+/// from the facts and settles the budget's ticket.
 pub const BUILT_IN_MODULES: &[Module] = &[
     Module {
         name: "auth",
@@ -278,7 +285,7 @@ pub const BUILT_IN_MODULES: &[Module] = &[
     Module {
         name: "budget",
         slot: Phase::Admit,
-        writes: None,
+        writes: Some(Section::Admission),
         reads: &[Section::Identity, Section::Facts, Section::Route],
     },
     Module {
@@ -291,7 +298,13 @@ pub const BUILT_IN_MODULES: &[Module] = &[
         name: "recorder",
         slot: Phase::Complete,
         writes: Some(Section::Outcome),
-        reads: &[Section::Identity, Section::Route, Section::Usage],
+        reads: &[
+            Section::Identity,
+            Section::Facts,
+            Section::Route,
+            Section::Admission,
+            Section::Usage,
+        ],
     },
     Module {
         name: "ledger",
@@ -299,7 +312,9 @@ pub const BUILT_IN_MODULES: &[Module] = &[
         writes: None,
         reads: &[
             Section::Identity,
+            Section::Facts,
             Section::Route,
+            Section::Admission,
             Section::Usage,
             Section::Outcome,
         ],
@@ -310,7 +325,9 @@ pub const BUILT_IN_MODULES: &[Module] = &[
         writes: None,
         reads: &[
             Section::Identity,
+            Section::Facts,
             Section::Route,
+            Section::Admission,
             Section::Usage,
             Section::Outcome,
         ],
@@ -421,6 +438,9 @@ mod tests {
         );
     }
 
+    /// Pins the PRD's own example ("budgets read identity, route and usage"):
+    /// at admission it reads identity, facts and route and writes the
+    /// ticket that settlement, after usage, reads.
     #[test]
     fn the_budget_reads_identity_facts_and_route_at_admission_as_the_prd_says() {
         // Arrange
@@ -435,6 +455,7 @@ mod tests {
         // Assert
         assert_eq!(slot, Phase::Admit);
         assert_eq!(reads, [Section::Identity, Section::Facts, Section::Route]);
+        assert_eq!(budget.writes, Some(Section::Admission));
     }
 
     #[test]
@@ -506,6 +527,29 @@ mod tests {
             Err(ContextError::NotProvided {
                 module: "recorder",
                 section: Section::Usage,
+                slot: Phase::Complete,
+            })
+        );
+    }
+
+    #[test]
+    fn settling_with_no_budget_ahead_of_it_is_refused() {
+        // Arrange: nothing admits, so there is no ticket to settle.
+        let modules: Vec<_> = BUILT_IN_MODULES
+            .iter()
+            .copied()
+            .filter(|module| module.name != "budget")
+            .collect();
+
+        // Act
+        let checked = validate(&modules);
+
+        // Assert
+        assert_eq!(
+            checked,
+            Err(ContextError::NotProvided {
+                module: "recorder",
+                section: Section::Admission,
                 slot: Phase::Complete,
             })
         );

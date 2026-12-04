@@ -135,7 +135,7 @@ impl<'a> Kernel<'a> {
         let (recorder, pinned) = self.pin(recorder)?;
         let (recorder, body, facts) = self.read(recorder, pinned, body, headers).await?;
         let (recorder, routed) = self.route(recorder, pinned, &facts)?;
-        let (recorder, rewrite) = self.prepare(recorder, &facts, routed.provider)?;
+        let (recorder, rewrite) = self.prepare(recorder, &facts, routed)?;
         let exchange = Exchange::new(
             self.state,
             routed.provider,
@@ -248,7 +248,6 @@ impl<'a> Kernel<'a> {
                 provider,
                 forwarded: false,
             };
-            Decision::passed(Phase::Route, Outcome::Routed, Some(provider.slug())).write();
             return Ok((recorder, routed));
         }
         let routed = match facts {
@@ -268,36 +267,42 @@ impl<'a> Kernel<'a> {
                 GatewayError::ModelNotFound,
             ));
         };
-        let outcome = if routed.forwarded {
-            Outcome::Forwarded
-        } else {
-            Outcome::Routed
-        };
-        Decision::passed(Phase::Route, outcome, Some(routed.provider.slug())).write();
         Ok((recorder.with_provider(routed.provider.slug()), routed))
     }
 
     /// Phase 4: the body rewrite the provider needs, decided before
     /// admission so a config gap holds nothing. Messages bodies go as
-    /// sent.
+    /// sent. It completes the route phase, so the route's one decision
+    /// record is written here: routed (or forwarded) once the rewrite is
+    /// known to be possible, refused if it isn't.
     fn prepare(
         &self,
         recorder: UsageRecorder,
         facts: &AdmitFacts,
-        provider: &Provider,
+        routed: Routed<'_>,
     ) -> Step<(UsageRecorder, Option<ChatRewrite>)> {
-        match facts {
-            AdmitFacts::Messages(_) => Ok((recorder, None)),
+        let provider = routed.provider;
+        let rewrite = match facts {
+            AdmitFacts::Messages(_) => None,
             AdmitFacts::Chat(facts) => match ChatRewrite::for_provider(facts, provider) {
-                Ok(rewrite) => Ok((recorder, Some(rewrite))),
-                Err(error) => Err(ended(
-                    Phase::Route,
-                    Some(provider.slug()),
-                    recorder,
-                    chat::rewrite_failure(error, provider),
-                )),
+                Ok(rewrite) => Some(rewrite),
+                Err(error) => {
+                    return Err(ended(
+                        Phase::Route,
+                        Some(provider.slug()),
+                        recorder,
+                        chat::rewrite_failure(error, provider),
+                    ));
+                }
             },
-        }
+        };
+        let outcome = if routed.forwarded {
+            Outcome::Forwarded
+        } else {
+            Outcome::Routed
+        };
+        Decision::passed(Phase::Route, outcome, Some(provider.slug())).write();
+        Ok((recorder, rewrite))
     }
 
     /// Phase 6: the prepared rewrite applied ([`chat::Rewriting`]), after
