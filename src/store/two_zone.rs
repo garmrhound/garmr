@@ -51,6 +51,19 @@ use crate::{
 // The far zone must stop before others stop counting its claims.
 const _: () = assert!(STALE_AFTER < LIVE_FOR_INTERVALS);
 
+/// How many intervals after its resync began a pass may keep claiming,
+/// renewing and releasing. Claims wait for hot counters' locks one after
+/// another, so many budgets could otherwise keep the pass going past the
+/// heartbeat's window. Work under way at the deadline is cut, but its last
+/// statement still runs on the server for up to its timeout (at most one
+/// interval), holding the resync's only connection; the next resync, which
+/// writes the heartbeat, starts at once after a pass this long (a missed
+/// tick runs at once) and its statement takes up to one more interval.
+const UPKEEP_INTERVALS: u32 = 2;
+// The deadline, the cut statement and the next heartbeat's statement must
+// end at least one interval inside the window.
+const _: () = assert!(UPKEEP_INTERVALS + 2 < LIVE_FOR_INTERVALS);
+
 /// One gateway's far zone, as the gate and the resync task share it.
 #[derive(Debug)]
 pub struct TwoZone {
@@ -180,6 +193,7 @@ impl TwoZone {
             self.zone.fence();
             return;
         }
+        let deadline = began + self.interval.saturating_mul(UPKEEP_INTERVALS);
         let ready = {
             let mut state = self.state();
             // A gap long enough to have stopped the far zone: its claims may
@@ -194,39 +208,66 @@ impl TwoZone {
             let first = *state.first_good.get_or_insert(began);
             began.saturating_duration_since(first) >= self.interval.saturating_mul(2)
         };
+        // The windows' read is part of the upkeep, bounded by its deadline;
+        // cut short, the far zone stays closed.
+        let windows_ok = async {
+            tokio::time::timeout_at(deadline.into(), windows_ok)
+                .await
+                .unwrap_or(false)
+        };
         if ready && windows_ok.await {
             self.zone.unfence();
-            self.renew(claims, cache).await;
+            self.renew(claims, cache, deadline).await;
         } else {
             self.zone.fence();
         }
         // Fenced or not, the store answers: claims with nothing held go, so
         // other gateways' near zones stop counting room this one can't use.
-        self.release_idle(claims).await;
+        self.release_idle(claims, deadline).await;
     }
 
-    /// Claims or renews every budget that is due.
-    async fn renew(&self, claims: &BudgetClaims, cache: &ControlCache) {
+    /// Claims or renews every budget that is due, until `deadline`: what is
+    /// left waits for the next pass (a budget asked for is asked for
+    /// again; a used one keeps what is left of its allowance, and its
+    /// claim, which the next heartbeat keeps live).
+    async fn renew(&self, claims: &BudgetClaims, cache: &ControlCache, deadline: Instant) {
         // Each budget once: asked for since the last look (claimed if it
-        // has no usable claim), or only known (renewed if used since its
-        // claim was written).
+        // has no usable claim), first, so a budget with no claim is never
+        // kept waiting behind renewals when the deadline cuts the pass
+        // short; then those only known (renewed if used since their claim
+        // was written).
         let due: Vec<(BudgetKey, Arc<Identity>, bool)> = {
             let mut state = self.state();
             let wanted = std::mem::take(&mut state.wanted);
-            let mut due: Vec<_> = state
-                .known
+            let mut due: Vec<_> = wanted
                 .iter()
-                .filter(|(key, _)| !wanted.contains_key(key))
-                .map(|(key, identity)| (*key, Arc::clone(identity), false))
+                .map(|(key, identity)| (*key, Arc::clone(identity), true))
                 .collect();
+            due.extend(
+                state
+                    .known
+                    .iter()
+                    .filter(|(key, _)| !wanted.contains_key(key))
+                    .map(|(key, identity)| (*key, Arc::clone(identity), false)),
+            );
             for (key, identity) in wanted {
-                state.known.insert(key, Arc::clone(&identity));
-                due.push((key, identity, true));
+                state.known.insert(key, identity);
             }
             due
         };
-        for (key, identity, asked) in due {
+        let mut due = due.into_iter();
+        while let Some((key, identity, asked)) = due.next() {
             let now = Instant::now();
+            if now >= deadline {
+                tracing::warn!("budget claims took the whole pass; the rest wait for the next one");
+                let mut state = self.state();
+                for (key, identity, asked) in std::iter::once((key, identity, asked)).chain(due) {
+                    if asked {
+                        state.wanted.entry(key).or_insert(identity);
+                    }
+                }
+                break;
+            }
             let renewal = if asked {
                 self.zone.begin_renewal(key, now, self.interval)
             } else {
@@ -237,19 +278,32 @@ impl TwoZone {
             };
             // Read after the renewal began: a reload from here on voids it.
             let outcome = match limit_now(cache, &identity, key) {
-                Some(limit) => match claims.claim(key, &limit, renewal.held()).await {
-                    Ok(claim) => ClaimOutcome::Written(claim),
-                    Err(error) => {
-                        tracing::warn!(%error, "cannot write a budget claim; that budget takes the Postgres path");
-                        ClaimOutcome::Failed
+                Some(limit) => {
+                    let claim = claims.claim(key, &limit, renewal.held());
+                    match tokio::time::timeout_at(deadline.into(), claim).await {
+                        Ok(Ok(claim)) => ClaimOutcome::Written(claim),
+                        Ok(Err(error)) => {
+                            tracing::warn!(%error, "cannot write a budget claim; that budget takes the Postgres path");
+                            ClaimOutcome::Failed
+                        }
+                        // Cut short at the pass's deadline: its answer
+                        // unknown, the claim is void here, as a failed one.
+                        Err(_) => {
+                            tracing::warn!(
+                                "a budget claim ran past the pass's deadline; that budget takes the Postgres path"
+                            );
+                            ClaimOutcome::Failed
+                        }
                     }
-                },
+                }
                 // The budget is gone, now alerts, or its period has ended:
                 // no claim. Its row, if any, goes; failing that, the sweep
                 // tries again.
                 None => {
-                    if let Err(error) = claims.release(key).await {
-                        tracing::warn!(%error, "cannot release a budget claim");
+                    match tokio::time::timeout_at(deadline.into(), claims.release(key)).await {
+                        Ok(Ok(())) => {}
+                        Ok(Err(error)) => tracing::warn!(%error, "cannot release a budget claim"),
+                        Err(_) => tracing::warn!("cannot release a budget claim in time"),
                     }
                     ClaimOutcome::NoLimit
                 }
@@ -258,14 +312,20 @@ impl TwoZone {
         }
     }
 
-    /// Releases the claims the sweep finds idle.
-    async fn release_idle(&self, claims: &BudgetClaims) {
+    /// Releases the claims the sweep finds idle, until `deadline`; the
+    /// rest are tried again on the next pass.
+    async fn release_idle(&self, claims: &BudgetClaims, deadline: Instant) {
         for key in self.zone.sweep(Instant::now(), self.interval) {
-            let deleted = match claims.release(key).await {
-                Ok(()) => true,
-                Err(error) => {
-                    tracing::warn!(%error, "cannot release a budget claim; trying again later");
-                    false
+            let deleted = if Instant::now() >= deadline {
+                false
+            } else {
+                match tokio::time::timeout_at(deadline.into(), claims.release(key)).await {
+                    Ok(Ok(())) => true,
+                    Ok(Err(error)) => {
+                        tracing::warn!(%error, "cannot release a budget claim; trying again later");
+                        false
+                    }
+                    Err(_) => false,
                 }
             };
             self.zone.finish_release(key, deleted);

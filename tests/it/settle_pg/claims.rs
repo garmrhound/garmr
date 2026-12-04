@@ -539,3 +539,41 @@ async fn a_claim_waits_for_the_counters_lock(pool: PgPool) {
     holder.rollback().await.expect("rollback");
     assert_eq!(stored_claims(&pool).await, 0);
 }
+
+#[sqlx::test]
+async fn a_release_gives_up_at_its_timeouts_rather_than_wait_on_a_locked_claim(pool: PgPool) {
+    // Arrange: another session holds this gateway's claim row. A release
+    // with no bound would wait for it as long as it is held, and the
+    // resync loop, which releases idle claims, with it.
+    let budget = key(Uuid::new_v4());
+    let claims = gateway(&pool, Duration::ZERO).await;
+    claims
+        .claim(budget, &dollars(CAP), Held::default())
+        .await
+        .expect("claim");
+    let mut holder = pool.begin().await.expect("begin");
+    sqlx::query("SELECT 1 FROM budget_claims WHERE subject_id = $1 FOR UPDATE")
+        .bind(budget.subject)
+        .execute(&mut *holder)
+        .await
+        .expect("lock");
+
+    // Act
+    let result = tokio::time::timeout(Duration::from_secs(5), claims.release(budget)).await;
+
+    // Assert: it gave up well inside five seconds (the claim timeout is
+    // one), and the claim is still there for the next try.
+    let error = result
+        .expect("the release gave up by itself")
+        .expect_err("blocked by the lock");
+    let code = error
+        .as_database_error()
+        .and_then(|e| e.code())
+        .map(|c| c.into_owned());
+    assert!(
+        matches!(code.as_deref(), Some("55P03" | "57014")),
+        "{code:?}"
+    );
+    holder.rollback().await.expect("rollback");
+    assert_eq!(stored_claims(&pool).await, 1);
+}
