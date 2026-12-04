@@ -39,7 +39,7 @@ use super::{
     claims::{BudgetClaims, BudgetKey, Held},
     far_zone::{ClaimOutcome, FarZone, FarZoneStats},
     gate::check_for,
-    resync::{LIVE_FOR_INTERVALS, STALE_AFTER},
+    resync::{LIVE_FOR_INTERVALS, RESYNC_TIMEOUTS, STALE_AFTER},
 };
 use crate::{
     budget::{BudgetScope, rules::Limit},
@@ -58,11 +58,13 @@ const _: () = assert!(STALE_AFTER < LIVE_FOR_INTERVALS);
 /// statement still runs on the server for up to its timeout (at most one
 /// interval), holding the resync's only connection; the next resync, which
 /// writes the heartbeat, starts at once after a pass this long (a missed
-/// tick runs at once) and its statement takes up to one more interval.
+/// tick runs at once), waits for that connection and runs its statement,
+/// all within [`RESYNC_TIMEOUTS`] intervals.
 const UPKEEP_INTERVALS: u32 = 2;
-// The deadline, the cut statement and the next heartbeat's statement must
-// end at least one interval inside the window.
-const _: () = assert!(UPKEEP_INTERVALS + 2 < LIVE_FOR_INTERVALS);
+// The deadline, then the next resync's wait for the cut statement's
+// connection and its own statement, must end at least one interval inside
+// the window.
+const _: () = assert!(UPKEEP_INTERVALS + RESYNC_TIMEOUTS < LIVE_FOR_INTERVALS);
 
 /// One gateway's far zone, as the gate and the resync task share it.
 #[derive(Debug)]
