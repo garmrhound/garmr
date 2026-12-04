@@ -24,7 +24,10 @@
 //! The resync never changes `/readyz`: a store outage doesn't make a
 //! gateway unready. Its age is the gauge `garmr_spend_resync_age_seconds`.
 
-use std::{sync::Arc, time::Duration};
+use std::{
+    sync::Arc,
+    time::{Duration, Instant},
+};
 
 use sqlx::{PgPool, postgres::PgPoolOptions};
 use time::{Date, UtcDateTime};
@@ -53,6 +56,15 @@ const _: () = assert!(
 );
 /// The client waits this much longer than the server-side timeout.
 const CLIENT_MARGIN: Duration = Duration::from_millis(50);
+/// One resync, from asking for the connection to the statement's answer,
+/// takes at most this many timeouts (plus [`CLIENT_MARGIN`]). The wait for
+/// the connection gets all of it: a statement the far zone's upkeep cut at
+/// its deadline still holds the one connection on the server for up to a
+/// timeout, and a closed connection is opened again within the same wait.
+/// The statement after it gets at most one timeout of what is left. (A cut
+/// connection whose network path silently died is not covered: the pool's
+/// check before reuse has no bound, see the 5a plan's review follow-ups.)
+pub(super) const RESYNC_TIMEOUTS: u32 = 2;
 
 /// How many resync intervals a heartbeat stays live for budget claims: the
 /// gateway fences itself after [`STALE_AFTER`] without a resync, and the
@@ -106,7 +118,7 @@ impl SpendResync {
             .options([("statement_timeout", format!("{}ms", timeout.as_millis()))]);
         let pool = PgPoolOptions::new()
             .max_connections(RESYNC_CONNECTIONS)
-            .acquire_timeout(timeout)
+            .acquire_timeout(timeout.saturating_mul(RESYNC_TIMEOUTS))
             .connect_lazy_with(options);
         outage.start_resync(interval * STALE_AFTER);
         Self {
@@ -173,7 +185,7 @@ impl SpendResync {
     /// As [`SpendResync::once`]; the far zone is fenced then.
     #[doc(hidden)]
     pub async fn pass(&self) -> Result<bool, sqlx::Error> {
-        let began = std::time::Instant::now();
+        let began = Instant::now();
         let result = self.once().await;
         if let Some(far) = &self.far {
             far.two_zone
@@ -187,6 +199,15 @@ impl SpendResync {
                 .await;
         }
         result
+    }
+
+    /// The resync's own one-connection pool, for tests only: whoever holds
+    /// its connection holds up the heartbeat.
+    #[cfg(feature = "failpoints")]
+    #[doc(hidden)]
+    #[must_use]
+    pub fn pool(&self) -> &PgPool {
+        &self.pool
     }
 
     /// This gateway's id in `gateway_heartbeats`.
@@ -206,9 +227,23 @@ impl SpendResync {
     ///
     /// # Errors
     ///
-    /// Any database error, or a read past the timeout (as `PoolTimedOut`).
+    /// Any database error, or a connection or read past its bound (as
+    /// `PoolTimedOut`).
     #[doc(hidden)]
     pub async fn once(&self) -> Result<bool, sqlx::Error> {
+        // No connection is asked for while the store isn't up.
+        if self.outage.health() != super::Health::Up {
+            return Ok(false);
+        }
+        let deadline =
+            Instant::now() + self.timeout().saturating_mul(RESYNC_TIMEOUTS) + CLIENT_MARGIN;
+        // The wait for the connection has a bound of its own, apart from the
+        // statement's: it may wait out a cut statement still running on it.
+        let mut conn = match tokio::time::timeout_at(deadline.into(), self.pool.acquire()).await {
+            Ok(Ok(conn)) => conn,
+            Ok(Err(error)) => return Err(error),
+            Err(_) => return Err(sqlx::Error::PoolTimedOut),
+        };
         let starts = PeriodStarts::at(UtcDateTime::now());
         let (periods, dates): (Vec<&str>, Vec<Date>) = Period::ALL
             .iter()
@@ -249,10 +284,14 @@ impl SpendResync {
         .bind(&dates)
         .bind(self.gateway)
         .bind(live_for_ms(self.interval))
-        .fetch_all(&self.pool);
+        .fetch_all(&mut *conn);
         // A little longer than the server's own statement timeout, so the
-        // server ends the statement first and the connection stays usable.
-        let rows = match tokio::time::timeout(self.timeout() + CLIENT_MARGIN, read).await {
+        // server ends the statement first and the connection stays usable;
+        // never past the resync's deadline. A connection that came right at
+        // the deadline still sends the statement: the client gives up at
+        // once, and the server may still write the heartbeat (the safe side).
+        let limit = deadline.min(Instant::now() + self.timeout() + CLIENT_MARGIN);
+        let rows = match tokio::time::timeout_at(limit.into(), read).await {
             Ok(Ok(rows)) => rows,
             Ok(Err(error)) => return Err(error),
             Err(_) => return Err(sqlx::Error::PoolTimedOut),
