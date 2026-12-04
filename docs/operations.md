@@ -556,6 +556,8 @@ Counters count from the start of the process, and every family is written from t
 | `garmr_far_zone_unsettled_requests` | gauge | | Requests admitted from memory whose settlement isn't in Postgres yet. One whose settlement was lost stays counted until the process restarts, keeping its room out of the next claims. Only with `database.two_zone_strict`. |
 | `garmr_far_zone_admissions_total` | counter | | Hard-cap requests admitted from memory within a claim. Only with `database.two_zone_strict`. |
 | `garmr_budget_claim_failures_total` | counter | | Claim writes that failed; that budget takes the Postgres path until a later claim commits. Only with `database.two_zone_strict`. |
+| `garmr_far_zone_renewals_in_flight` | gauge | | Budgets whose claim is being written, renewed or released now; each takes the Postgres path until it answers. The resync works on one budget at a time, so a scrape mostly reads 0. Only with `database.two_zone_strict`. |
+| `garmr_budget_claim_release_failures_total` | counter | | Claim deletes that failed or ran out of time. The row stays, so other gateways keep counting its room against the cap (the safe side) until a later release deletes it. Only with `database.two_zone_strict`. |
 | `garmr_outage_buffer_entries` | gauge | | Ledger writes buffered during an outage. |
 | `garmr_outage_buffer_used_slots` | gauge | | Buffer slots taken: buffered writes, replays in progress, and room kept for settlements. |
 | `garmr_outage_buffer_capacity_slots` | gauge | | Buffer slots in all (`database.outage_buffer_entries`). |

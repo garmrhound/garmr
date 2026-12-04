@@ -144,6 +144,8 @@ fn gauges(state: &MetricsState) -> Gauges {
                 unsettled_requests: count(far.unsettled_requests),
                 admitted_total: far.admitted_total,
                 claim_failures_total: far.claim_failures_total,
+                renewals_in_flight: count(far.renewals_in_flight),
+                release_failures_total: far.release_failures_total,
             }
         }),
     }

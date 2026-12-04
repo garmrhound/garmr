@@ -432,10 +432,25 @@ async fn streams_held_open_on_one_gateway_keep_the_others_below_the_cap(pool: Pg
     let rig = rig(&pool).await;
     let holder = Arc::clone(&rig.gateways[0]);
     let mut streams = Vec::new();
+    // Why the holder stopped admitting from memory, as seen just after
+    // the gate decided (a renewal can begin or end in between): its
+    // allowance ran out, or a renewal, a fence or another gate condition
+    // (the store down, a stale resync) closed it for a moment. Only the
+    // first is the scenario's premise; the rest are shown if the streams
+    // came out too few.
+    let mut stopped_by = "nothing (500 streams)";
     for _ in 0..500 {
         match holder.admit(ORDINARY).await {
             Ok((id, admission)) if admission.far_zone => streams.push((id, admission)),
             Ok((id, admission)) => {
+                let stats = holder.two_zone.stats();
+                stopped_by = if !stats.open {
+                    "a fence"
+                } else if stats.renewals_in_flight > 0 {
+                    "a renewal in flight"
+                } else {
+                    "its allowance, or another gate condition"
+                };
                 holder.settle(&id, admission, ORDINARY);
                 break;
             }
@@ -483,7 +498,7 @@ async fn streams_held_open_on_one_gateway_keep_the_others_below_the_cap(pool: Pg
     // Assert
     assert!(
         streams_opened >= 2,
-        "streams open from memory ({streams_opened})"
+        "streams open from memory ({streams_opened}); seen just after it stopped: {stopped_by}"
     );
     assert_eq!(
         refused,

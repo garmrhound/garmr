@@ -320,8 +320,14 @@ impl TwoZone {
                 None => {
                     match tokio::time::timeout_at(deadline.into(), claims.release(key)).await {
                         Ok(Ok(())) => {}
-                        Ok(Err(error)) => tracing::warn!(%error, "cannot release a budget claim"),
-                        Err(_) => tracing::warn!("cannot release a budget claim in time"),
+                        Ok(Err(error)) => {
+                            self.zone.release_failed();
+                            tracing::warn!(%error, "cannot release a budget claim");
+                        }
+                        Err(_) => {
+                            self.zone.release_failed();
+                            tracing::warn!("cannot release a budget claim in time");
+                        }
                     }
                     ClaimOutcome::NoLimit
                 }
@@ -340,10 +346,15 @@ impl TwoZone {
                 match tokio::time::timeout_at(deadline.into(), claims.release(key)).await {
                     Ok(Ok(())) => true,
                     Ok(Err(error)) => {
+                        self.zone.release_failed();
                         tracing::warn!(%error, "cannot release a budget claim; trying again later");
                         false
                     }
-                    Err(_) => false,
+                    Err(_) => {
+                        self.zone.release_failed();
+                        tracing::warn!("cannot release a budget claim in time; trying again later");
+                        false
+                    }
                 }
             };
             self.zone.finish_release(key, deleted);
