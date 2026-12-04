@@ -311,6 +311,7 @@ Each authenticated request produces exactly one JSON log line with target `usage
 | Field | Meaning |
 |---|---|
 | `request_id` | The same value as the `x-garmr-request-id` response header. |
+| `kind` | What kind of request finished: `model_call` for `/v1/messages` and `/v1/chat/completions`, the only kind today. |
 | `org`, `team`, `member`, `key_id`, `key_label` | Who made the request: the slugs of the key's org, team and member, and the key's id (a UUID) and label. |
 | `model` | The model named in the request: cut to 128 characters, and replaced by `invalid` if it contains anything but model-name characters. The client supplies it, so treat it as a label. |
 | `provider` | The slug of the provider that served the request. Empty if no provider was routed. |

@@ -251,6 +251,18 @@ classDiagram
         +record(UsageRecord)
     }
     class LogUsageSink
+    class Outbox {
+        -Vec~Arc~dyn Consumer~~ consumers
+        +deliver(Completed)
+    }
+    class Consumer {
+        <<trait>>
+        +consume(Completed)
+    }
+    class Completed {
+        +kind() RequestKind
+        +record() UsageRecord
+    }
     class Upstream {
         -WireFormat format
         -Client client
@@ -287,7 +299,11 @@ classDiagram
     Provider --> Upstream
     AppState --> UsageSink
     KeyStore <|.. ControlCache
-    UsageSink <|.. LogUsageSink
+    UsageSink <|.. Outbox
+    Outbox --> Consumer : delivers in order
+    Consumer <|.. LogUsageSink
+    Consumer --> Completed : receives
+    Completed --> UsageRecord
     ControlCache --> ControlSnapshot
     ControlSnapshot --> Identity
     Refresher --> ControlCache : replaces snapshot
@@ -361,7 +377,8 @@ flowchart LR
     end
     PG[("Postgres<br/>control plane + ledger")]
     KeyStoreTrait{{"KeyStore trait"}} --> Cache
-    SinkTrait{{"UsageSink trait"}} --> Ledger
+    SinkTrait{{"UsageSink trait"}} --> Outbox["Outbox<br/>one completed event per request"]
+    Outbox --> Ledger
     Recorder["UsageRecorder<br/>(proxy handler)"] --> Reserve
     Ledger --> Catalog
     Cache --> PG
@@ -374,6 +391,6 @@ flowchart LR
     AdminAPI --> Cache
 ```
 
-**Ephemeral mode** (no `DATABASE_URL`, milestone 4b) swaps the three Postgres implementations for memory, behind the same traits: the `ControlCache` holds the dev identity's snapshot (`control::dev`) or a seed loaded into memory (`Seed::snapshot`), `MemoryBudgetGate` replaces `PgBudgetGate`, and `MemorySink` (logs, then settles into the same counters) replaces `LedgerSink`. There is no `Refresher`, writer, outage state or admin API. See [operations](operations.md#ephemeral-mode).
+**Ephemeral mode** (no `DATABASE_URL`, milestone 4b) swaps the three Postgres implementations for memory, behind the same traits: the `ControlCache` holds the dev identity's snapshot (`control::dev`) or a seed loaded into memory (`Seed::snapshot`), `MemoryBudgetGate` replaces `PgBudgetGate`, and `MemorySink` (settles into the same counters) replaces `LedgerSink` as the outbox's money consumer. There is no `Refresher`, writer, outage state or admin API. See [operations](operations.md#ephemeral-mode).
 
 The proxy, metering and parser stay as they are. The admin API reads policies in effect from the same snapshot the gateway enforces. Milestone 2a adds implementations behind the existing traits, a reservation step in the handler before the request is sent, and the admin API on its own listener. The decisions behind this are in [`adr/`](adr/README.md).
