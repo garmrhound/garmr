@@ -45,6 +45,11 @@ const RESYNC_CONNECTIONS: u32 = 1;
 /// The longest one resync may take, at the least; an interval longer than
 /// this bounds it instead.
 const MIN_RESYNC_TIMEOUT: Duration = Duration::from_secs(1);
+// Two-zone strict's shortest interval is this floor, so with it on a resync
+// takes at most one interval, as the far zone's deadlines count it.
+const _: () = assert!(
+    MIN_RESYNC_TIMEOUT.as_millis() == crate::config::MIN_TWO_ZONE_RESYNC_INTERVAL_MS as u128
+);
 /// The client waits this much longer than the server-side timeout.
 const CLIENT_MARGIN: Duration = Duration::from_millis(50);
 

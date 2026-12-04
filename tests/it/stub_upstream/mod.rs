@@ -241,7 +241,8 @@ async fn two_zone_strict_admits_from_memory_in_the_real_binary_and_says_so_on_me
     if !python3_available() {
         return;
     }
-    // Arrange: the switch on, a fast resync, and a metrics listener.
+    // Arrange: the switch on, the shortest resync it allows (1 s), and a
+    // metrics listener.
     let dir = scratch_dir();
     let (stub, stub_port) = spawn_stub(&dir.join("stub.log"), &[]);
     let key = GeneratedKey::generate().expect("key");
@@ -250,7 +251,7 @@ async fn two_zone_strict_admits_from_memory_in_the_real_binary_and_says_so_on_me
     let config = write_config(&dir, stub_port, gateway_port, &seed(&key));
     let mut text = std::fs::read_to_string(&config).expect("config");
     text.push_str(&format!(
-        "two_zone_strict = true\nspend_resync_interval_ms = 250\n\n\
+        "two_zone_strict = true\nspend_resync_interval_ms = 1000\n\n\
          [metrics]\nlisten_addr = \"127.0.0.1:{metrics_port}\"\n"
     ));
     std::fs::write(&config, text).expect("config written");
