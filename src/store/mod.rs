@@ -48,7 +48,7 @@ pub use reaper::{
     ReaperTiming, ensure_index,
 };
 pub use refresh::{RefreshTiming, Refresher};
-pub use resync::{ResyncHandle, STALE_AFTER, SpendResync};
+pub use resync::{ResyncError, ResyncHandle, STALE_AFTER, SpendResync};
 pub use timing::{GateTiming, WriterTiming};
 pub use two_zone::TwoZone;
 pub use writer::LedgerWriter;

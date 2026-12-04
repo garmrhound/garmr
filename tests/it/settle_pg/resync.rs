@@ -4,7 +4,7 @@
 
 use std::time::Instant;
 
-use garmr::store::{STALE_AFTER, SpendResync};
+use garmr::store::{ResyncError, STALE_AFTER, SpendResync};
 use sqlx::postgres::PgPoolOptions;
 
 use super::*;
@@ -268,7 +268,12 @@ async fn a_resync_gives_up_within_two_timeouts_when_its_connection_stays_busy(po
 
     // Assert
     let took = began.elapsed();
-    assert!(result.is_err(), "no connection within the bound");
+    // Its own bound: shown as the resync's own connection wait, never as
+    // the pool's error, and apart from an unanswered statement.
+    assert!(
+        matches!(result, Err(ResyncError::NoConnection)),
+        "no connection within the bound: {result:?}"
+    );
     assert!(took >= Duration::from_millis(1_900), "it waited: {took:?}");
     assert!(
         took < Duration::from_millis(2_900),
