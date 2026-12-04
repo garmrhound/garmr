@@ -33,7 +33,7 @@ use sqlx::{
     postgres::{PgConnectOptions, PgPoolOptions},
 };
 
-pub use claims::{BudgetClaims, BudgetKey, Claim, ClaimTotal, Held};
+pub use claims::{BudgetClaims, BudgetKey, Claim, ClaimError, ClaimTotal, Held};
 #[cfg(feature = "failpoints")]
 pub use failpoint::{Failpoint, Failpoints};
 pub use far_zone::{ClaimOutcome, FarHold, FarZone, FarZoneStats, Renewal};

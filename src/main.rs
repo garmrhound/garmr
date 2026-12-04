@@ -186,7 +186,9 @@ async fn run_durable(
         .two_zone_strict
         .then(|| TwoZone::new(database.spend_resync_interval));
     let resync = match &two_zone {
-        Some(two_zone) => resync.with_two_zone(Arc::clone(two_zone), Arc::clone(&cache)),
+        Some(two_zone) => resync
+            .with_two_zone(Arc::clone(two_zone), Arc::clone(&cache))
+            .context("cannot wire the far zone to the spend resync")?,
         None => resync,
     };
     let _resync = resync.spawn();
@@ -209,7 +211,9 @@ async fn run_durable(
         Arc::clone(&outage),
     );
     let budget = Arc::new(match &two_zone {
-        Some(two_zone) => budget.with_two_zone(Arc::clone(two_zone)),
+        Some(two_zone) => budget
+            .with_two_zone(Arc::clone(two_zone))
+            .context("cannot wire the far zone to the budget gate")?,
         None => budget,
     });
 

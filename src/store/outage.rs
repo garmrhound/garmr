@@ -60,6 +60,7 @@ use super::{
 };
 use crate::{
     budget::{Admission, AdmitError, settle::DURING_OUTAGE_FLAG},
+    control::AlreadySet,
     identity::Identity,
     metrics::{Event, Metrics, Refusal},
     period::{Period, PeriodStarts},
@@ -282,10 +283,15 @@ impl Outage {
 
     /// Settles far-zone holds in `zone` from now on: the gate admits from
     /// it, and the writer settles there. Called once.
-    pub fn attach_far_zone(&self, zone: Arc<FarZone>) {
-        if self.far_zone.set(zone).is_err() {
-            tracing::error!("a far zone was attached to the outage state twice; keeping the first");
-        }
+    ///
+    /// # Errors
+    ///
+    /// A far zone is already attached. The first stays: a second would
+    /// admit holds the writer never releases, so startup must stop.
+    pub fn attach_far_zone(&self, zone: Arc<FarZone>) -> Result<(), AlreadySet> {
+        self.far_zone
+            .set(zone)
+            .map_err(|_| AlreadySet::new("a far zone on the outage state"))
     }
 
     /// A settlement is in Postgres (written now, or found already
@@ -834,6 +840,30 @@ mod tests {
     };
 
     const AT: UtcDateTime = utc_datetime!(2026-11-06 12:00);
+
+    #[test]
+    fn a_second_far_zone_is_refused_and_settlements_reach_the_first() {
+        // Arrange
+        let outage = Outage::new(16);
+        let first = Arc::new(FarZone::new());
+        let second = Arc::new(FarZone::new());
+        outage
+            .attach_far_zone(Arc::clone(&first))
+            .expect("the first zone");
+
+        // Act
+        let refused = outage.attach_far_zone(Arc::clone(&second));
+
+        // Assert: an error to stop startup, and the first zone kept.
+        let error = refused.expect_err("a second zone");
+        assert!(error.to_string().contains("far zone"), "{error}");
+        assert!(
+            outage
+                .far_zone
+                .get()
+                .is_some_and(|zone| Arc::ptr_eq(zone, &first))
+        );
+    }
 
     fn counters() -> Counters {
         Counters::of(&alice(), PeriodStarts::at(AT))

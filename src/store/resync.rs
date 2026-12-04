@@ -36,7 +36,7 @@ use uuid::Uuid;
 
 use super::{PgStore, claims::BudgetClaims, counters::Spent, outage::Outage, two_zone::TwoZone};
 use crate::{
-    control::ControlCache,
+    control::{AlreadySet, ControlCache},
     period::{Period, PeriodStarts},
 };
 
@@ -140,10 +140,18 @@ impl SpendResync {
     /// The far zone's deadlines assume an interval of at least 1 s, which
     /// the config enforces (`two_zone_strict`); tests call this with
     /// shorter ones for speed.
-    #[must_use]
-    pub fn with_two_zone(mut self, two_zone: Arc<TwoZone>, cache: Arc<ControlCache>) -> Self {
+    ///
+    /// # Errors
+    ///
+    /// `cache` already has its reload hook: this far zone would never be
+    /// voided on a reload.
+    pub fn with_two_zone(
+        mut self,
+        two_zone: Arc<TwoZone>,
+        cache: Arc<ControlCache>,
+    ) -> Result<Self, AlreadySet> {
         let reloaded = Arc::clone(&two_zone);
-        cache.on_replace(Box::new(move || reloaded.reloaded()));
+        cache.on_replace(Box::new(move || reloaded.reloaded()))?;
         self.far = Some(Far {
             two_zone,
             // On the resync's own connection: a claim taken from the
@@ -153,7 +161,7 @@ impl SpendResync {
             claims: BudgetClaims::on_pool(self.pool.clone(), self.gateway, self.interval),
             cache,
         });
-        self
+        Ok(self)
     }
 
     /// Whether no heartbeat without a window was seen in the last day: no

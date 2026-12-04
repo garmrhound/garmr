@@ -63,7 +63,7 @@ use crate::{
         Admission, AdmitError, AdmitRequest, BudgetGate, BudgetScope, BudgetView, rules::OrgRules,
         settle::DURING_OUTAGE_FLAG,
     },
-    control::ControlCache,
+    control::{AlreadySet, ControlCache},
     identity::Identity,
     metrics::Refusal,
     period::PeriodStarts,
@@ -154,11 +154,15 @@ impl PgBudgetGate {
     /// This gate, admitting strict requests far from their caps from memory
     /// within this gateway's budget claims ([`TwoZone`]); its settlements
     /// release their holds there. The resync task keeps the claims.
-    #[must_use]
-    pub fn with_two_zone(mut self, two_zone: Arc<TwoZone>) -> Self {
-        self.outage.attach_far_zone(Arc::clone(two_zone.zone()));
+    ///
+    /// # Errors
+    ///
+    /// The gate's outage state already has a far zone: its settlements
+    /// would release holds in the other one.
+    pub fn with_two_zone(mut self, two_zone: Arc<TwoZone>) -> Result<Self, AlreadySet> {
+        self.outage.attach_far_zone(Arc::clone(two_zone.zone()))?;
         self.two_zone = Some(two_zone);
-        self
+        Ok(self)
     }
 
     /// Strict's far zone: `admission`, admitted from memory, if the store is

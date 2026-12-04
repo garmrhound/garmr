@@ -50,7 +50,8 @@ async fn gateway_every(pool: &PgPool, own: PgPool, interval: Duration) -> Gatewa
     let cache = cache(pool).await;
     let two_zone = TwoZone::new(interval);
     let resync = SpendResync::new(&store, Arc::clone(&outage), interval)
-        .with_two_zone(Arc::clone(&two_zone), Arc::clone(&cache));
+        .with_two_zone(Arc::clone(&two_zone), Arc::clone(&cache))
+        .expect("one reload hook");
     let gate = PgBudgetGate::new(
         store,
         Arc::clone(&cache),
@@ -58,7 +59,8 @@ async fn gateway_every(pool: &PgPool, own: PgPool, interval: Duration) -> Gatewa
         Duration::from_secs(5),
         outage,
     )
-    .with_two_zone(Arc::clone(&two_zone));
+    .with_two_zone(Arc::clone(&two_zone))
+    .expect("one far zone");
     Gateway {
         gate,
         resync,
@@ -181,8 +183,10 @@ async fn a_failed_resync_fences_the_far_zone(pool: PgPool) {
     let nowhere = PgPoolOptions::new()
         .max_connections(1)
         .connect_lazy_with((*pool.connect_options()).clone().database("garmr_nowhere"));
+    // A cache of its own: the gateway's already has its one reload hook.
     let broken = SpendResync::new(&PgStore::from_pool(nowhere), fresh_outage(), INTERVAL)
-        .with_two_zone(Arc::clone(&gw.two_zone), Arc::clone(&gw.cache));
+        .with_two_zone(Arc::clone(&gw.two_zone), cache(&pool).await)
+        .expect("a fresh cache takes the hook");
 
     // Act
     assert!(broken.pass().await.is_err());
