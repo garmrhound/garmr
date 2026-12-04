@@ -70,6 +70,27 @@ const CLIENT_MARGIN: Duration = Duration::from_millis(50);
 /// whether it was cut or idle, and a new one opened in what is left.
 pub(super) const RESYNC_TIMEOUTS: u32 = 2;
 
+/// Why a resync failed. Either way the copy is not replaced, and
+/// [`SpendResync::pass`] fences the far zone, if any.
+#[derive(Debug, thiserror::Error)]
+pub enum ResyncError {
+    /// The database refused the statement, or the connection failed or
+    /// could not be opened.
+    #[error(transparent)]
+    Database(#[from] sqlx::Error),
+    /// The resync's one connection was not free within its bound
+    /// ([`RESYNC_TIMEOUTS`] timeouts plus a margin; its pool's
+    /// `acquire_timeout` is the same bound, so the pool giving up is this
+    /// too): a claim, a cut statement or a silent network path held it. No
+    /// statement was sent, so no heartbeat was written.
+    #[error("the spend resync could not get its connection in time")]
+    NoConnection,
+    /// The statement got no answer within what was left of the bound:
+    /// whether the heartbeat was written is unknown.
+    #[error("the spend resync got no answer within its time limit")]
+    TimedOut,
+}
+
 /// How many resync intervals a heartbeat stays live for budget claims: the
 /// gateway fences itself after [`STALE_AFTER`] without a resync, and the
 /// others stop counting its claims two intervals after that.
@@ -243,7 +264,7 @@ impl SpendResync {
     ///
     /// As [`SpendResync::once`]; the far zone is fenced then.
     #[doc(hidden)]
-    pub async fn pass(&self) -> Result<bool, sqlx::Error> {
+    pub async fn pass(&self) -> Result<bool, ResyncError> {
         let began = Instant::now();
         let result = self.once().await;
         if let Some(far) = &self.far {
@@ -286,10 +307,11 @@ impl SpendResync {
     ///
     /// # Errors
     ///
-    /// Any database error, or a connection or read past its bound (as
-    /// `PoolTimedOut`).
+    /// Any database error ([`ResyncError::Database`]); no connection within
+    /// the resync's own bound ([`ResyncError::NoConnection`]); or no answer
+    /// to the statement within it ([`ResyncError::TimedOut`]).
     #[doc(hidden)]
-    pub async fn once(&self) -> Result<bool, sqlx::Error> {
+    pub async fn once(&self) -> Result<bool, ResyncError> {
         // No connection is asked for while the store isn't up.
         if self.outage.health() != super::Health::Up {
             return Ok(false);
@@ -300,8 +322,10 @@ impl SpendResync {
         // statement's: it may wait out a cut statement still running on it.
         let mut conn = match tokio::time::timeout_at(deadline.into(), self.pool.acquire()).await {
             Ok(Ok(conn)) => conn,
-            Ok(Err(error)) => return Err(error),
-            Err(_) => return Err(sqlx::Error::PoolTimedOut),
+            // The pool is the resync's own, and its `acquire_timeout` is the
+            // same two-timeout bound, so its give-up is the resync's.
+            Ok(Err(sqlx::Error::PoolTimedOut)) | Err(_) => return Err(ResyncError::NoConnection),
+            Ok(Err(error)) => return Err(error.into()),
         };
         let starts = PeriodStarts::at(UtcDateTime::now());
         let (periods, dates): (Vec<&str>, Vec<Date>) = Period::ALL
@@ -352,8 +376,8 @@ impl SpendResync {
         let limit = deadline.min(Instant::now() + self.timeout() + CLIENT_MARGIN);
         let rows = match tokio::time::timeout_at(limit.into(), read).await {
             Ok(Ok(rows)) => rows,
-            Ok(Err(error)) => return Err(error),
-            Err(_) => return Err(sqlx::Error::PoolTimedOut),
+            Ok(Err(error)) => return Err(error.into()),
+            Err(_) => return Err(ResyncError::TimedOut),
         };
         std::mem::forget(read_guard);
         Ok(self.outage.finish_resync_read(
@@ -408,5 +432,32 @@ pub struct ResyncHandle {
 impl Drop for ResyncHandle {
     fn drop(&mut self) {
         self.task.abort();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_resync_past_its_own_bound_says_which_wait_ran_out() {
+        // Arrange
+        let no_connection = ResyncError::NoConnection;
+        let timed_out = ResyncError::TimedOut;
+
+        // Act
+        let shown = [no_connection.to_string(), timed_out.to_string()];
+
+        // Assert: each names the resync's own limit and what it waited
+        // for, never a pool wait, and the two read differently.
+        assert_eq!(
+            shown[0],
+            "the spend resync could not get its connection in time"
+        );
+        assert_eq!(
+            shown[1],
+            "the spend resync got no answer within its time limit"
+        );
+        assert!(shown.iter().all(|text| !text.contains("pool")), "{shown:?}");
     }
 }
