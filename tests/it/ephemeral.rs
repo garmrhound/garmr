@@ -86,7 +86,9 @@ fn gateway(providers: Arc<Providers>, snapshot: ControlSnapshot) -> Router {
     let cache = Arc::new(ControlCache::new(snapshot));
     let (gate, sink) = memory_store(Arc::clone(&cache), 10);
     build_app(
-        AppState::from_providers(cache, providers, Arc::new(gate)).with_usage_sink(Arc::new(sink)),
+        AppState::from_providers(cache, providers, Arc::new(gate)).with_usage_sink(Arc::new(
+            garmr::record::outbox::Outbox::gateway(None, Arc::new(sink)),
+        )),
     )
 }
 

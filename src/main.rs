@@ -27,7 +27,10 @@ use garmr::{
     pricing::Catalogs,
     provider::{ANTHROPIC, Providers},
     readiness::Readiness,
-    record::UsageSink,
+    record::{
+        UsageSink,
+        outbox::{Consumer, Outbox},
+    },
     shutdown::{self, ShutdownClock},
     single_port,
     store::{
@@ -230,7 +233,7 @@ async fn run_durable(
         database.settle_queue_entries,
         Arc::clone(&outage),
     );
-    let sink = counted(Arc::new(sink), metrics.as_ref(), &providers);
+    let sink = outbox(Arc::new(sink), metrics.as_ref(), &providers);
     let metrics_app = metrics_app(
         config,
         metrics.as_ref(),
@@ -333,7 +336,7 @@ async fn run_ephemeral(config: &Config, providers: Arc<Providers>) -> anyhow::Re
         ),
     };
 
-    let sink = counted(Arc::new(sink), metrics.as_ref(), &providers);
+    let sink = outbox(Arc::new(sink), metrics.as_ref(), &providers);
     let metrics_app = metrics_app(config, metrics.as_ref(), None, &cache, StoreMode::Ephemeral);
     let state = AppState::from_providers(cache, providers, Arc::new(budget))
         .with_usage_sink(sink)
@@ -498,20 +501,20 @@ fn seed_control(path: &Path, catalogs: &Catalogs) -> anyhow::Result<(ControlSnap
     Ok((snapshot, KeySource::SeedFile { keys }))
 }
 
-/// `sink`, counted into `metrics` when the metrics listener is configured.
-fn counted(
-    sink: Arc<dyn UsageSink>,
+/// The completed event's outbox (`Outbox::gateway`): metrics when the
+/// metrics listener is configured, then the usage log line, then `money`.
+fn outbox(
+    money: Arc<dyn Consumer>,
     metrics: Option<&Arc<Metrics>>,
     providers: &Providers,
 ) -> Arc<dyn UsageSink> {
-    match metrics {
-        Some(metrics) => Arc::new(MetricsSink::new(
-            sink,
+    let metrics = metrics.map(|metrics| {
+        Arc::new(MetricsSink::new(
             Arc::clone(metrics),
             Arc::new(ModelLabels::from_providers(providers)),
-        )),
-        None => sink,
-    }
+        )) as Arc<dyn Consumer>
+    });
+    Arc::new(Outbox::gateway(metrics, money))
 }
 
 /// The metrics listener's router, when `[metrics]` is set. `outage` is

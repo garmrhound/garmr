@@ -507,7 +507,10 @@ async fn a_request_through_the_gateway_reserves_then_settles(pool: PgPool) {
     let upstream = Upstream::new(config.upstream.as_ref().unwrap()).expect("upstream");
     let state = AppState::new(cache, upstream, Arc::new(gate))
         .expect("state")
-        .with_usage_sink(Arc::new(sink));
+        .with_usage_sink(Arc::new(garmr::record::outbox::Outbox::gateway(
+            None,
+            Arc::new(sink),
+        )));
     let app = build_app(state);
     let request = Request::post("/v1/messages")
         .header("x-api-key", ALICE_KEY)
