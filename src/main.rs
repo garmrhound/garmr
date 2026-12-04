@@ -109,6 +109,9 @@ async fn run() -> anyhow::Result<()> {
              name is read until 1.0)"
         );
     }
+    // Every module's section reads have an owner in an earlier phase.
+    garmr::proxy::context::validate(garmr::proxy::context::BUILT_IN_MODULES)
+        .context("the request kernel's modules don't fit together")?;
     let config = Config::load(location.file.as_deref()).context("failed to load configuration")?;
     warn_deprecated(&config.deprecations);
     match &location.file {

@@ -12,7 +12,11 @@ use axum::{
     response::Response,
 };
 
-use super::{Endpoint, Kernel, LargeBodies, with_view};
+use super::{
+    Endpoint, Kernel, LargeBodies,
+    context::{Decision, Phase},
+    with_view,
+};
 use crate::{
     AppState,
     budget::BudgetView,
@@ -61,12 +65,25 @@ pub(super) fn route<'p>(providers: &'p Providers, facts: &ChatFacts) -> Option<R
 
 /// The body rewrite for one request, run after admission.
 pub(super) struct Rewriting<'a> {
-    pub(super) large: &'a LargeBodies,
-    pub(super) rewrite: ChatRewrite,
-    pub(super) provider: &'a Provider,
+    large: &'a LargeBodies,
+    rewrite: ChatRewrite,
+    provider: &'a Provider,
 }
 
-impl Rewriting<'_> {
+impl<'a> Rewriting<'a> {
+    /// The rewrite `prepare` decided for `provider`, bounded by `large`.
+    pub(super) const fn new(
+        large: &'a LargeBodies,
+        rewrite: ChatRewrite,
+        provider: &'a Provider,
+    ) -> Self {
+        Self {
+            large,
+            rewrite,
+            provider,
+        }
+    }
+
     /// The body to send: on a blocking thread, bounded by `large`, for a
     /// large body that changes. After admission, so a failure here (a
     /// rewrite error, or no permit in time: 503) ends the request before it
@@ -91,6 +108,7 @@ impl Rewriting<'_> {
             Ok(Err(error)) => rewrite_failure(error, self.provider),
             Err(error) => error,
         };
+        Decision::refused(Phase::Send, Some(self.provider.slug()), error.reason()).write();
         Err(Box::new(with_view(recorder.fail(error, None, false), view)))
     }
 }
