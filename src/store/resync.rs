@@ -29,7 +29,10 @@ use std::{
     time::{Duration, Instant},
 };
 
-use sqlx::{PgPool, postgres::PgPoolOptions};
+use futures_util::future::BoxFuture;
+use sqlx::{
+    Connection, PgConnection, PgPool, pool::PoolConnectionMetadata, postgres::PgPoolOptions,
+};
 use time::{Date, UtcDateTime};
 use tokio::task::JoinHandle;
 use uuid::Uuid;
@@ -61,9 +64,10 @@ const CLIENT_MARGIN: Duration = Duration::from_millis(50);
 /// the connection gets all of it: a statement the far zone's upkeep cut at
 /// its deadline still holds the one connection on the server for up to a
 /// timeout, and a closed connection is opened again within the same wait.
-/// The statement after it gets at most one timeout of what is left. (A cut
-/// connection whose network path silently died is not covered: the pool's
-/// check before reuse has no bound, see the 5a plan's review follow-ups.)
+/// The statement after it gets at most one timeout of what is left. A
+/// connection whose network path silently died (no reset: a NAT or load
+/// balancer dropped it) is given up by [`bounded_check`] within one timeout,
+/// whether it was cut or idle, and a new one opened in what is left.
 pub(super) const RESYNC_TIMEOUTS: u32 = 2;
 
 /// How many resync intervals a heartbeat stays live for budget claims: the
@@ -77,6 +81,42 @@ pub const LIVE_FOR_INTERVALS: u32 = STALE_AFTER + 2;
 pub(super) fn live_for_ms(interval: std::time::Duration) -> i64 {
     let window = interval.saturating_mul(LIVE_FOR_INTERVALS).as_millis();
     i64::try_from(window.clamp(1, 86_400_000)).unwrap_or(86_400_000)
+}
+
+/// [`bounded_check`] with its bound, as the pool's hooks take it.
+fn checker(
+    bound: Duration,
+) -> impl for<'c> Fn(
+    &'c mut PgConnection,
+    PoolConnectionMetadata,
+) -> BoxFuture<'c, Result<bool, sqlx::Error>>
++ Clone
++ Send
++ Sync
++ 'static {
+    move |conn, _| bounded_check(conn, bound)
+}
+
+/// A ping that gives up after `bound`: an error, so sqlx closes the
+/// connection without a `Terminate` and without waiting for an answer. A connection coming back
+/// with a statement cut on it first waits for that statement's answer, which
+/// Postgres gives within one statement timeout; `bound` is that plus the
+/// client's margin. A slow but healthy connection that misses it is only
+/// replaced by a new one.
+fn bounded_check(
+    conn: &mut PgConnection,
+    bound: Duration,
+) -> BoxFuture<'_, Result<bool, sqlx::Error>> {
+    Box::pin(async move {
+        match tokio::time::timeout(bound, conn.ping()).await {
+            Ok(Ok(())) => Ok(true),
+            Ok(Err(error)) => Err(error),
+            Err(_) => Err(sqlx::Error::Io(std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                "the resync's connection did not answer its check in time",
+            ))),
+        }
+    })
 }
 
 /// Abandons the read under way when dropped (see [`SpendResync::once`]).
@@ -116,9 +156,20 @@ impl SpendResync {
         let options = (*store.pool().connect_options())
             .clone()
             .options([("statement_timeout", format!("{}ms", timeout.as_millis()))]);
+        // sqlx checks a connection with a ping before reuse and again as it
+        // comes back, and neither ping has a bound: on a path that died with
+        // no reset (a cut claim's, or an idle one's), it waits as long as
+        // the kernel does, and the pool's one connection with it. Our own
+        // check, bounded, replaces the first and runs before the second; a
+        // connection that fails it is closed without a `Terminate` and without
+        // waiting for an answer.
+        let check = checker(timeout + CLIENT_MARGIN);
         let pool = PgPoolOptions::new()
             .max_connections(RESYNC_CONNECTIONS)
             .acquire_timeout(timeout.saturating_mul(RESYNC_TIMEOUTS))
+            .test_before_acquire(false)
+            .before_acquire(check.clone())
+            .after_release(check)
             .connect_lazy_with(options);
         outage.start_resync(interval * STALE_AFTER);
         Self {
