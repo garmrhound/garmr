@@ -119,7 +119,8 @@ catalog = "anthropic"
 # spend_resync_interval_ms = 1000
 # The hard cap (strict) also admits from memory, within a claim on each
 # budget's headroom that this gateway keeps in Postgres. Turn on only once
-# every gateway on this database runs a version that counts claims.
+# every gateway on this database runs a version that counts claims. It needs
+# spend_resync_interval_ms of 1000 or more.
 # two_zone_strict = false
 # Settlements (the real cost of finished requests) waiting to be written
 # (64 to 1000000; about 1 KB each). Requests in flight count against it too:

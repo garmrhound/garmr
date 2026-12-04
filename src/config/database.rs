@@ -30,6 +30,12 @@ const DEFAULT_RESERVE_TIMEOUT_MS: u64 = 250;
 /// How often each gateway rereads every gateway's spend (milestone 5a).
 const SPEND_RESYNC_INTERVAL_MS: std::ops::RangeInclusive<u64> = 100..=60_000;
 const DEFAULT_SPEND_RESYNC_INTERVAL_MS: u64 = 1_000;
+/// The shortest resync interval `two_zone_strict` takes. A resync's
+/// statements may run 1 s (`store::resync`'s floor), and the far zone's
+/// deadlines count the heartbeat's statement as one interval: below this,
+/// a slow Postgres could let a heartbeat lapse while far-zone holds are open.
+/// `store::resync` checks that the two stay equal.
+pub const MIN_TWO_ZONE_RESYNC_INTERVAL_MS: u64 = 1_000;
 /// The timer is the backstop for a missed notice, so it bounds how long a
 /// revocation can take while the listener is reconnecting.
 const REFRESH_INTERVAL_SECS: std::ops::RangeInclusive<u64> = 1..=300;
@@ -130,6 +136,19 @@ pub(super) fn validate_database(
             "database.seed_file must not be empty".to_string(),
         ));
     }
+    let spend_resync_ms = in_range(
+        "database.spend_resync_interval_ms",
+        raw.spend_resync_interval_ms
+            .unwrap_or(DEFAULT_SPEND_RESYNC_INTERVAL_MS),
+        SPEND_RESYNC_INTERVAL_MS,
+    )?;
+    let two_zone_strict = raw.two_zone_strict.unwrap_or(false);
+    if two_zone_strict && spend_resync_ms < MIN_TWO_ZONE_RESYNC_INTERVAL_MS {
+        return Err(ConfigError::Invalid(format!(
+            "database.spend_resync_interval_ms must be at least \
+             {MIN_TWO_ZONE_RESYNC_INTERVAL_MS} with two_zone_strict"
+        )));
+    }
     let allow_insecure_tls = raw.allow_insecure_tls.unwrap_or(false);
     let cleartext_remote = database_tls::check(url.expose(), allow_insecure_tls)?;
     Ok(DatabaseConfig {
@@ -143,13 +162,8 @@ pub(super) fn validate_database(
             raw.reserve_timeout_ms.unwrap_or(DEFAULT_RESERVE_TIMEOUT_MS),
             RESERVE_TIMEOUT_MS,
         )?),
-        spend_resync_interval: Duration::from_millis(in_range(
-            "database.spend_resync_interval_ms",
-            raw.spend_resync_interval_ms
-                .unwrap_or(DEFAULT_SPEND_RESYNC_INTERVAL_MS),
-            SPEND_RESYNC_INTERVAL_MS,
-        )?),
-        two_zone_strict: raw.two_zone_strict.unwrap_or(false),
+        spend_resync_interval: Duration::from_millis(spend_resync_ms),
+        two_zone_strict,
         settle_queue_entries: in_range(
             "database.settle_queue_entries",
             raw.settle_queue_entries
