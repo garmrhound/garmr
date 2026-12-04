@@ -81,6 +81,7 @@ sequenceDiagram
 
     M->>M: parse args (no args = serve)
     M->>L: log_filter(RUST_LOG) + force usage=info
+    M->>M: check the request kernel's modules:<br/>every section each one reads has one owner in an earlier phase<br/>(a mismatch is a build fault: log + exit 1)
     M->>C: Config::load(GARMR_CONFIG, else config/gateway.toml if present, else defaults)
     C->>C: TOML → validate: unknown fields, timeouts,<br/>database settings (a DATABASE_URL to a non-local server<br/>needs verified TLS, or allow_insecure_tls), no [[keys]] table,<br/>[[providers]] (slugs, models, cleartext, key variables,<br/>at most one unlisted_models = "forward")
     C->>C: the Anthropic key, each provider's api_key_env<br/>and DATABASE_URL from env or *_FILE (trimmed)
@@ -306,6 +307,10 @@ Points to know:
 - Garmr has **no rate limiting yet**, and a key passed in the environment is visible through `docker inspect`. [Limitations](limitations.md) covers both.
 
 The proxy in front does more than terminate TLS. Garmr has no header-read timeout on any listener, no total deadline on reading a request body on the gateway's (the admin API gives each request 10 s, body included, and handles 8 at once) and no cap on connections, and every listener also accepts cleartext HTTP/2 under hyper's default settings (see the [README's "Not there yet" list](../README.md#not-there-yet-know-these-before-deploying)). Have the proxy or load balancer enforce header and body timeouts and limit connections, and let only it reach Garmr's ports. An accept loop of Garmr's own is planned before 1.0.
+
+## Decision records
+
+Each phase of a proxied request writes one decision record: the phase (`read`, `route`, `admit`, `send`), what it decided (`accepted`, `routed`, `forwarded`, `admitted`, `refused`, `answered`, `failed`) and, where it applies, the provider's slug, the stable reason code the client was sent (`x-garmr-reason`) and the provider's status. They are debug events with the target `garmr::decision`, inside the request's span, so each carries its `request_id`. They are off at the default log level; turn on only them with `RUST_LOG=info,garmr::decision=debug`. A record never holds a prompt, a response, a key, a model name or a URL. The usage line (`usage`, at `info`) stays the record of what a request cost; decision records say why it went where it did. Looking them up by request ID through the admin API comes later in milestone 5a.
 
 ## Providers
 

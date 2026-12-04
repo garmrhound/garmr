@@ -23,6 +23,7 @@
 //!   the Anthropic organisation id) stay private.
 
 mod chat;
+pub mod context;
 mod kernel;
 mod large_body;
 
@@ -39,8 +40,11 @@ use futures_util::{StreamExt, TryStreamExt};
 use time::UtcDateTime;
 
 pub use self::chat::chat_completions;
-use self::kernel::{Endpoint, Kernel};
 pub use self::large_body::{LARGE_BODY_WAIT, LargeBodies, MAX_CONCURRENT_LARGE_BODIES};
+use self::{
+    context::{Decision, Outcome, Phase},
+    kernel::{Endpoint, Kernel},
+};
 use crate::{
     AppState,
     budget::{
@@ -149,10 +153,14 @@ impl<'a> Exchange<'a> {
         client_headers: &HeaderMap,
     ) -> Response {
         let recorder = recorder.sent_upstream();
+        let slug = Some(self.provider.slug());
         let response = match self.post(body, client_headers).await {
             Ok(response) => response,
             Err(error) => {
                 let (error, usage_uncertain) = upstream_send_error(error);
+                Decision::passed(Phase::Send, Outcome::Failed, slug)
+                    .because(error.reason())
+                    .write();
                 return with_view(recorder.fail(error, None, usage_uncertain), view);
             }
         };
@@ -162,8 +170,15 @@ impl<'a> Exchange<'a> {
         let status = response.status();
         if let Err(error) = check_upstream_status(status, self.provider.slug()) {
             // The provider answered with a status it does not bill for.
+            Decision::passed(Phase::Send, Outcome::Failed, slug)
+                .because(error.reason())
+                .with_status(status.as_u16())
+                .write();
             return with_view(recorder.fail(error, Some(status), false), view);
         }
+        Decision::passed(Phase::Send, Outcome::Answered, slug)
+            .with_status(status.as_u16())
+            .write();
         // After the upstream allowlist, so only Garmr sets these.
         with_view(self.relay(response, recorder).await, view)
     }
@@ -402,12 +417,16 @@ impl AdmissionTask {
                 self.metrics.admission_took(asked.elapsed());
                 match admitted {
                     Ok(admission) => {
+                        Decision::passed(Phase::Admit, Outcome::Admitted, Some(&self.provider))
+                            .write();
                         let view = admission.view.clone();
                         Ok((recorder.with_admission(admission), view))
                     }
                     // No ticket: nothing was held, so nothing is settled.
                     Err(error) => {
                         let client = error.into_gateway_error(self.started_at);
+                        Decision::refused(Phase::Admit, Some(&self.provider), client.reason())
+                            .write();
                         let mut refused = recorder.fail(client, None, false);
                         refused.headers_mut().extend(refusal_headers(&error));
                         Err(Box::new(refused))

@@ -33,7 +33,11 @@ use std::sync::Arc;
 use axum::{body::Bytes, extract::rejection::BytesRejection, http::HeaderMap, response::Response};
 use time::UtcDateTime;
 
-use super::{Exchange, body_rejection, chat, read_facts};
+use super::{
+    Exchange, body_rejection, chat,
+    context::{Decision, Outcome, Phase},
+    read_facts,
+};
 use crate::{
     AppState,
     budget::{AdmitFacts, BudgetView, RequestFacts},
@@ -81,7 +85,7 @@ impl Endpoint {
 
 /// A phase's outcome: the request goes on, or its response (record
 /// written).
-type Phase<T> = Result<T, Box<Response>>;
+type Step<T> = Result<T, Box<Response>>;
 
 /// One authenticated request on one endpoint, through the fixed phases.
 pub(super) struct Kernel<'a> {
@@ -126,10 +130,10 @@ impl<'a> Kernel<'a> {
         &self,
         headers: &HeaderMap,
         body: Result<Bytes, BytesRejection>,
-    ) -> Phase<Response> {
+    ) -> Step<Response> {
         let recorder = self.recorder();
         let (recorder, pinned) = self.pin(recorder)?;
-        let (recorder, body, facts) = self.read(recorder, body, headers).await?;
+        let (recorder, body, facts) = self.read(recorder, pinned, body, headers).await?;
         let (recorder, routed) = self.route(recorder, pinned, &facts)?;
         let (recorder, rewrite) = self.prepare(recorder, &facts, routed.provider)?;
         let exchange = Exchange::new(
@@ -163,7 +167,7 @@ impl<'a> Kernel<'a> {
 
     /// Phase 1: the provider the endpoint fixes, labelled on the record
     /// before the body is read, so even a bad body counts against it.
-    fn pin(&self, recorder: UsageRecorder) -> Phase<(UsageRecorder, Option<&'a Provider>)> {
+    fn pin(&self, recorder: UsageRecorder) -> Step<(UsageRecorder, Option<&'a Provider>)> {
         match self.endpoint {
             Endpoint::Messages => {
                 let Some(provider) = self.state.providers.anthropic() else {
@@ -172,7 +176,12 @@ impl<'a> Kernel<'a> {
                     tracing::debug!(
                         "no anthropic provider is configured: /v1/messages serves nothing"
                     );
-                    return Err(ended(recorder, GatewayError::ModelNotFound));
+                    return Err(ended(
+                        Phase::Route,
+                        None,
+                        recorder,
+                        GatewayError::ModelNotFound,
+                    ));
                 };
                 Ok((recorder.with_provider(provider.slug()), Some(provider)))
             }
@@ -185,12 +194,21 @@ impl<'a> Kernel<'a> {
     async fn read(
         &self,
         recorder: UsageRecorder,
+        pinned: Option<&Provider>,
         body: Result<Bytes, BytesRejection>,
         headers: &HeaderMap,
-    ) -> Phase<(UsageRecorder, Bytes, AdmitFacts)> {
+    ) -> Step<(UsageRecorder, Bytes, AdmitFacts)> {
+        let pinned = pinned.map(Provider::slug);
         let body = match body {
             Ok(body) => body,
-            Err(rejection) => return Err(ended(recorder, body_rejection(rejection))),
+            Err(rejection) => {
+                return Err(ended(
+                    Phase::Read,
+                    pinned,
+                    recorder,
+                    body_rejection(rejection),
+                ));
+            }
         };
         let large = &self.state.large_bodies;
         let facts = match self.endpoint {
@@ -209,10 +227,11 @@ impl<'a> Kernel<'a> {
         };
         match facts {
             Ok(facts) => {
+                Decision::passed(Phase::Read, Outcome::Accepted, pinned).write();
                 let model = facts.model_label().map(str::to_owned);
                 Ok((recorder.with_model(model), body, facts))
             }
-            Err(error) => Err(ended(recorder, error)),
+            Err(error) => Err(ended(Phase::Read, pinned, recorder, error)),
         }
     }
 
@@ -223,12 +242,13 @@ impl<'a> Kernel<'a> {
         recorder: UsageRecorder,
         pinned: Option<&'a Provider>,
         facts: &AdmitFacts,
-    ) -> Phase<(UsageRecorder, Routed<'a>)> {
+    ) -> Step<(UsageRecorder, Routed<'a>)> {
         if let Some(provider) = pinned {
             let routed = Routed {
                 provider,
                 forwarded: false,
             };
+            Decision::passed(Phase::Route, Outcome::Routed, Some(provider.slug())).write();
             return Ok((recorder, routed));
         }
         let routed = match facts {
@@ -241,8 +261,19 @@ impl<'a> Kernel<'a> {
                 model = facts.model_label(),
                 "no OpenAI Chat provider serves the requested model"
             );
-            return Err(ended(recorder, GatewayError::ModelNotFound));
+            return Err(ended(
+                Phase::Route,
+                None,
+                recorder,
+                GatewayError::ModelNotFound,
+            ));
         };
+        let outcome = if routed.forwarded {
+            Outcome::Forwarded
+        } else {
+            Outcome::Routed
+        };
+        Decision::passed(Phase::Route, outcome, Some(routed.provider.slug())).write();
         Ok((recorder.with_provider(routed.provider.slug()), routed))
     }
 
@@ -254,12 +285,17 @@ impl<'a> Kernel<'a> {
         recorder: UsageRecorder,
         facts: &AdmitFacts,
         provider: &Provider,
-    ) -> Phase<(UsageRecorder, Option<ChatRewrite>)> {
+    ) -> Step<(UsageRecorder, Option<ChatRewrite>)> {
         match facts {
             AdmitFacts::Messages(_) => Ok((recorder, None)),
             AdmitFacts::Chat(facts) => match ChatRewrite::for_provider(facts, provider) {
                 Ok(rewrite) => Ok((recorder, Some(rewrite))),
-                Err(error) => Err(ended(recorder, chat::rewrite_failure(error, provider))),
+                Err(error) => Err(ended(
+                    Phase::Route,
+                    Some(provider.slug()),
+                    recorder,
+                    chat::rewrite_failure(error, provider),
+                )),
             },
         }
     }
@@ -274,25 +310,27 @@ impl<'a> Kernel<'a> {
         rewrite: Option<ChatRewrite>,
         provider: &Provider,
         body: Bytes,
-    ) -> Phase<(UsageRecorder, Bytes)> {
+    ) -> Step<(UsageRecorder, Bytes)> {
         let Some(rewrite) = rewrite else {
             return Ok((recorder, body));
         };
-        chat::Rewriting {
-            large: &self.state.large_bodies,
-            rewrite,
-            provider,
-        }
-        .run(recorder, view, &body)
-        .await
+        chat::Rewriting::new(&self.state.large_bodies, rewrite, provider)
+            .run(recorder, view, &body)
+            .await
         // The client's body is dropped here, before the send: only the
         // rewritten one is held while the provider answers.
     }
 }
 
-/// Ends the request before admission: nothing was held, so the record
-/// settles nothing.
-fn ended(recorder: UsageRecorder, error: GatewayError) -> Box<Response> {
+/// Ends the request before admission, in `phase`: nothing was held, so
+/// the record settles nothing. The phase's decision record says why.
+fn ended(
+    phase: Phase,
+    provider: Option<&str>,
+    recorder: UsageRecorder,
+    error: GatewayError,
+) -> Box<Response> {
+    Decision::refused(phase, provider, error.reason()).write();
     Box::new(recorder.fail(error, None, false))
 }
 
