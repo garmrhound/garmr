@@ -46,7 +46,8 @@ const RESYNC_CONNECTIONS: u32 = 1;
 /// this bounds it instead.
 const MIN_RESYNC_TIMEOUT: Duration = Duration::from_secs(1);
 // Two-zone strict's shortest interval is this floor, so with it on a resync
-// takes at most one interval, as the far zone's deadlines count it.
+// runs its statements for at most one interval, as the far zone's
+// deadlines count them.
 const _: () = assert!(
     MIN_RESYNC_TIMEOUT.as_millis() == crate::config::MIN_TWO_ZONE_RESYNC_INTERVAL_MS as u128
 );
@@ -123,6 +124,10 @@ impl SpendResync {
     /// limits read from `cache`; and voiding them on each reload of `cache`
     /// (its one reload hook). Give the same `two_zone` to the gate
     /// (`PgBudgetGate::with_two_zone`).
+    ///
+    /// The far zone's deadlines assume an interval of at least 1 s, which
+    /// the config enforces (`two_zone_strict`); tests call this with
+    /// shorter ones for speed.
     #[must_use]
     pub fn with_two_zone(mut self, two_zone: Arc<TwoZone>, cache: Arc<ControlCache>) -> Self {
         let reloaded = Arc::clone(&two_zone);
