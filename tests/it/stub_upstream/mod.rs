@@ -335,6 +335,86 @@ async fn two_zone_strict_admits_from_memory_in_the_real_binary_and_says_so_on_me
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+#[sqlx::test]
+async fn with_two_zone_strict_off_the_real_binary_admits_nothing_from_memory(pool: PgPool) {
+    if !python3_available() {
+        return;
+    }
+    // Arrange: the same gateway, seed and 1 s resync as the test above,
+    // with the switch left at its default (off).
+    let dir = scratch_dir();
+    let (stub, stub_port) = spawn_stub(&dir.join("stub.log"), &[]);
+    let key = GeneratedKey::generate().expect("key");
+    let gateway_port = free_port();
+    let metrics_port = free_port();
+    let config = write_config(&dir, stub_port, gateway_port, &seed(&key));
+    let mut text = std::fs::read_to_string(&config).expect("config");
+    text.push_str(&format!(
+        "spend_resync_interval_ms = 1000\n\n\
+         [metrics]\nlisten_addr = \"127.0.0.1:{metrics_port}\"\n"
+    ));
+    std::fs::write(&config, text).expect("config written");
+    let database: String = sqlx::query_scalar("SELECT current_database()")
+        .fetch_one(&pool)
+        .await
+        .expect("database name");
+    let gateway_log = dir.join("gateway.log");
+    let gateway = spawn_gateway(&config, &database_url(&database), &gateway_log);
+    let client = reqwest::Client::new();
+    wait_healthy(&client, gateway_port, &gateway_log).await;
+
+    // Act: requests for longer than the switch on needs to admit from
+    // memory (two intervals to open, one more to claim).
+    let until = Instant::now() + Duration::from_secs(5);
+    let mut sent = 0;
+    while Instant::now() < until {
+        send_messages(&client, gateway_port, key.key(), false).await;
+        sent += 1;
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+    let rows = settles(&pool, sent).await;
+    let metrics = client
+        .get(format!("http://127.0.0.1:{metrics_port}/metrics"))
+        .send()
+        .await
+        .expect("metrics answer")
+        .text()
+        .await
+        .expect("metrics text");
+    let (reserves, far_reserves): (i64, i64) = sqlx::query_as(
+        "SELECT count(*), count(*) FILTER (WHERE 'far_zone' = ANY (flags))
+         FROM ledger_entries WHERE kind = 'reserve'",
+    )
+    .fetch_one(&pool)
+    .await
+    .expect("ledger readable");
+    let claims: i64 = sqlx::query_scalar("SELECT count(*) FROM budget_claims")
+        .fetch_one(&pool)
+        .await
+        .expect("claims readable");
+    let gateway_exit = gateway.terminate();
+    let stub_exit = stub.terminate();
+
+    // Assert: every request reserved in Postgres, none from memory, no
+    // claim ever written, and no far zone on /metrics or in the banner.
+    assert_eq!(rows.len(), sent, "every request settled");
+    assert_eq!(
+        reserves,
+        i64::try_from(sent).expect("small"),
+        "one Postgres reserve per request"
+    );
+    assert_eq!(far_reserves, 0, "nothing admitted from memory");
+    assert_eq!(claims, 0, "no budget claim written");
+    assert!(!metrics.contains("garmr_far_zone"), "{metrics}");
+    assert!(!metrics.contains("garmr_budget_claim"), "{metrics}");
+    let log = std::fs::read_to_string(&gateway_log).expect("log");
+    assert!(log.contains("two_zone_strict off"), "{log}");
+    assert!(!log.contains("two_zone_strict is on"), "{log}");
+    assert!(gateway_exit.success(), "gateway exit: {gateway_exit:?}");
+    assert!(stub_exit.success(), "stub exit: {stub_exit:?}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 #[tokio::test]
 async fn stub_sends_a_chat_usage_chunk_only_when_include_usage_is_true() {
     if !python3_available() {
