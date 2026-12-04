@@ -91,6 +91,26 @@ No request failed in any run. The stub's own p99 was 1.8 to 3.0 ms.
 
 **The stub fix.** Until this run, `scripts/stub-upstream.py` wrote each answer's headers and body in two writes with Nagle's algorithm on. On Linux the body then waited for the client's delayed acknowledgement, about 40 ms per answer (macOS does not show it). Every request to the stub took about 44 ms, so each durable strict measurement took 68 s instead of 7 s, and the gateway saw about a tenth of the load: under `strict` its requests rarely queued on the same counter rows, which is most of what the hard cap's p99 measures. The stub now turns Nagle's algorithm off (`TCP_NODELAY`). The one run taken before the fix, at the same commit and on the same machine, is kept as `stalled-stub.jsonl` beside the others: its stub p50 was 44.0 ms and its durable strict p99 overhead 6.5 ms, against 17.1 ms with the fix. Earlier sandbox runs of the same kind, never published, had the same flaw. The [gateway audit](audit.md)'s runs of 2026-11-30 used the stub before the fix.
 
+### 2026-12-04, one org's hard-cap admissions per second, `two_zone_strict` off (default) and with two_zone_strict on, on its branch (5a slice 3), sandbox, three runs
+
+How many hard-cap requests one org gets through a gateway each second, far from its cap, at about a 1 ms round trip to Postgres. Before slice 3 each one waits its turn on the org's locked counter rows, so adding gateways doesn't raise this number; ADR 0007 put it at about 320 a second on another machine. This is a comparison of the setting off and on, on one machine, not a result to set against the other runs on this page.
+
+- **Machine:** the same 2-core cloud sandbox as the run below (Intel Xeon @ 2.10 GHz, 7 GiB, Linux 6.18), shared, not idle. **Software:** Garmr at `fc415b6` on `m05a-task-03-far-zone-allowances`, release build with rustc 1.97 under `--ignore-rust-version`; Postgres 16.15 on the same machine, reached through the test's delay proxy (0.5 ms each way; measured round trip 1.43 to 1.49 ms).
+- **Run:** `GARMR_TEST_PG_DELAY_US=500,500 cargo test --release --test overshoot capacity_strict_two_zone -- --ignored --nocapture --test-threads 1`, three times. One org with a $1,000,000 daily cap and 50 keys, a fake Anthropic in the same process, every step on a fresh gateway: off, then on, at each concurrency. With the setting on, the step starts once the far zone has opened (two resync intervals, then a claim, at the default 1 s interval) and that warm-up isn't timed. Raw tables: [`docs/benchmarks/runs/2026-12-04-two-zone-capacity/`](benchmarks/runs/2026-12-04-two-zone-capacity/).
+- **Settled a second** counts each request until its settlement is written to Postgres, so it includes the ledger writer catching up. **Admitted a second** stops when the last answer is sent.
+
+| Requests at once | Settled a second, off (default) | Settled a second, with two_zone_strict on | Admitted from memory, on | Admission p99 (ms), off / on |
+|---|---|---|---|---|
+| 1 | 76 to 77 | 1,484 to 1,908 | every request | 17.09 to 21.81 / 0.01 to 0.03 |
+| 4 | 147 to 151 | 2,148 to 2,378 | every request | 40.29 to 49.97 / 0.02 to 0.03 |
+| 16 | 155 to 157 | 2,501 to 2,514 | every request | 187.66 to 189.95 / 0.01 to 0.02 |
+| 64 | 158 to 163 | 1,964 to 2,449 | every request | 461.54 to 504.60 / 0.02 to 0.03 |
+
+- **Off, one org stops at about 160 a second here.** Adding requests at once only lengthens the queue for its counter rows: the admission p99 grows from 17 ms to about 0.5 s. One run turned 3 of 800 requests away with a 503 at 64 at once. That is about half the 320 a second ADR 0007 quotes, which was measured on another machine.
+- **On, about 1,500 to 2,500 a second, 12 to 25 times off on the same machine,** and above the 320 that slice 3 had to beat. Every timed request was admitted from memory, with no Postgres round trip before it was sent (admission p99 under 0.05 ms). Every request was answered with 200.
+- **On, the ledger writer is the limit.** Each request admitted from memory writes its `reserve` with its settlement, so the settlement queue grew to about 700 (of 16,384 by default) while the requests were answered faster than they were written. The admitted rate (6,000 to 19,000 a second) is how fast the fake upstream answered, not something to plan with. A sustained load above the writer's rate fills the queue and is then turned away with retryable 503s, as it would be with the setting off.
+- **Not measured:** several gateways at once, Postgres on another machine, and a budget near its cap, where requests take the Postgres path again.
+
 ### 2026-12-04, `two_zone_strict` off (default) and with two_zone_strict on, on its branch (5a slice 3), sandbox, three interleaved pairs
 
 What `database.two_zone_strict` changes for the hard cap far from its caps, measured before slice 3's pull request. This is a comparison of the setting off and on, on one machine, not a result to set against the other runs on this page.
@@ -110,7 +130,7 @@ What `database.two_zone_strict` changes for the hard cap far from its caps, meas
 
 - **The median moves most.** A request admitted from memory makes no Postgres round trip before it is sent, so its overhead is the gateway's own; the p50 falls by about 7 ms. Every run met the 50 ms target either way.
 - **The p99 still includes the Postgres path.** 64% to 79% of requests were admitted from memory. The rest went through Postgres: every request in the first two resync intervals, while a new gateway's far zone stays shut, and those arriving while a claim was being renewed. A gateway that has been running longer sends a larger share from memory; this run doesn't measure how large.
-- **Not measured yet:** hard-cap admissions per second for one org with the far zone on (the capacity sweep, `tests/overshoot/capacity.rs`, has no two-zone setting), and several gateways (the three-gateway acceptance tests check the cap, not latency).
+- **Not measured yet:** several gateways (the three-gateway acceptance tests check the cap, not latency). One org's hard-cap admissions per second with the far zone on are in the run above.
 
 ### Earlier results, from before the public history
 
