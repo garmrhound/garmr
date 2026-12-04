@@ -99,7 +99,9 @@ async fn a_far_zone_settlement_writes_its_reserve_and_counts_the_final_amount(po
     let used = usage(40, 12);
     let cost = actual(&admission, &used);
     let outage = fresh_outage();
-    outage.attach_far_zone(Arc::clone(&zone));
+    outage
+        .attach_far_zone(Arc::clone(&zone))
+        .expect("one far zone");
     let (sink, writer) = ledger(PgStore::from_pool(pool.clone()), 16, outage);
 
     // Act
@@ -151,7 +153,9 @@ async fn far_zone_settlements_queued_together_write_their_reserves_and_counts(po
         .collect();
     let cost = actual(&base, &usage(40, 12));
     let outage = fresh_outage();
-    outage.attach_far_zone(Arc::clone(&zone));
+    outage
+        .attach_far_zone(Arc::clone(&zone))
+        .expect("one far zone");
     let (sink, writer) = ledger(PgStore::from_pool(pool.clone()), 64, outage);
     let held = hold_counters(&pool, &who).await;
 
@@ -197,7 +201,9 @@ async fn a_far_zone_settlement_replayed_after_a_lost_commit_counts_once(pool: Pg
     let used = usage(40, 12);
     let cost = actual(&admission, &used);
     let outage = fresh_outage();
-    outage.attach_far_zone(Arc::clone(&zone));
+    outage
+        .attach_far_zone(Arc::clone(&zone))
+        .expect("one far zone");
     let (sink, writer) = ledger_with_failpoints(
         PgStore::from_pool(pool.clone()),
         16,
@@ -242,7 +248,9 @@ async fn a_lost_far_zone_settlement_keeps_its_hold_in_memory(pool: PgPool) {
     let id = RequestId::generate();
     let admission = far(&zone, key, &id, &base);
     let outage = fresh_outage();
-    outage.attach_far_zone(Arc::clone(&zone));
+    outage
+        .attach_far_zone(Arc::clone(&zone))
+        .expect("one far zone");
     let (sink, writer) = ledger(PgStore::from_pool(pool.clone()), 16, outage);
     writer.finish(Duration::from_secs(5)).await;
 
@@ -276,7 +284,9 @@ async fn far_zone_holds_buffered_by_a_failed_batch_leave_memory_once_replayed(po
         .collect();
     let cost = actual(&base, &usage(40, 12));
     let outage = fresh_outage();
-    outage.attach_far_zone(Arc::clone(&zone));
+    outage
+        .attach_far_zone(Arc::clone(&zone))
+        .expect("one far zone");
     let (sink, writer) = ledger_with_failpoints(
         PgStore::from_pool(pool.clone()),
         16,

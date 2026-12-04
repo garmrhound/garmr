@@ -84,6 +84,33 @@ impl BudgetKey {
     }
 }
 
+/// Why a claim or a release failed. Either way nothing is known to have
+/// changed, and the caller treats the claim as failed.
+#[derive(Debug, thiserror::Error)]
+pub enum ClaimError {
+    /// The database refused it or a statement failed; the transaction
+    /// rolled back.
+    #[error(transparent)]
+    Database(#[from] sqlx::Error),
+    /// No answer within the client's own bound (a hung `COMMIT`, a lost
+    /// connection): its outcome is unknown.
+    #[error(
+        "a budget claim or release got no answer within its time limit; its outcome is unknown"
+    )]
+    TimedOut,
+}
+
+impl ClaimError {
+    /// The database's error, if it gave one (its SQLSTATE and constraint).
+    #[must_use]
+    pub fn as_database_error(&self) -> Option<&dyn sqlx::error::DatabaseError> {
+        match self {
+            Self::Database(error) => error.as_database_error(),
+            Self::TimedOut => None,
+        }
+    }
+}
+
 /// One gateway's claims, on its own pool.
 #[derive(Debug, Clone)]
 pub struct BudgetClaims {
@@ -146,13 +173,14 @@ impl BudgetClaims {
     ///
     /// # Errors
     ///
-    /// Any database error, the transaction rolled back (no claim changed).
+    /// Any database error, the transaction rolled back (no claim changed);
+    /// or no answer within the client's bound ([`ClaimError::TimedOut`]).
     pub async fn claim(
         &self,
         key: BudgetKey,
         limit: &Limit,
         held: Held,
-    ) -> Result<Claim, sqlx::Error> {
+    ) -> Result<Claim, ClaimError> {
         self.bounded(self.write_claim(key, limit, held)).await
     }
 
@@ -163,11 +191,12 @@ impl BudgetClaims {
     async fn bounded<T>(
         &self,
         work: impl Future<Output = Result<T, sqlx::Error>>,
-    ) -> Result<T, sqlx::Error> {
+    ) -> Result<T, ClaimError> {
         let limit = self.timeout.saturating_mul(CLIENT_TIMEOUTS) + CLIENT_MARGIN;
-        tokio::time::timeout(limit, work)
-            .await
-            .unwrap_or(Err(sqlx::Error::PoolTimedOut))
+        match tokio::time::timeout(limit, work).await {
+            Ok(result) => result.map_err(ClaimError::Database),
+            Err(_) => Err(ClaimError::TimedOut),
+        }
     }
 
     async fn write_claim(
@@ -253,8 +282,9 @@ impl BudgetClaims {
     ///
     /// # Errors
     ///
-    /// Any database error.
-    pub async fn release(&self, key: BudgetKey) -> Result<(), sqlx::Error> {
+    /// Any database error, or no answer within the client's bound
+    /// ([`ClaimError::TimedOut`]).
+    pub async fn release(&self, key: BudgetKey) -> Result<(), ClaimError> {
         self.bounded(self.remove_alone(key)).await
     }
 
@@ -399,6 +429,45 @@ async fn live_claims(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn lazy_claims(timeout: Duration) -> BudgetClaims {
+        let pool = sqlx::postgres::PgPoolOptions::new()
+            .connect_lazy("postgres://nobody@127.0.0.1:1/none")
+            .expect("a lazy pool needs no server");
+        BudgetClaims::on_pool(pool, Uuid::new_v4(), timeout)
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn work_past_the_client_bound_is_a_timeout_not_a_pool_wait() {
+        // Arrange: work that never answers, as a hung `COMMIT` would.
+        let claims = lazy_claims(Duration::from_millis(100));
+        let hung = std::future::pending::<Result<(), sqlx::Error>>();
+
+        // Act
+        let error = claims.bounded(hung).await.expect_err("never answers");
+
+        // Assert: said as what happened, never as the pool's own timeout.
+        assert!(matches!(error, ClaimError::TimedOut), "{error:?}");
+        let text = error.to_string();
+        assert!(!text.contains("pool"), "{text}");
+        assert!(error.as_database_error().is_none());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_database_error_inside_the_bound_keeps_its_code() {
+        // Arrange
+        let claims = lazy_claims(Duration::from_millis(100));
+        let failed = async { Err::<(), _>(sqlx::Error::RowNotFound) };
+
+        // Act
+        let error = claims.bounded(failed).await.expect_err("failed");
+
+        // Assert
+        assert!(
+            matches!(error, ClaimError::Database(sqlx::Error::RowNotFound)),
+            "{error:?}"
+        );
+    }
 
     #[test]
     fn a_claim_is_half_the_headroom_split_across_the_live_gateways() {

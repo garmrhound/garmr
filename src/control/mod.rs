@@ -110,6 +110,20 @@ impl ControlSnapshot {
     }
 }
 
+/// Something set once at startup was set a second time; the first stays.
+/// Startup stops on it: the second would silently do nothing.
+#[derive(Debug, thiserror::Error)]
+#[error("{what} was already set; a second one would never be used")]
+pub struct AlreadySet {
+    what: &'static str,
+}
+
+impl AlreadySet {
+    pub(crate) const fn new(what: &'static str) -> Self {
+        Self { what }
+    }
+}
+
 /// The current [`ControlSnapshot`], replaced whole on reload.
 ///
 /// Readers clone an `Arc` under a read lock and never wait for a reload: the
@@ -146,10 +160,16 @@ impl ControlCache {
     /// swap and again once the new one is current (strict's far zone voids
     /// its claims there: a renewal begun between the two reads the new
     /// limits or is voided). Set once.
-    pub fn on_replace(&self, hook: Box<dyn Fn() + Send + Sync>) {
-        if self.on_replace.set(ReloadHook(hook)).is_err() {
-            tracing::error!("a reload hook was set on the control cache twice; keeping the first");
-        }
+    ///
+    /// # Errors
+    ///
+    /// A hook is already set. The first stays: a second would never run,
+    /// so a far zone relying on it would keep claims past a lowered cap,
+    /// and startup must stop.
+    pub fn on_replace(&self, hook: Box<dyn Fn() + Send + Sync>) -> Result<(), AlreadySet> {
+        self.on_replace
+            .set(ReloadHook(hook))
+            .map_err(|_| AlreadySet::new("a reload hook on the control cache"))
     }
 
     /// Counts the refresher's failures in `metrics` from now on.
@@ -219,6 +239,33 @@ mod tests {
     use crate::identity::test_support::{ALICE_KEY, alice};
 
     const NOW: OffsetDateTime = datetime!(2026-11-05 12:00 UTC);
+
+    #[test]
+    fn a_second_reload_hook_is_refused_and_the_first_still_runs() {
+        // Arrange
+        let cache = ControlCache::new(ControlSnapshot::default());
+        let first = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let second = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let (a, b) = (Arc::clone(&first), Arc::clone(&second));
+        cache
+            .on_replace(Box::new(move || {
+                a.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            }))
+            .expect("the first hook");
+
+        // Act
+        let refused = cache.on_replace(Box::new(move || {
+            b.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }));
+        cache.replace(ControlSnapshot::default());
+
+        // Assert: an error to stop startup, not a log line; the first hook
+        // ran (before and after the swap), the second never.
+        let error = refused.expect_err("a second hook");
+        assert!(error.to_string().contains("reload hook"), "{error}");
+        assert_eq!(first.load(std::sync::atomic::Ordering::Relaxed), 2);
+        assert_eq!(second.load(std::sync::atomic::Ordering::Relaxed), 0);
+    }
 
     fn record(key: &str, expires_at: Option<OffsetDateTime>) -> KeyRecord {
         KeyRecord {

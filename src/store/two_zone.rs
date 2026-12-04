@@ -45,6 +45,7 @@ use crate::{
     budget::{BudgetScope, rules::Limit},
     control::ControlCache,
     identity::Identity,
+    logging::LogThrottle,
     period::PeriodStarts,
 };
 
@@ -66,12 +67,19 @@ const UPKEEP_INTERVALS: u32 = 2;
 // the window.
 const _: () = assert!(UPKEEP_INTERVALS + RESYNC_TIMEOUTS < LIVE_FOR_INTERVALS);
 
+/// At most one "the rest wait for the next one" warning per window of this
+/// many wall-clock seconds (windows aligned to the epoch, so two may come a
+/// second apart across a boundary).
+const CUT_SHORT_LOG_SECS: u64 = 60;
+
 /// One gateway's far zone, as the gate and the resync task share it.
 #[derive(Debug)]
 pub struct TwoZone {
     zone: Arc<FarZone>,
     interval: Duration,
     state: Mutex<State>,
+    /// The "rest wait for the next one" warning, at most one per wall-clock minute.
+    cut_short: LogThrottle,
 }
 
 #[derive(Debug, Default)]
@@ -97,6 +105,7 @@ impl TwoZone {
             zone: Arc::new(FarZone::new()),
             interval,
             state: Mutex::new(State::default()),
+            cut_short: LogThrottle::per(CUT_SHORT_LOG_SECS),
         })
     }
 
@@ -261,7 +270,14 @@ impl TwoZone {
         while let Some((key, identity, asked)) = due.next() {
             let now = Instant::now();
             if now >= deadline {
-                tracing::warn!("budget claims took the whole pass; the rest wait for the next one");
+                // Under steady contention this happens every pass: one line
+                // per wall-clock minute, with how many were left out.
+                if let Some(suppressed) = self.cut_short.allow() {
+                    tracing::warn!(
+                        suppressed_since_last = suppressed,
+                        "budget claims took the whole pass; the rest wait for the next one"
+                    );
+                }
                 let mut state = self.state();
                 for (key, identity, asked) in std::iter::once((key, identity, asked)).chain(due) {
                     if asked {

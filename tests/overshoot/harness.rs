@@ -289,9 +289,12 @@ impl Gateway {
             let resync =
                 SpendResync::new(&store, Arc::clone(&outage), database.spend_resync_interval)
                     .with_two_zone(Arc::clone(&two_zone), Arc::clone(&cache))
+                    .expect("one reload hook")
                     .spawn();
             (
-                inner.with_two_zone(Arc::clone(&two_zone)),
+                inner
+                    .with_two_zone(Arc::clone(&two_zone))
+                    .expect("one far zone"),
                 Some((two_zone, resync)),
             )
         } else {
