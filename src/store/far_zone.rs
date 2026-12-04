@@ -84,6 +84,8 @@ pub struct FarZone {
     admitted: AtomicU64,
     /// Claims whose write failed (committed or not, unknown), ever.
     claim_failures: AtomicU64,
+    /// Claim deletes that failed or ran out of time, ever.
+    release_failures: AtomicU64,
 }
 
 /// What the metrics show of a far zone, read at scrape time.
@@ -101,6 +103,12 @@ pub struct FarZoneStats {
     pub admitted_total: u64,
     /// Claim writes that failed, ever.
     pub claim_failures_total: u64,
+    /// Budgets whose claim is being written, renewed or released now:
+    /// closed to the far zone until it answers.
+    pub renewals_in_flight: usize,
+    /// Claim deletes that failed or ran out of time, ever: the row stays,
+    /// so other gateways keep counting its room until a later release.
+    pub release_failures_total: u64,
 }
 
 #[derive(Debug, Default)]
@@ -433,14 +441,16 @@ impl FarZone {
 
     /// What the metrics show, now.
     pub fn stats(&self) -> FarZoneStats {
-        let (open, claims) = {
+        let (open, claims, renewals_in_flight) = {
             let inner = self.lock();
-            let claims = inner
-                .budgets
-                .values()
-                .filter(|budget| budget.claim.is_some())
-                .count();
-            (inner.unfenced, claims)
+            let count = |test: fn(&Allowance) -> bool| {
+                inner.budgets.values().filter(|budget| test(budget)).count()
+            };
+            (
+                inner.unfenced,
+                count(|budget| budget.claim.is_some()),
+                count(|budget| budget.renewing),
+            )
         };
         let unsettled_requests = self
             .requests
@@ -453,7 +463,15 @@ impl FarZone {
             unsettled_requests,
             admitted_total: self.admitted.load(Ordering::Relaxed),
             claim_failures_total: self.claim_failures.load(Ordering::Relaxed),
+            renewals_in_flight,
+            release_failures_total: self.release_failures.load(Ordering::Relaxed),
         }
+    }
+
+    /// Counts a claim delete that failed or ran out of time (shown on
+    /// `/metrics`; the caller logs the cause).
+    pub fn release_failed(&self) {
+        self.release_failures.fetch_add(1, Ordering::Relaxed);
     }
 
     /// Closes the far zone and voids every claim: after a failed or late
@@ -1266,12 +1284,19 @@ mod tests {
             .expect("a first claim is due");
         zone.finish_renewal(failing, ClaimOutcome::Failed);
 
+        let in_flight = zone
+            .begin_renewal(key(3), start, INTERVAL)
+            .expect("a first claim is due");
+
         // Act
         assert!(zone.admit_request("req-1", &[key(1)], usd(10)));
         assert!(zone.admit_request("req-2", &[key(1)], usd(10)));
         assert!(!zone.admit_request("req-3", &[key(2)], usd(10)));
         zone.settle_request("req-1");
+        zone.release_failed();
         let stats = zone.stats();
+        zone.finish_renewal(in_flight, ClaimOutcome::NoLimit);
+        let finished = zone.stats();
 
         // Assert
         assert_eq!(
@@ -1282,8 +1307,11 @@ mod tests {
                 unsettled_requests: 1,
                 admitted_total: 2,
                 claim_failures_total: 1,
+                renewals_in_flight: 1,
+                release_failures_total: 1,
             }
         );
+        assert_eq!(finished.renewals_in_flight, 0, "{finished:?}");
         assert_eq!(
             fenced.stats(),
             FarZoneStats {
