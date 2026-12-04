@@ -276,3 +276,97 @@ async fn a_resync_gives_up_within_two_timeouts_when_its_connection_stays_busy(po
     );
     busy.await.expect("the busy statement");
 }
+
+/// A resync whose one connection reaches Postgres through a relay, so a
+/// test can silence the network path of the connection it already has.
+async fn resync_through_relay(pool: &PgPool) -> (SpendResync, crate::common::relay::Relay) {
+    let options = pool.connect_options();
+    let target: std::net::SocketAddr =
+        tokio::net::lookup_host((options.get_host(), options.get_port()))
+            .await
+            .expect("resolve postgres")
+            .next()
+            .expect("an address");
+    let relay = crate::common::relay::Relay::start(target).await;
+    let relayed = PgPoolOptions::new()
+        .max_connections(1)
+        .connect_lazy_with((*options).clone().host("127.0.0.1").port(relay.port()));
+    let resync = SpendResync::new(&PgStore::from_pool(relayed), fresh_outage(), INTERVAL);
+    (resync, relay)
+}
+
+#[sqlx::test]
+async fn a_resync_drops_a_cut_connection_whose_path_went_silent(pool: PgPool) {
+    // Arrange: a statement in a transaction on the resync's one connection
+    // is cut by the
+    // client after its path went silent (a NAT or load balancer dropped it,
+    // with no reset), as the far zone's upkeep cuts one at its deadline.
+    // sqlx checked a returned connection with a ping that had no bound, so
+    // the cut connection kept the pool's one place for as long as the
+    // kernel took to give up, and every resync failed meanwhile.
+    let (resync, relay) = resync_through_relay(&pool).await;
+    let mut held = resync
+        .pool()
+        .begin()
+        .await
+        .expect("the resync's connection");
+    relay.silence_open();
+    let cut = tokio::time::timeout(
+        Duration::from_millis(200),
+        sqlx::query("SELECT 1").execute(&mut *held),
+    )
+    .await;
+    assert!(cut.is_err(), "the statement was cut");
+    // As a cut claim's transaction: its rollback queued, then returned.
+    drop(held);
+    let began = Instant::now();
+
+    // Act
+    let replaced = resync.once().await;
+
+    // Assert: the cut connection was closed and a new one opened, within
+    // the resync's two 1 s timeouts.
+    let took = began.elapsed();
+    assert!(
+        replaced.expect("a resync on a new connection"),
+        "the copy was replaced"
+    );
+    assert!(
+        took < Duration::from_millis(2_900),
+        "within two timeouts: {took:?}"
+    );
+}
+
+#[sqlx::test]
+async fn a_resync_drops_an_idle_connection_whose_path_went_silent(pool: PgPool) {
+    // Arrange: one good resync leaves its connection idle in the pool, then
+    // that connection's path goes silent. sqlx's check before reuse pinged
+    // it with no bound of its own, so the resync spent its whole bound on
+    // the ping and failed.
+    let (resync, relay) = resync_through_relay(&pool).await;
+    assert!(resync.once().await.expect("first resync"));
+    // The connection goes back to the pool in a task of its own: wait for
+    // it to be idle there, so the next resync checks it before reuse.
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while resync.pool().num_idle() != 1 {
+        assert!(Instant::now() < deadline, "the connection never went idle");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    relay.silence_open();
+    let began = Instant::now();
+
+    // Act
+    let replaced = resync.once().await;
+
+    // Assert: the idle connection was given up and a new one opened, the
+    // statement still within the bound.
+    let took = began.elapsed();
+    assert!(
+        replaced.expect("a resync on a new connection"),
+        "the copy was replaced"
+    );
+    assert!(
+        took < Duration::from_millis(2_900),
+        "within two timeouts: {took:?}"
+    );
+}
