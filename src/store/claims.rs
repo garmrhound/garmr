@@ -94,6 +94,12 @@ pub struct BudgetClaims {
 
 /// The longest a claim's statements and lock waits may take.
 const CLAIM_TIMEOUT: Duration = Duration::from_secs(1);
+/// The client gives a claim this many statement timeouts in all (one lock
+/// wait, a few quick statements and the commit) before it stops waiting,
+/// so a hung `COMMIT` can't stall the resync loop.
+const CLIENT_TIMEOUTS: u32 = 3;
+/// The client waits this much longer than the server-side timeouts.
+const CLIENT_MARGIN: Duration = Duration::from_millis(50);
 
 /// A claim's size in one measure: half the headroom left by the counter and
 /// every other live claim, split across `gateways`, and never below
@@ -147,12 +153,35 @@ impl BudgetClaims {
         limit: &Limit,
         held: Held,
     ) -> Result<Claim, sqlx::Error> {
+        self.bounded(self.write_claim(key, limit, held)).await
+    }
+
+    /// The client-side bound on one claim or release; past it, the answer
+    /// is unknown and the caller treats the claim as failed (a row left
+    /// behind only keeps room from others, the safe side). The dropped
+    /// transaction rolls back if it hadn't committed.
+    async fn bounded<T>(
+        &self,
+        work: impl Future<Output = Result<T, sqlx::Error>>,
+    ) -> Result<T, sqlx::Error> {
+        let limit = self.timeout.saturating_mul(CLIENT_TIMEOUTS) + CLIENT_MARGIN;
+        tokio::time::timeout(limit, work)
+            .await
+            .unwrap_or(Err(sqlx::Error::PoolTimedOut))
+    }
+
+    async fn write_claim(
+        &self,
+        key: BudgetKey,
+        limit: &Limit,
+        held: Held,
+    ) -> Result<Claim, sqlx::Error> {
         let micros_cap = limit.micros.map(crate::money::Micros::get);
         let tokens_cap = limit.tokens.map(stored);
         if micros_cap.is_none() && tokens_cap.is_none() {
             // A cap removed since the claim was written: the row would only
             // keep others from room they may use.
-            self.release(key).await?;
+            self.remove_alone(key).await?;
             return Ok(Claim {
                 micros: None,
                 tokens: None,
@@ -226,8 +255,16 @@ impl BudgetClaims {
     ///
     /// Any database error.
     pub async fn release(&self, key: BudgetKey) -> Result<(), sqlx::Error> {
-        let mut conn = self.pool.acquire().await?;
-        self.remove(&mut conn, key).await
+        self.bounded(self.remove_alone(key)).await
+    }
+
+    /// The release's delete, in a transaction bounded on the server as a
+    /// claim is.
+    async fn remove_alone(&self, key: BudgetKey) -> Result<(), sqlx::Error> {
+        let begin = begin_with_timeouts(self.timeout, self.timeout.saturating_mul(2));
+        let mut tx = self.pool.begin_with(AssertSqlSafe(begin)).await?;
+        self.remove(&mut tx, key).await?;
+        tx.commit().await
     }
 
     /// Every live claim on `key`, this gateway's included: what the near

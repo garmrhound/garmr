@@ -20,6 +20,7 @@ struct Gateway {
     two_zone: Arc<TwoZone>,
     cache: Arc<ControlCache>,
     who: Arc<Identity>,
+    interval: Duration,
 }
 
 /// A strict org with a $1,000 daily cap, and one gateway with a far zone.
@@ -30,14 +31,25 @@ async fn gateway(pool: &PgPool) -> Gateway {
 /// As [`gateway`], with `own` as the gateway's pool (admission and
 /// settlement), as a separate process would have.
 async fn gateway_on(pool: &PgPool, own: PgPool) -> Gateway {
+    acme(pool).await;
+    gateway_every(pool, own, INTERVAL).await
+}
+
+/// The strict org with its $1,000 daily cap, and Alice's identity.
+async fn acme(pool: &PgPool) -> Arc<Identity> {
     let mut conn = conn(pool).await;
     let t = tenant(&mut conn, "acme", ALICE_KEY).await;
     budget(pool, t.org, 1_000_000_000).await;
+    identity(pool, ALICE_KEY).await
+}
+
+/// A gateway on the tenant [`acme`] wrote, resyncing every `interval`.
+async fn gateway_every(pool: &PgPool, own: PgPool, interval: Duration) -> Gateway {
     let store = PgStore::from_pool(own);
     let outage = fresh_outage();
     let cache = cache(pool).await;
-    let two_zone = TwoZone::new(INTERVAL);
-    let resync = SpendResync::new(&store, Arc::clone(&outage), INTERVAL)
+    let two_zone = TwoZone::new(interval);
+    let resync = SpendResync::new(&store, Arc::clone(&outage), interval)
         .with_two_zone(Arc::clone(&two_zone), Arc::clone(&cache));
     let gate = PgBudgetGate::new(
         store,
@@ -53,6 +65,7 @@ async fn gateway_on(pool: &PgPool, own: PgPool) -> Gateway {
         two_zone,
         cache,
         who: identity(pool, ALICE_KEY).await,
+        interval,
     }
 }
 
@@ -78,7 +91,7 @@ impl Gateway {
     async fn open(&self) {
         self.pass().await;
         assert!(!self.admit().await.far_zone, "a new gateway waits");
-        tokio::time::sleep(INTERVAL * 2).await;
+        tokio::time::sleep(self.interval * 2).await;
         self.pass().await;
     }
 }
@@ -425,4 +438,79 @@ async fn a_renewal_never_waits_for_the_gateways_own_pool(pool: PgPool) {
         .expect("written_at");
     assert!(renewed > written, "the used claim was renewed");
     assert!(took < INTERVAL * 5, "the pass took {took:?}");
+}
+
+/// Daily, weekly and monthly dollar caps on the org (beside the daily one
+/// [`gateway`] sets) and on its team: six budgets for one request.
+async fn six_budgets(pool: &PgPool, who: &Identity) {
+    let mut conn = conn(pool).await;
+    let targets = [BudgetTarget::Org, BudgetTarget::Team(who.team_id)];
+    for target in targets {
+        for period in [Period::Daily, Period::Weekly, Period::Monthly] {
+            if matches!(target, BudgetTarget::Org) && period == Period::Daily {
+                continue;
+            }
+            let new = NewBudget {
+                org_id: who.org_id,
+                target,
+                period,
+                limit: BudgetLimit::new(Some(Micros::new(1_000_000_000)), None).expect("limit"),
+                effective_from: already_in_force(),
+            };
+            admin::create_budget(&mut conn, &ctx(), new)
+                .await
+                .expect("budget");
+        }
+    }
+}
+
+#[sqlx::test]
+async fn a_pass_stops_claiming_in_time_for_the_next_heartbeat(pool: PgPool) {
+    // Arrange: one request on six budgets, all used since their claims, and
+    // another session holding all six counters, so each renewal waits its
+    // whole lock timeout (one interval) and fails. Claimed one after
+    // another, they would outlast the heartbeat's window (five intervals)
+    // and the gateway, no longer live to the others, would lose the claims
+    // covering its open far-zone holds.
+    let interval = Duration::from_millis(200);
+    let who = acme(&pool).await;
+    six_budgets(&pool, &who).await;
+    let gw = gateway_every(&pool, pool.clone(), interval).await;
+    gw.open().await;
+    assert!(gw.admit().await.far_zone, "used since its claims");
+    assert_eq!(claims(&pool).await, 6, "six budgets claimed");
+    let mut holder = pool.begin().await.expect("holder");
+    sqlx::query("SELECT 1 FROM spend_counters FOR UPDATE")
+        .execute(&mut *holder)
+        .await
+        .expect("lock the counters");
+    tokio::time::sleep(interval).await;
+
+    // Act: this pass, then the next at once, as after a missed tick.
+    let started = std::time::Instant::now();
+    let first = heartbeat(&pool, &gw).await;
+    gw.pass().await;
+    let took = started.elapsed();
+    gw.pass().await;
+    let next = heartbeat(&pool, &gw).await;
+    holder.rollback().await.expect("rollback");
+
+    // Assert: the upkeep stops two intervals after the resync began, and
+    // the next heartbeat, though it waits for a cut claim's statement to
+    // end, comes inside the window (five intervals), with one to spare.
+    assert!(took < interval * 3, "the pass took {took:?}");
+    let gap = next - first;
+    assert!(
+        gap < TimeDuration::try_from(interval * 4).expect("small"),
+        "the heartbeat went {gap} without a write"
+    );
+}
+
+/// This gateway's heartbeat, as last written (Postgres's clock).
+async fn heartbeat(pool: &PgPool, gw: &Gateway) -> OffsetDateTime {
+    sqlx::query_scalar("SELECT last_seen FROM gateway_heartbeats WHERE gateway_id = $1")
+        .bind(gw.resync.gateway_id())
+        .fetch_one(pool)
+        .await
+        .expect("heartbeat")
 }
