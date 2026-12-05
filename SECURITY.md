@@ -14,14 +14,14 @@ If you cannot use GitHub's private reporting, email security@garmrhound.com. Do 
 
 ## Supported versions
 
-Only the latest release gets security fixes. Before the first release, that means the `main` branch. Fixes are not backported to older releases.
+Only the latest release gets security fixes, and `main` gets them first. Fixes are not backported to older releases.
 
 ## What's in scope
 
 Anything in this repository:
 
 - the gateway (`/v1/messages`, `/v1/chat/completions`, `/garmr/v1/budget`), the admin API and the metrics listener;
-- the container image built from the `Dockerfile`, and the release artefacts once releases exist;
+- the container image built from the `Dockerfile`, and the release artefacts (the published image and binaries);
 - the CI workflows under `.github/`.
 
 Examples of what we want to hear about:

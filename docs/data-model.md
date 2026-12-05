@@ -70,7 +70,7 @@ erDiagram
         uuid id PK
         text provider "such as anthropic"
         text model "null means every model of the provider"
-        bigint version UK
+        bigint version UK "unique per org"
         bigint input_micros "and four more rates"
         int discount_ppm
     }
@@ -133,7 +133,7 @@ The schema keeps the names it was created with: migrations are append-only, so a
 | `policies.on_unknown_model` value `charge_reservation` | `hold_estimate` | the value `block` keeps its name |
 | `admin_audit.entity_kind` value `developer` | `member` | shown translated |
 | `admin_audit.action` values `developer.create`, `developer.update` | `member.create`, `member.update` | shown translated |
-| column `admin_audit.actor` (domain `garmr_actor`) | `changed_by` | the entry's key in `GET /admin/v1/audit`; the values are shown as stored. "Actor" is kept for the request's actor type |
+| column `admin_audit.actor` (`text` with a display-text CHECK; the `created_by` columns use the domain `garmr_actor`) | `changed_by` | the entry's key in `GET /admin/v1/audit`; the values are shown as stored. "Actor" is kept for the request's actor type |
 | keys and values inside `admin_audit` documents: `developer_id`, `on_unknown_model`, `charge_reservation`, a budget's `scope` | the public names above | shown translated |
 | constraints `developers_slug_unique`, `developers_email_format`, `developers_org_fk`, `memberships_developer_fk` | not renamed | named in the admin API's `409` and `422` text, the one place a schema word reaches a response |
 | `ledger_entries.flags` value `unknown_model` | not renamed | a response model the price book doesn't list; the public word for the case is "unpriced" |
@@ -184,7 +184,7 @@ These hold whoever writes: the gateway, the admin API, the seed or someone in `p
 |---|---|---|
 | No row is ever deleted or truncated | `BEFORE DELETE` / `BEFORE TRUNCATE` triggers on every table | `GR001` |
 | The ledger, audit log, budgets, policies and price overrides are never updated | `BEFORE UPDATE` triggers | `GR001` |
-| Orgs, teams, members, memberships, keys and admin keys change only in listed columns (names, `archived_at`, `removed_at`, key `status`/`expires_at`/`revoked_at`, admin key `status`/`revoked_at` only) | `garmr_allow_changes_to(...)` allow-list triggers | `GR001` |
+| Orgs, teams, members, memberships, keys and admin keys change only in listed columns (names, a member's `email`, `archived_at`, `removed_at`, key `status`/`expires_at`/`revoked_at`, admin key `status`/`revoked_at` only) | `garmr_allow_changes_to(...)` allow-list triggers | `GR001` |
 | A revoked key or admin key stays revoked | `keys_stay_revoked`, `admin_keys_stay_revoked` | `GR001` |
 | A spend counter keeps its subject and period | `spend_counters_keep_identity` (`UPDATE OF`, so the hot path never fires it) | `GR001` |
 | No cross-org or cross-team links | Composite foreign keys | 23503 |

@@ -170,7 +170,7 @@ The line numbers below were right when this was written. If one is off, search f
    Run the two commands from step 5 again. Both pass now. Then finish what the issue asks:
 
    - Check that your unit test for a flag after an option passes too.
-   - Add a line to `CHANGELOG.md`, under `## [Unreleased]`, in the `### Fixed` group.
+   - Add a line to `CHANGELOG.md`, under `## [Unreleased]`, in a `### Fixed` group (add the heading after `### Changed` if it isn't there yet).
    - The issue's last point, that an unknown option still exits 64, is the existing test `a_bad_option_is_a_usage_error`. It must still pass.
 
 7. **Commit, signed off.**
@@ -309,7 +309,7 @@ The live check calls a real provider, so it uses your key and may cost money. If
 
 - A base provider for its main pass: Ollama on this machine with its default model pulled (`ollama pull llama3.1:latest`), or OpenRouter with a free key. Without one, the script stops early.
 - `docker`, `cargo`, `curl`, `jq` and `openssl`.
-- The compose Postgres running (`docker compose up -d --wait postgres`), and ports 18080, 18081 and 19464 free.
+- Docker running, for the compose Postgres (the script starts it itself), and ports 18080, 18081 and 19464 free.
 
 A catalog provider can't be the main provider (`PROVIDER=`). The config the script writes gives its main provider `"0"` rates, and a provider with a catalog refuses models. The script's ledger check also expects `$0` and `configured_free` on every settle row. So your provider gets a pass of its own, copied from the OpenAI pass:
 

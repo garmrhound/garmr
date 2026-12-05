@@ -24,7 +24,7 @@ These are promises to users and contributors. They can be made stronger, never w
 - **What stays open.** Everything needed to enforce and audit spend stays in the open-source project: dollar and token budgets at every level (org, team, member, end user), hard and soft caps, the ledger and the audit log of admin changes, pricing and overrides, routing and fallback, rate limits, caller identity needed to enforce budgets (gateway keys and IdP token validation), the admin API with full and read-only admin keys, metrics and export, and the extension contract. Some of these are not built yet.
 - **Not planned here.** Single sign-on for people with roles, and an admin UI, are not planned in this project. Nothing on the list above will be taken out or held back.
 - **Trademark.** "Garmr" and the hound logo name this project. Anyone may say their product works with Garmr, is built on Garmr, or is a fork of Garmr. Only the project may use the name for a product of its own, or a name that could be confused with it.
-- **No telemetry.** Garmr never sends data to its authors or any third party. Any future usage reporting will be opt-in and documented.
+- **No telemetry, no private hooks, no licence checks.** Garmr never sends data to its authors or any third party. Any future usage reporting will be opt-in and documented. Garmr has no hooks that only a private build can use, and no licence checks (ADR 0008).
 - **Honest claims.** Benchmarks ship with a harness anyone can rerun. A guarantee is claimed only once a test proves it.
 
 ## Becoming a maintainer

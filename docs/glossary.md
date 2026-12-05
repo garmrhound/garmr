@@ -4,7 +4,7 @@ The words Garmr uses in its config, its API, its logs and these docs. Where an o
 
 ## Who and what is limited
 
-- **org**: the company. One org per deployment, so every request shares the org's counters. Budgets, policies and price overrides are set on it.
+- **org**: the company. Usually one org per deployment (nothing enforces it), and every request of an org shares the org's counters. Budgets, policies and price overrides are set on it.
 - **team**: a group inside an org. A team's budget caps its members' total, and its policy can only tighten the org's.
 - **member**: a person or an agent that holds keys. Slugs name it in the config, the seed file and the admin API. Earlier releases called a member a developer, and the database still does: a member is a row of the `developers` table ([data model](data-model.md#schema-names-and-public-names)).
 - **membership**: a member's place in one team. A key and a member's own budget attach to a membership, not to the member, so a member in two teams has a key and a budget per team. Removing a membership revokes its keys. A membership is not renamed (`membership_id`, `[[memberships]]`, `/memberships/{id}`).

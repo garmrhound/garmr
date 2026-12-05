@@ -142,6 +142,8 @@ admin POST "/orgs/$org/price-overrides" '{"provider":"openai","discount_ppm":100
 admin GET "/catalog?provider=openai" | jq '.models[0].tiers.default'
 ```
 
+These two need an `openai` provider in the gateway's config. The Compose demo configures Anthropic only, so there the override is `422 unknown_provider` and the catalog read `404 not_found`.
+
 `GET /catalog` shows Anthropic's prices; `?provider=<slug>` shows any configured provider's, in its format (`format`: `anthropic_messages`, or `openai_chat` with rates by service tier and `source` `hosted` or `configured`).
 
 ## Watch spend
