@@ -363,6 +363,8 @@ A model no provider lists is a 404 unless one provider sets `unlisted_models = "
 | Admitted, any response (success, streamed, upstream error) | the response, plus `x-garmr-budget-*` headers for the tightest own or team budget | as usual | as usual |
 | `GET /garmr/v1/budget` | 200 JSON; 503 when its reads (a quarter of the pool, four at most) are all running, or the store is busy; 401 without a valid key | none | no |
 | `GET /v1/messages` | 401 without a key, 405 with a valid one (auth runs first) | none | no |
+| `POST /v1/messages` with no `anthropic` provider configured | 404 `not_found_error` (reason `model_not_found`) | none | yes, no ticket, no provider |
+| `GET /v1/models` | 200, the listed models in Anthropic's shape with `anthropic-version`, else OpenAI's; 401 without a valid key, in the same shape | none | no |
 | Cannot connect (refused, DNS) | 502 | none | yes |
 | Connect timeout | 504 | none | yes |
 | Connection lost after send | 502 | none | yes, uncertain |

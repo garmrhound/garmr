@@ -119,7 +119,7 @@ curl https://garmr.internal.example/v1/chat/completions \
        "messages": [{"role": "user", "content": "Hello"}]}'
 ```
 
-**Streaming.** Garmr sets `stream_options.include_usage` on every streamed request, even when the client sent `false`, so the stream always ends with one more chunk before `[DONE]`: `"choices": []` and the `usage` object. The SDKs handle it, but code that reads `choices[0]` from every chunk must skip the empty one:
+**Streaming.** Under `stream_usage = "inject"` (the default for an OpenAI Chat provider), Garmr sets `stream_options.include_usage` on every streamed request, even when the client sent `false`, so the stream always ends with one more chunk before `[DONE]`: `"choices": []` and the `usage` object. The SDKs handle it, but code that reads `choices[0]` from every chunk must skip the empty one:
 
 ```python
 stream = client.chat.completions.create(
@@ -141,7 +141,7 @@ A stream that ends without that chunk is charged its estimate, and its record is
 |---|---|---|---|
 | Missing, unknown or revoked key | 401 | `invalid_request_error` / `invalid_api_key` | |
 | Model no provider lists (or a Claude model) | 404 | `invalid_request_error` / `model_not_found` | `param`: `model` |
-| Field Garmr can't price or bound (`audio`, `web_search_options`, `prediction`, `n` out of range, a repeated or odd-case field) | 400 | `invalid_request_error` | `param` names the field |
+| Field Garmr can't price or bound (`audio`, `web_search_options`, `prediction`, `n` out of range, a repeated or odd-case field) | 400 | `invalid_request_error` | `param` names the field (`null` for a repeated one) |
 | Budget used up | 403 | `insufficient_quota` / `insufficient_quota` | `x-should-retry: false` |
 | Model Garmr can't price, under `on_unpriced_model = block` | 403 | `invalid_request_error` / `model_not_priced` | `param`: `model`; `x-should-retry: false` |
 | Body over 32 MiB | 413 | `invalid_request_error` / `request_too_large` | |
