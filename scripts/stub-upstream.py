@@ -596,6 +596,10 @@ def include_usage_of(body):
 
 class StubHandler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"  # keep-alive, as real upstreams allow
+    # The headers and the body go out in two writes. With Nagle's algorithm
+    # on, Linux holds the body until the client's delayed ACK, about 40 ms
+    # per answer, which cut the benchmark's load to about a tenth.
+    disable_nagle_algorithm = True
     server_version = "stub-upstream"
     sys_version = ""
 

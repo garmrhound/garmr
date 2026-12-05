@@ -17,6 +17,10 @@ All notable changes to Garmr are listed here. The format follows [Keep a Changel
 - The gateway audit's repeatability criterion now covers `strict` only: a `loose` burst's spend is shown for both runs side by side and not compared, since how much of a burst a soft cap lets through depends on how fast settlements land on the machine. `audit.py compare` prints them as `loose, reported`. Every `strict` criterion is unchanged. See `docs/audit.md`.
 - `garmr init` now suggests a `garmr check` line that passes on the file it just wrote without a database (`GARMR_ALLOW_EPHEMERAL=1 garmr check --config garmr.toml`), and says the check reads `ANTHROPIC_API_KEY`. Before, the suggested line exited 1 until `DATABASE_URL` or `GARMR_ALLOW_EPHEMERAL=1` was set.
 
+### Fixed
+
+- The stub provider (`scripts/stub-upstream.py`) answered about 40 ms late on Linux: it wrote each answer's headers and body separately with Nagle's algorithm on, so the body waited for the client's delayed acknowledgement. It now sets `TCP_NODELAY`. The benchmark measured a tenth of its load because of it; `docs/benchmarks.md` has the rerun.
+
 ## [0.1.0] - 2026-11-19
 
 The first release. Garmr is a lean LLM gateway in Rust that puts dollar and token budgets on every member and team, admits each request against them before it is sent, and records what the request really cost in a Postgres ledger, settled exactly once. It covers milestones 1 to 4b.
