@@ -53,6 +53,12 @@ impl SpendCounters {
         }
     }
 
+    /// One counter's spend (tests only, through `Outage::spent_in_memory`).
+    #[cfg(feature = "failpoints")]
+    pub(super) fn get(&self, key: &CounterKey) -> Spent {
+        self.spent.get(key).copied().unwrap_or_default()
+    }
+
     /// Sets counters' spend outright (startup only).
     pub(super) fn extend(&mut self, spent: impl IntoIterator<Item = (CounterKey, Spent)>) {
         self.spent.extend(spent);
