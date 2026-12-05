@@ -14,3 +14,4 @@ Vocabulary: ADRs 0002 to 0004 were written before the vocabulary freeze (milesto
 | [0006](0006-one-model-many-providers.md) | One model from several providers is named once, and clients reach a provider only through aliases the operator declares | Proposed (milestone 8) |
 | [0007](0007-admission-from-memory.md) | Durable mode admits from memory, with Postgres as the record and the coordinator; no external counter store | Accepted (to be built in milestone 5a) |
 | [0008](0008-what-stays-open.md) | What stays open is everything needed to enforce and audit spend; single sign-on with roles and an admin UI are not planned in this project | Accepted |
+| [0009](0009-mcp-gateway.md) | The MCP gateway authorises tool calls on the intersection of the delegation chain, counts them in calls, and never passes a token through | Proposed (draft, milestone 17) |
