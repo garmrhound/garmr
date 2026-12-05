@@ -7,8 +7,10 @@
 //!   subjects × three periods) in primary-key order, refuses if the estimate
 //!   doesn't fit a limit, adds it to all nine, and writes the `reserve`
 //!   ledger entry;
-//! - **loose**: one read of the nine counters; refused only if a budget is
-//!   already used up. Nothing is written until the response settles.
+//! - **loose**: refused only if a budget is already used up, judged by the
+//!   in-memory counters while the spend resync is fresh ([`super::resync`]),
+//!   else by one read of the nine counters. Nothing is written until the
+//!   response settles.
 //!
 //! **Policies.** The org cap is checked under the org's own policies; the
 //! team and developer budgets, and the request's strategy, under the
@@ -51,7 +53,7 @@ use super::{
     counters::{Counters, Spent, SpentBy},
     failpoint::{Failpoint, Failpoints},
     fault, ledger,
-    outage::{Counted, Health, Outage, OutageHold},
+    outage::{Counted, Health, HoldTicket, Outage, OutageHold},
     timing::GateTiming,
 };
 use crate::{
@@ -172,7 +174,10 @@ impl PgBudgetGate {
                 self.reserve(&request, &admission, charge, &check, judge_in_memory)
                     .await
             }
-            Enforcement::Loose if judge_in_memory => check
+            // Loose judges by memory while recovering (memory has the
+            // buffered spend) and while the resync is fresh (memory has
+            // every gateway's spend, milestone 5a): no Postgres on its path.
+            Enforcement::Loose if judge_in_memory || self.outage.resync_fresh() => check
                 .assess(
                     Enforcement::Loose,
                     Charge::NOTHING,
@@ -328,7 +333,7 @@ impl PgBudgetGate {
         // commit is known to have failed (the outage path, if taken, counts
         // it again).
         let (micros, tokens) = (charge.micros.get(), charge.tokens_stored());
-        self.outage.counted(&check.counters, micros, tokens);
+        let hold = self.outage.count_hold(&check.counters, micros, tokens);
         let wait = self.timing.commit_wait_for(self.timeout);
         let answer = if let Err(injected) = self.failpoints.hit(Failpoint::AdmitCommitUnsent) {
             // The connection dies before the `COMMIT` leaves: never sent,
@@ -341,9 +346,12 @@ impl PgBudgetGate {
             })
         };
         let unanswered = match answer {
-            Ok(Ok(())) => return Ok(judged),
+            Ok(Ok(())) => {
+                self.outage.hold_committed(hold);
+                return Ok(judged);
+            }
             Ok(Err(error)) if rolled_back(&error) => {
-                self.outage.counted(&check.counters, -micros, -tokens);
+                self.outage.hold_rolled_back(hold, &check.counters);
                 return Err(Failure::from(error));
             }
             Ok(Err(error)) => Failure::from(error),
@@ -353,7 +361,7 @@ impl PgBudgetGate {
         // with; ask Postgres on another.
         conn.close_on_drop();
         drop(conn);
-        self.resolve(&xact, unanswered, &check.counters, charge)
+        self.resolve(&xact, unanswered, &check.counters, hold)
             .await
             .map(|()| judged)
     }
@@ -369,16 +377,19 @@ impl PgBudgetGate {
         xact: &str,
         unanswered: Failure,
         counters: &Counters,
-        charge: Charge,
+        hold: HoldTicket,
     ) -> Result<(), Failure> {
         match self.commit_outcome(xact).await {
-            Outcome::Committed => Ok(()),
+            Outcome::Committed => {
+                self.outage.hold_committed(hold);
+                Ok(())
+            }
             Outcome::RolledBack => {
-                let (micros, tokens) = (charge.micros.get(), charge.tokens_stored());
-                self.outage.counted(counters, -micros, -tokens);
+                self.outage.hold_rolled_back(hold, counters);
                 Err(unanswered)
             }
             Outcome::Unknown => {
+                self.outage.hold_unanswered(hold);
                 tracing::warn!(
                     "a budget reservation's commit got no answer and its outcome is unknown; \
                      its hold stays counted"

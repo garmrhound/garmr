@@ -111,6 +111,8 @@ erDiagram
 
 `admin_keys` stand apart: they are credentials for the admin API, not part of any org, and the gateway never reads them.
 
+`gateway_heartbeats` stand apart too: one row per running gateway (`gateway_id`, a new id each start; `started_at`; `last_seen`, on Postgres's clock), written by each gateway's spend resync about once a second and deleted after a week unseen. Two-zone strict admission (milestone 5a, [ADR 0007](adr/0007-admission-from-memory.md)) will read them to count the live gateways. Constraints: `gateway_heartbeats_pkey`, `gateway_heartbeats_seen_after_start`.
+
 - **The team charged is the key's team.** A key belongs to a membership (one member in one team), so a member in two teams has a key per team and a member budget per team.
 - **Every link carries the org.** Foreign keys such as `memberships (org_id, team_id) → teams (org_id, id)` make a cross-org link impossible: a membership, budget, policy or ledger entry always points at rows of a single org.
 - **Limits are separate from spend.** `budgets` hold limits; `spend_counters` hold what was spent, keyed by subject and period, never by budget version. A new limit never resets spend.

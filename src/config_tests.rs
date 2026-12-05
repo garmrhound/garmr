@@ -102,6 +102,7 @@ fn parses_valid_config_with_defaults() {
     assert_eq!(database.refresh_interval, Duration::from_secs(30));
     assert!(database.migrate_on_start);
     assert_eq!(database.reserve_timeout, Duration::from_millis(250));
+    assert_eq!(database.spend_resync_interval, Duration::from_secs(1));
     assert_eq!(database.settle_queue_entries, 16_384);
     assert_eq!(database.outage_buffer_entries, 50_000);
     assert_eq!(database.seed_file, None);
@@ -127,6 +128,7 @@ fn database_settings_override_defaults() {
     let source = config_toml(
         "[database]\nmax_connections = 4\nconnect_timeout_secs = 2\n\
          refresh_interval_secs = 7\nmigrate_on_start = false\n\
+         spend_resync_interval_ms = 250\n\
          seed_file = \"config/seed.toml\"\n",
     );
 
@@ -137,6 +139,7 @@ fn database_settings_override_defaults() {
     assert_eq!(database.connect_timeout, Duration::from_secs(2));
     assert_eq!(database.refresh_interval, Duration::from_secs(7));
     assert!(!database.migrate_on_start);
+    assert_eq!(database.spend_resync_interval, Duration::from_millis(250));
     assert_eq!(database.seed_file, Some(PathBuf::from("config/seed.toml")));
 }
 
@@ -166,6 +169,14 @@ fn database_settings_out_of_range_are_rejected() {
         (
             "reserve_timeout_ms = 5",
             "database.reserve_timeout_ms must be from 10 to 10000",
+        ),
+        (
+            "spend_resync_interval_ms = 99",
+            "database.spend_resync_interval_ms must be from 100 to 60000",
+        ),
+        (
+            "spend_resync_interval_ms = 60001",
+            "database.spend_resync_interval_ms must be from 100 to 60000",
         ),
         (
             "outage_buffer_entries = 1",
