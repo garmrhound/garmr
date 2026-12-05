@@ -161,7 +161,7 @@ Without `DATABASE_URL`, Garmr runs **ephemeral**: keys, budgets and spend live i
 docker run -p 127.0.0.1:8080:8080 -e ANTHROPIC_API_KEY garmr
 ```
 
-The image binds `0.0.0.0:8080` (`GARMR_LISTEN_ADDR`) and needs no mounted config. **Ephemeral mode says so:** the banner on stderr, `x-garmr-store: ephemeral` on every response (errors and 404s included; durable mode sends no such header), and `garmr_store_mode{mode="ephemeral"} 1` when `[metrics]` is set.
+The image binds `0.0.0.0:8080` (`GARMR_LISTEN_ADDR`) and needs no mounted config. **Ephemeral mode says so:** the banner on stderr, `x-garmr-store: ephemeral` on every gateway response (errors and 404s included; in single-port mode the admin API's and `/metrics` responses don't carry it; durable mode sends no such header), and `garmr_store_mode{mode="ephemeral"} 1` when `[metrics]` is set.
 
 With no config file, ephemeral needs no opt-in. A config file without a database needs `GARMR_ALLOW_EPHEMERAL=1`, so a deployment that lost its URL never quietly starts in memory. `[database]` and `[admin]` are refused (the admin API writes to Postgres). `[metrics]` works.
 
@@ -260,7 +260,7 @@ Garmr runs on Cloud SQL for PostgreSQL (15 or later) with no code change, throug
   The URL holds no secret. `%40` is the `@` in the service account's database user name. `sslmode=disable` is right here: the proxy encrypts the link to Cloud SQL, and Garmr takes a loopback address as it is (see [database TLS](#database-tls)). Port 6432 keeps clear of a local Postgres on 5432.
 - **Create the database as the service account** (`CREATE DATABASE garmr`), so it owns the tables the migrations make.
 - **Keep the key file out of the repo** (`.gitignore` refuses common key-file names) and readable only by you (`chmod 600`). A service-account key never expires: delete it in the console when you are done.
-- **Mind `max_connections`.** Garmr opens about 11 to 23 connections per instance. Small Cloud SQL tiers have low limits, and `database.max_connections` can go down to 4.
+- **Mind `max_connections`.** Garmr opens up to `database.max_connections` (16) per instance for admission, plus up to about ten of its own (the settlement writer, commit lookups, the admin API, change notices and the hold reaper; see [running more than one instance](#running-more-than-one-instance)). Small Cloud SQL tiers have low limits, and `database.max_connections` can go down to 4.
 
 ## Deployment topology
 
@@ -297,13 +297,13 @@ flowchart LR
 
 Points to know:
 
-- **Keep Postgres beside the gateway: same region and zone, private networking.** Every request's admission talks to Postgres before it is sent: six round trips under the hard cap (`strict`), two under the soft cap (`loose`). At a 1 ms round trip that is a few milliseconds; with Postgres about 15 ms away the hard cap added a median of about 122 ms ([benchmarks](benchmarks.md)). A managed database in another zone, or reached through a proxy, costs that on every request.
+- **Keep Postgres beside the gateway: same region and zone, private networking.** Every request's admission talks to Postgres before it is sent: six round trips under the hard cap (`strict`: the pool's check of its connection, `BEGIN`, creating then locking the counters, the hold with its `reserve` entry, and `COMMIT`), two under the soft cap (`loose`: the check and one read). At a 1 ms round trip that is a few milliseconds; with Postgres about 15 ms away the hard cap added a median of about 122 ms ([benchmarks](benchmarks.md)). A managed database in another zone, or reached through a proxy, costs that on every request.
 - Run **one instance** for now. Keys are shared through Postgres, and every instance picks up changes within a second, and several instances share budgets through Postgres (see [running more than one instance](#running-more-than-one-instance)); leases and tested scale-out come in milestone 7.
 - **The metrics port** is a third listener, off by default. Keep it on a private network or set a token; see [metrics](#metrics). On a platform that routes only one port, use [single-port mode](#single-port-mode).
 - **Postgres needs verified TLS beyond this host.** `DATABASE_URL` with `sslmode=verify-full`, or `[database] allow_insecure_tls = true` in the config file for a private network you control; see [database TLS](#database-tls).
 - **Postgres outages:** a running gateway keeps accepting the keys it last loaded and logs a warning with the snapshot's age on every failed reload. The age is also `garmr_snapshot_age_seconds` on the metrics listener. Budgets follow each org's `on_store_unavailable` policy (see [budget store outages](#budget-store-outages)). It can't start without the database.
 - **Behind a load balancer, the logged peer IP is the balancer's.** `X-Forwarded-For` is deliberately ignored.
-- Garmr has **no rate limiting yet**, and a key passed in the environment is visible through `docker inspect`. [Limitations](limitations.md) covers both.
+- Garmr has **no rate limiting yet**, and a key passed in the environment is visible through `docker inspect`. [Limitations](limitations.md) covers rate limiting; the README's [container section](../README.md#container) says how to pass keys as files instead.
 
 The proxy in front does more than terminate TLS. Garmr has no header-read timeout on any listener, no total deadline on reading a request body on the gateway's (the admin API gives each request 10 s, body included, and handles 8 at once) and no cap on connections, and every listener also accepts cleartext HTTP/2 under hyper's default settings (see the [README's "Not there yet" list](../README.md#not-there-yet-know-these-before-deploying)). Have the proxy or load balancer enforce header and body timeouts and limit connections, and let only it reach Garmr's ports. An accept loop of Garmr's own is planned before 1.0.
 
@@ -318,10 +318,10 @@ Anthropic is a provider when an `[[providers]]` entry has `slug = "anthropic"`, 
 | `slug` | required | Lowercase letter first, then lowercase letters, digits, `_` or `-`; 32 characters at most. Unique. `other` and `none` are reserved (they are metric labels). |
 | `format` | required | `openai_chat`, or `anthropic_messages` for the `anthropic` entry only. |
 | `base_url` | required | Including the version path (`…/v1`). Requests go to `{base_url}/chat/completions`. No user name, password, query or fragment. |
-| `api_key_env` | none | The variable holding this provider's key. Sent as `Authorization: Bearer`. Omit it for a server with no auth. See [keys](#provider-keys). |
+| `api_key_env` | none | The variable holding this provider's key. Sent as `Authorization: Bearer` (as `x-api-key` for `anthropic`). Omit it for a server with no auth. See [keys](#provider-keys). |
 | `catalog` | none | `"openai"`: the built-in prices in `catalog/openai.toml`. A provider with a catalog takes no `models` or `default_model`. |
 | `quirks` | `[]` | `["ollama"]`. See [quirks](#quirks). |
-| `stream_usage` | `inject` | `inject` sets `stream_options.include_usage` on streamed requests. `always_sent` for a server that reports usage unasked. Refused on `anthropic`. |
+| `stream_usage` | `inject` | `inject` sets `stream_options.include_usage` on streamed requests. `always_sent` (the default for `anthropic`) for a server that reports usage unasked. `inject` is refused on `anthropic`. |
 | `connect_timeout_secs` | `10` | Above 0, and not above the read timeout. (The deprecated `[upstream]` table takes the same two timeouts.) |
 | `read_timeout_secs` | `600` | The longest silence allowed, not a total limit. |
 | `allow_cleartext` | `false` | Allows `http://` to a host that isn't loopback. See [cleartext](#cleartext). |
@@ -663,7 +663,7 @@ One instance's limits, measured by the capacity sweep (`tests/overshoot/capacity
 What sets each limit:
 
 - **Settlements** are written by one task on its own two connections, up to 100 per transaction. Under load each batch takes about as long as one settlement used to (about 8 round trips plus a disk flush), so throughput grows with the batch.
-- **Strict admissions in one org take turns.** Each holds the org's counter rows from its lock to its commit (two round trips plus the flush), about 5 round trips in all. More orgs add throughput until the pool's 16 connections run out.
+- **Strict admissions in one org take turns.** Each holds the org's counter rows from its lock to its commit (two round trips plus the flush), six round trips in all. More orgs add throughput until the pool's 16 connections run out.
 - **Bursts queue for connections.** Admission waits up to 2 s for one of the pool's connections (`503` past that), then has `database.reserve_timeout_ms` (250 ms) for the reservation itself, including the wait for the org's counter lock, and at least 2 s more for its commit's answer (a commit given up on may still have held; with no answer, up to 1 s more to ask Postgres, on another connection, whether it committed). Up to 50 requests at once on one key are all admitted; at 100 to 400 at once a few percent wait past the lock timeout and get `503`, which SDKs retry.
 - **In flight:** at most three quarters of `database.settle_queue_entries` (about 12,000 by default) requests at once, shared by every org. Past that, new requests get `503` until settlements catch up.
 - **Connections:** the gateway opens up to `database.max_connections` (16) for admission, 2 for the settlement writer, 2 to ask whether a commit that got no answer went through (opened only when needed), 4 for the admin API and 1 for change notices. Size Postgres's `max_connections` for that per instance.
@@ -721,7 +721,10 @@ flowchart LR
     subgraph ctx["Build context (.dockerignore allowlist)"]
         CT["Cargo.toml"]
         CL["Cargo.lock"]
+        BR["build.rs"]
         SRC["src/"]
+        MIG["migrations/"]
+        CAT["catalog/"]
     end
 
     subgraph build["Stage 1: rust:1.99.1-slim-trixie (pinned digest)"]
@@ -733,7 +736,7 @@ flowchart LR
         BASE["glibc, CA certificates,<br/>nonroot user. No shell."]
     end
 
-    CT & CL & SRC --> B1
+    CT & CL & BR & SRC & MIG & CAT --> B1
     B1 -- "copy binary only" --> BIN
     BASE --- BIN
 ```
