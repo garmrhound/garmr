@@ -22,6 +22,8 @@ The control plane ([ADR 0003](0003-control-plane-admin-api.md)) already needs a 
 
 - **The ledger is the record of truth.** It has one row per request: request ID (unique, so a retried write is harmless), identity, the budget period, the reservation, the final cost, the catalog version ([ADR 0001](0001-price-catalog.md)) and the outcome.
 - **Counters are a cache.** Each instance keeps current-period totals in memory, rebuilt from the ledger at startup.
+
+*Update (2026-12-05): as built, each request writes two ledger entries, a `reserve` and a `settle`, keyed on (request ID, kind), so a retried write is still harmless. The counters are a durable table, `spend_counters`, which strict admission locks and moves in the same transaction as the `reserve` entry; each instance loads its in-memory copy from that table at startup and uses it during a database outage ([data model](../data-model.md)). [ADR 0007](0007-admission-from-memory.md) records the next step, admitting from memory with Postgres as the record.*
 - **Reserve, then settle.**
   - Before forwarding, the gateway reserves an estimate (input estimate plus `max_tokens`, priced at the catalog rate) against **both** the developer's and the team's budgets in one transaction, and writes it durably.
   - After the response, it settles to the real cost through a background writer. Settlement runs from `Drop`, which must never block.
@@ -31,6 +33,8 @@ The control plane ([ADR 0003](0003-control-plane-admin-api.md)) already needs a 
 - **Milestone 4: leases.** Each instance borrows a slice of each budget and spends it locally, so the request path makes no database call. Overshoot is bounded by the number of instances times the slice size. The slice shrinks as a budget runs out, which is how the PRD's 5% target is met. Strict mode sets the slice to zero, so every request checks Postgres.
 
 **Development** runs Postgres too: `docker compose up` starts Garmr and Postgres, and a seed file creates a demo organisation, team, developer, key and budget. In-memory stores exist **only as test stand-ins** for unit tests. Integration tests use a real, disposable Postgres.
+
+*Update (2026-12-05): this changed in milestone 4b. Garmr now ships an ephemeral mode: with no database configured it keeps keys, budgets and spend in memory, lost on restart, and marks every response `x-garmr-store: ephemeral`. It shares the admission and settlement rules with the Postgres store, has no admin API, and a configuration file with no database must opt in with `GARMR_ALLOW_EPHEMERAL=1`. The quick start is a single `docker run` in that mode; production still runs Postgres ([operations](../operations.md)).*
 
 What happens when Postgres is unavailable is a policy setting: [ADR 0004](0004-failure-and-exhaustion-policy.md).
 

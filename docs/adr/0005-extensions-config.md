@@ -46,7 +46,7 @@ capabilities = ["read_identity"]
 
 | Field | Meaning | Rules (draft) |
 |---|---|---|
-| `slot` | Where in the request the extension runs. | Required. One of the slots milestone 5 opens to extensions. The kernel's slots today are the wire format, the caller check, policy (`admit` before sending, `settle` after), sinks and exporters, and the router. Which of them take extensions, and their exact names, are decided in milestone 5. |
+| `slot` | Where in the request the extension runs. | Required. One of the slots milestone 5 opens to extensions. The kernel's planned slots (milestone 5a builds them) are the wire format, the caller check, policy (`admit` before sending, `settle` after), sinks and exporters, and the router. Which of them take extensions, and their exact names, are decided in milestone 5. |
 | `url` | The callout's endpoint. | Required for a callout, absent for a linked extension. The same rules as a provider's `base_url`: no userinfo, and `http://` beyond loopback needs an explicit opt-in. Errors never echo it. |
 | `timeout_ms` | How long Garmr waits for the answer. | Required, and bounded. The default and the cap are set in milestone 5 against the PRD's latency targets. A callout's latency is shown in metrics. |
 | `on_failure` | What happens on a timeout, an error or an answer Garmr can't read. | `deny`: the request is refused with a static error and a reason code. `skip`: the request goes on, the skip is counted in metrics and flagged `callout_skipped` in the ledger. The default is `deny` for security slots (caller check, policy, guardrail) and `skip` for sinks. |

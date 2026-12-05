@@ -33,7 +33,7 @@ claude-haiku-5-5        → anthropic       (canonical: the operator's choice)
 vertex/claude-haiku-5-5 → vertex-global   (pinned: declared on purpose)
 ```
 
-A name that matches no alias is a 404, as today.
+A name that matches no alias is routed as today: a dated snapshot of a listed model, a name Ollama resolves to one, or the provider with `unlisted_models = "forward"` can still take it; anything else is a 404.
 
 **A pinned alias never falls back to another provider.** If its provider is down, the request fails with a retryable 503 and a reason code. It is never sent quietly to a provider and price nobody chose.
 

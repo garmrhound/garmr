@@ -1,6 +1,6 @@
 # Architecture decision records
 
-Each record explains one decision: the context, what was decided, the consequences and the alternatives turned down. Records are not edited after acceptance. A changed decision gets a new record that supersedes the old one.
+Each record explains one decision: the context, what was decided, the consequences and the alternatives turned down. An accepted decision is not rewritten: a changed decision gets a new record that supersedes the old one. Where a fact a record relied on has moved since, the record gains a dated *Update* in place that says what changed and leaves the decision as it was written.
 
 Vocabulary: ADRs 0002 to 0004 were written before the vocabulary freeze (milestone 4b) and say "developer" for what is now a **member**, "unknown model" for an **unpriced** one, and `charge_reservation` for `hold_estimate`. They keep the words of their day; the [glossary](../glossary.md) and [deprecations](../deprecations.md) map them to today's.
 

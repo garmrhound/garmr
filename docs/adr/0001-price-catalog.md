@@ -31,6 +31,8 @@ Every ledger entry ([ADR 0002](0002-spend-ledger-postgres.md)) records the catal
 
 A request whose model or pricing dimension is not in the catalog is charged its reservation and flagged, never $0. An operator can choose to block such models instead.
 
+*Update (2026-12-05): one flagged exception now exists. A model sent on by a provider with `unlisted_models = "forward"` that no price book prices settles at $0 with the `unpriced` flag (and `"unpriced": true` in its `usage_detail`), so it can be priced later (milestone 16); its estimate is still held while it runs. Every other unpriced model or dimension is still charged as above ([usage accounting](../usage-accounting.md)).*
+
 The **pricing API's role changes**: it publishes signed catalogs. It never computes costs per request.
 
 ## Consequences

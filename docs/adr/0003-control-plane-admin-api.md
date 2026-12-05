@@ -33,6 +33,8 @@ A **control plane**, made of an admin API and Postgres, holds organisations, tea
 **Security:**
 
 - The admin API listens on a **separate port**, never on the developer-facing listener. It belongs on a private network.
+
+*Update (2026-12-05): an operator can now opt in to serving the admin API on the gateway's own listener with `server.single_port = true`, for platforms that expose one port. It keeps its own token, limits and error shape there; the separate port stays the default ([operations](../operations.md)).*
 - Admin credentials are entirely separate from gateway keys.
 
 | | Milestone 2a | Milestone 2b and later |

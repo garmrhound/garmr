@@ -65,6 +65,7 @@ cargo clippy --all-targets -- -D warnings
 cargo nextest run                             # the fast full run; `cargo test` runs the same tests, only slower
 cargo llvm-cov nextest --ignore-filename-regex 'src/main\.rs' --fail-under-lines 80
 cargo deny check
+cargo +1.98 check --all-targets --locked      # the oldest supported Rust, Cargo.toml's rust-version (rustup toolchain install 1.98)
 scripts/check-dco.sh main HEAD                # every commit signed off
 scripts/first-run.sh                          # the README quickstart from a fresh clone (needs Docker)
 scripts/readme-stub.sh                        # then the README's "Try it without a key" block, against the image it built
