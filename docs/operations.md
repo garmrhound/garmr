@@ -260,7 +260,7 @@ Garmr runs on Cloud SQL for PostgreSQL (15 or later) with no code change, throug
   The URL holds no secret. `%40` is the `@` in the service account's database user name. `sslmode=disable` is right here: the proxy encrypts the link to Cloud SQL, and Garmr takes a loopback address as it is (see [database TLS](#database-tls)). Port 6432 keeps clear of a local Postgres on 5432.
 - **Create the database as the service account** (`CREATE DATABASE garmr`), so it owns the tables the migrations make.
 - **Keep the key file out of the repo** (`.gitignore` refuses common key-file names) and readable only by you (`chmod 600`). A service-account key never expires: delete it in the console when you are done.
-- **Mind `max_connections`.** Garmr opens about 11 to 23 connections per instance. Small Cloud SQL tiers have low limits, and `database.max_connections` can go down to 4.
+- **Mind `max_connections`.** Garmr opens up to `database.max_connections` plus 11 connections per instance (the count is under "Count Postgres connections" below). Small Cloud SQL tiers have low limits, and `database.max_connections` can go down to 4.
 
 ## Deployment topology
 
@@ -667,7 +667,7 @@ What sets each limit:
 - **Strict admissions in one org take turns.** Each holds the org's counter rows from its lock to its commit (two round trips plus the flush), about 5 round trips in all. More orgs add throughput until the pool's 16 connections run out.
 - **Bursts queue for connections.** Admission waits up to 2 s for one of the pool's connections (`503` past that), then has `database.reserve_timeout_ms` (250 ms) for the reservation itself, including the wait for the org's counter lock, and at least 2 s more for its commit's answer (a commit given up on may still have held; with no answer, up to 1 s more to ask Postgres, on another connection, whether it committed). Up to 50 requests at once on one key are all admitted; at 100 to 400 at once a few percent wait past the lock timeout and get `503`, which SDKs retry.
 - **In flight:** at most three quarters of `database.settle_queue_entries` (about 12,000 by default) requests at once, shared by every org. Past that, new requests get `503` until settlements catch up.
-- **Connections:** the gateway opens up to `database.max_connections` (16) for admission, 2 for the settlement writer, 2 to ask whether a commit that got no answer went through (opened only when needed), 4 for the admin API and 1 for change notices. Size Postgres's `max_connections` for that per instance.
+- **Connections:** the gateway opens up to `database.max_connections` (16) for admission, 2 for the settlement writer, 2 to ask whether a commit that got no answer went through (opened only when needed), 4 for the admin API, 1 for change notices, 1 for the hold reaper and 1 for the spend resync. Size Postgres's `max_connections` for that per instance.
 - **The budget endpoint** (`GET /garmr/v1/budget`) reads through the same pool, with one unlocked read per call. At most four run at once per gateway; a fifth gets a `503` at once, not a queue. Each waits up to 2 s for a connection, then up to `database.reserve_timeout_ms` for the read.
 
 ### Sizing example
