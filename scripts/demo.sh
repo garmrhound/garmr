@@ -1,8 +1,9 @@
 #!/usr/bin/env bash
 # Garmr's demo, in five beats, against scripts/stub-upstream.py: no real
 # provider, no key, no cost. Every command it shows is the one it runs, with
-# the generated key, the scratch directory and the ports left as variables
-# ($KEY, $WORK, $PORT, $GW, $STUB), and every other line is that command's
+# the generated key, the scratch directory, the ports, the binary and the
+# burst's sizes left as variables ($KEY, $WORK, $PORT, $GW, $GARMR_BIN,
+# $BURST, $BEFORE), and every other line is that command's
 # real output (or a caption). It exits 1 the moment any beat's output is not
 # what the demo says it is, so it can't drift from the product (a test,
 # tests/it/stub_upstream/demo.rs, runs it in CI). scripts/demo.tape records
@@ -27,6 +28,7 @@
 #   DEMO_PORT    the gateway's port on 127.0.0.1   [8080]
 #   DEMO_BURST   requests in the burst             [200]
 #   DEMO_PAUSE   seconds to pause between beats    [0; the recording sets it]
+#                (any other value than 0 also holds each caption for 2 s)
 #
 # Needs python3 3.11 or later (the audit's scenarios are TOML), curl and
 # openssl, and DEMO_PORT free; the stub takes a port the system picks. The
@@ -97,6 +99,17 @@ beat() { # $1 = the beat's caption
   printf '\n%s%s%s\n' "$bold" "$1" "$plain"
 }
 
+# caption TEXT: a dim comment line saying what to look at next. A caption
+# states no figure of its own: the figures on screen are the run's. Its line
+# ends after the hold, so the cursor stays on it meanwhile: the tape's
+# Wait+Line reads the cursor's line, and waits for the last caption.
+if [[ "$PAUSE" == 0 ]]; then CAPTION_PAUSE=0; else CAPTION_PAUSE=2; fi
+caption() {
+  printf '%s# %s%s' "$dim" "$1" "$plain"
+  sleep "$CAPTION_PAUSE"
+  printf '\n'
+}
+
 # show CMD [OUT [ERR]]: prints the command as typed ($KEY stays $KEY), then runs
 # it, its output to OUT if given (the beat then prints the lines it needs).
 # CMD comes only from this file, single-quoted so the viewer reads $GW and
@@ -161,8 +174,12 @@ export KEY
 GW="localhost:$PORT"
 export GW
 
+caption "Garmr: an open-source LLM gateway with dollar caps per member"
+caption "No API key, nothing billed: the provider here is a local stub"
+
 beat "1. One command starts Garmr: in memory, with a \$$CAP_USD daily cap"
 # $WORK/garmr.toml points the anthropic provider at the stub ($STUB).
+caption "One command: Garmr in memory, a stub provider, a small daily cap"
 show 'GARMR_DEV_DAILY_USD=1.00 GARMR_DEV_KEY=$KEY GARMR_CONFIG=$WORK/garmr.toml \
   GARMR_ALLOW_EPHEMERAL=1 ANTHROPIC_API_KEY=stub-not-a-real-key "$GARMR_BIN" &' \
   "$work/garmr.log" "$work/banner"
@@ -174,14 +191,17 @@ for _ in $(seq 1 $((READY_SECONDS * 10))); do
   sleep 0.1
 done
 [[ -n "$ready" ]] || fail "Garmr did not become ready: $(cat "$work/banner" "$work/garmr.log")"
+caption "The banner says what it is: in memory, one provider, lost on restart"
 grep -v '^$' "$work/banner"
 grep -q 'ephemeral' "$work/banner" || fail "the banner does not say ephemeral"
 grep -q 'never printed' "$work/banner" || fail "the banner does not say the key is never printed"
 
 beat "2. A request goes through: what it cost, and what is left today"
+caption "A normal request. Garmr prices it from the provider's reported usage"
 show 'curl -si $GW/v1/messages -H "x-api-key: $KEY" -H "anthropic-version: 2023-06-01" \
   -H "content-type: application/json" \
   -d '"'"'{"model":"claude-haiku-5-5","max_tokens":64,"messages":[{"role":"user","content":"Hi"}]}'"'"'' "$work/one"
+caption "What it cost, settled, and what this member has left today"
 grep -iE '^(HTTP/|x-garmr-(cost|budget))' "$work/one" | tr -d '\r'
 [[ "$(status_of "$work/one")" == 200 ]] || fail "the first request was not answered 200"
 cost="$(header x-garmr-cost-usd "$work/one")"
@@ -195,15 +215,19 @@ before="$(answers)"
 show 'curl -si $GW/v1/messages -H "x-api-key: $KEY" -H "anthropic-version: 2023-06-01" \
   -H "content-type: application/json" \
   -d '"'"'{"model":"claude-opus-5-5","max_tokens":64000,"messages":[{"role":"user","content":"Hi"}]}'"'"'' "$work/two"
-grep -iE '^(HTTP/|x-garmr-reason)' "$work/two" | tr -d '\r'
+caption "Refused before sending: the reason, and when the budget resets"
+grep -iE '^(HTTP/|x-garmr-reason|x-should-retry)' "$work/two" | tr -d '\r'
 tail -n 1 "$work/two" | python3 -I -c 'import json, sys
 print(json.dumps(json.load(sys.stdin)["error"]["garmr"], indent=2))'
 [[ "$(status_of "$work/two")" == 403 ]] || fail "the large request was not refused with 403"
 [[ "$(header x-garmr-reason "$work/two")" == budget_exhausted ]] || fail "the refusal's reason is not budget_exhausted"
 grep -q '"resets_at":"' "$work/two" || fail "the refusal has no resets_at"
+[[ "$(header x-should-retry "$work/two")" == false ]] || fail "the refusal does not say x-should-retry: false"
 after="$(answers)"
+caption "The provider never saw it: the stub's count did not move"
 echo "The stub's answers before and after: $before, $after: it never reached the provider."
 [[ "$after" == "$before" ]] || fail "the refused request reached the stub"
+caption "SDKs read x-should-retry: false and don't retry it"
 
 beat "4. The burst: $BURST requests at once against the same \$$CAP_USD cap"
 # shellcheck disable=SC2034 # read by the command show evaluates
@@ -214,12 +238,14 @@ echo "The audit runs this burst with Postgres, strict and loose, in four usage"
 echo "scenarios and both wire formats: scripts/audit/run.sh (results: docs/audit.md)."
 
 beat "5. Where to see it: the budget endpoint and the metrics"
+caption "Each member can ask what they have left: GET /garmr/v1/budget"
 show 'curl -s $GW/garmr/v1/budget -H "x-api-key: $KEY"' "$work/budget"
 python3 -I -c 'import json, sys
 budgets = json.load(open(sys.argv[1]))["budgets"]
 print(json.dumps([{k: b[k] for k in ("scope", "period", "limit_usd", "remaining_usd")} for b in budgets], indent=2))' \
   "$work/budget"
 grep -q "\"limit_usd\":\"$CAP_USD\"" "$work/budget" || fail "the budget endpoint does not show the \$$CAP_USD cap"
+caption "Operators get Prometheus metrics: spend and refusals by reason"
 show 'curl -s $GW/metrics' "$work/metrics"
 grep -E '^garmr_(requests_total|spend_usd_micros_total|admission_refusals_total\{reason="budget_exhausted"\}|store_mode)' \
   "$work/metrics"
@@ -230,4 +256,6 @@ grep -qE '^garmr_store_mode\{mode="ephemeral"\} 1$' "$work/metrics" \
 
 sleep "$PAUSE"
 printf '\nEvery beat matched what the demo says. Ephemeral mode keeps all of it in\n'
-printf 'memory, lost on restart; set DATABASE_URL to keep it in Postgres.\n'
+printf 'memory, lost on restart; set DATABASE_URL to keep it in Postgres.\n\n'
+caption "Run it yourself: scripts/demo.sh, in github.com/garmrhound/garmr"
+caption "Apache-2.0. The README lists what it doesn't do yet."
