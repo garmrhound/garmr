@@ -54,11 +54,13 @@ use super::{
     backlog::{Backlog, Slot},
     check::{Charge, Check, Judged},
     counters::{CounterKey, Counters, Spent, SpentBy},
+    far_zone::FarZone,
     ledger::Pending,
     spend::SpendCounters,
 };
 use crate::{
     budget::{Admission, AdmitError, settle::DURING_OUTAGE_FLAG},
+    control::AlreadySet,
     identity::Identity,
     metrics::{Event, Metrics, Refusal},
     period::{Period, PeriodStarts},
@@ -130,6 +132,9 @@ pub struct Outage {
     /// Everything that shares this outage state (the gate, the ledger sink
     /// and the writer) counts through it.
     metrics: OnceLock<Arc<Metrics>>,
+    /// Strict's far zone, once the gate has one: the writer settles a
+    /// far-zone request's hold there after its settlement commits.
+    far_zone: OnceLock<Arc<FarZone>>,
 }
 
 /// The outage state and the settlement backlog at one instant, for metrics.
@@ -272,6 +277,31 @@ impl Outage {
             capacity: capacity.max(MIN_OUTAGE_BUFFER),
             backlog: OnceLock::new(),
             metrics: OnceLock::new(),
+            far_zone: OnceLock::new(),
+        }
+    }
+
+    /// Settles far-zone holds in `zone` from now on: the gate admits from
+    /// it, and the writer settles there. Called once.
+    ///
+    /// # Errors
+    ///
+    /// A far zone is already attached. The first stays: a second would
+    /// admit holds the writer never releases, so startup must stop.
+    pub fn attach_far_zone(&self, zone: Arc<FarZone>) -> Result<(), AlreadySet> {
+        self.far_zone
+            .set(zone)
+            .map_err(|_| AlreadySet::new("a far zone on the outage state"))
+    }
+
+    /// A settlement is in Postgres (written now, or found already
+    /// written): a far-zone request's hold leaves memory. Never call it for
+    /// one that is lost or still buffered.
+    pub(super) fn settlement_committed(&self, admission: &Admission, request_id: &str) {
+        if admission.far_zone
+            && let Some(zone) = self.far_zone.get()
+        {
+            zone.settle_request(request_id);
         }
     }
 
@@ -810,6 +840,30 @@ mod tests {
     };
 
     const AT: UtcDateTime = utc_datetime!(2026-11-06 12:00);
+
+    #[test]
+    fn a_second_far_zone_is_refused_and_settlements_reach_the_first() {
+        // Arrange
+        let outage = Outage::new(16);
+        let first = Arc::new(FarZone::new());
+        let second = Arc::new(FarZone::new());
+        outage
+            .attach_far_zone(Arc::clone(&first))
+            .expect("the first zone");
+
+        // Act
+        let refused = outage.attach_far_zone(Arc::clone(&second));
+
+        // Assert: an error to stop startup, and the first zone kept.
+        let error = refused.expect_err("a second zone");
+        assert!(error.to_string().contains("far zone"), "{error}");
+        assert!(
+            outage
+                .far_zone
+                .get()
+                .is_some_and(|zone| Arc::ptr_eq(zone, &first))
+        );
+    }
 
     fn counters() -> Counters {
         Counters::of(&alice(), PeriodStarts::at(AT))

@@ -2,7 +2,7 @@
 //! for both sources of spend: the locked counters in Postgres, and the
 //! in-memory counters (`spend`), used during an outage and in ephemeral mode.
 
-use super::counters::{Counters, Spent, SpentBy, stored};
+use super::counters::{ClaimsBy, Counters, Spent, SpentBy, stored};
 use crate::{
     budget::{AdmitError, BudgetScope, BudgetView, Remaining, rules::Limit},
     money::Micros,
@@ -59,6 +59,15 @@ pub(super) struct Judged {
 }
 
 impl Check {
+    /// The first limit some live budget claim leaves unbounded in a
+    /// measure it caps ([`ClaimsBy::unbounded`]), if any.
+    pub(super) fn unbounded_by(&self, claims: &ClaimsBy) -> Option<&Limit> {
+        self.limits
+            .iter()
+            .map(|(limit, _)| limit)
+            .find(|limit| claims.unbounded(self.counters.subject(limit.scope), limit))
+    }
+
     /// Judges a request holding `charge` against `spent`, as [`Check::judge`],
     /// and if it is admitted, what is left ([`Check::view`]).
     pub(super) fn assess(

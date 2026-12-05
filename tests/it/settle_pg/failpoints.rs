@@ -165,6 +165,11 @@ async fn a_failure_locking_the_counters_holds_nothing(pool: PgPool) {
 }
 
 #[sqlx::test]
+async fn a_failure_reading_the_live_claims_holds_nothing(pool: PgPool) {
+    assert_nothing_held(pool, Failpoint::AdmitClaims).await;
+}
+
+#[sqlx::test]
 async fn a_failure_writing_the_reserve_holds_nothing(pool: PgPool) {
     assert_nothing_held(pool, Failpoint::AdmitReserve).await;
 }
@@ -353,6 +358,11 @@ async fn under_allow_a_failure_at_begin_is_replayed_once(pool: PgPool) {
 #[sqlx::test]
 async fn under_allow_a_failure_locking_the_counters_is_replayed_once(pool: PgPool) {
     admitted_and_settled_once(pool, &[Failpoint::AdmitLock], true).await;
+}
+
+#[sqlx::test]
+async fn under_allow_a_failure_reading_the_live_claims_is_replayed_once(pool: PgPool) {
+    admitted_and_settled_once(pool, &[Failpoint::AdmitClaims], true).await;
 }
 
 #[sqlx::test]

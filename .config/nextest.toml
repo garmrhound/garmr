@@ -15,3 +15,13 @@
 [[profile.default.overrides]]
 filter = 'binary(overshoot)'
 threads-required = 'num-cpus'
+
+# The three-gateway acceptance tests (5a slice 3) each run three gateways
+# with their own pools and 100 ms resync tasks in real time, and judge
+# whether the far zone took part: beside the rest of the suite on a 2-CPU
+# runner, a starved resync fences the far zone and the test fails for a
+# reason that says nothing about the cap. They run alone, as the overshoot
+# scenarios do.
+[[profile.default.overrides]]
+filter = 'binary(it) and test(/^settle_pg::three_gateways::/)'
+threads-required = 'num-cpus'
