@@ -183,10 +183,11 @@ The admin API is a separate router (`admin_api::build_admin_app`) on its own lis
 ```mermaid
 flowchart TB
     req(["Incoming admin request"]) --> rid["request_id::assign_request_id<br/>(every route)"]
-    rid --> route{"Route under /admin/v1?"}
+    rid --> bounded["bounded (every route)<br/>8 at once, else 503 busy<br/>10 s each, else 503 unavailable"]
+    bounded --> route{"Known path under /admin/v1?"}
     route -- "no" --> notfound["404 not_found"]
-    route -- "known path, wrong method" --> notallowed["405"]
-    route -- "yes" --> token["admin_api::auth::require_admin<br/>(route layer)<br/>one Bearer header, SHA-256 digest<br/>compared in constant time → else 401"]
+    route -- "yes" --> token["admin_api::auth::require_admin<br/>(route layer)<br/>one Bearer header: the bootstrap token's<br/>SHA-256 digest compared in constant time,<br/>else an active admin key looked up by hash<br/>→ else 401"]
+    token -- "wrong method" --> notallowed["405 method_not_allowed<br/>(only with a valid token)"]
     token --> limit["DefaultBodyLimit<br/>64 KiB → 413"]
     limit --> extract["Body / Id / Params extractors<br/>bad JSON, unknown field, bad id or page → 400"]
     extract --> handler["handler → admin service or admin::queries<br/>AdminError → status + stable type"]
