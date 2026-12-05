@@ -44,6 +44,7 @@ use tokio::{
 use super::{
     Fault, PgStore,
     batch::{MAX_BATCH, write_batch},
+    failpoint::Failpoints,
     fault,
     gate::write_hold,
     ledger::{Pending, lost, write},
@@ -93,6 +94,7 @@ impl LedgerWriter {
         outage: Arc<Outage>,
         queued: Arc<AtomicUsize>,
         timing: WriterTiming,
+        failpoints: Failpoints,
     ) -> Self {
         let (stop, stopped) = oneshot::channel();
         let shutdown = Arc::new(OnceLock::new());
@@ -109,6 +111,7 @@ impl LedgerWriter {
             deadline: None,
             shutdown: Arc::clone(&shutdown),
             stopping: Arc::clone(&stopping),
+            failpoints,
         };
         let task = tokio::spawn(writer.run(stopped));
         Self {
@@ -193,6 +196,9 @@ struct Writer {
     shutdown: Arc<OnceLock<Instant>>,
     /// Woken when `shutdown` is set.
     stopping: Arc<Notify>,
+    /// Test-only failure injection; empty, and always passing, in a
+    /// release build.
+    failpoints: Failpoints,
 }
 
 /// What woke the writer.
@@ -335,7 +341,12 @@ impl Writer {
     )]
     async fn settle_batch(&mut self, batch: Vec<Box<Pending>>) {
         match self
-            .limited(write_batch(&self.store, &self.begin, &batch))
+            .limited(write_batch(
+                &self.store,
+                &self.begin,
+                &batch,
+                &self.failpoints,
+            ))
             .await
         {
             Ok(new) => {
@@ -489,7 +500,7 @@ impl Writer {
                     .await
             }
             Buffered::Settle(pending) => self
-                .limited(write(&self.store, &self.begin, pending))
+                .limited(write(&self.store, &self.begin, pending, &self.failpoints))
                 .await
                 .map(|_| ()),
         };
@@ -579,7 +590,9 @@ impl Writer {
         retries: &[Duration],
         mut failed_before: bool,
     ) -> Result<bool, WriteFailure> {
-        let mut result = self.limited(write(&self.store, &self.begin, pending)).await;
+        let mut result = self
+            .limited(write(&self.store, &self.begin, pending, &self.failpoints))
+            .await;
         for &wait in retries {
             // A shutdown that began during the first attempt allows no more.
             if self.shutdown.get().is_some() {
@@ -590,7 +603,9 @@ impl Writer {
                     failed_before = true;
                     self.outage.event(Metric::WriteRetry);
                     tokio::time::sleep(wait).await;
-                    result = self.limited(write(&self.store, &self.begin, pending)).await;
+                    result = self
+                        .limited(write(&self.store, &self.begin, pending, &self.failpoints))
+                        .await;
                 }
                 _ => break,
             }

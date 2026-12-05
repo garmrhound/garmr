@@ -23,7 +23,8 @@ use uuid::Uuid;
 use super::{
     PgStore,
     detail::usage_detail,
-    ledger::{LEDGER_MAX, Pending, capped},
+    failpoint::{Failpoint, Failpoints},
+    ledger::{LEDGER_MAX, Pending, capped, commit},
 };
 use crate::{
     budget::settle::DURING_OUTAGE_FLAG,
@@ -39,12 +40,15 @@ pub(super) const MAX_BATCH: usize = 100;
 /// Writes `batch` in one transaction, opened by `begin` (the writer's,
 /// with its timeouts). Returns, for each settlement in order, whether it
 /// was new (a replay, or a repeat within the batch, writes nothing and
-/// moves no counter).
+/// moves no counter). `failpoints` is empty outside the settlement
+/// guarantee's tests.
 pub(super) async fn write_batch(
     store: &PgStore,
     begin: &str,
     batch: &[Box<Pending>],
+    failpoints: &Failpoints,
 ) -> Result<Vec<bool>, sqlx::Error> {
+    failpoints.hit(Failpoint::BatchBegin)?;
     let mut tx = store.pool().begin_with(AssertSqlSafe(begin)).await?;
     let loose: Vec<&Pending> = batch
         .iter()
@@ -54,6 +58,7 @@ pub(super) async fn write_batch(
     if !loose.is_empty() {
         insert_loose_reserves(&mut tx, &loose).await?;
     }
+    failpoints.hit(Failpoint::BatchInsert)?;
     let written = insert_settles(&mut tx, batch).await?;
     let mut seen = HashSet::new();
     let new: Vec<bool> = batch
@@ -70,9 +75,16 @@ pub(super) async fn write_batch(
             .filter_map(|(pending, new)| new.then_some(pending.as_ref())),
     );
     if !moves.is_empty() {
+        failpoints.hit(Failpoint::BatchCount)?;
         moves.apply(&mut tx).await?;
     }
-    tx.commit().await?;
+    commit(
+        tx,
+        failpoints,
+        Failpoint::BatchCommitUnsent,
+        Failpoint::BatchCommitAnswerLost,
+    )
+    .await?;
     Ok(new)
 }
 

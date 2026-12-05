@@ -35,7 +35,14 @@ lto = "thin"
 codegen-units = 1
 strip = true
 
+[features]
+# Failure injection for the settlement guarantee's tests (src/store/failpoint.rs).
+# Never in a release build: only the dev-dependency below turns it on.
+failpoints = []
+
 [dev-dependencies]
+# The crate itself, with its test-only failure injection.
+garmr = { path = ".", version = "0.1.0", features = ["failpoints"] }
 # Same crate as above; tests also need `date!`/`datetime!`.
 time = { version = "0.3.55", features = ["macros"] }
 http-body-util = "0.1.5"
