@@ -175,20 +175,32 @@ impl TwoZone {
             // noted, so a long outage doesn't collect every budget seen.
             return false;
         }
-        let sized_as_in_force = {
-            let mut state = self.state();
-            for key in &keys {
-                if !state.wanted.contains_key(key) {
-                    state.wanted.insert(*key, Arc::new(identity.clone()));
-                }
+        // The state's lock is held through the admission, so no renewal can
+        // size a claim on another cap between the check and the admission
+        // (a renewal records its cap under this lock before its claim can
+        // open; the zone never takes this lock, so the order is one way).
+        let mut state = self.state();
+        for key in &keys {
+            if !state.wanted.contains_key(key) {
+                state.wanted.insert(*key, Arc::new(identity.clone()));
             }
-            // A claim counts only for the cap it was sized on: a lower cap
-            // since (a scheduled version, or a reload the claims haven't
-            // seen) leaves a claim too large for it.
-            keys.iter()
-                .zip(limits)
-                .all(|(key, (limit, _))| state.sized_on.get(key) == Some(&Cap::from(limit)))
-        };
+        }
+        // A claim counts only for the cap it was sized on: a lower cap since
+        // (a scheduled version, or a reload the claims haven't seen) leaves
+        // a claim too large for it. Such a claim is voided here, so the next
+        // pass claims again on the cap in force (it is wanted), rather than
+        // leaving the old row counted against the new cap until the sweep.
+        let mut sized_as_in_force = true;
+        for (key, (limit, _)) in keys.iter().zip(limits) {
+            match state.sized_on.get(key) {
+                Some(cap) if *cap == Cap::from(limit) => {}
+                Some(_) => {
+                    self.zone.void(*key);
+                    sized_as_in_force = false;
+                }
+                None => sized_as_in_force = false,
+            }
+        }
         sized_as_in_force && self.zone.admit_request(request_id, &keys, amount)
     }
 
