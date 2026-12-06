@@ -117,6 +117,16 @@ pub fn check(
              unprotected; use sslmode=verify-full"
         ));
     }
+    if loaded
+        .database()
+        .is_some_and(|database| database.two_zone_strict)
+    {
+        warnings.push(
+            "two_zone_strict is on: every gateway on this database must run this version or \
+             later, since an older one admits near a cap without counting budget claims"
+                .to_owned(),
+        );
+    }
     Ok(CheckReport {
         config_file: location.file,
         store,
@@ -156,7 +166,12 @@ fn durable_store(
     env: &impl Fn(&str) -> Option<String>,
 ) -> anyhow::Result<StoreSummary> {
     dev::refuse_in_durable_mode(env).context("invalid configuration")?;
-    let mode = format!("durable: Postgres from {DATABASE_URL_ENV} (not contacted)");
+    let mut mode = format!("durable: Postgres from {DATABASE_URL_ENV} (not contacted)");
+    mode.push_str(if database.two_zone_strict {
+        "; two_zone_strict on: the hard cap admits from memory within budget claims far from a cap"
+    } else {
+        "; two_zone_strict off: the hard cap reserves every request in Postgres"
+    });
     let Some(path) = &database.seed_file else {
         return Ok(StoreSummary {
             mode,

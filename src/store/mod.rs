@@ -6,18 +6,23 @@
 mod backlog;
 mod batch;
 mod check;
+mod claims;
 mod counters;
 mod detail;
+mod failpoint;
+mod far_zone;
 mod gate;
 mod ledger;
 mod memory;
 mod outage;
 mod reaper;
 mod refresh;
+mod resync;
 mod rules;
 mod snapshot;
 mod spend;
 mod timing;
+mod two_zone;
 mod writer;
 
 use std::{str::FromStr, time::Duration};
@@ -28,8 +33,14 @@ use sqlx::{
     postgres::{PgConnectOptions, PgPoolOptions},
 };
 
+pub use claims::{BudgetClaims, BudgetKey, Claim, ClaimError, ClaimTotal, Held};
+#[cfg(feature = "failpoints")]
+pub use failpoint::{Failpoint, Failpoints};
+pub use far_zone::{ClaimOutcome, FarHold, FarZone, FarZoneStats, Renewal};
 pub use gate::PgBudgetGate;
-pub use ledger::{LedgerSink, ledger, ledger_with_timing};
+#[cfg(feature = "failpoints")]
+pub use ledger::ledger_with_failpoints;
+pub use ledger::{FAR_ZONE_FLAG, LedgerSink, ledger, ledger_with_timing};
 pub use memory::{MemoryBudgetGate, MemorySink, memory_store};
 pub use outage::{Health, MIN_OUTAGE_BUFFER, Outage, OutageStats};
 pub use reaper::{
@@ -37,7 +48,9 @@ pub use reaper::{
     ReaperTiming, ensure_index,
 };
 pub use refresh::{RefreshTiming, Refresher};
+pub use resync::{ResyncError, ResyncHandle, STALE_AFTER, SpendResync};
 pub use timing::{GateTiming, WriterTiming};
+pub use two_zone::TwoZone;
 pub use writer::LedgerWriter;
 
 /// SQLSTATE raised when the schema refuses a change: an UPDATE, DELETE or

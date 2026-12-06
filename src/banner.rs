@@ -43,6 +43,9 @@ pub struct Banner {
     pub keys: KeySource,
     pub admin_addr: Option<SocketAddr>,
     pub metrics_addr: Option<SocketAddr>,
+    /// Durable mode: whether `[database] two_zone_strict` is on. `None` in
+    /// ephemeral mode, where there is no Postgres path to compare with.
+    pub two_zone_strict: Option<bool>,
 }
 
 impl Banner {
@@ -69,6 +72,9 @@ impl Banner {
             let _ = writeln!(out, "  {label:<10} {value}");
         };
         line("store", &self.store_line());
+        if let Some(on) = self.two_zone_strict {
+            line("hard cap", hard_cap_line(on));
+        }
         line("providers", &self.providers_line());
         line(self.keys_label(), &self.keys_line());
         if let Some(admin) = self.admin_addr {
@@ -124,6 +130,16 @@ impl Banner {
     }
 }
 
+/// The banner's `hard cap` line: whether strict's far zone is on.
+fn hard_cap_line(two_zone_strict: bool) -> &'static str {
+    if two_zone_strict {
+        "two_zone_strict on: requests far from a cap are admitted from memory within budget \
+         claims (every gateway on this database must run this version or later)"
+    } else {
+        "two_zone_strict off: every request is reserved in Postgres"
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -146,6 +162,7 @@ mod tests {
             keys,
             admin_addr: None,
             metrics_addr: None,
+            two_zone_strict: None,
         }
     }
 
@@ -218,6 +235,44 @@ mod tests {
             text.contains("metrics    http://[::1]:9464/metrics"),
             "{text}"
         );
+    }
+
+    #[test]
+    fn a_durable_banner_says_whether_two_zone_strict_is_on() {
+        // Arrange
+        let mut off = banner(StoreMode::Durable, KeySource::Database { keys: 1 });
+        off.two_zone_strict = Some(false);
+        let mut on = off.clone();
+        on.two_zone_strict = Some(true);
+
+        // Act
+        let text_off = off.render();
+        let text_on = on.render();
+
+        // Assert
+        assert!(
+            text_off
+                .contains("hard cap   two_zone_strict off: every request is reserved in Postgres"),
+            "{text_off}"
+        );
+        assert!(
+            text_on.contains("hard cap   two_zone_strict on: requests far from a cap"),
+            "{text_on}"
+        );
+        assert!(
+            text_on.contains("must run this version or later"),
+            "{text_on}"
+        );
+    }
+
+    #[test]
+    fn an_ephemeral_banner_has_no_hard_cap_line() {
+        // Act
+        let text = banner(StoreMode::Ephemeral, KeySource::DevGenerated).render();
+
+        // Assert
+        assert!(!text.contains("hard cap"), "{text}");
+        assert!(!text.contains("two_zone_strict"), "{text}");
     }
 
     #[test]

@@ -27,6 +27,15 @@ const DEFAULT_OUTAGE_BUFFER_ENTRIES: usize = 50_000;
 /// How long a budget check may take before the store counts as down.
 const RESERVE_TIMEOUT_MS: std::ops::RangeInclusive<u64> = 10..=10_000;
 const DEFAULT_RESERVE_TIMEOUT_MS: u64 = 250;
+/// How often each gateway rereads every gateway's spend (milestone 5a).
+const SPEND_RESYNC_INTERVAL_MS: std::ops::RangeInclusive<u64> = 100..=60_000;
+const DEFAULT_SPEND_RESYNC_INTERVAL_MS: u64 = 1_000;
+/// The shortest resync interval `two_zone_strict` takes. A resync's
+/// statements may run 1 s (`store::resync`'s floor), and the far zone's
+/// deadlines count the heartbeat's statement as one interval: below this,
+/// a slow Postgres could let a heartbeat lapse while far-zone holds are open.
+/// `store::resync` checks that the two stay equal.
+pub const MIN_TWO_ZONE_RESYNC_INTERVAL_MS: u64 = 1_000;
 /// The timer is the backstop for a missed notice, so it bounds how long a
 /// revocation can take while the listener is reconnecting.
 const REFRESH_INTERVAL_SECS: std::ops::RangeInclusive<u64> = 1..=300;
@@ -47,6 +56,16 @@ pub struct DatabaseConfig {
     /// The longest a request's budget check (strict reservation or loose
     /// read) may take; past it, the store counts as unavailable.
     pub reserve_timeout: Duration,
+    /// How often the spend resync rereads every gateway's spend from
+    /// Postgres; the soft cap admits from memory while the last resync is
+    /// younger than three of these.
+    pub spend_resync_interval: Duration,
+    /// `[database] two_zone_strict`: the hard cap admits from memory within
+    /// this gateway's budget claims while far from a cap (ADR 0007 Decision
+    /// 3), and asks Postgres per request near one. Off by default: turn it
+    /// on only once every gateway on the database runs a version that
+    /// counts claims, since an older one admits near a cap without them.
+    pub two_zone_strict: bool,
     /// Room for settlements waiting to be written.
     pub settle_queue_entries: usize,
     /// Room for ledger writes waiting for Postgres during an outage, under
@@ -79,6 +98,8 @@ pub(super) struct FileDatabase {
     refresh_interval_secs: Option<u64>,
     migrate_on_start: Option<bool>,
     reserve_timeout_ms: Option<u64>,
+    spend_resync_interval_ms: Option<u64>,
+    two_zone_strict: Option<bool>,
     settle_queue_entries: Option<usize>,
     outage_buffer_entries: Option<usize>,
     seed_file: Option<PathBuf>,
@@ -115,6 +136,19 @@ pub(super) fn validate_database(
             "database.seed_file must not be empty".to_string(),
         ));
     }
+    let spend_resync_ms = in_range(
+        "database.spend_resync_interval_ms",
+        raw.spend_resync_interval_ms
+            .unwrap_or(DEFAULT_SPEND_RESYNC_INTERVAL_MS),
+        SPEND_RESYNC_INTERVAL_MS,
+    )?;
+    let two_zone_strict = raw.two_zone_strict.unwrap_or(false);
+    if two_zone_strict && spend_resync_ms < MIN_TWO_ZONE_RESYNC_INTERVAL_MS {
+        return Err(ConfigError::Invalid(format!(
+            "database.spend_resync_interval_ms must be at least \
+             {MIN_TWO_ZONE_RESYNC_INTERVAL_MS} with two_zone_strict"
+        )));
+    }
     let allow_insecure_tls = raw.allow_insecure_tls.unwrap_or(false);
     let cleartext_remote = database_tls::check(url.expose(), allow_insecure_tls)?;
     Ok(DatabaseConfig {
@@ -128,6 +162,8 @@ pub(super) fn validate_database(
             raw.reserve_timeout_ms.unwrap_or(DEFAULT_RESERVE_TIMEOUT_MS),
             RESERVE_TIMEOUT_MS,
         )?),
+        spend_resync_interval: Duration::from_millis(spend_resync_ms),
+        two_zone_strict,
         settle_queue_entries: in_range(
             "database.settle_queue_entries",
             raw.settle_queue_entries

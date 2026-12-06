@@ -35,19 +35,28 @@ pub fn log_filter(rust_log: Option<&str>) -> (EnvFilter, bool) {
     (filter, invalid)
 }
 
-/// Lets one event through per wall-clock second and counts the rest. Shared
-/// by the gateway's and the admin API's authentication layers, the writer's
-/// replay log and the "no such route" log.
+/// Lets one event through per wall-clock window (a second, unless made
+/// with [`LogThrottle::per`]) and counts the rest. Shared by the gateway's
+/// and the admin API's authentication layers, the writer's replay log, the
+/// "no such route" log and the far zone's cut-short passes.
+#[derive(Debug)]
 pub(crate) struct LogThrottle {
-    current_second: AtomicU64,
+    current_window: AtomicU64,
     suppressed: AtomicU64,
+    window_secs: u64,
 }
 
 impl LogThrottle {
     pub(crate) const fn new() -> Self {
+        Self::per(1)
+    }
+
+    /// One event per `window_secs` wall-clock seconds (at least one).
+    pub(crate) const fn per(window_secs: u64) -> Self {
         Self {
-            current_second: AtomicU64::new(u64::MAX),
+            current_window: AtomicU64::new(u64::MAX),
             suppressed: AtomicU64::new(0),
+            window_secs: if window_secs == 0 { 1 } else { window_secs },
         }
     }
 
@@ -60,7 +69,8 @@ impl LogThrottle {
     }
 
     fn allow_at(&self, second: u64) -> Option<u64> {
-        if self.current_second.swap(second, Ordering::Relaxed) == second {
+        let window = second / self.window_secs;
+        if self.current_window.swap(window, Ordering::Relaxed) == window {
             self.suppressed.fetch_add(1, Ordering::Relaxed);
             None
         } else {
@@ -183,6 +193,27 @@ mod tests {
     #[test]
     fn missing_rust_log_is_not_invalid() {
         assert!(!log_filter(None).1);
+    }
+
+    #[test]
+    fn a_throttle_per_minute_allows_one_line_per_minute_and_counts_the_rest() {
+        // Arrange
+        let throttle = LogThrottle::per(60);
+
+        // Act and Assert: one line in each 60 s window, the rest counted.
+        assert_eq!(throttle.allow_at(120), Some(0));
+        assert_eq!(throttle.allow_at(121), None);
+        assert_eq!(throttle.allow_at(179), None);
+        assert_eq!(throttle.allow_at(180), Some(2));
+        assert_eq!(throttle.allow_at(200), None);
+    }
+
+    #[test]
+    fn a_throttle_window_of_zero_seconds_is_one_second() {
+        let throttle = LogThrottle::per(0);
+        assert_eq!(throttle.allow_at(5), Some(0));
+        assert_eq!(throttle.allow_at(5), None);
+        assert_eq!(throttle.allow_at(6), Some(1));
     }
 
     #[test]

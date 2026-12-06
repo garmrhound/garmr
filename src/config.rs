@@ -25,6 +25,7 @@ use crate::{
 
 mod database;
 mod database_tls;
+pub(crate) use database::MIN_TWO_ZONE_RESYNC_INTERVAL_MS;
 mod providers;
 
 /// Names the config file.

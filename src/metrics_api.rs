@@ -26,8 +26,8 @@ use crate::{
     admin_api::AdminToken,
     config::Secret,
     control::ControlCache,
-    metrics::{self, Gauges, Metrics},
-    store::{Health, Outage},
+    metrics::{self, FarZoneGauges, Gauges, Metrics},
+    store::{Health, Outage, TwoZone},
     store_mode::StoreMode,
 };
 
@@ -42,6 +42,8 @@ pub struct MetricsState {
     token: Option<Arc<AdminToken>>,
     /// Reported as `garmr_store_mode`; `None` leaves the series out.
     store_mode: Option<StoreMode>,
+    /// Strict's far zone, when `[database] two_zone_strict` is on.
+    two_zone: Option<Arc<TwoZone>>,
 }
 
 impl MetricsState {
@@ -58,6 +60,16 @@ impl MetricsState {
             cache,
             token: token.map(|token| Arc::new(AdminToken::new(token))),
             store_mode: None,
+            two_zone: None,
+        }
+    }
+
+    /// Reports `two_zone`'s far zone (`garmr_far_zone_*`).
+    #[must_use]
+    pub fn with_two_zone(self, two_zone: Arc<TwoZone>) -> Self {
+        Self {
+            two_zone: Some(two_zone),
+            ..self
         }
     }
 
@@ -123,6 +135,19 @@ fn gauges(state: &MetricsState) -> Gauges {
         settle_in_flight: count(stats.settle_in_flight),
         settle_high_water: count(stats.settle_high_water),
         snapshot_age_seconds,
+        spend_resync_age_seconds: stats.resync_age.map(|age| age.as_secs_f64()),
+        far_zone: state.two_zone.as_ref().map(|two_zone| {
+            let far = two_zone.stats();
+            FarZoneGauges {
+                open: far.open,
+                claims: count(far.claims),
+                unsettled_requests: count(far.unsettled_requests),
+                admitted_total: far.admitted_total,
+                claim_failures_total: far.claim_failures_total,
+                renewals_in_flight: count(far.renewals_in_flight),
+                release_failures_total: far.release_failures_total,
+            }
+        }),
     }
 }
 

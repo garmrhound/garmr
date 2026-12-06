@@ -163,6 +163,7 @@ impl FakeGate {
             unpriced: costed.unpriced,
             over_limit: false,
             during_outage: false,
+            far_zone: false,
             view,
             prices: Arc::clone(&self.prices),
         })

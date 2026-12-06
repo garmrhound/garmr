@@ -7,8 +7,10 @@
 mod admin_keys;
 mod append_only;
 mod budgets;
+mod claims;
 mod control;
 mod fixtures;
+mod heartbeats;
 mod ledger;
 mod notify;
 mod strategy;

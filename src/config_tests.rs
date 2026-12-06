@@ -102,9 +102,11 @@ fn parses_valid_config_with_defaults() {
     assert_eq!(database.refresh_interval, Duration::from_secs(30));
     assert!(database.migrate_on_start);
     assert_eq!(database.reserve_timeout, Duration::from_millis(250));
+    assert_eq!(database.spend_resync_interval, Duration::from_secs(1));
     assert_eq!(database.settle_queue_entries, 16_384);
     assert_eq!(database.outage_buffer_entries, 50_000);
     assert_eq!(database.seed_file, None);
+    assert!(!database.two_zone_strict);
     assert_eq!(config.budget.default_server_tool_uses, 10);
 }
 
@@ -127,6 +129,8 @@ fn database_settings_override_defaults() {
     let source = config_toml(
         "[database]\nmax_connections = 4\nconnect_timeout_secs = 2\n\
          refresh_interval_secs = 7\nmigrate_on_start = false\n\
+         spend_resync_interval_ms = 1500\n\
+         two_zone_strict = true\n\
          seed_file = \"config/seed.toml\"\n",
     );
 
@@ -137,7 +141,33 @@ fn database_settings_override_defaults() {
     assert_eq!(database.connect_timeout, Duration::from_secs(2));
     assert_eq!(database.refresh_interval, Duration::from_secs(7));
     assert!(!database.migrate_on_start);
+    assert_eq!(database.spend_resync_interval, Duration::from_millis(1500));
+    assert!(database.two_zone_strict);
     assert_eq!(database.seed_file, Some(PathBuf::from("config/seed.toml")));
+}
+
+#[test]
+fn a_short_resync_interval_needs_two_zone_strict_off() {
+    // Arrange: the shortest interval alone, and the shortest two-zone
+    // strict takes (its heartbeat statement must fit in one interval, and
+    // the resync's statements may take 1 s).
+    let alone = config_toml("[database]\nspend_resync_interval_ms = 100\n");
+    let two_zone =
+        config_toml("[database]\ntwo_zone_strict = true\nspend_resync_interval_ms = 1000\n");
+
+    // Act
+    let alone = Config::parse(&alone, env_with_secrets).unwrap();
+    let two_zone = Config::parse(&two_zone, env_with_secrets).unwrap();
+
+    // Assert
+    assert_eq!(
+        alone.database().unwrap().spend_resync_interval,
+        Duration::from_millis(100)
+    );
+    assert_eq!(
+        two_zone.database().unwrap().spend_resync_interval,
+        Duration::from_secs(1)
+    );
 }
 
 #[test]
@@ -166,6 +196,18 @@ fn database_settings_out_of_range_are_rejected() {
         (
             "reserve_timeout_ms = 5",
             "database.reserve_timeout_ms must be from 10 to 10000",
+        ),
+        (
+            "spend_resync_interval_ms = 99",
+            "database.spend_resync_interval_ms must be from 100 to 60000",
+        ),
+        (
+            "spend_resync_interval_ms = 60001",
+            "database.spend_resync_interval_ms must be from 100 to 60000",
+        ),
+        (
+            "two_zone_strict = true\nspend_resync_interval_ms = 999",
+            "database.spend_resync_interval_ms must be at least 1000 with two_zone_strict",
         ),
         (
             "outage_buffer_entries = 1",
