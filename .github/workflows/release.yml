@@ -27,6 +27,14 @@
 #   slsa-verifier verify-image ghcr.io/OWNER/garmr@sha256:... \
 #     --source-uri github.com/OWNER/garmr --source-tag v0.1.0
 #
+# After a release (not a pre-release) is published, move the README's
+# release tag to it in one pull request: Quick start's "From a release"
+# lines (the image tag and the binary's download, chmod and run lines) and
+# the Container section's image, with RELEASE_IMAGE and RELEASE_BINARY in
+# scripts/first-run.sh and the matching lines in scripts/first-run-test.sh.
+# CI's First run job then pulls that image with no login and downloads that
+# binary, so the README never names a release nobody can fetch.
+#
 # Third-party actions are pinned by full commit SHA, the release in a
 # comment. The one exception is slsa-github-generator: its reusable
 # workflows must be called by their exact `@vX.Y.Z` tag, because the

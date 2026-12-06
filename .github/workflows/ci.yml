@@ -350,7 +350,8 @@ jobs:
   # docker run, one request to scripts/stub-upstream.py (no real API, no
   # key). The image build is cold here, so it is timed but not counted.
   # Then the README's "Try it without a key" block, run as written against
-  # the image the quickstart just built, so it costs no second build.
+  # the image the quickstart just built, so it costs no second build. Then
+  # the README's release image and binary, with the same request.
   first-run:
     name: First run
     needs: changes
@@ -365,6 +366,11 @@ jobs:
           persist-credentials: false
       - run: scripts/first-run.sh
       - run: scripts/readme-stub.sh
+      # The README's release forms: the published image, pulled with no
+      # registry login (it fails if the package is not public), and the
+      # x86_64 binary, downloaded and checked against SHA256SUMS.
+      - run: scripts/first-run.sh --release
+      - run: scripts/first-run.sh --release-binary
 
   # One status for branch protection to require: green only when every
   # check above is, a skipped one (a documentation-only change skips the

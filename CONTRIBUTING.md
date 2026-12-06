@@ -69,6 +69,8 @@ cargo deny check
 scripts/check-dco.sh main HEAD                # every commit signed off
 scripts/first-run.sh                          # the README quickstart from a fresh clone (needs Docker)
 scripts/readme-stub.sh                        # then the README's "Try it without a key" block, against the image it built
+scripts/first-run.sh --release                # the README's release image, pulled with no login (needs Docker)
+scripts/first-run.sh --release-binary         # the README's release binary, downloaded and checked (x86_64 Linux)
 ```
 
 - On Windows, the build needs Microsoft's C++ build tools (Visual Studio Build Tools, with "Desktop development with C++"): a `link.exe` error means they are missing. Building under WSL2 works too. CI runs on Linux only.

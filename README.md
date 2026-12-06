@@ -23,7 +23,31 @@ Matching a real invoice isn't shown yet: the audit compares Garmr with an indepe
 
 ## Quick start
 
-You need Docker, and an Anthropic API key exported as `ANTHROPIC_API_KEY`. With no key, [try it without a key](#try-it-without-a-key) against a stub provider instead. To skip the build, use a [release](#from-a-release).
+You need an Anthropic API key exported as `ANTHROPIC_API_KEY`. With no key, [try it without a key](#try-it-without-a-key) against a stub provider instead. Run Garmr one of three ways.
+
+### From a release
+
+The [v0.1.0](https://github.com/garmrhound/garmr/releases/tag/v0.1.0) container image (linux/amd64 and linux/arm64), with Docker and no build:
+
+```sh
+docker run --rm -p 127.0.0.1:8080:8080 -e ANTHROPIC_API_KEY ghcr.io/garmrhound/garmr:0.1.0
+```
+
+Or its static Linux binary, with no Docker (x86_64 here; `aarch64-unknown-linux-musl` for Arm). Check it against `SHA256SUMS` and set the executable bit, which a download loses:
+
+```sh
+curl -fLO https://github.com/garmrhound/garmr/releases/download/v0.1.0/garmr-0.1.0-x86_64-unknown-linux-musl
+curl -fLO https://github.com/garmrhound/garmr/releases/download/v0.1.0/SHA256SUMS
+sha256sum --check --ignore-missing SHA256SUMS
+chmod +x garmr-0.1.0-x86_64-unknown-linux-musl
+./garmr-0.1.0-x86_64-unknown-linux-musl
+```
+
+Both are signed with cosign (keyless); the header of [`release.yml`](.github/workflows/release.yml) lists the commands that verify them.
+
+### From source
+
+This README describes `main`, which may be ahead of the release: the [changelog](CHANGELOG.md)'s Unreleased section lists the difference. With Docker:
 
 ```sh
 git clone https://github.com/garmrhound/garmr && cd garmr
@@ -31,7 +55,11 @@ docker build -t garmr .
 docker run --rm -p 127.0.0.1:8080:8080 -e ANTHROPIC_API_KEY garmr
 ```
 
-The first build takes a few minutes. With no config file and no database, Garmr starts in [ephemeral mode](#without-a-database-ephemeral-mode) and prints a dev key once to stderr, with a $5 daily hard cap. From another terminal, send one request with that key:
+The first build takes a few minutes.
+
+### Send a request
+
+With no config file and no database, Garmr starts in [ephemeral mode](#without-a-database-ephemeral-mode) and prints a dev key once to stderr, with a $5 daily hard cap. From another terminal, send one request with that key:
 
 ```sh
 curl -sS -D - http://127.0.0.1:8080/v1/messages \
@@ -50,7 +78,7 @@ The recording is [`scripts/demo.sh`](scripts/demo.sh) as it ran on a GitHub runn
 
 ### Try it without a key
 
-[`scripts/stub-upstream.py`](scripts/stub-upstream.py) stands in for Anthropic: it answers every request with fixed token counts and calls nothing, so you need no key and nothing is billed. It needs Python 3. Point the `anthropic` provider at it with a config file, start it where Garmr can reach it, and run Garmr with that config. With the image from the quick start:
+[`scripts/stub-upstream.py`](scripts/stub-upstream.py) stands in for Anthropic: it answers every request with fixed token counts and calls nothing, so you need no key and nothing is billed. It needs Python 3. Point the `anthropic` provider at it with a config file, start it where Garmr can reach it, and run Garmr with that config. With the image built [from source](#from-source) (the release image, `ghcr.io/garmrhound/garmr:0.1.0`, works the same in place of `garmr`):
 
 ```sh
 cat > stub.toml <<'EOF'
@@ -84,18 +112,6 @@ GARMR_CONFIG=garmr.toml GARMR_ALLOW_EPHEMERAL=1 ANTHROPIC_API_KEY=stub ./target/
 ```
 
 Either way Garmr prints a dev key to stderr; send the request above with it. The cost headers price the stub's counts at the catalog's real rates. Ctrl-C stops Garmr but not the stub, which keeps port 8099 until you stop it: `kill %1` in the same shell.
-
-### From a release
-
-[v0.1.0](https://github.com/garmrhound/garmr/releases/tag/v0.1.0) has a container image, `ghcr.io/garmrhound/garmr:0.1.0` (linux/amd64 and linux/arm64), and static Linux binaries for x86_64 and aarch64, so neither needs a build. Use the image wherever the commands above say `garmr`. For a binary, download it and `SHA256SUMS` from the release page, check it, and set the executable bit, which a download loses:
-
-```sh
-sha256sum --check --ignore-missing SHA256SUMS
-chmod +x garmr-0.1.0-*-linux-musl
-./garmr-0.1.0-x86_64-unknown-linux-musl version
-```
-
-Then use it wherever the commands above say `./target/release/garmr`. The release notes and [`release.yml`](.github/workflows/release.yml) show how to verify its signature. This README describes `main`, which may be ahead of the release: the [changelog](CHANGELOG.md)'s Unreleased section lists the difference.
 
 ## Connect a client
 
@@ -235,7 +251,7 @@ docker run --rm -p 127.0.0.1:8080:8080 --stop-timeout 10 \
   garmr
 ```
 
-To skip the build, use the release image, `ghcr.io/garmrhound/garmr:0.1.0`, in place of `garmr` ([from a release](#from-a-release)).
+To skip the build, use the release image, `ghcr.io/garmrhound/garmr:0.1.0`, in place of `garmr` ([from a release](#from-a-release)); it is v0.1.0, which may be behind this README.
 
 The image sets `GARMR_LISTEN_ADDR=0.0.0.0:8080`, so it listens on every interface inside the container whatever the config's `server.listen_addr` says, and a platform's `PORT` (Cloud Run, Heroku-style hosts) changes only the port. It sets no config path: pass `GARMR_CONFIG` with the mount.
 
