@@ -80,6 +80,11 @@ pub struct TwoZone {
     state: Mutex<State>,
     /// The "rest wait for the next one" warning, at most one per wall-clock minute.
     cut_short: LogThrottle,
+    /// The claim and release failure warnings, together at most one per
+    /// wall-clock minute (with how many were left out): with Postgres
+    /// failing they would otherwise be one line per budget per pass. The
+    /// metrics count every failure.
+    claim_warnings: LogThrottle,
 }
 
 #[derive(Debug, Default)]
@@ -126,6 +131,7 @@ impl TwoZone {
             interval,
             state: Mutex::new(State::default()),
             cut_short: LogThrottle::per(CUT_SHORT_LOG_SECS),
+            claim_warnings: LogThrottle::per(CUT_SHORT_LOG_SECS),
         })
     }
 
@@ -352,15 +358,20 @@ impl TwoZone {
                     match tokio::time::timeout_at(deadline.into(), claim).await {
                         Ok(Ok(claim)) => ClaimOutcome::Written(claim),
                         Ok(Err(error)) => {
-                            tracing::warn!(%error, "cannot write a budget claim; that budget takes the Postgres path");
+                            if let Some(suppressed) = self.claim_warnings.allow() {
+                                tracing::warn!(%error, suppressed_since_last = suppressed, "cannot write a budget claim; that budget takes the Postgres path");
+                            }
                             ClaimOutcome::Failed
                         }
                         // Cut short at the pass's deadline: its answer
                         // unknown, the claim is void here, as a failed one.
                         Err(_) => {
-                            tracing::warn!(
-                                "a budget claim ran past the pass's deadline; that budget takes the Postgres path"
-                            );
+                            if let Some(suppressed) = self.claim_warnings.allow() {
+                                tracing::warn!(
+                                    suppressed_since_last = suppressed,
+                                    "a budget claim ran past the pass's deadline; that budget takes the Postgres path"
+                                );
+                            }
                             ClaimOutcome::Failed
                         }
                     }
@@ -373,11 +384,18 @@ impl TwoZone {
                         Ok(Ok(())) => {}
                         Ok(Err(error)) => {
                             self.zone.release_failed();
-                            tracing::warn!(%error, "cannot release a budget claim");
+                            if let Some(suppressed) = self.claim_warnings.allow() {
+                                tracing::warn!(%error, suppressed_since_last = suppressed, "cannot release a budget claim");
+                            }
                         }
                         Err(_) => {
                             self.zone.release_failed();
-                            tracing::warn!("cannot release a budget claim in time");
+                            if let Some(suppressed) = self.claim_warnings.allow() {
+                                tracing::warn!(
+                                    suppressed_since_last = suppressed,
+                                    "cannot release a budget claim in time"
+                                );
+                            }
                         }
                     }
                     ClaimOutcome::NoLimit
@@ -398,12 +416,19 @@ impl TwoZone {
                     Ok(Ok(())) => true,
                     Ok(Err(error)) => {
                         self.zone.release_failed();
-                        tracing::warn!(%error, "cannot release a budget claim; trying again later");
+                        if let Some(suppressed) = self.claim_warnings.allow() {
+                            tracing::warn!(%error, suppressed_since_last = suppressed, "cannot release a budget claim; trying again later");
+                        }
                         false
                     }
                     Err(_) => {
                         self.zone.release_failed();
-                        tracing::warn!("cannot release a budget claim in time; trying again later");
+                        if let Some(suppressed) = self.claim_warnings.allow() {
+                            tracing::warn!(
+                                suppressed_since_last = suppressed,
+                                "cannot release a budget claim in time; trying again later"
+                            );
+                        }
                         false
                     }
                 }
