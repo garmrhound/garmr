@@ -87,6 +87,22 @@ impl Gateway {
         assert!(self.resync.pass().await.expect("resync"), "resynced");
     }
 
+    /// Resyncs every interval until just before `at`, then waits for it:
+    /// the far zone stays fresh, and no renewal runs after `at` before the
+    /// next admission.
+    async fn keep_fresh_until(&self, at: OffsetDateTime) {
+        while OffsetDateTime::now_utc() + self.interval * 2 < at {
+            self.pass().await;
+            tokio::time::sleep(self.interval).await;
+        }
+        self.pass().await;
+        let left = at - OffsetDateTime::now_utc();
+        if left.is_positive() {
+            tokio::time::sleep(left.unsigned_abs()).await;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+
     /// First resync, a request that asks for the far zone (and takes the
     /// Postgres path), two intervals, then the resync that opens the far
     /// zone and claims.
@@ -309,6 +325,87 @@ async fn an_alert_budget_takes_the_postgres_path(pool: PgPool) {
     // Assert
     assert!(!admission.far_zone);
     assert_eq!(claims(&pool).await, 0, "nothing to claim for");
+}
+
+/// How far ahead the scheduled versions below take force: past the
+/// gateway's opening and its first far-zone admission.
+const SCHEDULED_IN: Duration = Duration::from_secs(2);
+
+/// Reloads `gw`'s snapshot from Postgres (a version scheduled for later is
+/// in it, not yet in force), then opens the far zone.
+async fn reload_then_open(pool: &PgPool, gw: &Gateway) {
+    let snapshot = PgStore::from_pool(pool.clone())
+        .load_snapshot(&catalog())
+        .await
+        .expect("snapshot");
+    gw.cache.replace(snapshot);
+    gw.open().await;
+}
+
+#[sqlx::test]
+async fn a_scheduled_lower_cap_sends_its_budget_to_postgres_without_a_reload(pool: PgPool) {
+    // Arrange: the $1,000 cap drops to $500 in two seconds; the snapshot
+    // already holds that version, so no reload will come.
+    let gw = gateway(&pool).await;
+    let takes_force = OffsetDateTime::now_utc() + SCHEDULED_IN;
+    let mut conn = conn(&pool).await;
+    admin::create_budget(
+        &mut conn,
+        &ctx(),
+        NewBudget {
+            org_id: gw.who.org_id,
+            target: BudgetTarget::Org,
+            period: Period::Daily,
+            limit: BudgetLimit::new(Some(Micros::new(500_000_000)), None).expect("limit"),
+            effective_from: Some(takes_force),
+        },
+    )
+    .await
+    .expect("scheduled budget");
+    reload_then_open(&pool, &gw).await;
+    assert!(gw.admit().await.far_zone, "within the claim on $1,000");
+
+    // Act
+    gw.keep_fresh_until(takes_force).await;
+    let admission = gw.admit().await;
+
+    // Assert: the claim was sized on the old cap, so it no longer counts.
+    assert!(
+        !admission.far_zone,
+        "a claim sized on $1,000 admits nothing under $500"
+    );
+}
+
+#[sqlx::test]
+async fn a_scheduled_move_to_alert_sends_its_budget_to_postgres_without_a_reload(pool: PgPool) {
+    // Arrange
+    let gw = gateway(&pool).await;
+    let takes_force = OffsetDateTime::now_utc() + SCHEDULED_IN;
+    let mut conn = conn(&pool).await;
+    admin::set_policy(
+        &mut conn,
+        &ctx(),
+        NewPolicy {
+            org_id: gw.who.org_id,
+            team_id: None,
+            on_store_unavailable: None,
+            on_budget_exhausted: Some(garmr::policy::BudgetExhausted::Alert),
+            on_unknown_model: None,
+            enforcement: None,
+            effective_from: Some(takes_force),
+        },
+    )
+    .await
+    .expect("scheduled policy");
+    reload_then_open(&pool, &gw).await;
+    assert!(gw.admit().await.far_zone, "blocking, within the claim");
+
+    // Act
+    gw.keep_fresh_until(takes_force).await;
+    let admission = gw.admit().await;
+
+    // Assert: only the Postgres path flags an alert budget.
+    assert!(!admission.far_zone);
 }
 
 /// A heartbeat from a gateway from before budget claims: no window.

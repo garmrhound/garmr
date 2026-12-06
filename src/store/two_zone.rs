@@ -94,6 +94,26 @@ struct State {
     /// Every budget this gateway may hold a claim on, with an identity it
     /// applies to: renewed while used, until the sweep releases it.
     known: HashMap<BudgetKey, Arc<Identity>>,
+    /// The cap each budget's latest claim was sized on. A request whose
+    /// limit in force differs (a scheduled version took force, or a reload
+    /// not yet applied to the claims) takes the Postgres path.
+    sized_on: HashMap<BudgetKey, Cap>,
+}
+
+/// A budget's cap, per measure, as a claim was sized on it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Cap {
+    micros: Option<i64>,
+    tokens: Option<u64>,
+}
+
+impl From<&Limit> for Cap {
+    fn from(limit: &Limit) -> Self {
+        Self {
+            micros: limit.micros.map(crate::money::Micros::get),
+            tokens: limit.tokens,
+        }
+    }
 }
 
 impl TwoZone {
@@ -155,15 +175,21 @@ impl TwoZone {
             // noted, so a long outage doesn't collect every budget seen.
             return false;
         }
-        {
+        let sized_as_in_force = {
             let mut state = self.state();
             for key in &keys {
                 if !state.wanted.contains_key(key) {
                     state.wanted.insert(*key, Arc::new(identity.clone()));
                 }
             }
-        }
-        self.zone.admit_request(request_id, &keys, amount)
+            // A claim counts only for the cap it was sized on: a lower cap
+            // since (a scheduled version, or a reload the claims haven't
+            // seen) leaves a claim too large for it.
+            keys.iter()
+                .zip(limits)
+                .all(|(key, (limit, _))| state.sized_on.get(key) == Some(&Cap::from(limit)))
+        };
+        sized_as_in_force && self.zone.admit_request(request_id, &keys, amount)
     }
 
     /// What this gateway holds unsettled from memory on each of `limits`'
@@ -306,6 +332,10 @@ impl TwoZone {
             // Read after the renewal began: a reload from here on voids it.
             let outcome = match limit_now(cache, &identity, key) {
                 Some(limit) => {
+                    // Before the claim can open (the budget stays closed
+                    // while it renews): no admission ever pairs a claim
+                    // with a cap it wasn't sized on.
+                    self.state().sized_on.insert(key, Cap::from(&limit));
                     let claim = claims.claim(key, &limit, renewal.held());
                     match tokio::time::timeout_at(deadline.into(), claim).await {
                         Ok(Ok(claim)) => ClaimOutcome::Written(claim),
@@ -370,7 +400,9 @@ impl TwoZone {
         }
         // Whatever the zone no longer keeps needs no renewal.
         let zone = &self.zone;
-        self.state().known.retain(|key, _| zone.tracks(*key));
+        let mut state = self.state();
+        state.known.retain(|key, _| zone.tracks(*key));
+        state.sized_on.retain(|key, _| zone.tracks(*key));
     }
 
     /// What the metrics show of the far zone, now.
