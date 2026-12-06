@@ -50,18 +50,20 @@ use time::{UtcDateTime, UtcOffset};
 use super::{
     Fault, PgStore, begin_with_timeouts,
     check::{Charge, Check, Judged, exhausted},
+    claims::Held,
     counters::{Counters, Spent, SpentBy},
     failpoint::{Failpoint, Failpoints},
     fault, ledger,
     outage::{Counted, Health, HoldTicket, Outage, OutageHold},
     timing::GateTiming,
+    two_zone::TwoZone,
 };
 use crate::{
     budget::{
         Admission, AdmitError, AdmitRequest, BudgetGate, BudgetScope, BudgetView, rules::OrgRules,
         settle::DURING_OUTAGE_FLAG,
     },
-    control::ControlCache,
+    control::{AlreadySet, ControlCache},
     identity::Identity,
     metrics::Refusal,
     period::PeriodStarts,
@@ -99,6 +101,8 @@ pub struct PgBudgetGate {
     /// Test-only failure injection; empty, and always passing, in a
     /// release build.
     failpoints: Failpoints,
+    /// Strict's far zone, if this gateway has one ([`TwoZone`]).
+    two_zone: Option<Arc<TwoZone>>,
 }
 
 impl PgBudgetGate {
@@ -143,7 +147,62 @@ impl PgBudgetGate {
             outage,
             timing,
             failpoints: Failpoints::default(),
+            two_zone: None,
         }
+    }
+
+    /// This gate, admitting strict requests far from their caps from memory
+    /// within this gateway's budget claims ([`TwoZone`]); its settlements
+    /// release their holds there. The resync task keeps the claims.
+    ///
+    /// # Errors
+    ///
+    /// The gate's outage state already has a far zone: its settlements
+    /// would release holds in the other one.
+    pub fn with_two_zone(mut self, two_zone: Arc<TwoZone>) -> Result<Self, AlreadySet> {
+        self.outage.attach_far_zone(Arc::clone(two_zone.zone()))?;
+        self.two_zone = Some(two_zone);
+        Ok(self)
+    }
+
+    /// Strict's far zone: `admission`, admitted from memory, if the store is
+    /// up and the request fits this gateway's claim on every budget.
+    fn far_admit(
+        &self,
+        request: &AdmitRequest<'_>,
+        admission: &Admission,
+        charge: Charge,
+        check: &Check,
+    ) -> Option<Admission> {
+        let two_zone = self.two_zone.as_ref()?;
+        let amount = Held {
+            micros: charge.micros.get(),
+            tokens: charge.tokens_stored(),
+        };
+        if !two_zone.admit(
+            request.request_id.as_str(),
+            request.identity,
+            &check.limits,
+            request.started_at,
+            amount,
+        ) {
+            return None;
+        }
+        // The headers' rule (docs/usage-accounting.md): spend and holds,
+        // never claims. The resync's copy lacks this gateway's unsettled
+        // far-zone holds, this request's included, so they are added and
+        // nothing is charged again.
+        let own = two_zone.own_holds(request.identity, &check.limits, request.started_at);
+        let view = check.view(
+            Enforcement::Strict,
+            Charge::NOTHING,
+            &self.outage.spent(&check.counters).with_held(own),
+        );
+        Some(Admission {
+            far_zone: true,
+            view,
+            ..admission.clone()
+        })
     }
 
     /// This gate, failing the points `failpoints` plans (tests only).
@@ -169,6 +228,12 @@ impl PgBudgetGate {
         // Recovering: Postgres answers but lacks the buffered spend, so the
         // in-memory counters judge; the request is written to Postgres.
         let judge_in_memory = health == Health::Recovering;
+        if admission.enforcement == Enforcement::Strict
+            && health == Health::Up
+            && let Some(far) = self.far_admit(&request, &admission, charge, &check)
+        {
+            return Ok(far);
+        }
         let attempt = match admission.enforcement {
             Enforcement::Strict => {
                 self.reserve(&request, &admission, charge, &check, judge_in_memory)
@@ -587,6 +652,7 @@ pub(super) fn plan(
             prices: Arc::clone(prices),
             over_limit: false,
             during_outage: false,
+            far_zone: false,
             view: BudgetView::default(),
         },
         charge,
@@ -778,13 +844,37 @@ async fn prepare_reservation(
     };
     failpoints.hit(Failpoint::AdmitLock)?;
     let locked = check.counters.lock(tx).await?;
+    // Strict's near zone: every live budget claim counts beside the
+    // counters, so what gateways may admit from memory within their claims
+    // and what is admitted here never pass a cap together (ADR 0007).
+    failpoints.hit(Failpoint::AdmitClaims)?;
+    let claims = check.counters.live_claims(tx).await?;
+    if let Some(limit) = check.unbounded_by(&claims) {
+        tracing::warn!(
+            scope = limit.scope.as_str(),
+            period = limit.period.as_str(),
+            "a live budget claim predates this budget's cap; refusing until it is renewed"
+        );
+        return Err(Failure::Broken(
+            "a live budget claim is unbounded in a capped measure".into(),
+        ));
+    }
     let spent = match in_memory {
         Some(outage) => outage.spent(&check.counters),
         None => locked,
     };
-    let judged = check
-        .assess(Enforcement::Strict, charge, &spent)
+    // Claims judge the request but never show in its headers: a claim is
+    // room a gateway may spend, not spend (docs/usage-accounting.md).
+    let over_limit = check
+        .judge(Enforcement::Strict, charge, &spent.with_claims(&claims))
         .map_err(Failure::Refused)?;
+    let mut view = check.view(Enforcement::Strict, charge, &spent);
+    // The over-limit header judges as the decision did, counting claims,
+    // but like the rest of the view never shows the org's limits.
+    view.over_limit = check
+        .view(Enforcement::Strict, charge, &spent.with_claims(&claims))
+        .over_limit;
+    let judged = Judged { over_limit, view };
     let flags: &[&str] = if judged.over_limit {
         &[OVER_LIMIT_FLAG]
     } else {

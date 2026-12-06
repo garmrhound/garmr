@@ -40,13 +40,20 @@ async fn step(
     label: &str,
 ) {
     let gateway = Gateway::start(pool, config).await;
+    gateway.open_far_zone(keys).await;
+    let before = gateway.far_zone_admissions();
     let run = gateway.send(keys, total, concurrency, Client::Once).await;
     let admits = gateway.admits.all();
+    let from_memory = if config.database().expect("durable").two_zone_strict {
+        (gateway.far_zone_admissions() - before).to_string()
+    } else {
+        "-".to_string()
+    };
     let drain = gateway.finish().await.took;
     let rate = total as f64 / run.took.as_secs_f64();
     let settled = total as f64 / (run.took + drain).as_secs_f64();
     eprintln!(
-        "| {label} | {concurrency} | {total} | {rate:.0} | {settled:.0} | {:.2} | {:.2} | {} | {} | {} | {} |",
+        "| {label} | {concurrency} | {total} | {rate:.0} | {settled:.0} | {:.2} | {:.2} | {} | {} | {} | {} | {from_memory} |",
         ms(percentile(&admits, 50)),
         ms(percentile(&admits, 99)),
         run.count(StatusCode::OK),
@@ -59,19 +66,28 @@ async fn step(
 fn header(title: &str) {
     eprintln!(
         "\n{title}\n| run | at once | requests | admitted/s | settled/s | admit p50 ms | \
-         admit p99 ms | 200 | 403 | 503 | deepest queue |\n\
-         |---|---|---|---|---|---|---|---|---|---|---|"
+         admit p99 ms | 200 | 403 | 503 | deepest queue | from memory |\n\
+         |---|---|---|---|---|---|---|---|---|---|---|---|"
     );
 }
 
 /// The fake Anthropic, the config and a pool, through the delay proxy if
-/// `GARMR_TEST_PG_DELAY_MS` is set. Prints the round trip it measured.
+/// `GARMR_TEST_PG_DELAY_US` is set. Prints the round trip it measured.
 async fn setup(
     options: PgPoolOptions,
     connect: PgConnectOptions,
 ) -> (wiremock::MockServer, Config, PgPool) {
+    setup_with(options, connect, "").await
+}
+
+/// As [`setup`], with `database` added to the config's `[database]`.
+async fn setup_with(
+    options: PgPoolOptions,
+    connect: PgConnectOptions,
+    database: &str,
+) -> (wiremock::MockServer, Config, PgPool) {
     let upstream = harness::anthropic(Answer::Usage { percent: 100 }).await;
-    let config = harness::config(&upstream.uri());
+    let config = harness::config_with(&upstream.uri(), database);
     let delay = Delay::from_env();
     let connect = latency_proxy::through_proxy(connect, delay);
     let pool = harness::pool(options, connect, &config).await;
@@ -93,9 +109,33 @@ async fn concurrency_sweep(
     let (org, keys) = tenants::fleet(&pool, "fleet", 5, 10, ORG_CAP).await;
     tenants::policy(&pool, org, enforcement, BudgetExhausted::Block).await;
     header(&format!("{enforcement:?}: one org, 50 keys"));
-    for (concurrency, total) in [(1, 200), (4, 400), (16, 800), (64, 800)] {
+    for (concurrency, total) in CONCURRENCY_STEPS {
         let label = format!("{enforcement:?}");
         step(&pool, &config, &keys, total, concurrency, &label).await;
+    }
+}
+
+/// (requests at once, requests) for each step of a concurrency sweep.
+const CONCURRENCY_STEPS: [(usize, usize); 4] = [(1, 200), (4, 400), (16, 800), (64, 800)];
+
+#[sqlx::test]
+#[ignore = "capacity measurement; run by hand"]
+async fn capacity_strict_two_zone_by_concurrency(
+    options: PgPoolOptions,
+    connect: PgConnectOptions,
+) {
+    // The hard cap with `two_zone_strict` off, then on, each step in turn
+    // on a fresh gateway (the far zone opened first), one org far from its
+    // cap: what the far zone does to one org's admissions per second.
+    let _load = one_at_a_time().await;
+    let (upstream, off, pool) = setup(options, connect).await;
+    let on = harness::config_with(&upstream.uri(), "two_zone_strict = true");
+    let (org, keys) = tenants::fleet(&pool, "fleet", 5, 10, ORG_CAP).await;
+    tenants::policy(&pool, org, Enforcement::Strict, BudgetExhausted::Block).await;
+    header("Strict, two_zone_strict off and on: one org, 50 keys");
+    for (concurrency, total) in CONCURRENCY_STEPS {
+        step(&pool, &off, &keys, total, concurrency, "off").await;
+        step(&pool, &on, &keys, total, concurrency, "on").await;
     }
 }
 

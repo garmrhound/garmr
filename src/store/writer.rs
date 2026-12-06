@@ -355,6 +355,8 @@ impl Writer {
                         let (micros, tokens) = pending.delta();
                         self.outage.counted(&pending.counters(), micros, tokens);
                     }
+                    self.outage
+                        .settlement_committed(&pending.admission, &pending.record.request_id);
                     self.outage.release(&pending.admission);
                 }
             }
@@ -447,6 +449,8 @@ impl Writer {
                     let (micros, tokens) = pending.delta();
                     self.outage.counted(&pending.counters(), micros, tokens);
                 }
+                self.outage
+                    .settlement_committed(&pending.admission, &pending.record.request_id);
                 self.outage.release(&pending.admission);
             }
             Err(failure) if failure.fault() == Fault::Other => {
@@ -506,6 +510,10 @@ impl Writer {
         };
         match written {
             Ok(()) => {
+                if let Buffered::Settle(pending) = &entry {
+                    self.outage
+                        .settlement_committed(&pending.admission, &pending.record.request_id);
+                }
                 self.outage.replayed();
                 self.outage.try_up();
             }

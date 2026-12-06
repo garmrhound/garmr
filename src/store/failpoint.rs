@@ -18,6 +18,9 @@ pub enum Failpoint {
     AdmitBegin,
     /// Locking the request's spend counters.
     AdmitLock,
+    /// Reading the live budget claims on the locked counters (and deleting
+    /// dead ones).
+    AdmitClaims,
     /// Holding the charge and writing the `reserve` entry.
     AdmitReserve,
     /// The `COMMIT`, never sent: the connection dies first, so Postgres
@@ -30,7 +33,8 @@ pub enum Failpoint {
     AdmitLookup,
     /// One settlement's `BEGIN` (`ledger::write`).
     SettleBegin,
-    /// A loose ticket's zero `reserve`, written with its settle.
+    /// A `reserve` written with its settle: a loose ticket's zero one, or
+    /// a far-zone one (the name predates the far zone).
     SettleLooseReserve,
     /// The `settle` entry.
     SettleInsert,
@@ -68,10 +72,11 @@ pub enum Failpoint {
 #[cfg(feature = "failpoints")]
 impl Failpoint {
     /// Every admission point, in the order a reservation reaches them.
-    pub const ADMIT: [Failpoint; 7] = [
+    pub const ADMIT: [Failpoint; 8] = [
         Failpoint::AdmitConnect,
         Failpoint::AdmitBegin,
         Failpoint::AdmitLock,
+        Failpoint::AdmitClaims,
         Failpoint::AdmitReserve,
         Failpoint::AdmitCommitUnsent,
         Failpoint::AdmitCommitAnswerLost,
