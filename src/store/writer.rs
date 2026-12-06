@@ -496,7 +496,7 @@ impl Writer {
         };
         let written = match &entry {
             Buffered::Hold(hold) => {
-                self.limited(write_hold(&self.store, &self.begin, hold))
+                self.limited(write_hold(&self.store, &self.begin, hold, &self.failpoints))
                     .await
             }
             Buffered::Settle(pending) => self

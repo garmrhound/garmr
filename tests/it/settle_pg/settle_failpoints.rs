@@ -43,6 +43,12 @@ async fn until_settled(pool: &PgPool, expected: i64) {
 /// One strict request admitted at `now`, settled through a writer that
 /// fails `point` once: it ends written once, at its real cost.
 async fn settle_failing_once(pool: &PgPool, point: Failpoint) {
+    settle_failing(pool, Failpoints::once(&[point])).await;
+}
+
+/// One strict request admitted at `now`, settled through a writer that
+/// fails `failpoints`' plan: it ends written once, at its real cost.
+async fn settle_failing(pool: &PgPool, failpoints: Failpoints) {
     // Arrange
     let mut conn = conn(pool).await;
     tenant(&mut conn, "acme", ALICE_KEY).await;
@@ -53,7 +59,6 @@ async fn settle_failing_once(pool: &PgPool, point: Failpoint) {
     let admission = admit_at(&gate, &who, &id, now).await.expect("admitted");
     let used = usage(40, 12);
     let cost = actual(&admission, &used);
-    let failpoints = Failpoints::once(&[point]);
     let (sink, writer) = ledger_with_failpoints(
         PgStore::from_pool(pool.clone()),
         16,
@@ -69,7 +74,7 @@ async fn settle_failing_once(pool: &PgPool, point: Failpoint) {
     writer.finish(Duration::from_secs(5)).await;
 
     // Assert: one settle at the real cost, the counter moved to it once.
-    assert!(failpoints.all_fired(), "{point:?} never reached");
+    assert!(failpoints.all_fired(), "{failpoints:?} never reached");
     let settles: Vec<(i64, String)> = sqlx::query_as(
         "SELECT amount_micros, outcome FROM ledger_entries
          WHERE request_id = $1 AND kind = 'settle'",
@@ -78,11 +83,15 @@ async fn settle_failing_once(pool: &PgPool, point: Failpoint) {
     .fetch_all(pool)
     .await
     .expect("settles");
-    assert_eq!(settles, vec![(cost, "completed".to_owned())], "{point:?}");
+    assert_eq!(
+        settles,
+        vec![(cost, "completed".to_owned())],
+        "{failpoints:?}"
+    );
     assert_eq!(
         spent_on(pool, &who, now).await.map(|(micros, _)| micros),
         Some(cost),
-        "{point:?}: the counter moved other than once"
+        "{failpoints:?}: the counter moved other than once"
     );
 }
 
@@ -116,6 +125,33 @@ async fn a_settlement_whose_commit_answer_was_lost_counts_once(pool: PgPool) {
     // The commit applied: the retry finds the settle written and moves
     // nothing.
     settle_failing_once(&pool, Failpoint::SettleCommitAnswerLost).await;
+}
+
+#[sqlx::test]
+async fn a_settlement_whose_answer_was_lost_then_whose_retry_failed_counts_once(pool: PgPool) {
+    // Two failures in a row of one settlement: the commit applies and its
+    // answer is lost, then the retry dies before its insert can find it.
+    settle_failing(
+        &pool,
+        Failpoints::in_order(&[Failpoint::SettleCommitAnswerLost, Failpoint::SettleInsert]),
+    )
+    .await;
+}
+
+#[sqlx::test]
+async fn a_settlement_failing_three_times_in_a_row_counts_once(pool: PgPool) {
+    // The first commit never leaves (rolled back), the retry's applies and
+    // its answer is lost, and the next retry dies at `BEGIN`; the one after
+    // finds the settle written and moves nothing.
+    settle_failing(
+        &pool,
+        Failpoints::in_order(&[
+            Failpoint::SettleCommitUnsent,
+            Failpoint::SettleCommitAnswerLost,
+            Failpoint::SettleBegin,
+        ]),
+    )
+    .await;
 }
 
 #[sqlx::test]
@@ -157,6 +193,23 @@ async fn a_loose_settlement_failing_at_its_reserve_is_retried_and_written_once(p
     );
 }
 
+/// Waits until the writer has taken every queued settlement: they were all
+/// queued before it ran (`#[sqlx::test]`'s runtime has one thread and
+/// `record` never yields), so it took them as one batch, which now waits on
+/// the held counters. No timer: a slow machine waits longer, never fails.
+/// If the writer ever took fewer, the batch's point would go unreached and
+/// `all_fired` fails loudly, never falsely green.
+async fn until_taken(outage: &Outage) {
+    let deadline = tokio::time::Instant::now() + LANDS_WITHIN;
+    while outage.stats().settle_queued > 0 {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "the writer never took the queued settlements"
+        );
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+}
+
 /// Settlements queued together, so the writer batches them.
 const QUEUED: usize = 12;
 
@@ -178,21 +231,22 @@ async fn batch_failing_once(pool: &PgPool, point: Failpoint) {
     }
     let cost = actual(&tickets[0].1, &usage(40, 12));
     let failpoints = Failpoints::once(&[point]);
+    let outage = fresh_outage();
     let (sink, writer) = ledger_with_failpoints(
         PgStore::from_pool(pool.clone()),
         64,
-        fresh_outage(),
+        Arc::clone(&outage),
         TIMING,
         failpoints.clone(),
     );
     let held = hold_counters(pool, &who).await;
 
-    // Act: the first write waits on the held counters while the rest
-    // queue behind it, then go as one batch.
+    // Act: all queue, the writer takes them as one batch, which waits on
+    // the held counters until they are released.
     for (id, ticket) in tickets {
         sink.record(completed(&who, &id, ticket, usage(40, 12)));
     }
-    tokio::time::sleep(HOLD_FOR).await;
+    until_taken(&outage).await;
     held.commit().await.expect("release");
     until_settled(pool, QUEUED as i64).await;
     drop(sink);
