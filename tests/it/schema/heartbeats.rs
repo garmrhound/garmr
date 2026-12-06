@@ -87,7 +87,8 @@ async fn a_heartbeats_window_is_never_negative(pool: PgPool) {
 
 #[sqlx::test]
 async fn a_heartbeat_without_a_window_is_a_gateway_from_before_claims(pool: PgPool) {
-    // Act: v0.1.0 and slice 2 write no window.
+    // Act: a gateway that writes heartbeats but predates claims writes no
+    // window (v0.1.0 writes no heartbeat at all).
     let result = sqlx::query("INSERT INTO gateway_heartbeats (gateway_id) VALUES ($1)")
         .bind(Uuid::new_v4())
         .execute(&pool)
