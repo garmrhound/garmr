@@ -7,7 +7,7 @@ How much latency Garmr adds to a request, measured so anyone can rerun it. The P
 | `loose` (soft cap: refuse only a used-up budget) | under 10 ms |
 | `strict` (hard cap: a durable reservation in Postgres before sending) | under 50 ms |
 
-**Changed 2026-11-17.** The targets were raised on 2026-11-17 from 5 ms (soft cap) and 20 ms (hard cap), because the gateway's overhead is small against LLM call times (the PRD's Success Metrics). The results below are unchanged; their Target and Met columns, and the notes under them, now judge them against the new targets.
+**Changed 2026-11-17.** The targets were raised on 2026-11-17 from 5 ms (soft cap) and 20 ms (hard cap), because the gateway's overhead is small against LLM call times (the PRD's Success Metrics). The results taken before that day are unchanged; their Target and Met columns, and the notes under them, now judge them against the new targets.
 
 This is not a CI gate yet: milestone 5 adds one.
 
@@ -89,7 +89,7 @@ No request failed in any run. The stub's own p99 was 1.8 to 3.0 ms.
 - **Ephemeral mode adds about 0.4 to 0.5 ms at p50** here. On two shared cores the gateway's work competes with the client and the stub; the ranges show how much that moves the p99.
 - **This is one small machine.** It shows the targets met there, not how Garmr runs on yours: rerun it on your own hardware.
 
-**The stub fix.** Until this run, `scripts/stub-upstream.py` wrote each answer's headers and body in two writes with Nagle's algorithm on. On Linux the body then waited for the client's delayed acknowledgement, about 40 ms per answer (macOS does not show it). Every request to the stub took about 44 ms, so each durable strict measurement took 68 s instead of 7 s, and the gateway saw about a tenth of the load: under `strict` its requests rarely queued on the same counter rows, which is most of what the hard cap's p99 measures. The stub now turns Nagle's algorithm off (`TCP_NODELAY`). The one run taken before the fix, at the same commit and on the same machine, is kept as `stalled-stub.jsonl` beside the others: its stub p50 was 44.0 ms and its durable strict p99 overhead 6.5 ms, against 17.1 ms with the fix. Earlier sandbox runs of the same kind, never published, had the same flaw. The [gateway audit](audit.md)'s runs of 2026-11-30 used the stub before the fix.
+**The stub fix.** Until this run, `scripts/stub-upstream.py` wrote each answer's headers and body in two writes with Nagle's algorithm on. On Linux the body then waited for the client's delayed acknowledgement, about 40 ms per answer (macOS does not show it). Every request to the stub took about 44 ms, so each durable strict measurement took 68 s instead of 7 s, and the gateway saw about a tenth of the load: under `strict` its requests rarely queued on the same counter rows, which is most of what the hard cap's p99 measures. The stub now turns Nagle's algorithm off (`TCP_NODELAY`). The one run taken before the fix, at the same commit and on the same machine, is kept as `stalled-stub.jsonl` beside the others: its stub p50 was 44.0 ms and its durable strict p99 overhead 6.5 ms for Messages and 8.4 ms for Chat, against 17.1 and 17.2 ms with the fix. Earlier sandbox runs of the same kind, never published, had the same flaw. The [gateway audit](audit.md)'s runs of 2026-11-30 used the stub before the fix.
 
 ### 2026-12-04, one org's hard-cap admissions per second, `two_zone_strict` off (default) and with two_zone_strict on, on its branch (5a slice 3), sandbox, three runs
 
