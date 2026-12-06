@@ -271,9 +271,17 @@ case "$mode" in
     # The pull first, with an empty Docker config, so a registry login on
     # this machine can't make a private image look public. Not a README
     # line (its docker run pulls), so not counted, but inside the time.
+    # The whole form runs under it, pinned to the daemon the current Docker
+    # context names (an empty config forgets the context), so the run
+    # can't pull again with credentials either.
     image="${RELEASE_IMAGE[0]##* }"
+    if [[ -z "${DOCKER_HOST:-}" ]]; then
+      DOCKER_HOST="$(docker context inspect --format '{{.Endpoints.docker.Host}}')"
+      export DOCKER_HOST
+    fi
     mkdir -m 700 "$work/docker-config"
-    DOCKER_CONFIG="$work/docker-config" docker pull --quiet "$image" >/dev/null \
+    export DOCKER_CONFIG="$work/docker-config"
+    docker pull --quiet "$image" >/dev/null \
       || fail "docker pull $image with no login failed: is the package public?"
     start_stub
     write_config
