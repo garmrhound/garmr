@@ -11,7 +11,7 @@ Garmr is an LLM gateway in one small container, written in Rust. It gives each m
 
 Its aim is **dollar caps that hold when many requests arrive at once, and recorded cost that matches the provider's invoice.** What the tests show so far, against a stub provider and a fixed price table (the [gateway audit](docs/audit.md), two runs at a public commit, raw results committed):
 
-- **The hard cap held under a burst.** 200 requests at once against a $1.00 cap spent at most 0.999 times the cap as Garmr counted it, and at most 0.78 times in true cost, in every scenario of both runs. The audit's bound is 1.05 times. The soft cap doesn't bound a burst, by design: it let 3.6 to 26 times the cap through, and how much depends on how fast settlements land, so the audit reports it for both runs rather than bounding it.
+- **The hard cap held under a burst.** 200 requests at once against a $1.00 cap spent at most 0.94 times the cap as Garmr counted it, and at most 0.91 times in true cost, in every scenario of both runs. The audit's bound is 1.05 times. The soft cap doesn't bound a burst, by design: it let 3.6 to 26 times the cap through, and how much depends on how fast settlements land, so the audit reports it for both runs rather than bounding it.
 - **Settlement is exact where the provider reports usage.** In the cache-heavy, reasoning and over-estimate workloads, every request (12,000 a run) was recorded at its true cost to the micro-dollar, cached and reasoning tokens included.
 - **Missing usage is never charged low.** A stream that ends without its usage is flagged and charged at least its true cost.
 
