@@ -126,3 +126,80 @@ async fn a_gateways_claims_go_with_its_heartbeat(pool: PgPool) {
         .expect("count");
     assert_eq!(left, 0);
 }
+
+/// Inserts one claim with the given subject kind and period.
+async fn insert_claim_as(
+    pool: &PgPool,
+    gateway: Uuid,
+    subject_kind: &str,
+    period: &str,
+) -> Result<sqlx::postgres::PgQueryResult, sqlx::Error> {
+    sqlx::query(
+        "INSERT INTO budget_claims (gateway_id, subject_kind, subject_id, period, period_start,
+                                    claim_micros)
+         VALUES ($1, $2, $3, $4, '2026-11-30', 1)",
+    )
+    .bind(gateway)
+    .bind(subject_kind)
+    .bind(Uuid::new_v4())
+    .bind(period)
+    .execute(pool)
+    .await
+}
+
+#[sqlx::test]
+async fn a_claim_names_a_subject_kind_the_counters_know(pool: PgPool) {
+    // Arrange
+    let (gateway, _) = claimable(&pool).await;
+
+    // Act
+    let known = insert_claim_as(&pool, gateway, "membership", "weekly").await;
+    let unknown = insert_claim_as(&pool, gateway, "developer", "weekly").await;
+
+    // Assert
+    known.expect("membership is a counter's subject kind");
+    assert_violates(
+        unknown,
+        CHECK,
+        "budget_claims_subject_kind_known",
+        "unknown subject kind",
+    );
+}
+
+#[sqlx::test]
+async fn a_claim_names_a_period_the_counters_know(pool: PgPool) {
+    // Arrange
+    let (gateway, _) = claimable(&pool).await;
+
+    // Act
+    let known = insert_claim_as(&pool, gateway, "team", "monthly").await;
+    let unknown = insert_claim_as(&pool, gateway, "team", "hourly").await;
+
+    // Assert
+    known.expect("monthly is a counter's period");
+    assert_violates(
+        unknown,
+        CHECK,
+        "budget_claims_period_known",
+        "unknown period",
+    );
+}
+
+#[sqlx::test]
+async fn claims_are_found_by_their_counter(pool: PgPool) {
+    // Act
+    let index: Option<String> = sqlx::query_scalar(
+        "SELECT indexdef FROM pg_indexes
+         WHERE tablename = 'budget_claims' AND indexname = 'budget_claims_by_counter'",
+    )
+    .fetch_optional(&pool)
+    .await
+    .expect("read the index");
+
+    // Assert
+    let index = index.expect("every claim and near-zone admission sums by counter");
+    assert!(
+        index.contains("(subject_kind, subject_id, period, period_start)"),
+        "{index}"
+    );
+}
