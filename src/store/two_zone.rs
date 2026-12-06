@@ -80,11 +80,13 @@ pub struct TwoZone {
     state: Mutex<State>,
     /// The "rest wait for the next one" warning, at most one per wall-clock minute.
     cut_short: LogThrottle,
-    /// The claim and release failure warnings, together at most one per
-    /// wall-clock minute (with how many were left out): with Postgres
-    /// failing they would otherwise be one line per budget per pass. The
-    /// metrics count every failure.
+    /// The claim failure warnings, at most one per wall-clock minute (with
+    /// how many were left out): with Postgres failing they would otherwise
+    /// be one line per budget per pass. The metrics count every failure.
     claim_warnings: LogThrottle,
+    /// The release failure warnings, throttled apart from the claims', so a
+    /// steady claim failure never hides them.
+    release_warnings: LogThrottle,
 }
 
 #[derive(Debug, Default)]
@@ -132,6 +134,7 @@ impl TwoZone {
             state: Mutex::new(State::default()),
             cut_short: LogThrottle::per(CUT_SHORT_LOG_SECS),
             claim_warnings: LogThrottle::per(CUT_SHORT_LOG_SECS),
+            release_warnings: LogThrottle::per(CUT_SHORT_LOG_SECS),
         })
     }
 
@@ -339,6 +342,16 @@ impl TwoZone {
                 }
                 break;
             }
+            // A cap that changed with no reload (a version scheduled with
+            // `effective_from` taking force, a budget gone to alert or its
+            // period ended) voids the claim sized on the old one, so its
+            // row is rewritten or released even if no request comes.
+            let sized = self.state().sized_on.get(&key).copied();
+            if sized.is_some_and(|sized| {
+                limit_now(cache, &identity, key).map(|limit| Cap::from(&limit)) != Some(sized)
+            }) {
+                self.zone.void(key);
+            }
             let renewal = if asked {
                 self.zone.begin_renewal(key, now, self.interval)
             } else {
@@ -380,17 +393,19 @@ impl TwoZone {
                 // no claim. Its row, if any, goes; failing that, the sweep
                 // tries again.
                 None => {
+                    // Nothing is sized on it now: no claim to compare.
+                    self.state().sized_on.remove(&key);
                     match tokio::time::timeout_at(deadline.into(), claims.release(key)).await {
                         Ok(Ok(())) => {}
                         Ok(Err(error)) => {
                             self.zone.release_failed();
-                            if let Some(suppressed) = self.claim_warnings.allow() {
+                            if let Some(suppressed) = self.release_warnings.allow() {
                                 tracing::warn!(%error, suppressed_since_last = suppressed, "cannot release a budget claim");
                             }
                         }
                         Err(_) => {
                             self.zone.release_failed();
-                            if let Some(suppressed) = self.claim_warnings.allow() {
+                            if let Some(suppressed) = self.release_warnings.allow() {
                                 tracing::warn!(
                                     suppressed_since_last = suppressed,
                                     "cannot release a budget claim in time"
@@ -416,14 +431,14 @@ impl TwoZone {
                     Ok(Ok(())) => true,
                     Ok(Err(error)) => {
                         self.zone.release_failed();
-                        if let Some(suppressed) = self.claim_warnings.allow() {
+                        if let Some(suppressed) = self.release_warnings.allow() {
                             tracing::warn!(%error, suppressed_since_last = suppressed, "cannot release a budget claim; trying again later");
                         }
                         false
                     }
                     Err(_) => {
                         self.zone.release_failed();
-                        if let Some(suppressed) = self.claim_warnings.allow() {
+                        if let Some(suppressed) = self.release_warnings.allow() {
                             tracing::warn!(
                                 suppressed_since_last = suppressed,
                                 "cannot release a budget claim in time; trying again later"

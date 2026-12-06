@@ -379,6 +379,51 @@ async fn a_scheduled_lower_cap_sends_its_budget_to_postgres_without_a_reload(poo
     assert!(gw.admit().await.far_zone, "claimed again on $500");
 }
 
+/// What this gateway's one claim holds, in micro-USD.
+async fn claimed_micros(pool: &PgPool) -> i64 {
+    sqlx::query_scalar("SELECT claim_micros FROM budget_claims")
+        .fetch_one(pool)
+        .await
+        .expect("one claim")
+}
+
+#[sqlx::test]
+async fn a_scheduled_lower_cap_rewrites_a_claim_with_holds_open_unasked(pool: PgPool) {
+    // Arrange: #49's review, LOW 7 and its follow-up. A hold admitted from
+    // memory stays open; the $1,000 cap drops to $500 on schedule, and no
+    // request comes after it.
+    let gw = gateway(&pool).await;
+    let takes_force = OffsetDateTime::now_utc() + SCHEDULED_IN;
+    let mut conn = conn(&pool).await;
+    admin::create_budget(
+        &mut conn,
+        &ctx(),
+        NewBudget {
+            org_id: gw.who.org_id,
+            target: BudgetTarget::Org,
+            period: Period::Daily,
+            limit: BudgetLimit::new(Some(Micros::new(500_000_000)), None).expect("limit"),
+            effective_from: Some(takes_force),
+        },
+    )
+    .await
+    .expect("scheduled budget");
+    reload_then_open(&pool, &gw).await;
+    assert!(gw.admit().await.far_zone, "a hold left open");
+    gw.keep_fresh_until(takes_force).await;
+    let before = claimed_micros(&pool).await;
+
+    // Act: a pass with no request since the cap changed.
+    gw.pass().await;
+
+    // Assert: the row is sized on $500 now, not left on $1,000 until a
+    // request asks or the hold settles.
+    let after = claimed_micros(&pool).await;
+    // A claim takes a quarter of the headroom with one gateway live.
+    assert!(before > 200_000_000, "sized on $1,000: {before}");
+    assert!(after < 150_000_000, "sized on $500: {after}");
+}
+
 #[sqlx::test]
 async fn a_scheduled_move_to_alert_sends_its_budget_to_postgres_without_a_reload(pool: PgPool) {
     // Arrange

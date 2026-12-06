@@ -743,10 +743,15 @@ Only one instance is tested; leases and tested scale-out come in milestone 7. Se
         annotations:
           summary: "{{ $labels.instance }}'s far zone has been closed for 5 minutes with the store up: every hard-cap request takes the Postgres path (a late resync, or a heartbeat without a window on the database)"
       - alert: GarmrClaimWritesFailing
-        expr: increase(garmr_budget_claim_failures_total[10m]) > 0 or increase(garmr_budget_claim_release_failures_total[10m]) > 0
+        expr: rate(garmr_budget_claim_failures_total[10m]) > 1
+        for: 15m
+        annotations:
+          summary: "{{ $labels.instance }} keeps failing to write budget claims; those budgets take the Postgres path"
+      - alert: GarmrClaimReleasesFailing
+        expr: increase(garmr_budget_claim_release_failures_total[10m]) > 0
         for: 10m
         annotations:
-          summary: "{{ $labels.instance }} keeps failing to write or release budget claims; those budgets take the Postgres path"
+          summary: "{{ $labels.instance }} keeps failing to release budget claims; the others count that room against each cap"
       - alert: GarmrFarZoneUnsettledGrowing
         expr: garmr_far_zone_unsettled_requests > 0 and deriv(garmr_far_zone_unsettled_requests[30m]) > 0
         for: 30m
@@ -754,7 +759,7 @@ Only one instance is tested; leases and tested scale-out come in milestone 7. Se
           summary: "{{ $labels.instance }}'s requests admitted from memory keep waiting for their settlements; see the settlement metrics"
 ```
 
-A closed far zone or failing claims cost latency, not budget: those requests go through Postgres as they do with the switch off.
+A closed far zone or failing claims cost latency, not budget: those requests go through Postgres as they do with the switch off. Claims cut short at a pass's deadline count as failures, so a few under steady contention are expected; the threshold above is a starting point. After a reload, or a cap that changes on schedule, each budget with requests admitted from memory still unsettled has its claim rewritten on the next pass, even if no request uses it, so that claim reflects the cap in force.
 
 ## Container build
 

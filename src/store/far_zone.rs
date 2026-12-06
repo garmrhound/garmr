@@ -142,12 +142,14 @@ struct Allowance {
     /// Whether Postgres may hold a row for this budget: a claim was begun.
     may_have_row: bool,
     admitted_since_write: bool,
-    /// Whether its row may have been sized before a reload or a cap change
-    /// while requests it admitted are still unsettled: rewrite it on the
-    /// next pass even if unused, so a row with no value in a measure since
+    /// Whether its row may have been sized on a cap no longer in force (a
+    /// reload, or [`void`](FarZone::void) for a cap that changed) while
+    /// requests it admitted are still unsettled: rewrite it on the next
+    /// pass even if unused, so a row with no value in a measure since
     /// capped doesn't refuse the near zone until the holds settle. Cleared
-    /// by a renewal begun after the void; an idle budget's row is deleted
-    /// by the sweep instead.
+    /// when a renewal begins, set again if that rewrite fails; an idle
+    /// budget's row is deleted by the sweep instead. A fence alone sets
+    /// nothing: it changes no cap.
     rewrite_due: bool,
     /// When a claim was last asked for (written or not).
     attempted_at: Option<Instant>,
@@ -224,6 +226,8 @@ pub struct Renewal {
     key: BudgetKey,
     held: Held,
     generation: u64,
+    /// Begun to rewrite a row sized on a cap no longer in force.
+    rewrite: bool,
 }
 
 impl Renewal {
@@ -416,12 +420,13 @@ impl FarZone {
         budget.renewing = true;
         budget.may_have_row = true;
         budget.attempted_at = Some(now);
-        // A void from here on (its generation bumped) marks it again.
-        budget.rewrite_due = false;
+        // A void from here on marks it again; a failure, below, too.
+        let rewrite = std::mem::take(&mut budget.rewrite_due);
         Some(Renewal {
             key,
             held: budget.held,
             generation,
+            rewrite,
         })
     }
 
@@ -442,6 +447,8 @@ impl FarZone {
         };
         budget.renewing = false;
         budget.admitted_since_write = false;
+        // A failed rewrite rolled back: the old row stays as it was.
+        budget.rewrite_due |= renewal.rewrite && matches!(outcome, ClaimOutcome::Failed);
         budget.claim = match outcome {
             ClaimOutcome::Written(claim) if current && claim.open => {
                 let limits = Limits {
@@ -504,7 +511,7 @@ impl FarZone {
     pub fn fence(&self) {
         let mut inner = self.lock();
         inner.unfenced = false;
-        Self::void_all(&mut inner);
+        Self::void_all(&mut inner, false);
     }
 
     /// Opens the far zone. The caller's contract: a resync has just
@@ -519,7 +526,7 @@ impl FarZone {
     /// zone: after a reload, so no budget is admitted past a cap added or
     /// lowered since its claim was written.
     pub fn close_all(&self) {
-        Self::void_all(&mut self.lock());
+        Self::void_all(&mut self.lock(), true);
     }
 
     /// Voids `key`'s claim (not a renewal in flight, which opens only on
@@ -535,12 +542,14 @@ impl FarZone {
         }
     }
 
-    fn void_all(inner: &mut Inner) {
+    /// Voids every claim; `rewrite`: the caps may have changed, so a row
+    /// with holds open is rewritten even unused.
+    fn void_all(inner: &mut Inner, rewrite: bool) {
         inner.generation = inner.generation.wrapping_add(1);
         for budget in inner.budgets.values_mut() {
             budget.claim = None;
             budget.attempted_at = None;
-            budget.rewrite_due |= budget.may_have_row;
+            budget.rewrite_due |= rewrite && budget.may_have_row;
         }
     }
 
@@ -1172,6 +1181,52 @@ mod tests {
 
         // Assert
         assert!(again.is_some(), "the row may still hold the old cap");
+    }
+
+    #[test]
+    fn a_failed_rewrite_is_tried_again() {
+        // Arrange: a reload marks a budget with holds open for a rewrite.
+        let start = Instant::now();
+        let zone = open_zone();
+        claimed(&zone, key(1), 100, start);
+        let _open = zone.try_admit(&[key(1)], usd(30)).expect("fits");
+        let used = zone
+            .begin_renewal_if_used(key(1), start + INTERVAL, INTERVAL)
+            .expect("used since its claim");
+        zone.finish_renewal(used, ClaimOutcome::Written(claim(100)));
+        zone.close_all();
+        let rewrite = zone
+            .begin_renewal_if_used(key(1), start + 2 * INTERVAL, INTERVAL)
+            .expect("due for a rewrite");
+
+        // Act: the claim's transaction fails; the old row stays.
+        zone.finish_renewal(rewrite, ClaimOutcome::Failed);
+        let again = zone.begin_renewal_if_used(key(1), start + 3 * INTERVAL, INTERVAL);
+
+        // Assert
+        assert!(again.is_some(), "the old row may still be unbounded");
+    }
+
+    #[test]
+    fn a_fence_alone_does_not_rewrite_rows() {
+        // Arrange: a fence voids claims Postgres may have deleted; it
+        // changes no cap, so an unused budget waits to be asked for.
+        let start = Instant::now();
+        let zone = open_zone();
+        claimed(&zone, key(1), 100, start);
+        let _open = zone.try_admit(&[key(1)], usd(30)).expect("fits");
+        let used = zone
+            .begin_renewal_if_used(key(1), start + INTERVAL, INTERVAL)
+            .expect("used since its claim");
+        zone.finish_renewal(used, ClaimOutcome::Written(claim(100)));
+
+        // Act
+        zone.fence();
+        zone.unfence();
+        let unasked = zone.begin_renewal_if_used(key(1), start + 2 * INTERVAL, INTERVAL);
+
+        // Assert
+        assert!(unasked.is_none());
     }
 
     #[test]
