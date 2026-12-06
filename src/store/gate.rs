@@ -326,11 +326,20 @@ impl PgBudgetGate {
             admission: admission.clone(),
         });
         let enforcement = admission.enforcement;
+        // This gateway's far-zone holds still open: the in-memory counters
+        // don't count them until their settlements are written, and with
+        // Postgres away nothing else here does (#49's review, LOW 12).
+        let far_holds = self.two_zone.as_ref().map_or_else(Vec::new, |two_zone| {
+            two_zone.own_holds(request.identity, &check.limits, request.started_at)
+        });
         let Judged { over_limit, view } = match counted {
-            Counted::No => self.outage.admit(check, enforcement, charge, hold)?,
-            Counted::Yes => self
+            Counted::No => self
                 .outage
-                .admit_counted(check, enforcement, charge, hold)?,
+                .admit(check, enforcement, charge, hold, &far_holds)?,
+            Counted::Yes => {
+                self.outage
+                    .admit_counted(check, enforcement, charge, hold, &far_holds)?
+            }
         };
         Ok(Admission {
             over_limit,

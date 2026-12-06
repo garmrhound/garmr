@@ -16,6 +16,7 @@ mod resync;
 mod settle_failpoints;
 mod three_gateways;
 mod two_zone;
+mod two_zone_edges;
 mod unpriced;
 
 use std::{sync::Arc, time::Duration};

@@ -54,6 +54,7 @@ use super::{
     PgStore,
     backlog::{Backlog, Slot},
     check::{Charge, Check, Judged},
+    claims::Held,
     counters::{CounterKey, Counters, Spent, SpentBy},
     far_zone::FarZone,
     ledger::Pending,
@@ -708,16 +709,20 @@ impl Outage {
 
     /// Admits a request from memory: if the buffer has room for its writes
     /// (a strict `hold` and the later settlement), judges it against the
-    /// in-memory counters and holds `charge` there. Returns whether an
-    /// `alert` limit was passed and what is left once `charge` is held.
+    /// in-memory counters plus `far_holds` (this gateway's unsettled
+    /// far-zone holds on the request's budgets, which those counters never
+    /// count until their settlements are written) and holds `charge` there.
+    /// Returns whether an `alert` limit was passed and what is left once
+    /// `charge` is held, the far-zone holds counted as spent.
     pub(super) fn admit(
         &self,
         check: &Check,
         enforcement: Enforcement,
         charge: Charge,
         hold: Option<OutageHold>,
+        far_holds: &[((Uuid, Period), Held)],
     ) -> Result<Judged, AdmitError> {
-        self.admit_from_memory(check, enforcement, charge, hold, Counted::No)
+        self.admit_from_memory(check, enforcement, charge, hold, far_holds, Counted::No)
     }
 
     /// As [`Self::admit`], for a request whose `charge` the in-memory
@@ -730,8 +735,9 @@ impl Outage {
         enforcement: Enforcement,
         charge: Charge,
         hold: Option<OutageHold>,
+        far_holds: &[((Uuid, Period), Held)],
     ) -> Result<Judged, AdmitError> {
-        self.admit_from_memory(check, enforcement, charge, hold, Counted::Yes)
+        self.admit_from_memory(check, enforcement, charge, hold, far_holds, Counted::Yes)
     }
 
     fn admit_from_memory(
@@ -740,6 +746,7 @@ impl Outage {
         enforcement: Enforcement,
         charge: Charge,
         hold: Option<OutageHold>,
+        far_holds: &[((Uuid, Period), Held)],
         counted: Counted,
     ) -> Result<Judged, AdmitError> {
         let mut inner = self.lock();
@@ -764,6 +771,9 @@ impl Outage {
             Counted::Yes => spent.without(micros, tokens),
             Counted::No => spent,
         };
+        // Added after `without`, so a mirror that lacks the counted charge
+        // (a resync replaced it) never takes it out of the far-zone holds.
+        let spent = spent.with_held(far_holds.iter().copied());
         let judged = check.assess(enforcement, charge, &spent)?;
         let over_limit = judged.over_limit;
         if counted == Counted::No {
@@ -971,6 +981,54 @@ mod tests {
         );
     }
 
+    #[test]
+    fn an_outage_admission_counts_the_far_zones_open_holds() {
+        // Arrange: a $1 daily budget, $0.70 of it held from memory in the
+        // far zone and not yet settled, so not in the in-memory counters.
+        let outage = Outage::new(64);
+        outage.mark_down(&"down");
+        let far_holds = [(
+            (alice().membership_id, Period::Daily),
+            Held {
+                micros: 700_000,
+                tokens: 0,
+            },
+        )];
+
+        // Act
+        let refused = outage.admit(
+            &check(1),
+            Enforcement::Strict,
+            charge(400_000),
+            Some(hold(ticket(400_000, true))),
+            &far_holds,
+        );
+        let fits = outage.admit(
+            &check(1),
+            Enforcement::Strict,
+            charge(300_000),
+            Some(hold(ticket(300_000, true))),
+            &far_holds,
+        );
+
+        // Assert: judged with the far-zone holds, which are never added to
+        // the counters themselves.
+        assert!(
+            matches!(refused, Err(AdmitError::Exhausted { .. })),
+            "{refused:?}"
+        );
+        let left = fits.expect("fits beside the far-zone holds").view;
+        assert_eq!(daily_spent(&outage), 300_000, "only its own hold counted");
+        assert_eq!(
+            left.tightest_usd()
+                .expect("a dollar budget")
+                .remaining
+                .get(),
+            0,
+            "the far-zone holds show as spent"
+        );
+    }
+
     fn counters() -> Counters {
         Counters::of(&alice(), PeriodStarts::at(AT))
     }
@@ -1087,6 +1145,7 @@ mod tests {
                 Enforcement::Strict,
                 charge(400_000),
                 Some(hold(ticket(400_000, true))),
+                &[],
             )
         };
 
@@ -1117,6 +1176,7 @@ mod tests {
             Enforcement::Strict,
             charge(600_000),
             Some(hold(ticket(600_000, true))),
+            &[],
         );
 
         // Assert
@@ -1140,6 +1200,7 @@ mod tests {
             Enforcement::Strict,
             charge(600_000),
             Some(hold(ticket(600_000, true))),
+            &[],
         );
 
         // Assert: Postgres may hold it, so memory keeps counting it.
@@ -1178,6 +1239,7 @@ mod tests {
             Enforcement::Strict,
             held,
             Some(hold(ticket(600_000, true))),
+            &[],
         );
 
         // Assert: judged against what was spent before it, counted once.
@@ -1198,6 +1260,7 @@ mod tests {
                 Enforcement::Strict,
                 charge(400_000),
                 Some(hold(ticket(400_000, true))),
+                &[],
             )
             .expect("fits");
         outage.counted(&counters(), 600_000, 0);
@@ -1208,6 +1271,7 @@ mod tests {
             Enforcement::Strict,
             charge(600_000),
             Some(hold(ticket(600_000, true))),
+            &[],
         );
 
         // Assert
@@ -1232,7 +1296,7 @@ mod tests {
             },
         )]);
         outage.mark_down(&"down");
-        let admit = || outage.admit(&check(1), Enforcement::Loose, Charge::NOTHING, None);
+        let admit = || outage.admit(&check(1), Enforcement::Loose, Charge::NOTHING, None, &[]);
 
         // Act
         let before = admit();
@@ -1258,12 +1322,13 @@ mod tests {
                 Enforcement::Strict,
                 charge(n),
                 Some(hold(ticket(n, true))),
+                &[],
             )
         };
         let first = strict(1);
         let second = strict(1);
-        let loose = outage.admit(&check(100), Enforcement::Loose, Charge::NOTHING, None);
-        let full = outage.admit(&check(100), Enforcement::Loose, Charge::NOTHING, None);
+        let loose = outage.admit(&check(100), Enforcement::Loose, Charge::NOTHING, None, &[]);
+        let full = outage.admit(&check(100), Enforcement::Loose, Charge::NOTHING, None, &[]);
 
         // Assert
         assert_eq!(first.map(|judged| judged.over_limit), Ok(false));
@@ -1288,6 +1353,7 @@ mod tests {
                 Enforcement::Strict,
                 charge(400_000),
                 Some(hold(admitted.clone())),
+                &[],
             )
             .unwrap();
 
@@ -1306,7 +1372,7 @@ mod tests {
         let outage = Outage::new(MIN_OUTAGE_BUFFER);
         outage.mark_down(&"down");
         outage
-            .admit(&check(1), Enforcement::Loose, Charge::NOTHING, None)
+            .admit(&check(1), Enforcement::Loose, Charge::NOTHING, None, &[])
             .unwrap();
         outage.buffer(pending(ticket(0, false), 5), None).unwrap();
 
@@ -1435,7 +1501,7 @@ mod tests {
         outage.mark_down(&"down");
         let admitted = ticket(0, true);
         outage
-            .admit(&check(1), Enforcement::Loose, Charge::NOTHING, None)
+            .admit(&check(1), Enforcement::Loose, Charge::NOTHING, None, &[])
             .unwrap();
         let kept = outage.kept_slots();
 
@@ -1723,6 +1789,7 @@ mod tests {
                 Enforcement::Strict,
                 charge(7),
                 Some(hold(ticket(7, true))),
+                &[],
             )
             .expect("admitted from memory");
         outage.recovering();
