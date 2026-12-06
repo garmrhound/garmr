@@ -48,7 +48,7 @@ use super::{
     fault,
     gate::write_hold,
     ledger::{Pending, lost, write},
-    outage::{Buffered, Health, Outage},
+    outage::{Buffered, Health, Outage, ResyncMark},
     probe,
     timing::{CUT_MARGIN, WriterTiming},
 };
@@ -309,7 +309,7 @@ impl Writer {
         self.queued.fetch_sub(batch.len(), Ordering::SeqCst);
         if batch.len() == 1 {
             for pending in batch {
-                self.settle_one(pending, false).await;
+                self.settle_one(pending, None).await;
             }
             return;
         }
@@ -317,7 +317,7 @@ impl Writer {
             .into_iter()
             .partition(|pending| self.must_buffer(pending));
         for pending in held_back {
-            self.buffer(pending);
+            self.buffer(pending, None);
         }
         if !direct.is_empty() {
             self.settle_batch(direct).await;
@@ -374,7 +374,7 @@ impl Writer {
                     "a batch of settlements was refused; writing them one by one"
                 );
                 self.outage.event(Metric::BatchFallback);
-                self.settle_each(batch, false).await;
+                self.settle_each(batch, None).await;
             }
             Err(failure) => {
                 // A timeout or lost connection. If the store is down, the
@@ -384,7 +384,7 @@ impl Writer {
                 if failure.fault() == Fault::Down || !self.probe().await {
                     self.outage.mark_down(&failure);
                     for pending in batch {
-                        self.buffer(pending);
+                        self.buffer(pending, Some(mark));
                     }
                 } else {
                     tracing::warn!(
@@ -393,7 +393,7 @@ impl Writer {
                         "a batch of settlements timed out; writing them one by one"
                     );
                     self.outage.event(Metric::BatchFallback);
-                    self.settle_each(batch, true).await;
+                    self.settle_each(batch, Some(mark)).await;
                 }
             }
         }
@@ -406,7 +406,7 @@ impl Writer {
         clippy::vec_box,
         reason = "the queue and the outage buffer carry boxed settlements"
     )]
-    async fn settle_each(&mut self, batch: Vec<Box<Pending>>, failed_before: bool) {
+    async fn settle_each(&mut self, batch: Vec<Box<Pending>>, attempted: Option<ResyncMark>) {
         let mut seen = HashSet::new();
         for pending in batch {
             // Out of time at shutdown: log the rest for replay by hand, as
@@ -424,18 +424,20 @@ impl Writer {
                 continue;
             }
             if seen.insert(pending.record.request_id.clone()) {
-                self.settle_one(pending, failed_before).await;
+                self.settle_one(pending, attempted).await;
             } else {
                 self.outage.release(&pending.admission);
             }
         }
     }
 
-    /// Writes one settlement, with retries. `failed_before`: an earlier
+    /// Writes one settlement, with retries. `attempted`: an earlier
+    /// attempt (a batch) may have written it already, and this is the
+    /// resync mark taken before that attempt's `COMMIT`.
     /// attempt (a batch) may have written it already.
-    async fn settle_one(&mut self, pending: Box<Pending>, failed_before: bool) {
+    async fn settle_one(&mut self, pending: Box<Pending>, attempted: Option<ResyncMark>) {
         if self.must_buffer(&pending) {
-            self.buffer(pending);
+            self.buffer(pending, attempted);
             return;
         }
         // Shutting down: one attempt, so the deadline holds.
@@ -444,10 +446,11 @@ impl Writer {
         } else {
             &RETRY_WAITS[..]
         };
-        // Taken before the first `COMMIT` is sent (see `settle_batch`).
-        let mark = self.outage.resync_mark();
+        // Taken before the first `COMMIT` is sent (see `settle_batch`): an
+        // earlier attempt's, if there was one.
+        let mark = attempted.unwrap_or_else(|| self.outage.resync_mark());
         match self
-            .write_with_retries(&pending, retries, failed_before)
+            .write_with_retries(&pending, retries, attempted.is_some())
             .await
         {
             Ok(counted) => {
@@ -472,7 +475,7 @@ impl Writer {
             Err(failure) => {
                 if failure.fault() == Fault::Down || !self.probe().await {
                     self.outage.mark_down(&failure);
-                    self.buffer(pending);
+                    self.buffer(pending, Some(mark));
                 } else {
                     // The store answers, but this write keeps timing out
                     // (a long lock, say): the replay retries it, so it
@@ -482,20 +485,24 @@ impl Writer {
                         "a settlement timed out repeatedly while the store answers; \
                          retrying it from the buffer"
                     );
-                    self.retry_later(pending);
+                    self.retry_later(pending, mark);
                 }
             }
         }
     }
 
-    fn buffer(&self, pending: Box<Pending>) {
-        if let Err(pending) = self.outage.buffer(pending) {
+    /// Buffers `pending`; `attempted`: an attempt may have written it,
+    /// with the resync mark taken before its `COMMIT`.
+    fn buffer(&self, pending: Box<Pending>, attempted: Option<ResyncMark>) {
+        if let Err(pending) = self.outage.buffer(pending, attempted) {
             lost(&self.outage, &pending, "the outage buffer is full");
         }
     }
 
-    fn retry_later(&self, pending: Box<Pending>) {
-        if let Err(pending) = self.outage.retry_later(pending) {
+    /// Keeps `pending` for the replay after attempts that may have written
+    /// it, the first after `mark`.
+    fn retry_later(&self, pending: Box<Pending>, mark: ResyncMark) {
+        if let Err(pending) = self.outage.retry_later(pending, mark) {
             lost(&self.outage, &pending, "the outage buffer is full");
         }
     }

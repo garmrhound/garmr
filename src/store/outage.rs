@@ -5,9 +5,8 @@
 //! **The in-memory counters.** Loaded for the current periods at startup,
 //! then moved by every change this gateway makes: a strict hold once its
 //! reservation commits, a settlement once it is written or buffered.
-//! Garmr runs as one instance (milestone 4 adds more), so nothing else
-//! writes the counters and the copy stays exact. Changes are added, never
-//! overwritten, so their order doesn't matter.
+//! Changes are added, never overwritten, so their order doesn't matter.
+//! Other gateways' changes arrive only through the resync below.
 //!
 //! **Resync (milestone 5a).** Several gateways share one Postgres, so
 //! each one's copy misses the others' spend. The resync task
@@ -585,7 +584,8 @@ impl Outage {
     /// may still commit after any later read, so every resync adds it again
     /// until its buffered hold is replayed or its settlement commits
     /// ([`Self::hold_written`]), or, if neither comes (refused under
-    /// `block`), until its periods end. Over-counted until then, as
+    /// `block`, refused from memory under `allow`, or a commit that timed
+    /// out while the store stayed up), until its periods end. Over-counted until then, as
     /// `docs/limitations.md` says of such a hold.
     pub(super) fn hold_unanswered(&self, ticket: HoldTicket, request_id: &str) {
         let mut inner = self.lock();
@@ -783,19 +783,37 @@ impl Outage {
     /// Buffers a settlement, flagged `during_outage`, and moves the
     /// in-memory counters by it. A request admitted during the outage uses
     /// its kept slot; any other needs a free one, or is handed back.
-    pub(super) fn buffer(&self, pending: Box<Pending>) -> Result<(), Box<Pending>> {
-        self.keep(pending, Kept::ForOutage)
+    ///
+    /// `attempted`: a write that may have committed was tried, after this
+    /// resync mark; if a resync replaced the copy since, it may already
+    /// have the settlement, so only its increases are added.
+    pub(super) fn buffer(
+        &self,
+        pending: Box<Pending>,
+        attempted: Option<ResyncMark>,
+    ) -> Result<(), Box<Pending>> {
+        self.keep(pending, Kept::ForOutage, attempted)
     }
 
     /// Buffers a settlement whose writes kept timing out while the store
     /// answered probes, so the replay writes it rather than it being lost,
     /// and moves the in-memory counters by it. Not flagged: there was no
     /// outage. Needs a free slot (or one it kept), or is handed back.
-    pub(super) fn retry_later(&self, pending: Box<Pending>) -> Result<(), Box<Pending>> {
-        self.keep(pending, Kept::ToRetry)
+    /// `mark`: as [`Self::buffer`]'s `attempted`.
+    pub(super) fn retry_later(
+        &self,
+        pending: Box<Pending>,
+        mark: ResyncMark,
+    ) -> Result<(), Box<Pending>> {
+        self.keep(pending, Kept::ToRetry, Some(mark))
     }
 
-    fn keep(&self, mut pending: Box<Pending>, kept: Kept) -> Result<(), Box<Pending>> {
+    fn keep(
+        &self,
+        mut pending: Box<Pending>,
+        kept: Kept,
+        attempted: Option<ResyncMark>,
+    ) -> Result<(), Box<Pending>> {
         let mut inner = self.lock();
         if pending.admission.during_outage {
             inner.promised = inner.promised.saturating_sub(1);
@@ -806,6 +824,10 @@ impl Outage {
             pending.settlement.flags.push(DURING_OUTAGE_FLAG);
         }
         let (micros, tokens) = pending.delta();
+        let (micros, tokens) = match attempted {
+            Some(mark) if mark.0 != inner.replaced => (micros.max(0), tokens.max(0)),
+            _ => (micros, tokens),
+        };
         inner.mirror.add(&pending.counters(), micros, tokens);
         self.push(&mut inner, Buffered::Settle(pending));
         Ok(())
@@ -1270,7 +1292,7 @@ mod tests {
             .unwrap();
 
         // Act: it cost $0.10 in the end.
-        let buffered = outage.buffer(pending(admitted, 100_000));
+        let buffered = outage.buffer(pending(admitted, 100_000), None);
 
         // Assert
         assert!(buffered.is_ok());
@@ -1286,10 +1308,10 @@ mod tests {
         outage
             .admit(&check(1), Enforcement::Loose, Charge::NOTHING, None)
             .unwrap();
-        outage.buffer(pending(ticket(0, false), 5)).unwrap();
+        outage.buffer(pending(ticket(0, false), 5), None).unwrap();
 
         // Act
-        let refused = outage.buffer(pending(ticket(0, false), 5));
+        let refused = outage.buffer(pending(ticket(0, false), 5), None);
 
         // Assert
         assert!(refused.is_err());
@@ -1303,7 +1325,7 @@ mod tests {
         outage.mark_down(&"down");
 
         // Act
-        outage.buffer(pending(ticket(0, false), 5)).unwrap();
+        outage.buffer(pending(ticket(0, false), 5), None).unwrap();
 
         // Assert
         let Some(Buffered::Settle(pending)) = outage.next() else {
@@ -1319,7 +1341,9 @@ mod tests {
         let outage = Outage::new(8);
 
         // Act
-        outage.retry_later(pending(ticket(0, false), 5)).unwrap();
+        outage
+            .retry_later(pending(ticket(0, false), 5), outage.resync_mark())
+            .unwrap();
 
         // Assert: counted in memory, written by the replay, no outage flag.
         assert_eq!(outage.health(), Health::Recovering);
@@ -1334,11 +1358,15 @@ mod tests {
     fn a_settlement_kept_to_retry_needs_a_free_slot() {
         // Arrange: room for two writes, both taken.
         let outage = Outage::new(MIN_OUTAGE_BUFFER);
-        outage.retry_later(pending(ticket(0, false), 1)).unwrap();
-        outage.retry_later(pending(ticket(0, false), 2)).unwrap();
+        outage
+            .retry_later(pending(ticket(0, false), 1), outage.resync_mark())
+            .unwrap();
+        outage
+            .retry_later(pending(ticket(0, false), 2), outage.resync_mark())
+            .unwrap();
 
         // Act
-        let refused = outage.retry_later(pending(ticket(0, false), 3));
+        let refused = outage.retry_later(pending(ticket(0, false), 3), outage.resync_mark());
 
         // Assert: handed back, and not counted.
         assert!(refused.is_err());
@@ -1363,7 +1391,7 @@ mod tests {
         // Arrange: one buffered settlement.
         let outage = Outage::new(8);
         outage.mark_down(&"down");
-        outage.buffer(pending(ticket(0, false), 5)).unwrap();
+        outage.buffer(pending(ticket(0, false), 5), None).unwrap();
 
         // Act
         outage.recovering();
@@ -1386,13 +1414,13 @@ mod tests {
         // Arrange: room for two, both taken; one is being replayed.
         let outage = Outage::new(MIN_OUTAGE_BUFFER);
         outage.mark_down(&"down");
-        outage.buffer(pending(ticket(0, false), 1)).unwrap();
-        outage.buffer(pending(ticket(0, false), 2)).unwrap();
+        outage.buffer(pending(ticket(0, false), 1), None).unwrap();
+        outage.buffer(pending(ticket(0, false), 2), None).unwrap();
         outage.recovering();
         let first = outage.next().unwrap();
 
         // Act
-        let refused = outage.buffer(pending(ticket(0, false), 3));
+        let refused = outage.buffer(pending(ticket(0, false), 3), None);
         outage.put_back(first);
 
         // Assert
@@ -1458,8 +1486,8 @@ mod tests {
         // Arrange: two buffered settlements, the first one 1 micro.
         let outage = Outage::new(8);
         outage.mark_down(&"down");
-        outage.buffer(pending(ticket(0, false), 1)).unwrap();
-        outage.buffer(pending(ticket(0, false), 2)).unwrap();
+        outage.buffer(pending(ticket(0, false), 1), None).unwrap();
+        outage.buffer(pending(ticket(0, false), 2), None).unwrap();
         outage.recovering();
 
         // Act
@@ -1481,7 +1509,7 @@ mod tests {
         let outage = Outage::new(8);
 
         // Act
-        outage.buffer(pending(ticket(0, false), 5)).unwrap();
+        outage.buffer(pending(ticket(0, false), 5), None).unwrap();
 
         // Assert
         assert_eq!(outage.health(), Health::Recovering);
@@ -1492,8 +1520,8 @@ mod tests {
         // Arrange
         let outage = Outage::new(8);
         outage.mark_down(&"down");
-        outage.buffer(pending(ticket(0, false), 1)).unwrap();
-        outage.buffer(pending(ticket(0, false), 2)).unwrap();
+        outage.buffer(pending(ticket(0, false), 1), None).unwrap();
+        outage.buffer(pending(ticket(0, false), 2), None).unwrap();
 
         // Act
         let left = outage.abandon();
@@ -1828,6 +1856,28 @@ mod tests {
 
         // Assert
         assert_eq!(daily_spent(&outage), 13);
+    }
+
+    #[test]
+    fn a_release_buffered_after_a_replacing_read_is_not_applied_twice() {
+        // Arrange: a strict hold of 7 is in memory and Postgres; its
+        // settlement (final 4) was tried, may have committed, and a read
+        // then replaced the copy with 4 before the store went down.
+        let outage = Outage::new(8);
+        outage.start_resync(Duration::from_secs(60));
+        outage.counted(&counters(), 7, 0);
+        let mark = outage.resync_mark();
+        outage.begin_resync_read();
+        outage.finish_resync_read(PeriodStarts::at(AT), [alice_daily(4)]);
+        outage.mark_down(&"down");
+
+        // Act
+        outage
+            .buffer(pending(ticket(7, false), 4), Some(mark))
+            .expect("buffered");
+
+        // Assert: 4, not 1.
+        assert_eq!(daily_spent(&outage), 4);
     }
 
     #[test]
