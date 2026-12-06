@@ -551,7 +551,7 @@ Counters count from the start of the process, and every family is written from t
 | `garmr_store_unhealthy_seconds` | gauge | | Seconds the store has been down or recovering; 0 while up. |
 | `garmr_store_down_total` | counter | | Times the store was marked down. |
 | `garmr_spend_resync_age_seconds` | gauge | | Seconds since this instance last reread every instance's spend from Postgres. Past three `database.spend_resync_interval_ms` the soft cap asks Postgres per request again. Absent before the first resync and in ephemeral mode. Never changes `/readyz`. |
-| `garmr_far_zone_open` | gauge | | 1 while the hard cap may admit from memory within this instance's budget claims, 0 while fenced (a failed or late resync, the first two resync intervals, or a heartbeat from a gateway that counts no claims). Only with `database.two_zone_strict`. |
+| `garmr_far_zone_open` | gauge | | 1 while the hard cap may admit from memory within this instance's budget claims, 0 while fenced (a failed or late resync, a resync that found this instance's heartbeat already past its window on Postgres's clock, the first two resync intervals, or a heartbeat from a gateway that counts no claims). Only with `database.two_zone_strict`. |
 | `garmr_far_zone_claims` | gauge | | Budgets this instance holds a usable claim on. Only with `database.two_zone_strict`. |
 | `garmr_far_zone_unsettled_requests` | gauge | | Requests admitted from memory whose settlement isn't in Postgres yet. One whose settlement was lost stays counted until the process restarts, keeping its room out of the next claims. Only with `database.two_zone_strict`. |
 | `garmr_far_zone_admissions_total` | counter | | Hard-cap requests admitted from memory within a claim. Only with `database.two_zone_strict`. |
