@@ -362,6 +362,38 @@ async fn a_good_resync_after_a_gap_voids_claims_others_may_have_deleted(pool: Pg
 }
 
 #[sqlx::test]
+async fn a_heartbeat_postgres_saw_lapse_fences_a_gateway_that_feels_fresh(pool: PgPool) {
+    // Arrange: a far-zone hold left open, its claim renewed since.
+    let gw = gateway(&pool).await;
+    gw.open().await;
+    assert!(gw.admit().await.far_zone);
+    tokio::time::sleep(INTERVAL).await;
+    gw.pass().await;
+
+    // Act: on Postgres's clock the heartbeat is past its window (a paused
+    // VM, or the database's clock stepping forward), while this gateway's
+    // monotonic clock says its last resync was moments ago; another gateway
+    // has deleted its claims as dead and used that room.
+    sqlx::query("UPDATE gateway_heartbeats SET started_at = now() - interval '2 hours', last_seen = now() - interval '1 hour'",
+    )
+        .execute(&pool)
+        .await
+        .expect("age the heartbeat");
+    sqlx::query("DELETE FROM budget_claims")
+        .execute(&pool)
+        .await
+        .expect("delete");
+    gw.pass().await;
+    let admission = gw.admit().await;
+
+    // Assert
+    assert!(
+        !admission.far_zone,
+        "an allowance whose claim Postgres saw lapse admits nothing"
+    );
+}
+
+#[sqlx::test]
 async fn far_zone_headers_count_this_gateways_unsettled_holds(pool: PgPool) {
     // Arrange: a team cap beside the org's (the headers show team budgets),
     // loaded before the far zone opens. Opening takes one request through

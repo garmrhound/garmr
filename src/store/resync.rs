@@ -29,7 +29,10 @@
 //! gateway unready. Its age is the gauge `garmr_spend_resync_age_seconds`.
 
 use std::{
-    sync::Arc,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
     time::{Duration, Instant},
 };
 
@@ -161,6 +164,10 @@ pub struct SpendResync {
     gateway: Uuid,
     interval: Duration,
     far: Option<Far>,
+    /// Set by a resync whose statement found this gateway's heartbeat
+    /// already past its window on Postgres's clock; taken by the next
+    /// [`pass`](Self::pass), which fences the far zone on it.
+    lapsed: AtomicBool,
 }
 
 /// Strict's far zone, kept by the resync task (5a slice 3).
@@ -203,6 +210,7 @@ impl SpendResync {
             gateway: Uuid::new_v4(),
             interval,
             far: None,
+            lapsed: AtomicBool::new(false),
         }
     }
 
@@ -271,10 +279,13 @@ impl SpendResync {
     pub async fn pass(&self) -> Result<bool, ResyncError> {
         let began = Instant::now();
         let result = self.once().await;
+        // Taken whatever happened, so a verdict never outlives its pass.
+        let lapsed = self.lapsed.swap(false, Ordering::AcqRel);
         if let Some(far) = &self.far {
             far.two_zone
                 .after_resync(
                     matches!(result, Ok(true)),
+                    lapsed,
                     began,
                     self.windows_ok(),
                     &far.claims,
@@ -342,7 +353,15 @@ impl SpendResync {
         // Forgets the changes kept for the read if it fails, or if this
         // future is dropped (the task aborted) before it finishes.
         let read_guard = ReadGuard(&self.outage);
-        let read = sqlx::query_as::<_, (Uuid, String, Date, i64, i64)>(
+        type Row = (
+            bool,
+            Option<Uuid>,
+            Option<String>,
+            Option<Date>,
+            Option<i64>,
+            Option<i64>,
+        );
+        let read = sqlx::query_as::<_, Row>(
             "WITH beat AS (
                  INSERT INTO gateway_heartbeats (gateway_id, live_for_ms) VALUES ($3, $4)
                  ON CONFLICT (gateway_id) DO UPDATE
@@ -361,11 +380,25 @@ impl SpendResync {
              ), gone AS (
                  DELETE FROM gateway_heartbeats
                  WHERE last_seen < now() - interval '7 days' AND gateway_id <> $3
+             ), verdict AS (
+                 -- The same test as `lapsed`, returned: others may have
+                 -- deleted this gateway's claims as dead before it came
+                 -- back, so `lapsed` may find nothing to delete, yet every
+                 -- allowance it keeps in memory is void.
+                 SELECT EXISTS (SELECT 1 FROM gateway_heartbeats
+                                WHERE gateway_id = $3
+                                  AND (live_for_ms IS NULL
+                                       OR last_seen < now() - live_for_ms * interval '1 millisecond'))
+                        AS lapsed
+             ), counters AS (
+                 SELECT subject_id, period, period_start, spent_micros, spent_tokens
+                 FROM spend_counters
+                 WHERE period_start >= (SELECT min(d) FROM unnest($2::date[]) AS d)
+                   AND (period, period_start) IN (SELECT * FROM unnest($1::text[], $2::date[]))
              )
-             SELECT subject_id, period, period_start, spent_micros, spent_tokens
-             FROM spend_counters
-             WHERE period_start >= (SELECT min(d) FROM unnest($2::date[]) AS d)
-               AND (period, period_start) IN (SELECT * FROM unnest($1::text[], $2::date[]))",
+             -- One row at least, so the verdict comes back with no counters.
+             SELECT verdict.lapsed, counters.*
+             FROM verdict LEFT JOIN counters ON true",
         )
         .bind(&periods)
         .bind(&dates)
@@ -384,12 +417,21 @@ impl SpendResync {
             Err(_) => return Err(ResyncError::TimedOut),
         };
         std::mem::forget(read_guard);
+        if rows.first().is_some_and(|row| row.0) {
+            self.lapsed.store(true, Ordering::Release);
+        }
         Ok(self.outage.finish_resync_read(
             starts,
             rows.into_iter()
-                .filter_map(|(subject, period, start, micros, tokens)| {
-                    let period = Period::from_stored(&period)?;
-                    Some(((subject, period, start), Spent { micros, tokens }))
+                .filter_map(|(_, subject, period, start, micros, tokens)| {
+                    let period = Period::from_stored(&period?)?;
+                    Some((
+                        (subject?, period, start?),
+                        Spent {
+                            micros: micros?,
+                            tokens: tokens?,
+                        },
+                    ))
                 }),
         ))
     }

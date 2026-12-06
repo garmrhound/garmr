@@ -187,12 +187,17 @@ impl TwoZone {
     }
 
     /// After one resync, begun at `began`: `replaced` is whether it read
-    /// the counters (and wrote the heartbeat); `windows_ok` whether every
-    /// live heartbeat carries a window (asked only after a good resync).
-    /// Then claims, renews and releases. Run by the resync task.
+    /// the counters (and wrote the heartbeat); `lapsed_in_postgres` whether
+    /// its statement found this gateway's heartbeat already past its window
+    /// on Postgres's clock, which this gateway's own clock may not have
+    /// counted (a paused VM, the database's clock stepping forward);
+    /// `windows_ok` whether every live heartbeat carries a window (asked
+    /// only after a good resync). Then claims, renews and releases. Run by
+    /// the resync task.
     pub(super) async fn after_resync<W>(
         &self,
         replaced: bool,
+        lapsed_in_postgres: bool,
         began: Instant,
         windows_ok: W,
         claims: &BudgetClaims,
@@ -200,8 +205,12 @@ impl TwoZone {
     ) where
         W: Future<Output = bool>,
     {
-        if !replaced {
+        // Others may have deleted this gateway's claims as dead and used
+        // their room: every allowance goes, before anything can open.
+        if !replaced || lapsed_in_postgres {
             self.zone.fence();
+        }
+        if !replaced {
             return;
         }
         let deadline = began + self.interval.saturating_mul(UPKEEP_INTERVALS);
