@@ -715,13 +715,46 @@ A strict hold whose settlement never arrives (the gateway was killed between the
 Only one instance is tested; leases and tested scale-out come in milestone 7. Several instances against one Postgres work today, with these limits:
 
 - **Budgets still hold.** Counters and strict reservations live in Postgres, locked in one order, so every instance sees one total. Loose admits from each instance's in-memory copy of the counters, which a resync rereads from Postgres every `database.spend_resync_interval_ms` (1 s), so each instance normally sees the others' spend one interval late, and up to three intervals late while resyncs fail: a soft cap can be passed by what the other instances admit in that time, on top of what is in flight. If the resync fails or falls three intervals behind, loose asks Postgres per request again (`garmr_spend_resync_age_seconds`). Key and policy changes reach every instance by change notice, within about a second. With `database.two_zone_strict` (off by default) the hard cap also admits from memory within each instance's claim on a budget's headroom, each sized under the counter's lock from the headroom left by counted spend and every other live claim (ADR 0007, Decision 3); turn it on only once every gateway on the database runs this version or later, since an older one admits near a cap without counting claims. The startup banner's `hard cap` line and `garmr check` say whether it is on.
-- **What grows with instances:** settlements (each has its own writer), loose admissions, and requests in flight (each has its own queue). **What doesn't:** strict admissions per org stay at about 320 a second in total at a 1 ms round trip, because every instance takes turns on the same counter rows.
+- **What grows with instances:** settlements (each has its own writer), loose admissions, and requests in flight (each has its own queue). **What doesn't:** strict admissions per org stay at about 320 a second in total at a 1 ms round trip (with `database.two_zone_strict` off), because every instance takes turns on the same counter rows.
 - **Use `on_store_unavailable = block`.** During an outage the resync stops, so from then on each instance's in-memory counters move only with its own spend, and under `allow` each would admit against a total that leaves out the others': overshoot grows with the number of instances. `block` doesn't cover one case yet: while a settlement whose writes kept timing out waits in an instance's buffer to be retried (a counter lock held for seconds, say), that instance judges requests by its own memory with no outage (see [budget store outages](#budget-store-outages)), so it can admit past what the others spent until the retry is written.
 - **Count Postgres connections.** Each instance opens up to `database.max_connections` (16), 2 for the writer, 2 for commit lookups, 4 for the admin API, 1 for change notices, 1 for the hold reaper and 1 for the spend resync: about 27. Twenty instances need more than Postgres's default 100: raise Postgres's `max_connections`, or lower `database.max_connections` per instance. Garmr uses one `DATABASE_URL` for everything, including its change listener (`LISTEN` needs a session) and the migration lock, so a transaction-mode pooler such as PgBouncer in transaction mode doesn't work yet; session mode does, but saves no connections. A separate URL for the listener is a follow-up.
 - **Scale in gently.** On SIGTERM an instance drains for up to 6 s, then flushes settlements, and is gone within 9 s: give it at least 10 s (`terminationGracePeriodSeconds`). Streams still open after 6 s keep running until the process exits, but they are not settled: when one ends, or the process exits first, its settlement is logged as lost (under `strict` its hold stays at the estimate until the [hold reaper](#expired-holds) closes it; under `loose` that spend is not counted). Settlements not flushed, and anything in its outage buffer, are logged as lost.
+- **With `two_zone_strict` on, a stop leaves its claims.** An instance doesn't release its budget claims on a clean shutdown: the others keep counting them against each cap until its heartbeat's window ends (five resync intervals, 5 s by default), so a rolling restart refuses near a cap a little early for those seconds, the safe side. Requests it admitted from memory leave no `reserve` until their settlement is written: one the flush doesn't write within the 9 s deadline is logged as lost and leaves no ledger entry at all, as after a crash (see [what the hard cap no longer covers](usage-accounting.md)).
 - **Scale out freely.** A new instance loads keys, rules and current spend at startup; migrations take an advisory lock and are expand-only, so instances of two versions can run together.
 - **Expose one admin API.** Every instance serves it with the same token; reach it on one, privately.
 - **Scale on requests in flight and the 503 rate**, not CPU: Garmr is mostly waiting on Anthropic and Postgres.
+
+### Turning two-zone strict on or off
+
+`database.two_zone_strict` lets the hard cap admit from memory within each instance's budget claims ([ADR 0007](adr/0007-admission-from-memory.md), Decision 3).
+
+**Before turning it on**, upgrade every instance that shares the database to this version or later, and check that none is left: an older instance admits near a cap without counting claims, so together they can pass it. Each instance guards this itself only in part: its far zone stays closed while any heartbeat of the last day carries no window, which catches a gateway that writes heartbeats but predates claims, but a v0.1.0 gateway writes no heartbeat at all and is not seen. The guard does not cover v0.1.0; only the upgrade does.
+
+**To turn it on**, set `two_zone_strict = true` under `[database]` and restart the instances one at a time. `garmr check` and the startup banner's `hard cap` line say it is on. Each instance's far zone opens two resync intervals after its first good resync (`garmr_far_zone_open` goes to 1), and from then on `garmr_far_zone_admissions_total` grows beside `garmr_near_zone_admissions_total`.
+
+**To turn it off**, set it back to `false` (or remove it) and restart the instances one at a time. An instance with it off writes no claims and admits every strict request through Postgres, counting the claims the others still hold, so a mixed fleet is safe in this direction. Claims left by an instance that stopped stay counted until its heartbeat's window ends, then the next claim or admission on that budget deletes them.
+
+**What to alert on**, with it on (rules to add to the group above):
+
+```yaml
+      - alert: GarmrFarZoneClosed
+        expr: garmr_far_zone_open == 0 and garmr_store_health == 0
+        for: 5m
+        annotations:
+          summary: "{{ $labels.instance }}'s far zone has been closed for 5 minutes with the store up: every hard-cap request takes the Postgres path (a late resync, or a heartbeat without a window on the database)"
+      - alert: GarmrClaimWritesFailing
+        expr: increase(garmr_budget_claim_failures_total[10m]) > 0 or increase(garmr_budget_claim_release_failures_total[10m]) > 0
+        for: 10m
+        annotations:
+          summary: "{{ $labels.instance }} keeps failing to write or release budget claims; those budgets take the Postgres path"
+      - alert: GarmrFarZoneUnsettledGrowing
+        expr: garmr_far_zone_unsettled_requests > 0 and deriv(garmr_far_zone_unsettled_requests[30m]) > 0
+        for: 30m
+        annotations:
+          summary: "{{ $labels.instance }}'s requests admitted from memory keep waiting for their settlements; see the settlement metrics"
+```
+
+A closed far zone or failing claims cost latency, not budget: those requests go through Postgres as they do with the switch off.
 
 ## Container build
 
