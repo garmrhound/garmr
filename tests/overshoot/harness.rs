@@ -433,6 +433,8 @@ pub struct Reply {
     /// `error.garmr.request_id` from an error body: the ledger's ID for the
     /// attempt.
     pub request_id: Option<String>,
+    /// `error.garmr.reason` from an error body: which refusal or 503 it was.
+    pub reason: Option<String>,
     /// `x-should-retry`, if sent.
     pub should_retry: Option<String>,
     /// `retry-after`, if sent and a whole number of seconds.
@@ -534,6 +536,7 @@ pub async fn send_one(app: &Router, key: &str) -> Reply {
         status,
         error_type: text("/type"),
         request_id: text("/garmr/request_id"),
+        reason: text("/garmr/reason"),
         should_retry,
         retry_after,
         took: started.elapsed(),
