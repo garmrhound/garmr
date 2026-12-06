@@ -54,6 +54,8 @@ pub struct FarZoneGauges {
     pub unsettled_requests: u64,
     /// Admitted from memory, ever (a counter).
     pub admitted_total: u64,
+    /// Hard-cap requests admitted through Postgres, ever (a counter).
+    pub near_admitted_total: u64,
     /// Claim writes that failed, ever (a counter).
     pub claim_failures_total: u64,
     /// Budgets whose claim is being written, renewed or released now.
@@ -178,6 +180,12 @@ pub fn render(metrics: &Metrics, gauges: &Gauges) -> String {
                 far.admitted_total,
             ),
             (
+                "garmr_near_zone_admissions_total",
+                "Hard-cap requests admitted through Postgres (outside an outage); with \
+                 garmr_far_zone_admissions_total, every hard-cap admission.",
+                far.near_admitted_total,
+            ),
+            (
                 "garmr_budget_claim_failures_total",
                 "Budget claims whose write failed; that budget takes the Postgres path until \
                  a later claim commits.",
@@ -273,6 +281,7 @@ mod tests {
                 claims: 3,
                 unsettled_requests: 4,
                 admitted_total: 25,
+                near_admitted_total: 7,
                 claim_failures_total: 2,
                 renewals_in_flight: 5,
                 release_failures_total: 6,
@@ -291,6 +300,8 @@ mod tests {
             "garmr_far_zone_unsettled_requests 4\n",
             "# TYPE garmr_far_zone_admissions_total counter\n",
             "garmr_far_zone_admissions_total 25\n",
+            "# TYPE garmr_near_zone_admissions_total counter\n",
+            "garmr_near_zone_admissions_total 7\n",
             "# TYPE garmr_budget_claim_failures_total counter\n",
             "garmr_budget_claim_failures_total 2\n",
             "garmr_far_zone_renewals_in_flight 5\n",
@@ -300,6 +311,7 @@ mod tests {
             assert!(on.contains(line), "missing {line:?} in\n{on}");
         }
         assert!(!off.contains("garmr_far_zone"), "{off}");
+        assert!(!off.contains("garmr_near_zone"), "{off}");
         assert!(!off.contains("garmr_budget_claim_failures_total"), "{off}");
         assert!(
             !off.contains("garmr_budget_claim_release_failures_total"),

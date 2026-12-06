@@ -82,6 +82,9 @@ pub struct FarZone {
     requests: Mutex<HashMap<String, FarHold>>,
     /// Requests admitted from memory, ever.
     admitted: AtomicU64,
+    /// Hard-cap requests admitted through Postgres beside this far zone,
+    /// ever: with `admitted`, every strict admission outside an outage.
+    near_admitted: AtomicU64,
     /// Claims whose write failed (committed or not, unknown), ever.
     claim_failures: AtomicU64,
     /// Claim deletes that failed or ran out of time, ever.
@@ -101,6 +104,9 @@ pub struct FarZoneStats {
     pub unsettled_requests: usize,
     /// Requests admitted from memory, ever.
     pub admitted_total: u64,
+    /// Hard-cap requests admitted through Postgres, ever (outside an
+    /// outage): the far zone's share is `admitted_total` over the two.
+    pub near_admitted_total: u64,
     /// Claim writes that failed, ever.
     pub claim_failures_total: u64,
     /// Budgets whose claim is being written, renewed or released now:
@@ -462,10 +468,17 @@ impl FarZone {
             claims,
             unsettled_requests,
             admitted_total: self.admitted.load(Ordering::Relaxed),
+            near_admitted_total: self.near_admitted.load(Ordering::Relaxed),
             claim_failures_total: self.claim_failures.load(Ordering::Relaxed),
             renewals_in_flight,
             release_failures_total: self.release_failures.load(Ordering::Relaxed),
         }
+    }
+
+    /// Counts a hard-cap request admitted through Postgres (the near zone,
+    /// or the far zone closed to it), for `/metrics`.
+    pub fn near_admitted(&self) {
+        self.near_admitted.fetch_add(1, Ordering::Relaxed);
     }
 
     /// Counts a claim delete that failed or ran out of time (shown on
@@ -1294,6 +1307,7 @@ mod tests {
         assert!(!zone.admit_request("req-3", &[key(2)], usd(10)));
         zone.settle_request("req-1");
         zone.release_failed();
+        zone.near_admitted();
         let stats = zone.stats();
         zone.finish_renewal(in_flight, ClaimOutcome::NoLimit);
         let finished = zone.stats();
@@ -1306,6 +1320,7 @@ mod tests {
                 claims: 1,
                 unsettled_requests: 1,
                 admitted_total: 2,
+                near_admitted_total: 1,
                 claim_failures_total: 1,
                 renewals_in_flight: 1,
                 release_failures_total: 1,

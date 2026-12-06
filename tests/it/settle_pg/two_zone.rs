@@ -143,6 +143,23 @@ async fn strict_admits_from_memory_within_its_claim_once_the_far_zone_opens(pool
 }
 
 #[sqlx::test]
+async fn strict_admissions_are_counted_by_zone(pool: PgPool) {
+    // Arrange: a new gateway's first request takes the Postgres path.
+    let gw = gateway(&pool).await;
+
+    // Act
+    gw.open().await;
+    let far = gw.admit().await;
+    let stats = gw.two_zone.stats();
+
+    // Assert: the two counters add up to every strict admission, so the
+    // far zone's share can be worked out.
+    assert!(far.far_zone);
+    assert_eq!(stats.near_admitted_total, 1, "the first, through Postgres");
+    assert_eq!(stats.admitted_total, 1, "the second, from memory");
+}
+
+#[sqlx::test]
 async fn a_new_gateway_admits_nothing_from_memory_for_two_intervals(pool: PgPool) {
     // Arrange
     let gw = gateway(&pool).await;
