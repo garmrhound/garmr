@@ -437,6 +437,34 @@ fn a_strict_spend_that_moved_under_the_cap_is_noted_once_when_counted_and_true_a
 }
 
 #[test]
+fn two_runs_disagree_when_a_line_of_the_earlier_run_is_missing() {
+    if !python3_reads_toml() {
+        return;
+    }
+    // Arrange: the second run has no loose burst, which compare no longer
+    // bounds, so only its absence can tell.
+    let dir = scratch_dir();
+    let first = clean_run();
+    let mut second = clean_run();
+    second.retain(|line| !(line["kind"] == "burst" && line["strategy"] == "loose"));
+    let first = write_results(&dir, "first.jsonl", &first);
+    let second = write_results(&dir, "second.jsonl", &second);
+
+    // Act
+    let ran = audit(&["compare", &first, &second]);
+
+    // Assert
+    let _ = std::fs::remove_dir_all(&dir);
+    assert_eq!(ran.code, Some(2), "{}{}", ran.stdout, ran.stderr);
+    assert!(
+        ran.stdout
+            .contains("- cache-heavy loose messages: not in the later run"),
+        "{}",
+        ran.stdout
+    );
+}
+
+#[test]
 fn two_runs_disagree_when_true_overshoot_moves_by_more_than_one_request() {
     if !python3_reads_toml() {
         return;
