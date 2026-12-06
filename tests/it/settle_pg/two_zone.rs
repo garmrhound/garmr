@@ -91,7 +91,7 @@ impl Gateway {
     /// the far zone stays fresh, and no renewal runs after `at` before the
     /// next admission.
     async fn keep_fresh_until(&self, at: OffsetDateTime) {
-        while OffsetDateTime::now_utc() + self.interval * 2 < at {
+        while OffsetDateTime::now_utc() + self.interval < at {
             self.pass().await;
             tokio::time::sleep(self.interval).await;
         }
@@ -369,11 +369,14 @@ async fn a_scheduled_lower_cap_sends_its_budget_to_postgres_without_a_reload(poo
     gw.keep_fresh_until(takes_force).await;
     let admission = gw.admit().await;
 
-    // Assert: the claim was sized on the old cap, so it no longer counts.
+    // Assert: the claim was sized on the old cap, so it no longer counts;
+    // the next pass claims again on the new one.
     assert!(
         !admission.far_zone,
         "a claim sized on $1,000 admits nothing under $500"
     );
+    gw.pass().await;
+    assert!(gw.admit().await.far_zone, "claimed again on $500");
 }
 
 #[sqlx::test]

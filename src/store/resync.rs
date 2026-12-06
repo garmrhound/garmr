@@ -279,7 +279,8 @@ impl SpendResync {
     pub async fn pass(&self) -> Result<bool, ResyncError> {
         let began = Instant::now();
         let result = self.once().await;
-        // Taken whatever happened, so a verdict never outlives its pass.
+        // Taken whatever happened. A verdict from a `once` called outside
+        // `pass` (tests) waits for the next pass: one extra fence, the safe side.
         let lapsed = self.lapsed.swap(false, Ordering::AcqRel);
         if let Some(far) = &self.far {
             far.two_zone

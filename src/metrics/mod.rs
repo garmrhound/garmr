@@ -181,7 +181,7 @@ pub fn render(metrics: &Metrics, gauges: &Gauges) -> String {
             ),
             (
                 "garmr_near_zone_admissions_total",
-                "Hard-cap requests admitted through Postgres (outside an outage); with \
+                "Hard-cap requests admitted through Postgres (not the outage policy's); with \
                  garmr_far_zone_admissions_total, every hard-cap admission.",
                 far.near_admitted_total,
             ),

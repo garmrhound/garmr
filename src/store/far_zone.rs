@@ -511,6 +511,18 @@ impl FarZone {
         Self::void_all(&mut self.lock());
     }
 
+    /// Voids `key`'s claim (not a renewal in flight, which opens only on
+    /// what it was sized on), so the next pass claims it again: its cap in
+    /// force is no longer the one the claim was sized on.
+    pub fn void(&self, key: BudgetKey) {
+        if let Some(budget) = self.lock().budgets.get_mut(&key)
+            && !budget.renewing
+        {
+            budget.claim = None;
+            budget.attempted_at = None;
+        }
+    }
+
     fn void_all(inner: &mut Inner) {
         inner.generation = inner.generation.wrapping_add(1);
         for budget in inner.budgets.values_mut() {
