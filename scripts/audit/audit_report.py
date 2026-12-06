@@ -419,7 +419,8 @@ def loose_side_by_side(name, line, other):
 def compare_lines(previous, lines):
     """Whether two runs agree, how they differ, where a strict burst's spend
     moved by more than one request without its overshoot doing so, and each
-    loose burst's spend in both runs (reported, not compared)."""
+    loose burst's spend in both runs (reported, not compared). A line in
+    only one of the runs is a difference, whichever run lacks it."""
     _, before = previous
 
     def key(line):
@@ -427,6 +428,10 @@ def compare_lines(previous, lines):
 
     old = {key(line): line for line in before}
     notes, under, loose = [], [], []
+    seen = {key(line) for line in lines}
+    for missing in [k for k in old if k not in seen]:
+        name = " ".join(str(part) for part in missing[1:] if part)
+        notes.append(f"{name}: not in the later run")
     for line in lines:
         other = old.get(key(line))
         name = " ".join(str(part) for part in key(line)[1:] if part)
