@@ -172,8 +172,30 @@ async fn rig_with_cap(pool: &PgPool, cap: i64) -> Rig {
     rig
 }
 
+/// How many times [`Gateway::admit`] retries the store's retryable `503`
+/// before it gives up.
+const STORE_BUSY_RETRIES: u32 = 20;
+
 impl Gateway {
+    /// Admits a request as a client that honours `x-should-retry: true`
+    /// does: [`AdmitError::StoreUnavailable`] (the store's retryable `503`,
+    /// which a starved 2-CPU machine can produce when a reservation passes
+    /// its bound) is retried after a short pause, never counted as an
+    /// answer. Every other result, budget refusals included, is returned.
     async fn admit(&self, max_tokens: u64) -> Result<(RequestId, Admission), AdmitError> {
+        let mut attempt = 0;
+        loop {
+            match self.admit_once(max_tokens).await {
+                Err(AdmitError::StoreUnavailable) if attempt < STORE_BUSY_RETRIES => {
+                    attempt += 1;
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                }
+                result => return result,
+            }
+        }
+    }
+
+    async fn admit_once(&self, max_tokens: u64) -> Result<(RequestId, Admission), AdmitError> {
         let body = format!(r#"{{"model":"{MODEL}","max_tokens":{max_tokens},"messages":[]}}"#);
         let facts = RequestFacts::parse(body.as_bytes()).expect("facts");
         let id = RequestId::generate();
