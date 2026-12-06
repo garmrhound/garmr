@@ -142,6 +142,13 @@ struct Allowance {
     /// Whether Postgres may hold a row for this budget: a claim was begun.
     may_have_row: bool,
     admitted_since_write: bool,
+    /// Whether its row may have been sized before a reload or a cap change
+    /// while requests it admitted are still unsettled: rewrite it on the
+    /// next pass even if unused, so a row with no value in a measure since
+    /// capped doesn't refuse the near zone until the holds settle. Cleared
+    /// by a renewal begun after the void; an idle budget's row is deleted
+    /// by the sweep instead.
+    rewrite_due: bool,
     /// When a claim was last asked for (written or not).
     attempted_at: Option<Instant>,
 }
@@ -397,7 +404,9 @@ impl FarZone {
         }
         let generation = inner.generation;
         let budget = inner.budgets.entry(key).or_default();
-        let wanted = (asked && budget.claim.is_none()) || budget.admitted_since_write;
+        let wanted = (asked && budget.claim.is_none())
+            || budget.admitted_since_write
+            || (budget.rewrite_due && budget.held != Held::default());
         let rested = budget
             .attempted_at
             .is_none_or(|at| now.saturating_duration_since(at) >= interval);
@@ -407,6 +416,8 @@ impl FarZone {
         budget.renewing = true;
         budget.may_have_row = true;
         budget.attempted_at = Some(now);
+        // A void from here on (its generation bumped) marks it again.
+        budget.rewrite_due = false;
         Some(Renewal {
             key,
             held: budget.held,
@@ -520,6 +531,7 @@ impl FarZone {
         {
             budget.claim = None;
             budget.attempted_at = None;
+            budget.rewrite_due |= budget.may_have_row;
         }
     }
 
@@ -528,6 +540,7 @@ impl FarZone {
         for budget in inner.budgets.values_mut() {
             budget.claim = None;
             budget.attempted_at = None;
+            budget.rewrite_due |= budget.may_have_row;
         }
     }
 
@@ -1093,6 +1106,72 @@ mod tests {
             zone.begin_renewal(key(1), start, INTERVAL).is_some(),
             "still unfenced: claims again under the new limits at once"
         );
+    }
+
+    #[test]
+    fn a_reload_rewrites_the_row_of_a_budget_holding_unsettled_requests() {
+        // Arrange: Rosa's #49 LOW 7. A budget with holds still open, renewed
+        // since its last admission, so nothing marks it used; a reload (a
+        // cap added to a measure, say) leaves its row as written before.
+        let start = Instant::now();
+        let zone = open_zone();
+        claimed(&zone, key(1), 100, start);
+        let _open = zone.try_admit(&[key(1)], usd(30)).expect("fits");
+        let renewal = zone
+            .begin_renewal_if_used(key(1), start + INTERVAL, INTERVAL)
+            .expect("used since its claim");
+        zone.finish_renewal(renewal, ClaimOutcome::Written(claim(100)));
+
+        // Act
+        zone.close_all();
+        let unasked = zone.begin_renewal_if_used(key(1), start + 2 * INTERVAL, INTERVAL);
+
+        // Assert: its row is rewritten on the next pass, not left until a
+        // request asks or the holds settle.
+        let renewal = unasked.expect("a reload makes a row with holds due");
+        zone.finish_renewal(renewal, ClaimOutcome::Written(claim(100)));
+        assert!(
+            zone.begin_renewal_if_used(key(1), start + 3 * INTERVAL, INTERVAL)
+                .is_none(),
+            "rewritten once, then only when used"
+        );
+    }
+
+    #[test]
+    fn a_reload_leaves_an_idle_budget_to_the_sweep() {
+        // Arrange: nothing held, so the sweep deletes the row instead.
+        let start = Instant::now();
+        let zone = open_zone();
+        claimed(&zone, key(1), 100, start);
+
+        // Act
+        zone.close_all();
+        let renewal = zone.begin_renewal_if_used(key(1), start + INTERVAL, INTERVAL);
+        let released = zone.sweep(start + INTERVAL, INTERVAL);
+
+        // Assert
+        assert!(renewal.is_none());
+        assert_eq!(released, vec![key(1)]);
+    }
+
+    #[test]
+    fn a_renewal_begun_before_a_reload_does_not_clear_the_rewrite() {
+        // Arrange: the renewal in flight read the old cap.
+        let start = Instant::now();
+        let zone = open_zone();
+        claimed(&zone, key(1), 100, start);
+        let _open = zone.try_admit(&[key(1)], usd(30)).expect("fits");
+        let stale = zone
+            .begin_renewal_if_used(key(1), start + INTERVAL, INTERVAL)
+            .expect("used since its claim");
+
+        // Act
+        zone.close_all();
+        zone.finish_renewal(stale, ClaimOutcome::Written(claim(100)));
+        let again = zone.begin_renewal_if_used(key(1), start + 2 * INTERVAL, INTERVAL);
+
+        // Assert
+        assert!(again.is_some(), "the row may still hold the old cap");
     }
 
     #[test]
