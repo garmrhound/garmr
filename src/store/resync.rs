@@ -236,6 +236,7 @@ impl SpendResync {
     ) -> Result<Self, AlreadySet> {
         let reloaded = Arc::clone(&two_zone);
         cache.on_replace(Box::new(move || reloaded.reloaded()))?;
+        two_zone.attach_gateway(self.gateway);
         self.far = Some(Far {
             two_zone,
             // On the resync's own connection: a claim taken from the

@@ -29,11 +29,12 @@
 
 use std::{
     collections::HashMap,
-    sync::{Arc, Mutex, PoisonError},
+    sync::{Arc, Mutex, OnceLock, PoisonError},
     time::{Duration, Instant},
 };
 
 use time::UtcDateTime;
+use uuid::Uuid;
 
 use super::{
     claims::{BudgetClaims, BudgetKey, Held},
@@ -87,6 +88,10 @@ pub struct TwoZone {
     /// The release failure warnings, throttled apart from the claims', so a
     /// steady claim failure never hides them.
     release_warnings: LogThrottle,
+    /// This gateway's id in `gateway_heartbeats`, which its claims carry:
+    /// set once by the resync that keeps them
+    /// ([`SpendResync::with_two_zone`](super::SpendResync::with_two_zone)).
+    gateway: OnceLock<Uuid>,
 }
 
 #[derive(Debug, Default)]
@@ -135,7 +140,23 @@ impl TwoZone {
             cut_short: LogThrottle::per(CUT_SHORT_LOG_SECS),
             claim_warnings: LogThrottle::per(CUT_SHORT_LOG_SECS),
             release_warnings: LogThrottle::per(CUT_SHORT_LOG_SECS),
+            gateway: OnceLock::new(),
         })
+    }
+
+    /// Records the id this gateway's claims carry. A second id is ignored
+    /// (only tests give one far zone two resyncs): the near zone then
+    /// counts the second resync's claims as another gateway's, beside this
+    /// gateway's holds, which over-counts, never under.
+    pub(super) fn attach_gateway(&self, gateway: Uuid) {
+        if self.gateway.set(gateway).is_err() {
+            tracing::warn!("a far zone was given a second gateway id; keeping the first");
+        }
+    }
+
+    /// The id this gateway's claims carry, once a resync keeps them.
+    pub(super) fn gateway(&self) -> Option<Uuid> {
+        self.gateway.get().copied()
     }
 
     /// The allowances themselves.

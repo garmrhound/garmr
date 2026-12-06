@@ -1,6 +1,7 @@
 //! Two-zone strict at its edges (#49's review, LOW 12): the store going
 //! down with far-zone holds open, under `allow` and under `block`, through
-//! the gate; and a team cap tighter than the org's.
+//! the gate; a team cap tighter than the org's; and a heartbeat that
+//! lapsed with far-zone holds open.
 //!
 //! The gateway reaches Postgres only through a relay the tests unplug, as
 //! `outage_pg` does. Each test drives the resync by hand, so its timing is
@@ -462,4 +463,65 @@ async fn a_client_that_leaves_on_a_far_zone_ticket_settles_it_once(pool: PgPool)
         settles[0]
     );
     assert_eq!(two_zone.zone().stats().unsettled_requests, 0);
+}
+
+#[sqlx::test]
+async fn a_lapsed_heartbeat_still_counts_its_own_open_far_zone_holds(pool: PgPool) {
+    // Arrange: room for twenty holds. The far zone opens (one hold in
+    // Postgres), fills its claim, and one more goes through Postgres; none
+    // of them settles. Then this gateway's heartbeat lapses on Postgres's
+    // clock (as after an outage that outlasted it), so its claim no longer
+    // counts, and no resync runs to claim again.
+    let hold = one_hold(&pool).await;
+    let cap = hold * 20;
+    let who = acme(&pool, cap, StoreUnavailable::Block).await;
+    let rig = Rig::start(&pool).await;
+    rig.open(&who).await;
+    let (far, _near) = rig.fill_far_zone(&who).await;
+    assert!(far.len() >= 2, "the claim held {} requests", far.len());
+    sqlx::query(
+        "UPDATE gateway_heartbeats
+         SET started_at = now() - interval '2 hours', last_seen = now() - interval '1 hour'
+         WHERE gateway_id = $1",
+    )
+    .bind(rig.resync.gateway_id())
+    .execute(&pool)
+    .await
+    .expect("age the heartbeat");
+
+    // Act: requests go through Postgres until one is refused.
+    let mut more = 0_i64;
+    let refused = loop {
+        match rig.admit(&who).await {
+            Ok((_, admission)) => {
+                assert!(!admission.far_zone, "the claim was full");
+                more += 1;
+                assert!(more < 100, "never refused");
+            }
+            Err(error) => break error,
+        }
+    };
+
+    // Assert: the claim no longer counts, but this gateway's own open
+    // far-zone holds do, so every hold together stays within the cap.
+    assert!(
+        matches!(refused, AdmitError::Exhausted { .. }),
+        "refused for the cap: {refused:?}"
+    );
+    let live: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM budget_claims c JOIN gateway_heartbeats h USING (gateway_id)
+         WHERE h.last_seen >= now() - h.live_for_ms * interval '1 millisecond'",
+    )
+    .fetch_one(&pool)
+    .await
+    .expect("live claims");
+    assert_eq!(live, 0, "the lapsed gateway's claim no longer counts");
+    let open = 2 + i64::try_from(far.len()).expect("small") + more;
+    assert!(
+        open * hold <= cap,
+        "{open} holds of {hold} open against a cap of {cap} ({} from memory in the far zone, \
+         {more} through Postgres after the lapse)",
+        far.len()
+    );
+    rig.finish().await;
 }
