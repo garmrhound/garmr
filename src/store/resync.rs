@@ -9,12 +9,16 @@
 //! slow resync therefore only sends loose admission back to Postgres. The
 //! hard cap (`strict`) is unchanged: it still reserves in Postgres.
 //!
-//! **What the copy may miss.** A gateway sees another's spend at most one
-//! resync later (plus the read's own time), so with several gateways the
-//! soft cap can be passed by what the others admit in that window, on top
-//! of what is in flight, as `docs/limitations.md` says. A change this
-//! gateway makes while a read is under way is added again on top of it:
-//! over-counted until the next resync, never under.
+//! **What the copy may miss.** A gateway normally sees another's spend one
+//! resync later (plus the read's own time); while resyncs fail, the copy
+//! is trusted for up to [`STALE_AFTER`] intervals before loose asks
+//! Postgres again. So with several gateways the soft cap can be passed by
+//! what the others admit in that window, on top of what is in flight, as
+//! `docs/limitations.md` says. A change this gateway makes while a read is
+//! under way, or commits just before a read replaces the copy, may or may
+//! not be in what the read returns: its increases are added on top, its
+//! decreases left for the next resync, so the copy over-counts until then,
+//! never under ([`Outage::counted_since`]).
 //!
 //! **Heartbeat.** The same statement upserts this gateway's row in
 //! `gateway_heartbeats` (last seen on Postgres's clock, and how long it
@@ -401,7 +405,9 @@ impl SpendResync {
             loop {
                 tick.tick().await;
                 match self.pass().await {
-                    Ok(_) if failing => {
+                    // Only a read that replaced the copy is working again:
+                    // `Ok(false)` (the store not up) still is not.
+                    Ok(true) if failing => {
                         failing = false;
                         tracing::info!("spend resync working again");
                     }

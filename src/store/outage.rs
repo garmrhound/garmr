@@ -12,9 +12,11 @@
 //! **Resync (milestone 5a).** Several gateways share one Postgres, so
 //! each one's copy misses the others' spend. The resync task
 //! ([`super::resync`]) reads every current counter about once a second and
-//! replaces the copy with it; a change this gateway makes while the read is
-//! under way is added again on top, so the copy may over-count until the
-//! next resync, never under-count. It replaces nothing unless the store is
+//! replaces the copy with it; an increase this gateway makes while the read
+//! is under way, or commits just before the read replaces the copy, is
+//! added again on top, and such a decrease waits for the next resync
+//! ([`Outage::counted_since`]), so the copy may over-count until the next
+//! resync, never under-count. It replaces nothing unless the store is
 //! up: while down or recovering, the copy holds buffered spend Postgres
 //! lacks. Loose admission judges by the copy while the last resync is
 //! fresh, and by Postgres otherwise.
@@ -182,11 +184,19 @@ struct Inner {
     /// answered yet, by ticket: a resync's read may miss them, so each read
     /// adds them again on top.
     uncommitted: HashMap<u64, Uncommitted>,
+    /// Strict holds whose reservation's commit nobody could confirm
+    /// ([`Outage::hold_unanswered`]), by request ID: Postgres may or may
+    /// not have them, so each read adds them again on top, until the
+    /// request's buffered hold is replayed ([`Outage::hold_written`]), its
+    /// settlement commits, or their periods end.
+    unanswered: HashMap<String, Uncommitted>,
     next_hold: u64,
+    /// How many times a resync has replaced the copy: a change committed
+    /// before a replace may already be in it ([`Outage::counted_since`]).
+    replaced: u64,
 }
 
 /// A strict hold counted in memory before its commit is answered.
-#[derive(Clone)]
 struct Uncommitted {
     counters: Vec<CounterKey>,
     micros: i64,
@@ -199,6 +209,11 @@ struct Uncommitted {
 #[derive(Debug, PartialEq, Eq)]
 #[must_use]
 pub(super) struct HoldTicket(u64);
+
+/// Which resync's copy a change was committed against
+/// ([`Outage::resync_mark`]): taken before the change's `COMMIT` is sent.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct ResyncMark(u64);
 
 /// Where the resync stands.
 struct ResyncState {
@@ -231,26 +246,36 @@ impl Inner {
     /// decrease twice would under-count. A decrease the read missed is
     /// over-counted until the next resync.
     fn keep_for_read(&mut self, keys: &[CounterKey], micros: i64, tokens: i64) {
-        let Some(during) = self
+        if let Some(during) = self
             .resync
             .as_mut()
             .and_then(|resync| resync.during_read.as_mut())
-        else {
-            return;
-        };
-        let (micros, tokens) = (micros.max(0), tokens.max(0));
-        if micros == 0 && tokens == 0 {
-            return;
-        }
-        for key in keys {
-            let change = during.entry(*key).or_default();
-            change.micros = change.micros.saturating_add(micros);
-            change.tokens = change.tokens.saturating_add(tokens);
+        {
+            keep_increase(during, keys, micros, tokens);
         }
     }
 
     fn used(&self) -> usize {
         self.buffer.len() + self.in_flight + self.promised
+    }
+}
+
+/// Adds a change's increases to `during` for each of `keys` (see
+/// [`Inner::keep_for_read`]).
+fn keep_increase(
+    during: &mut HashMap<CounterKey, Spent>,
+    keys: &[CounterKey],
+    micros: i64,
+    tokens: i64,
+) {
+    let (micros, tokens) = (micros.max(0), tokens.max(0));
+    if micros == 0 && tokens == 0 {
+        return;
+    }
+    for key in keys {
+        let change = during.entry(*key).or_default();
+        change.micros = change.micros.saturating_add(micros);
+        change.tokens = change.tokens.saturating_add(tokens);
     }
 }
 
@@ -271,7 +296,9 @@ impl Outage {
                 mirror: SpendCounters::default(),
                 resync: None,
                 uncommitted: HashMap::new(),
+                unanswered: HashMap::new(),
                 next_hold: 0,
+                replaced: 0,
             }),
             wake: Notify::new(),
             capacity: capacity.max(MIN_OUTAGE_BUFFER),
@@ -295,9 +322,13 @@ impl Outage {
     }
 
     /// A settlement is in Postgres (written now, or found already
-    /// written): a far-zone request's hold leaves memory. Never call it for
-    /// one that is lost or still buffered.
+    /// written): a far-zone request's hold leaves memory, and an outage
+    /// request's unanswered hold, if it had one, is in Postgres for sure.
+    /// Never call it for one that is lost or still buffered.
     pub(super) fn settlement_committed(&self, admission: &Admission, request_id: &str) {
+        if admission.during_outage {
+            self.hold_written(request_id);
+        }
         if admission.far_zone
             && let Some(zone) = self.far_zone.get()
         {
@@ -492,10 +523,39 @@ impl Outage {
         std::mem::take(&mut self.lock().suspected)
     }
 
-    /// Moves the in-memory counters, for a change committed (or about to
-    /// be) to Postgres. During a resync's read, also kept to add again.
-    pub(super) fn counted(&self, counters: &Counters, micros: i64, tokens: i64) {
+    /// The copy's resync generation now: take it before a change's
+    /// `COMMIT` is sent, and pass it to [`Self::counted_since`] once the
+    /// commit is answered.
+    pub(super) fn resync_mark(&self) -> ResyncMark {
+        ResyncMark(self.lock().replaced)
+    }
+
+    /// As [`Self::counted_since`], for a change no resync can have read
+    /// yet (tests).
+    #[cfg(test)]
+    fn counted(&self, counters: &Counters, micros: i64, tokens: i64) {
+        let mark = self.resync_mark();
+        self.counted_since(mark, counters, micros, tokens);
+    }
+
+    /// Moves the in-memory counters, for a change committed to Postgres
+    /// after `mark` was taken. During a resync's read, also kept to add
+    /// again. If a resync replaced the copy since `mark`, its read may
+    /// already include the change: only the increases are added (over,
+    /// never under), and a decrease waits for the next resync to show it.
+    pub(super) fn counted_since(
+        &self,
+        mark: ResyncMark,
+        counters: &Counters,
+        micros: i64,
+        tokens: i64,
+    ) {
         let mut inner = self.lock();
+        let (micros, tokens) = if inner.replaced == mark.0 {
+            (micros, tokens)
+        } else {
+            (micros.max(0), tokens.max(0))
+        };
         inner.mirror.add(counters, micros, tokens);
         inner.keep_for_read(counters.entries(), micros, tokens);
     }
@@ -521,12 +581,27 @@ impl Outage {
         HoldTicket(ticket)
     }
 
-    /// Nobody can say whether the hold's reservation committed: it may
-    /// still commit after any later read, so it stays among the unanswered
-    /// holds every resync adds again, counted in memory until restart (as
-    /// `docs/limitations.md` says of such a hold).
-    pub(super) fn hold_unanswered(&self, ticket: HoldTicket) {
-        let HoldTicket(_kept) = ticket;
+    /// Nobody can say whether request `request_id`'s hold committed: it
+    /// may still commit after any later read, so every resync adds it again
+    /// until its buffered hold is replayed or its settlement commits
+    /// ([`Self::hold_written`]), or, if neither comes (refused under
+    /// `block`), until its periods end. Over-counted until then, as
+    /// `docs/limitations.md` says of such a hold.
+    pub(super) fn hold_unanswered(&self, ticket: HoldTicket, request_id: &str) {
+        let mut inner = self.lock();
+        if let Some(hold) = inner.uncommitted.remove(&ticket.0) {
+            inner.unanswered.insert(request_id.to_owned(), hold);
+        }
+    }
+
+    /// Request `request_id`'s hold is in Postgres for sure (its replay
+    /// wrote it or found it written, or its settlement committed): a resync
+    /// reads it, so it is no longer added on top.
+    pub(super) fn hold_written(&self, request_id: &str) {
+        let mut inner = self.lock();
+        if !inner.unanswered.is_empty() {
+            inner.unanswered.remove(request_id);
+        }
     }
 
     /// The hold's reservation committed.
@@ -557,19 +632,20 @@ impl Outage {
     /// Returns whether a read may start: only while the store is up (the
     /// copy otherwise holds buffered spend Postgres lacks).
     pub(super) fn begin_resync_read(&self) -> bool {
-        let mut inner = self.lock();
+        let mut guard = self.lock();
+        let inner = &mut *guard;
         if inner.health != Health::Up {
             return false;
         }
         let Some(resync) = inner.resync.as_mut() else {
             return false;
         };
-        resync.during_read = Some(HashMap::new());
         resync.read_began = Some(Instant::now());
-        // Holds counted before the read whose commit may land after it.
-        let holds: Vec<Uncommitted> = inner.uncommitted.values().cloned().collect();
-        for hold in holds {
-            inner.keep_for_read(&hold.counters, hold.micros, hold.tokens);
+        // Holds counted before the read whose commit may land after it, or
+        // may have landed unseen.
+        let during = resync.during_read.insert(HashMap::new());
+        for hold in inner.uncommitted.values().chain(inner.unanswered.values()) {
+            keep_increase(during, &hold.counters, hold.micros, hold.tokens);
         }
         true
     }
@@ -606,6 +682,14 @@ impl Outage {
         for (key, change) in during {
             inner.mirror.add_to(key, change.micros, change.tokens);
         }
+        inner.replaced = inner.replaced.wrapping_add(1);
+        // An unanswered hold whose periods have all ended counts against
+        // nothing a request checks.
+        inner.unanswered.retain(|_, hold| {
+            hold.counters
+                .iter()
+                .any(|&(_, period, start)| start >= starts.get(period))
+        });
         if let Some(resync) = inner.resync.as_mut() {
             resync.last = resync.read_began.take().or_else(|| Some(Instant::now()));
         }
@@ -1626,6 +1710,139 @@ mod tests {
         assert!(up);
         assert!(!replaced, "the read is spoiled");
         assert_eq!(daily_spent(&outage), 57, "the hold stays counted");
+    }
+
+    /// A strict hold of 7 whose reservation's commit nobody could confirm,
+    /// for request `request_id` (the gate's `Outcome::Unknown`).
+    fn unanswered_hold(outage: &Outage, request_id: &str) {
+        let hold = outage.count_hold(&counters(), 7, 0);
+        outage.hold_unanswered(hold, request_id);
+    }
+
+    #[test]
+    fn an_unanswered_hold_is_added_on_every_read_until_its_replay_is_written() {
+        // Arrange: under `block` nothing replays it; Postgres may or may
+        // not have it, so each read adds it on top (over, never under).
+        let outage = Outage::new(8);
+        outage.start_resync(Duration::from_secs(60));
+        unanswered_hold(&outage, "req-1");
+
+        // Act
+        outage.begin_resync_read();
+        outage.finish_resync_read(PeriodStarts::at(AT), [alice_daily(50)]);
+        let first = daily_spent(&outage);
+        outage.begin_resync_read();
+        outage.finish_resync_read(PeriodStarts::at(AT), [alice_daily(50)]);
+        let second = daily_spent(&outage);
+
+        // Assert
+        assert_eq!((first, second), (57, 57));
+    }
+
+    #[test]
+    fn an_unanswered_hold_replayed_and_settled_leaves_memory_equal_to_postgres() {
+        // Arrange: the hold's commit got no answer, so under `allow` it was
+        // admitted from memory and buffered; the replay writes it (or finds
+        // it written), and its settlement gives 3 back.
+        let outage = Outage::new(8);
+        outage.start_resync(Duration::from_secs(60));
+        unanswered_hold(&outage, "req-1");
+        outage.hold_written("req-1");
+        outage.counted(&counters(), -3, 0);
+
+        // Act: Postgres holds the final 4.
+        outage.begin_resync_read();
+        outage.finish_resync_read(PeriodStarts::at(AT), [alice_daily(4)]);
+        let first = daily_spent(&outage);
+        outage.begin_resync_read();
+        outage.finish_resync_read(PeriodStarts::at(AT), [alice_daily(4)]);
+
+        // Assert: never 4 plus the whole hold.
+        assert_eq!(first, 4);
+        assert_eq!(daily_spent(&outage), 4);
+        assert!(outage.lock().unanswered.is_empty());
+    }
+
+    #[test]
+    fn an_unanswered_hold_leaves_the_record_when_its_settlement_commits() {
+        // Arrange
+        let outage = Outage::new(8);
+        unanswered_hold(&outage, "req-1");
+        let settled = ticket(7, true);
+
+        // Act
+        outage.settlement_committed(&settled, "req-1");
+
+        // Assert
+        assert!(outage.lock().unanswered.is_empty());
+    }
+
+    #[test]
+    fn an_unanswered_hold_is_forgotten_once_its_periods_have_ended() {
+        // Arrange
+        let outage = Outage::new(8);
+        outage.start_resync(Duration::from_secs(60));
+        unanswered_hold(&outage, "req-1");
+        let next_month = PeriodStarts::at(utc_datetime!(2026-12-02 12:00));
+
+        // Act
+        outage.begin_resync_read();
+        outage.finish_resync_read(next_month, std::iter::empty());
+
+        // Assert: nothing left to add on later reads, and no list that only
+        // grows.
+        assert!(outage.lock().unanswered.is_empty());
+    }
+
+    #[test]
+    fn a_release_committed_before_a_replacing_read_is_not_applied_twice() {
+        // Arrange: a strict hold of 7 is in memory and Postgres; its
+        // settlement (final 4, so -3) is about to commit.
+        let outage = Outage::new(8);
+        outage.start_resync(Duration::from_secs(60));
+        outage.counted(&counters(), 7, 0);
+        let mark = outage.resync_mark();
+
+        // Act: a read taken after the commit replaces the copy with 4
+        // before the writer moves memory by -3.
+        outage.begin_resync_read();
+        outage.finish_resync_read(PeriodStarts::at(AT), [alice_daily(4)]);
+        outage.counted_since(mark, &counters(), -3, 0);
+
+        // Assert: 4, not 1 (never under).
+        assert_eq!(daily_spent(&outage), 4);
+    }
+
+    #[test]
+    fn an_increase_committed_before_a_replacing_read_is_still_added() {
+        // Arrange
+        let outage = Outage::new(8);
+        outage.start_resync(Duration::from_secs(60));
+        let mark = outage.resync_mark();
+
+        // Act: the read may or may not include the +3; adding it again
+        // over-counts until the next resync, never under.
+        outage.begin_resync_read();
+        outage.finish_resync_read(PeriodStarts::at(AT), [alice_daily(10)]);
+        outage.counted_since(mark, &counters(), 3, 0);
+
+        // Assert
+        assert_eq!(daily_spent(&outage), 13);
+    }
+
+    #[test]
+    fn a_release_with_no_replacing_read_since_its_mark_is_applied() {
+        // Arrange
+        let outage = Outage::new(8);
+        outage.start_resync(Duration::from_secs(60));
+        outage.counted(&counters(), 7, 0);
+        let mark = outage.resync_mark();
+
+        // Act
+        outage.counted_since(mark, &counters(), -3, 0);
+
+        // Assert
+        assert_eq!(daily_spent(&outage), 4);
     }
 
     #[test]

@@ -340,6 +340,9 @@ impl Writer {
         reason = "the queue and the outage buffer carry boxed settlements"
     )]
     async fn settle_batch(&mut self, batch: Vec<Box<Pending>>) {
+        // Taken before the batch's `COMMIT` is sent: a resync that replaces
+        // the copy after it may already hold the batch's changes.
+        let mark = self.outage.resync_mark();
         match self
             .limited(write_batch(
                 &self.store,
@@ -353,7 +356,8 @@ impl Writer {
                 for (pending, new) in batch.iter().zip(new) {
                     if new {
                         let (micros, tokens) = pending.delta();
-                        self.outage.counted(&pending.counters(), micros, tokens);
+                        self.outage
+                            .counted_since(mark, &pending.counters(), micros, tokens);
                     }
                     self.outage
                         .settlement_committed(&pending.admission, &pending.record.request_id);
@@ -440,6 +444,8 @@ impl Writer {
         } else {
             &RETRY_WAITS[..]
         };
+        // Taken before the first `COMMIT` is sent (see `settle_batch`).
+        let mark = self.outage.resync_mark();
         match self
             .write_with_retries(&pending, retries, failed_before)
             .await
@@ -447,7 +453,8 @@ impl Writer {
             Ok(counted) => {
                 if counted {
                     let (micros, tokens) = pending.delta();
-                    self.outage.counted(&pending.counters(), micros, tokens);
+                    self.outage
+                        .counted_since(mark, &pending.counters(), micros, tokens);
                 }
                 self.outage
                     .settlement_committed(&pending.admission, &pending.record.request_id);
@@ -510,9 +517,11 @@ impl Writer {
         };
         match written {
             Ok(()) => {
-                if let Buffered::Settle(pending) = &entry {
-                    self.outage
-                        .settlement_committed(&pending.admission, &pending.record.request_id);
+                match &entry {
+                    Buffered::Settle(pending) => self
+                        .outage
+                        .settlement_committed(&pending.admission, &pending.record.request_id),
+                    Buffered::Hold(hold) => self.outage.hold_written(&hold.request_id),
                 }
                 self.outage.replayed();
                 self.outage.try_up();
