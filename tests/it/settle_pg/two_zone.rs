@@ -89,13 +89,20 @@ impl Gateway {
 
     /// Resyncs every interval until just before `at`, then waits for it:
     /// the far zone stays fresh, and no renewal runs after `at` before the
-    /// next admission.
+    /// next admission. The last pass starts between two intervals and one
+    /// interval before `at`, so it ends before `at` (a pass after it would
+    /// rightly claim again on the new cap) and the admission after `at`
+    /// comes within the three intervals the far zone trusts a resync.
     async fn keep_fresh_until(&self, at: OffsetDateTime) {
-        while OffsetDateTime::now_utc() + self.interval < at {
+        while OffsetDateTime::now_utc() + self.interval * 2 < at {
             self.pass().await;
             tokio::time::sleep(self.interval).await;
         }
         self.pass().await;
+        assert!(
+            OffsetDateTime::now_utc() < at,
+            "the last pass ran past `at`: too slow a machine for this test"
+        );
         let left = at - OffsetDateTime::now_utc();
         if left.is_positive() {
             tokio::time::sleep(left.unsigned_abs()).await;
