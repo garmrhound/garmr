@@ -9,8 +9,9 @@
 //! refuses only a budget already used up. There is no store to lose, so
 //! `on_store_unavailable` never applies.
 //!
-//! [`MemorySink`] is ephemeral mode's `UsageSink`: it logs each record, as
-//! every sink does, and settles it into the same counters by
+//! [`MemorySink`] is the completed event's money consumer in ephemeral mode
+//! (`record::outbox`; the outbox's log consumer writes the usage line): it
+//! settles each request into the same counters by
 //! `final − held` (strict) or `final` (loose), as the ledger writer moves
 //! Postgres's. One instance owns the counters, so they are exact.
 
@@ -34,7 +35,10 @@ use crate::{
     identity::Identity,
     metrics::{Metrics, Refusal},
     policy::Enforcement,
-    record::{LogUsageSink, UsageRecord, UsageSink},
+    record::{
+        UsageRecord, UsageSink,
+        outbox::{Completed, Consumer},
+    },
 };
 
 /// The counters a [`MemoryBudgetGate`] and its [`MemorySink`] share.
@@ -148,27 +152,39 @@ impl BudgetGate for MemoryBudgetGate {
     }
 }
 
-/// Ephemeral mode's usage sink: logs every record, then settles its
-/// request into the memory counters. Never blocks or panics: it runs in
+/// Ephemeral mode's money consumer: settles each request into the memory
+/// counters. Never blocks or panics: it runs in
 /// `Drop` and stream polls.
 pub struct MemorySink {
     spend: Shared,
 }
 
+/// The completed event's money consumer in ephemeral mode.
+impl Consumer for MemorySink {
+    fn name(&self) -> &'static str {
+        "memory"
+    }
+
+    fn consume(&self, event: &Completed) {
+        self.settle(event.record());
+    }
+}
+
+/// The money consumer alone, with no log line or metrics: for tests that
+/// settle records directly. `main` wires it through the outbox.
 impl UsageSink for MemorySink {
     fn record(&self, record: UsageRecord) {
-        if catch_unwind(AssertUnwindSafe(|| LogUsageSink.record(record.clone()))).is_err() {
-            tracing::error!(
-                request_id = record.request_id.as_str(),
-                "logging a usage record panicked"
-            );
-        }
-        let request_id = record.request_id.clone();
+        self.settle(&record);
+    }
+}
+
+impl MemorySink {
+    fn settle(&self, record: &UsageRecord) {
         let settled = catch_unwind(AssertUnwindSafe(|| {
             let admission = record.admission.clone()?;
-            let settlement = budget_spend(&record)?;
+            let settlement = budget_spend(record)?;
             let pending = Pending {
-                record,
+                record: record.clone(),
                 admission,
                 settlement,
             };
@@ -178,7 +194,7 @@ impl UsageSink for MemorySink {
         }));
         if settled.is_err() {
             tracing::error!(
-                request_id = request_id.as_str(),
+                request_id = record.request_id.as_str(),
                 "settling a request panicked; its strict hold stays at the estimate"
             );
         }

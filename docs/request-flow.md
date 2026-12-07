@@ -7,12 +7,12 @@ Sequence diagrams for `POST /v1/messages`, and for `POST /v1/chat/completions` (
 | Client | A developer's SDK or curl |
 | RequestId | `request_id::assign_request_id` middleware |
 | Auth | `auth::require_identity` middleware, using the `KeyStore` |
-| Handler | `proxy::messages` (or `proxy::chat_completions`, section 8); both run the shared core, `proxy::Exchange` |
+| Handler | `proxy::messages` (or `proxy::chat_completions`, section 8); both run the kernel's fixed phases (`proxy::kernel`: pin, read, route, prepare, admit, rewrite, send) and its shared core, `proxy::Exchange` |
 | Recorder | `record::UsageRecorder`, the per-request guard |
 | Gate | `budget::BudgetGate`, which admits or refuses each request before it is sent (`store::PgBudgetGate`: limits and policies from the in-memory snapshot, spend counters from Postgres) |
 | Anthropic | The upstream API in sections 1 to 7, reached over HTTPS with the operator key. Section 8 shows a `openai_chat` provider instead (OpenAI, vLLM or Ollama), with that provider's key if it has one |
 | Body | `metering::MeteredBody`, the response body wrapper |
-| Sink | `UsageSink`: the gateway's is `store::LedgerSink`, which logs the record and queues its settlement (the real cost, written to the ledger and counters by a background writer) |
+| Sink | `UsageSink`: the gateway's is the completed event's outbox (`record::outbox::Outbox`), which hands each finished request, as one `Completed` event with its kind, to metrics, the usage log line and `store::LedgerSink` in that order; the ledger queues the settlement (the real cost, written to the ledger and counters by a background writer) |
 | MyBudget | `my_budget::my_budget`, `GET /garmr/v1/budget`: what the caller has left (section 7) |
 
 ## 1. Non-streaming success

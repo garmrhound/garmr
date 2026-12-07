@@ -63,10 +63,14 @@ pub fn gateway_with_metrics(
     metrics: Arc<garmr::metrics::Metrics>,
 ) -> Router {
     let catalog = garmr::pricing::Catalog::built_in().expect("catalog");
-    let sink = Arc::new(garmr::metrics::MetricsSink::new(
-        Arc::new(RecordingSink::default()),
-        Arc::clone(&metrics),
-        Arc::new(garmr::metrics::ModelLabels::from_catalog(&catalog)),
+    let sink = Arc::new(garmr::record::outbox::Outbox::gateway(
+        Some(Arc::new(garmr::metrics::MetricsSink::new(
+            Arc::clone(&metrics),
+            Arc::new(garmr::metrics::ModelLabels::from_catalog(&catalog)),
+        ))),
+        Arc::new(garmr::record::outbox::Forward(Arc::new(
+            RecordingSink::default(),
+        ))),
     ));
     build_app(
         state_with(base_url, "", budget)

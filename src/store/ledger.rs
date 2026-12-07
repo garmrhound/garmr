@@ -1,7 +1,8 @@
 //! Settlement: after each response, what it really counts against its
 //! budgets is written to the ledger and the spend counters.
 //!
-//! [`LedgerSink`] is the gateway's `UsageSink`. It logs the usage record,
+//! [`LedgerSink`] is the completed event's money consumer in durable mode
+//! (`record::outbox`; the outbox's log consumer writes the usage line). It
 //! works out the settlement (`budget::settle`), and hands it to a bounded
 //! queue without blocking: it runs in `Drop` and stream polls. One writer
 //! task (`writer`) drains the queue. For each settlement, in one
@@ -53,7 +54,10 @@ use crate::{
     metrics::Event,
     period::PeriodStarts,
     policy::Enforcement,
-    record::{LogUsageSink, UsageRecord, UsageSink},
+    record::{
+        UsageRecord, UsageSink,
+        outbox::{Completed, Consumer},
+    },
     usage::Usage,
 };
 
@@ -209,8 +213,30 @@ fn spawn_ledger(
     )
 }
 
+/// The completed event's money consumer in durable mode: settles the
+/// request through the writer's bounded queue, never waiting.
+impl Consumer for LedgerSink {
+    fn name(&self) -> &'static str {
+        "ledger"
+    }
+
+    fn consume(&self, event: &Completed) {
+        self.settle(event.record());
+    }
+}
+
+/// The money consumer alone, with no log line or metrics: for tests that
+/// settle records directly. `main` wires the ledger through the outbox.
 impl UsageSink for LedgerSink {
     fn record(&self, record: UsageRecord) {
+        self.settle(&record);
+    }
+}
+
+impl LedgerSink {
+    /// Takes the record by reference so the back-pressure guard below is
+    /// the first thing built: nothing before it can fail.
+    fn settle(&self, record: &UsageRecord) {
         // However this ends (queued, lost or no settlement at all), the
         // request no longer needs room kept in the queue: handed over last,
         // after `queued` is raised, so the backlog never looks emptier
@@ -218,15 +244,9 @@ impl UsageSink for LedgerSink {
         let _handed_over = HandedOver(record.admission.is_some().then_some(&*self.outage));
         // Never panic in `Drop`: a bug loses a settlement (logged), not a
         // stream; a strict hold then stays at its estimate.
-        if catch_unwind(AssertUnwindSafe(|| LogUsageSink.record(record.clone()))).is_err() {
-            tracing::error!(
-                request_id = record.request_id.as_str(),
-                "logging a usage record panicked"
-            );
-        }
         let settled = catch_unwind(AssertUnwindSafe(|| {
             let admission = record.admission.clone()?;
-            budget_spend(&record).map(|settlement| (admission, settlement))
+            budget_spend(record).map(|settlement| (admission, settlement))
         }));
         let (admission, settlement) = match settled {
             Ok(Some(settled)) => settled,
@@ -244,7 +264,7 @@ impl UsageSink for LedgerSink {
         };
         self.queued.fetch_add(1, Ordering::SeqCst);
         if let Err(error) = self.queue.try_send(Box::new(Pending {
-            record,
+            record: record.clone(),
             admission,
             settlement,
         })) {
