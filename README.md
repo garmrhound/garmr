@@ -9,6 +9,10 @@
 
 Garmr is an LLM gateway in one small container, written in Rust. It gives each member and team dollar and token budgets, checks every request against them before sending it, and records what each request cost. It serves Anthropic's Messages API and OpenAI's Chat Completions API (OpenAI, vLLM and Ollama). Clients change only their base URL and key.
 
+![Garmr's demo against a stub provider: a request with its cost and budget headers, one refused before it is sent, 200 requests at once against a $1.00 cap, then the budget endpoint and the metrics](assets/demo.gif)
+
+The recording is [`scripts/demo.sh`](scripts/demo.sh) as it ran on a GitHub runner, against a stub provider with no real API, recorded with [VHS](https://github.com/charmbracelet/vhs) from [`scripts/demo.tape`](scripts/demo.tape) and not edited. The script stops with an error the moment a line on screen is not what it claims, and CI runs it. Its burst is one gateway with its spend in memory, not the audit's runs on Postgres: those are in [the audit](docs/audit.md).
+
 Its aim is **dollar caps that hold when many requests arrive at once, and recorded cost that matches the provider's invoice.** What the tests show so far, against a stub provider and a fixed price table (the [gateway audit](docs/audit.md), two runs at a public commit, raw results committed):
 
 - **The hard cap held under a burst.** 200 requests at once against a $1.00 cap spent at most 0.94 times the cap as Garmr counted it, and at most 0.91 times in true cost, in every scenario of both runs. The audit's bound is 1.05 times. The soft cap doesn't bound a burst, by design: it let 3.6 to 26 times the cap through, and how much depends on how fast settlements land, so the audit reports it for both runs rather than bounding it.
@@ -44,9 +48,7 @@ curl -sS -D - http://127.0.0.1:8080/v1/messages \
 
 This calls Anthropic for real, for a fraction of a cent. The response headers show what the request cost (`x-garmr-cost-usd`) and what is left of today's budget (`x-garmr-budget-remaining-usd`). The remaining figure is taken before the request runs and already leaves out what was held for it, so it reads lower than the cap minus the cost ([limitations](docs/limitations.md)). Ctrl-C stops Garmr, and its keys and spend go with it.
 
-![Garmr's demo against a stub provider: a request with its cost and budget headers, one refused before it is sent, 200 requests at once against a $1.00 cap, then the budget endpoint and the metrics](assets/demo.gif)
-
-The recording is [`scripts/demo.sh`](scripts/demo.sh) as it ran on a GitHub runner, against a stub provider with no real API, recorded with [VHS](https://github.com/charmbracelet/vhs) from [`scripts/demo.tape`](scripts/demo.tape) and not edited. The script stops with an error the moment a line on screen is not what it claims, and CI runs it. Its burst is one gateway with its spend in memory, not the audit's runs on Postgres: those are in [the audit](docs/audit.md).
+The recording at the top of this page is this same flow, run by [`scripts/demo.sh`](scripts/demo.sh) against a stub provider.
 
 ### Try it without a key
 
