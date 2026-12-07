@@ -67,6 +67,9 @@ struct Tally {
     settled: AtomicI64,
     /// Micro-USD settled above what each request held, summed.
     above_estimate: AtomicI64,
+    /// Admissions [`Gateway::admit`] retried after the store's retryable
+    /// `503`, printed when the rig finishes.
+    store_busy_retries: AtomicU64,
 }
 
 /// One gateway: its own pool, outage state, cache, far zone, resync task,
@@ -188,6 +191,9 @@ impl Gateway {
             match self.admit_once(max_tokens).await {
                 Err(AdmitError::StoreUnavailable) if attempt < STORE_BUSY_RETRIES => {
                     attempt += 1;
+                    self.tally
+                        .store_busy_retries
+                        .fetch_add(1, Ordering::Relaxed);
                     tokio::time::sleep(Duration::from_millis(50)).await;
                 }
                 result => return result,
@@ -326,6 +332,12 @@ impl Rig {
                                WHERE s.request_id = r.request_id AND s.kind = 'settle')",
         )
         .await;
+        // Seen with `--nocapture`: how often a starved machine made a
+        // reservation pass its bound, which the retries above hide.
+        eprintln!(
+            "store 503s retried: {}",
+            tally.store_busy_retries.load(Ordering::Relaxed)
+        );
         assert_eq!(unsettled, 0, "every admitted request settled");
         let counted = counted(&pool, org, day).await;
         assert_eq!(

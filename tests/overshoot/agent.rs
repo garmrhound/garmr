@@ -66,7 +66,7 @@ async fn a_spent_agent_is_refused_for_good_with_an_error_sdks_do_not_retry(
         retries.iter().all(|r| r.status == StatusCode::FORBIDDEN),
         "nothing is admitted after the refusal: {retries:?}"
     );
-    assert_only_store_busy_was_retried(turns.iter().chain(&retries));
+    assert_only_store_503s_were_retried_and_rarely(turns.iter().chain(&retries));
     let settled: i64 = sqlx::query_scalar(
         "SELECT COALESCE(sum(amount_micros), 0)::bigint FROM ledger_entries WHERE kind = 'settle'",
     )
@@ -108,7 +108,7 @@ async fn under_alert_an_agent_runs_on_past_its_cap_flagged(
         turns.iter().all(|t| t.status == StatusCode::OK),
         "{turns:?}"
     );
-    assert_only_store_busy_was_retried(&turns);
+    assert_only_store_503s_were_retried_and_rarely(&turns);
     let flagged: i64 = sqlx::query_scalar(
         "SELECT count(*) FROM ledger_entries WHERE kind = 'reserve' AND 'over_limit' = ANY(flags)",
     )
@@ -122,10 +122,17 @@ async fn under_alert_an_agent_runs_on_past_its_cap_flagged(
     );
 }
 
-/// Every answer the agent retried was the store's retryable `503`, never a
-/// budget refusal: what an SDK retries, the test may too.
-fn assert_only_store_busy_was_retried<'a>(replies: impl IntoIterator<Item = &'a Reply>) {
-    for busy in replies.into_iter().flat_map(|r| &r.busy) {
+/// Every answer the agent retried was a retryable `503` from the store
+/// (`budget_unavailable`, which every store `503` carries, `store_busy` among
+/// them), never a budget refusal: what an SDK retries, the test may too. And
+/// it was rare: fewer than half the turns needed a retry, so a regression
+/// that answered `503` on every turn fails here instead of hiding behind the
+/// retries.
+fn assert_only_store_503s_were_retried_and_rarely<'a>(
+    replies: impl IntoIterator<Item = &'a Reply>,
+) {
+    let replies: Vec<&Reply> = replies.into_iter().collect();
+    for busy in replies.iter().flat_map(|r| &r.busy) {
         assert!(busy.retryable(), "{busy:?}");
         assert_eq!(
             busy.reason.as_deref(),
@@ -133,4 +140,10 @@ fn assert_only_store_busy_was_retried<'a>(replies: impl IntoIterator<Item = &'a 
             "{busy:?}"
         );
     }
+    let retried = replies.iter().filter(|r| !r.busy.is_empty()).count();
+    assert!(
+        retried * 2 < replies.len(),
+        "{retried} of {} turns needed a retry: {replies:?}",
+        replies.len()
+    );
 }
