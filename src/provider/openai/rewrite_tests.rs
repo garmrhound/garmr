@@ -587,6 +587,10 @@ fn errors_have_static_client_safe_text() {
         RewriteError::NotParsedBody.to_string(),
         "the request body changed after it was read"
     );
+    assert_eq!(
+        RewriteError::ReservedKey.to_string(),
+        "the request body holds a reserved JSON key"
+    );
 }
 
 // ---- From a provider ----
@@ -792,4 +796,93 @@ fn the_serde_json_deep_input_advisory_never_reaches_the_rewrite() {
             assert!(out.contains(&nested), "{}", &out[..out.len().min(200)]);
         }
     }
+}
+
+/// The bodies the facts accept with serde_json's reserved key as an
+/// object's first key, in each place a client controls, as sent and with
+/// the key escaped: since serde_json 1.0.157 (RUSTSEC-2026-0649) no raw
+/// value may hold one.
+fn reserved_key_bodies() -> Vec<(&'static str, String)> {
+    let key = crate::provider::json::RESERVED_RAW_VALUE_KEY;
+    let escaped = r"$serde_json::private::RawValue";
+    let mut bodies = Vec::new();
+    for spelled in [key, escaped] {
+        let reserved = format!(r#"{{"{spelled}":"x"}}"#);
+        bodies.extend([
+            (
+                "an unknown field",
+                format!(r#"{{"model":"m","stream":true,"x":{reserved}}}"#),
+            ),
+            (
+                "an unknown field, nested",
+                format!(r#"{{"model":"m","stream":true,"x":[{{"a":{reserved}}}]}}"#),
+            ),
+            (
+                "a tool's parameters",
+                format!(
+                    r#"{{"model":"m","stream":true,"tools":[{{"type":"function","function":{{"name":"f","parameters":{reserved}}}}}]}}"#
+                ),
+            ),
+            (
+                "a content part's extra field",
+                format!(
+                    r#"{{"model":"m","stream":true,"messages":[{{"role":"user","content":[{{"type":"text","text":"hi","x":{reserved}}}]}}]}}"#
+                ),
+            ),
+            (
+                "stream_options",
+                format!(r#"{{"model":"m","stream":true,"stream_options":{reserved}}}"#),
+            ),
+        ]);
+    }
+    // RUSTSEC-2026-0650's shape: the key chained through strings.
+    let chain = crate::provider::json::reserved_key_chain(12);
+    bodies.push((
+        "the deep input advisory's shape",
+        format!(r#"{{"model":"m","stream":true,"x":{chain}}}"#),
+    ));
+    // RUSTSEC-2026-0649's shape: the key over a string that isn't JSON.
+    bodies.push((
+        "the advisory's payload",
+        format!(r#"{{"model":"m","stream":true,"x":{{"{key}":"not json"}}}}"#),
+    ));
+    bodies
+}
+
+#[test]
+fn a_body_holding_serde_jsons_reserved_key_is_the_clients_error() {
+    for (at, body) in reserved_key_bodies() {
+        for target in [INJECT, CAPPED] {
+            // Arrange: the facts accept it (they skip values unread).
+            let rewrite = plan(&body, target);
+
+            // Act
+            let result = rewrite.apply_now(&Bytes::copy_from_slice(body.as_bytes()));
+
+            // Assert: a 400 to come, not a drift (a 500).
+            assert_eq!(
+                result.err(),
+                Some(RewriteError::ReservedKey),
+                "{at}: {body}"
+            );
+        }
+    }
+}
+
+#[test]
+fn the_reserved_key_anywhere_but_first_is_rewritten() {
+    // Arrange
+    let key = crate::provider::json::RESERVED_RAW_VALUE_KEY;
+    let body =
+        format!(r#"{{"model":"m","stream":true,"x":{{"a":1,"{key}":"x"}},"y":"{key}","{key}":1}}"#);
+
+    // Act
+    let out = rewrite(&body, CAPPED);
+
+    // Assert: forwarded as sent, plus the rewrite's two fields.
+    assert!(
+        out.contains(&format!(r#""x":{{"a":1,"{key}":"x"}}"#)),
+        "{out}"
+    );
+    assert!(out.contains(r#""include_usage":true"#), "{out}");
 }
