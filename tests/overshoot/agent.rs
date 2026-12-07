@@ -1,12 +1,19 @@
 //! One agent in a long tool loop: requests one after another until its
 //! budget runs out. No one is watching, so the refusal must be final.
+//!
+//! The agent retries as an SDK does (`Client::LikeAnSdk`): a retryable
+//! `503` (`x-should-retry: true`) is not its answer. On a loaded 2-CPU
+//! runner a turn's reservation can pass its 250 ms bound while the previous
+//! turn's settlement holds the same counters, and the gateway answers
+//! `store_busy` by design; taking that `503` as final made the first test
+//! fail for reasons that say nothing about budgets (CI run 47566465031).
 
 use axum::http::StatusCode;
 use garmr::policy::{BudgetExhausted, Enforcement};
 use sqlx::postgres::{PgConnectOptions, PgPoolOptions};
 
 use crate::{
-    harness::{self, Answer, Gateway, one_at_a_time, send_one},
+    harness::{self, Answer, Client, Gateway, Reply, one_at_a_time, send_as},
     tenants::{self, DOLLAR},
 };
 
@@ -32,7 +39,7 @@ async fn a_spent_agent_is_refused_for_good_with_an_error_sdks_do_not_retry(
     // Act: turns until the first refusal, then a few retries.
     let mut turns = Vec::new();
     for _ in 0..TURNS {
-        let reply = send_one(&gateway.app, &tenant.key).await;
+        let reply = send_as(&gateway.app, &tenant.key, Client::LikeAnSdk).await;
         let refused = reply.status != StatusCode::OK;
         turns.push(reply);
         if refused {
@@ -41,7 +48,7 @@ async fn a_spent_agent_is_refused_for_good_with_an_error_sdks_do_not_retry(
     }
     let mut retries = Vec::new();
     for _ in 0..RETRIES {
-        retries.push(send_one(&gateway.app, &tenant.key).await);
+        retries.push(send_as(&gateway.app, &tenant.key, Client::LikeAnSdk).await);
     }
     gateway.finish().await;
 
@@ -51,13 +58,15 @@ async fn a_spent_agent_is_refused_for_good_with_an_error_sdks_do_not_retry(
         turns.len() > 1 && turns.len() < TURNS,
         "ran, then hit the cap"
     );
-    assert_eq!(refusal.status, StatusCode::FORBIDDEN);
+    assert_eq!(refusal.status, StatusCode::FORBIDDEN, "{refusal:?}");
+    assert_eq!(refusal.reason.as_deref(), Some("budget_exhausted"));
     assert_eq!(refusal.error_type.as_deref(), Some("permission_error"));
     assert_eq!(refusal.should_retry.as_deref(), Some("false"));
     assert!(
         retries.iter().all(|r| r.status == StatusCode::FORBIDDEN),
-        "nothing is admitted after the refusal"
+        "nothing is admitted after the refusal: {retries:?}"
     );
+    assert_only_store_busy_was_retried(turns.iter().chain(&retries));
     let settled: i64 = sqlx::query_scalar(
         "SELECT COALESCE(sum(amount_micros), 0)::bigint FROM ledger_entries WHERE kind = 'settle'",
     )
@@ -88,17 +97,18 @@ async fn under_alert_an_agent_runs_on_past_its_cap_flagged(
     let gateway = Gateway::start(&pool, &config).await;
 
     // Act
-    let mut statuses = Vec::new();
+    let mut turns = Vec::new();
     for _ in 0..TURNS {
-        statuses.push(send_one(&gateway.app, &tenant.key).await.status);
+        turns.push(send_as(&gateway.app, &tenant.key, Client::LikeAnSdk).await);
     }
     gateway.finish().await;
 
     // Assert
     assert!(
-        statuses.iter().all(|s| *s == StatusCode::OK),
-        "{statuses:?}"
+        turns.iter().all(|t| t.status == StatusCode::OK),
+        "{turns:?}"
     );
+    assert_only_store_busy_was_retried(&turns);
     let flagged: i64 = sqlx::query_scalar(
         "SELECT count(*) FROM ledger_entries WHERE kind = 'reserve' AND 'over_limit' = ANY(flags)",
     )
@@ -110,4 +120,17 @@ async fn under_alert_an_agent_runs_on_past_its_cap_flagged(
         flagged < i64::try_from(TURNS).expect("small"),
         "the early turns are not"
     );
+}
+
+/// Every answer the agent retried was the store's retryable `503`, never a
+/// budget refusal: what an SDK retries, the test may too.
+fn assert_only_store_busy_was_retried<'a>(replies: impl IntoIterator<Item = &'a Reply>) {
+    for busy in replies.into_iter().flat_map(|r| &r.busy) {
+        assert!(busy.retryable(), "{busy:?}");
+        assert_eq!(
+            busy.reason.as_deref(),
+            Some("budget_unavailable"),
+            "{busy:?}"
+        );
+    }
 }

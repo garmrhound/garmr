@@ -14,7 +14,10 @@ use axum::{
 };
 use common::{ALICE_KEY, closing_upstream, gateway_with_sink, silent_upstream};
 use garmr::{
-    record::{BodyEnd, LogUsageSink, UsageRecord, UsageSink},
+    record::{
+        BodyEnd, LogUsageSink, UsageRecord, UsageSink,
+        outbox::{Forward, Outbox},
+    },
     usage::{InferenceGeo, ServiceTier, Speed, StreamOutcome},
 };
 use http_body_util::BodyExt;
@@ -487,4 +490,45 @@ async fn logged_record_never_contains_prompt_or_response_text() {
     ] {
         assert!(!line.contains(canary), "log line leaks {canary}");
     }
+}
+
+#[tokio::test]
+async fn the_outbox_logs_the_completed_event_with_its_kind_then_hands_it_on() {
+    // Arrange: a real request's record, and the outbox `main` builds
+    // (the log line, then the money consumer, here a recorder).
+    let upstream = ok_upstream().await;
+    let (app, sink) = gateway_with_sink(&upstream.uri(), "");
+    app.oneshot(messages_request("claude-sonnet-5-5"))
+        .await
+        .unwrap()
+        .into_body()
+        .collect()
+        .await
+        .unwrap();
+    let record = sink.reports().remove(0);
+    let money = Arc::new(common::RecordingSink::default());
+    let outbox = Outbox::new(vec![
+        Arc::new(LogUsageSink),
+        Arc::new(Forward(money.clone())),
+    ]);
+    let captured = Captured::default();
+    let writer = captured.clone();
+    let subscriber = tracing_subscriber::fmt()
+        .json()
+        .with_writer(move || writer.clone())
+        .finish();
+
+    // Act
+    tracing::subscriber::with_default(subscriber, || outbox.record(record.clone()));
+
+    // Assert
+    let line = String::from_utf8(captured.0.lock().unwrap().clone()).unwrap();
+    let logged: serde_json::Value = serde_json::from_str(line.trim()).expect("one JSON line");
+    assert_eq!(logged["fields"]["kind"], "model_call", "{line}");
+    assert_eq!(logged["fields"]["request_id"], record.request_id.as_str());
+    assert_eq!(
+        money.reports(),
+        [record],
+        "the money consumer got it unchanged"
+    );
 }

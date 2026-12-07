@@ -35,6 +35,10 @@ use crate::{
     usage::{StreamOutcome, Usage},
 };
 
+pub mod outbox;
+
+use outbox::{Completed, Consumer, RequestKind};
+
 /// How a response body ended.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BodyEnd {
@@ -137,8 +141,9 @@ pub trait UsageSink: Send + Sync {
 pub struct LogUsageSink;
 
 macro_rules! log_usage_record {
-    ($level:ident, $record:expr) => {{
+    ($level:ident, $kind:expr, $record:expr) => {{
         let record = $record;
+        let kind: RequestKind = $kind;
         let usage = record.usage.unwrap_or($crate::usage::Usage::ANTHROPIC_ZERO);
         // The Anthropic-only fields are 0 or absent for other formats.
         let anthropic = usage
@@ -148,6 +153,7 @@ macro_rules! log_usage_record {
         tracing::$level!(
             target: "usage",
             request_id = record.request_id.as_str(),
+            kind = kind.as_str(),
             org = record.identity.org.as_str(),
             team = record.identity.team.as_str(),
             member = record.identity.developer.as_str(),
@@ -184,13 +190,31 @@ macro_rules! log_usage_record {
     }};
 }
 
+impl LogUsageSink {
+    fn log(kind: RequestKind, record: &UsageRecord) {
+        if record.usage_uncertain {
+            log_usage_record!(warn, kind, record);
+        } else {
+            log_usage_record!(info, kind, record);
+        }
+    }
+}
+
 impl UsageSink for LogUsageSink {
     fn record(&self, record: UsageRecord) {
-        if record.usage_uncertain {
-            log_usage_record!(warn, &record);
-        } else {
-            log_usage_record!(info, &record);
-        }
+        Self::log(RequestKind::ModelCall, &record);
+    }
+}
+
+/// The completed event's log consumer: the same `usage` line, with the
+/// event's kind.
+impl Consumer for LogUsageSink {
+    fn name(&self) -> &'static str {
+        "log"
+    }
+
+    fn consume(&self, event: &Completed) {
+        Self::log(event.kind(), event.record());
     }
 }
 
