@@ -23,7 +23,8 @@ exits 0 only if all of these hold:
     burst is `--answers-before` plus the admitted requests, so every refused
     request was refused before it reached the provider;
   - the cap refused some of them (otherwise the burst proved nothing);
-  - what Garmr counted is at most the cap;
+  - what Garmr counted is below the cap, so some of it is left unspent (the
+    demo's caption says so; holds are cautious, so a burst stops short);
   - the true cost is at most what Garmr counted (no under-count in this run).
 
 Any other outcome exits 1 with one line on stderr saying which.
@@ -150,6 +151,8 @@ def run(args):
         raise DemoError("the cap refused nothing: the burst is too small to test it")
     if counted > cap:
         raise DemoError(f"Garmr counted {usd(counted)}, past the {usd(cap)} cap")
+    if counted == cap:
+        raise DemoError(f"Garmr counted the whole {usd(cap)} cap: none of it was left unspent")
     if truth > counted:
         raise DemoError(f"the true cost {usd(truth)} is above what Garmr counted")
     return 0
