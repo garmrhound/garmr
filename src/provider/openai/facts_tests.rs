@@ -671,3 +671,66 @@ fn stream_options_with_too_many_fields_are_refused() {
         Some("stream_options")
     );
 }
+
+/// `n` levels of objects (`{"a":{"a":…0…}}`) or of arrays.
+fn deep_objects(n: usize) -> String {
+    format!("{}0{}", r#"{"a":"#.repeat(n), "}".repeat(n))
+}
+
+fn deep_arrays(n: usize) -> String {
+    format!("{}0{}", "[".repeat(n), "]".repeat(n))
+}
+
+#[test]
+fn the_serde_json_deep_input_advisory_never_reaches_the_facts() {
+    // Arrange: RUSTSEC-2026-0650 overflows the stack parsing a
+    // `serde_json::Value` from deeply nested input. The facts never build
+    // one: this sends 100,000 levels, of objects and of arrays, in each
+    // place a client controls, on a test thread's small stack.
+    let place = |deep: &str| {
+        [
+            ("the whole body", deep.to_owned()),
+            ("an unknown field", format!(r#"{{"model":"m","x":{deep}}}"#)),
+            (
+                "message content",
+                format!(r#"{{"model":"m","messages":[{{"role":"user","content":{deep}}}]}}"#),
+            ),
+            ("tools", format!(r#"{{"model":"m","tools":{deep}}}"#)),
+            (
+                "stream_options",
+                format!(r#"{{"model":"m","stream":true,"stream_options":{deep}}}"#),
+            ),
+        ]
+    };
+    let objects = deep_objects(100_000);
+    let arrays = deep_arrays(100_000);
+
+    // Act
+    let outcome = |body: &str| parse(body).map(|_| ());
+    let from_objects: Vec<_> = place(&objects)
+        .map(|(at, body)| (at, outcome(&body)))
+        .into();
+    let from_arrays: Vec<_> = place(&arrays).map(|(at, body)| (at, outcome(&body))).into();
+
+    // Assert: each is answered (a 400 or read past), none recursed.
+    assert_eq!(
+        from_objects,
+        [
+            ("the whole body", Ok(())),
+            ("an unknown field", Ok(())),
+            ("message content", Ok(())),
+            ("tools", Err(ChatFactsError::Tools)),
+            ("stream_options", Ok(())),
+        ]
+    );
+    assert_eq!(
+        from_arrays,
+        [
+            ("the whole body", Err(ChatFactsError::NotJson)),
+            ("an unknown field", Ok(())),
+            ("message content", Ok(())),
+            ("tools", Err(ChatFactsError::Tools)),
+            ("stream_options", Err(ChatFactsError::StreamOptions)),
+        ]
+    );
+}

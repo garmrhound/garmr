@@ -766,3 +766,30 @@ fn the_maximum_sent_is_the_limit_the_estimate_clamps_to() {
         }
     }
 }
+
+#[test]
+fn the_serde_json_deep_input_advisory_never_reaches_the_rewrite() {
+    // Arrange: RUSTSEC-2026-0650 overflows the stack parsing a
+    // `serde_json::Value`, and RUSTSEC-2026-0649 concerns a `RawValue` read
+    // from a map. The rewrite reads raw values from text only. Each body the
+    // facts accept with 100,000 levels of objects, rewritten both ways.
+    let levels = |n: usize| format!("{}0{}", r#"{"a":"#.repeat(n), "}".repeat(n));
+    let deep = levels(100_000);
+    // The whole body's one value, and every other body's nested one.
+    let nested = levels(99_999);
+    let bodies = [
+        deep.clone(),
+        format!(r#"{{"model":"m","x":{deep},"stream":true}}"#),
+        format!(r#"{{"model":"m","messages":[{{"role":"user","content":{deep}}}],"stream":true}}"#),
+    ];
+
+    for body in &bodies {
+        for target in [INJECT, CAPPED] {
+            // Act
+            let out = rewrite(body, target);
+
+            // Assert: the nested value goes through byte for byte.
+            assert!(out.contains(&nested), "{}", &out[..out.len().min(200)]);
+        }
+    }
+}
