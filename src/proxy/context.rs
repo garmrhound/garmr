@@ -332,6 +332,19 @@ pub const BUILT_IN_MODULES: &[Module] = &[
             Section::Outcome,
         ],
     },
+    Module {
+        name: "log",
+        slot: Phase::Record,
+        writes: None,
+        reads: &[
+            Section::Identity,
+            Section::Facts,
+            Section::Route,
+            Section::Admission,
+            Section::Usage,
+            Section::Outcome,
+        ],
+    },
 ];
 
 /// Why a set of modules can't run.
@@ -436,6 +449,34 @@ mod tests {
             counts.iter().all(|&(_, count)| count == 1),
             "one owner per section: {counts:?}"
         );
+    }
+
+    /// Every consumer of the completed event is declared, the usage log
+    /// line among them: it reads every section, at the record phase.
+    #[test]
+    fn every_completed_event_consumer_is_a_built_in_module_at_record() {
+        // Arrange
+        let at_record = |name: &str| {
+            BUILT_IN_MODULES
+                .iter()
+                .find(|module| module.name == name)
+                .map(|module| (module.slot, module.writes, module.reads))
+        };
+
+        // Act
+        let declared: Vec<_> = ["metrics", "log", "ledger"]
+            .into_iter()
+            .map(|name| (name, at_record(name)))
+            .collect();
+
+        // Assert
+        for (name, module) in declared {
+            assert_eq!(
+                module,
+                Some((Phase::Record, None, &Section::ALL[..])),
+                "{name} reads every section at record and writes none"
+            );
+        }
     }
 
     /// Pins the PRD's own example ("budgets read identity, route and usage"):

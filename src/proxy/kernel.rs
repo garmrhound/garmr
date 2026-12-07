@@ -250,15 +250,17 @@ impl<'a> Kernel<'a> {
             };
             return Ok((recorder, routed));
         }
+        // Only Chat Completions routes by model: Messages always pins its
+        // provider above, so it never gets here, and if it ever did it would
+        // be refused as unrouted rather than sent anywhere.
         let routed = match facts {
             AdmitFacts::Chat(facts) => chat::route(&self.state.providers, facts),
-            // Messages always pins its provider; nothing else routes it.
             AdmitFacts::Messages(_) => None,
         };
         let Some(routed) = routed else {
             tracing::info!(
                 model = facts.model_label(),
-                "no OpenAI Chat provider serves the requested model"
+                "no provider serves the requested model"
             );
             return Err(ended(
                 Phase::Route,

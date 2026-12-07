@@ -88,6 +88,13 @@ impl Completed {
 
 /// Receives every [`Completed`] event. Called from `Drop` and stream polls,
 /// so it must never block or panic.
+///
+/// The outbox has no queue of its own: it is bounded only because each
+/// consumer is. A consumer whose work can wait (a budget-notification
+/// webhook, an audit sink, an OpenTelemetry exporter) must bring its own
+/// bounded queue and its own rule for what it drops when that queue is
+/// full, and hand the event to it in `consume` without waiting, as the
+/// ledger does with its writer's `try_send`.
 pub trait Consumer: Send + Sync {
     /// Names the consumer in the log line if it panics.
     fn name(&self) -> &'static str;
