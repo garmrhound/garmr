@@ -25,7 +25,6 @@ All notable changes to Garmr are listed here. The format follows [Keep a Changel
 
 - `audit.py compare` (and the audit's repeatability check) missed a line that only the earlier of the two runs has, so a run with a burst missing passed. A line in either run alone is now a difference.
 - The stub provider (`scripts/stub-upstream.py`) answered about 40 ms late on Linux: it wrote each answer's headers and body separately with Nagle's algorithm on, so the body waited for the client's delayed acknowledgement. It now sets `TCP_NODELAY`. The benchmark measured a tenth of its load because of it; `docs/benchmarks.md` has the rerun.
-
 - On `/v1/chat/completions`, a body holding serde_json's private raw-value key (`$serde_json::private::RawValue`) as the first key of any object is refused with a 400 (`invalid_request`, "the request body holds a reserved JSON key") whenever Garmr rewrites the body: a stream to a provider whose `stream_usage` is `inject`, or any request to a provider priced in its config. serde_json 1.0.157 refuses that key inside a raw value, and the rewrite answered such a body with a 500 and an error-level log line. The hold is released as before; nothing is sent. A body Garmr forwards unchanged still goes through as sent.
 
 ### Security

@@ -804,7 +804,7 @@ fn the_serde_json_deep_input_advisory_never_reaches_the_rewrite() {
 /// value may hold one.
 fn reserved_key_bodies() -> Vec<(&'static str, String)> {
     let key = crate::provider::json::RESERVED_RAW_VALUE_KEY;
-    let escaped = r"$serde_json::private::RawValue";
+    let escaped = r"\u0024serde_json::private::RawValue";
     let mut bodies = Vec::new();
     for spelled in [key, escaped] {
         let reserved = format!(r#"{{"{spelled}":"x"}}"#);
