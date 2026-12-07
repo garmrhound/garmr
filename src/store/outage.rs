@@ -585,8 +585,9 @@ impl Outage {
     /// until its buffered hold is replayed or its settlement commits
     /// ([`Self::hold_written`]), or, if neither comes (refused under
     /// `block`, refused from memory under `allow`, or a commit that timed
-    /// out while the store stayed up), until its periods end. Over-counted until then, as
-    /// `docs/limitations.md` says of such a hold.
+    /// out while the store stayed up), until its periods end: at most the
+    /// month. Over-counted until then, as `docs/limitations.md` says of
+    /// such a hold.
     pub(super) fn hold_unanswered(&self, ticket: HoldTicket, request_id: &str) {
         let mut inner = self.lock();
         if let Some(hold) = inner.uncommitted.remove(&ticket.0) {

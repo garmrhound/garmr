@@ -434,7 +434,6 @@ impl Writer {
     /// Writes one settlement, with retries. `attempted`: an earlier
     /// attempt (a batch) may have written it already, and this is the
     /// resync mark taken before that attempt's `COMMIT`.
-    /// attempt (a batch) may have written it already.
     async fn settle_one(&mut self, pending: Box<Pending>, attempted: Option<ResyncMark>) {
         if self.must_buffer(&pending) {
             self.buffer(pending, attempted);
