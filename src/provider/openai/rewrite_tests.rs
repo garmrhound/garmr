@@ -886,3 +886,20 @@ fn the_reserved_key_anywhere_but_first_is_rewritten() {
     );
     assert!(out.contains(r#""include_usage":true"#), "{out}");
 }
+
+#[test]
+fn the_reserved_key_first_in_the_body_itself_is_rewritten() {
+    // Arrange: the body's own top-level object is read as a map of raw
+    // values, never as one raw value, so its first key is not refused.
+    let key = crate::provider::json::RESERVED_RAW_VALUE_KEY;
+    let body = format!(r#"{{"{key}":"x","model":"m","stream":true}}"#);
+
+    for target in [INJECT, CAPPED] {
+        // Act
+        let out = rewrite(&body, target);
+
+        // Assert: forwarded with the key first, plus the rewrite's fields.
+        assert!(out.starts_with(&format!(r#"{{"{key}":"x","#)), "{out}");
+        assert!(out.contains(r#""include_usage":true"#), "{out}");
+    }
+}
