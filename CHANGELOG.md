@@ -26,6 +26,10 @@ All notable changes to Garmr are listed here. The format follows [Keep a Changel
 - `audit.py compare` (and the audit's repeatability check) missed a line that only the earlier of the two runs has, so a run with a burst missing passed. A line in either run alone is now a difference.
 - The stub provider (`scripts/stub-upstream.py`) answered about 40 ms late on Linux: it wrote each answer's headers and body separately with Nagle's algorithm on, so the body waited for the client's delayed acknowledgement. It now sets `TCP_NODELAY`. The benchmark measured a tenth of its load because of it; `docs/benchmarks.md` has the rerun.
 
+### Security
+
+- `serde_json` 1.0.157 (from 1.0.154), the minimum in `Cargo.toml` raised to match, for RUSTSEC-2026-0649 (a `RawValue` deserialised from a map skipped validation) and RUSTSEC-2026-0650 (parsing a `Value` from deeply nested input could overflow the stack). Neither is reachable through the gateway as far as we can tell: request and response bodies are read by typed or streaming visitors that never build a `Value`, and the OpenAI Chat rewrite reads `RawValue`s only from text. New tests send 100,000 levels of nesting in each place a client controls to both request parsers and the rewrite.
+
 ## [0.1.0] - 2026-11-19
 
 The first release. Garmr is a lean LLM gateway in Rust that puts dollar and token budgets on every member and team, admits each request against them before it is sent, and records what the request really cost in a Postgres ledger, settled exactly once. It covers milestones 1 to 4b.
