@@ -60,8 +60,8 @@ use super::{
 };
 use crate::{
     budget::{
-        Admission, AdmitError, AdmitRequest, BudgetGate, BudgetScope, BudgetView, rules::OrgRules,
-        settle::DURING_OUTAGE_FLAG,
+        Admission, AdmitError, AdmitRequest, BudgetGate, BudgetScope, BudgetView, MemoryRead,
+        rules::OrgRules, settle::DURING_OUTAGE_FLAG,
     },
     control::{AlreadySet, ControlCache},
     identity::Identity,
@@ -534,6 +534,27 @@ impl PgBudgetGate {
     /// Postgres while the store is up, from memory while it is recovering
     /// or down, as admission judges. Holds and writes nothing. Never the
     /// org's (see [`BudgetView`]).
+    /// The budget read from memory, while the store is up and the
+    /// resync's copy is fresh: the same spend loose admission judges by
+    /// (milestone 5a slice 4). `None` sends it to [`Self::read_remaining`].
+    fn read_remaining_in_memory(
+        &self,
+        identity: &Identity,
+        at: UtcDateTime,
+    ) -> Option<Result<MemoryRead, AdmitError>> {
+        let as_of = self.outage.fresh_as_of()?;
+        let Some(rules) = self.cache.snapshot().rules(identity.org_id).cloned() else {
+            tracing::error!("the key's org is missing from the control snapshot");
+            return Some(Err(AdmitError::StoreUnavailable));
+        };
+        let check = check_for(&rules, identity, at);
+        let spent = self.outage.spent(&check.counters);
+        Some(Ok(MemoryRead {
+            view: check.view(Enforcement::Loose, Charge::NOTHING, &spent),
+            as_of,
+        }))
+    }
+
     async fn read_remaining(
         &self,
         identity: &Identity,
@@ -748,6 +769,14 @@ impl BudgetGate for PgBudgetGate {
         at: UtcDateTime,
     ) -> BoxFuture<'a, Result<BudgetView, AdmitError>> {
         Box::pin(self.read_remaining(identity, at))
+    }
+
+    fn remaining_in_memory(
+        &self,
+        identity: &Identity,
+        at: UtcDateTime,
+    ) -> Option<Result<MemoryRead, AdmitError>> {
+        self.read_remaining_in_memory(identity, at)
     }
 }
 

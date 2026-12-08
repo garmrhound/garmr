@@ -30,7 +30,10 @@ use super::{
     spend::SpendCounters,
 };
 use crate::{
-    budget::{Admission, AdmitError, AdmitRequest, BudgetGate, BudgetView, settle::budget_spend},
+    budget::{
+        Admission, AdmitError, AdmitRequest, BudgetGate, BudgetView, MemoryRead,
+        settle::budget_spend,
+    },
     control::ControlCache,
     identity::Identity,
     metrics::{Metrics, Refusal},
@@ -149,6 +152,19 @@ impl BudgetGate for MemoryBudgetGate {
         at: UtcDateTime,
     ) -> BoxFuture<'a, Result<BudgetView, AdmitError>> {
         Box::pin(std::future::ready(self.read_remaining(identity, at)))
+    }
+
+    /// Memory is the record in ephemeral mode: always answered here, as of
+    /// `at`, and never under the database's concurrency limit.
+    fn remaining_in_memory(
+        &self,
+        identity: &Identity,
+        at: UtcDateTime,
+    ) -> Option<Result<MemoryRead, AdmitError>> {
+        Some(
+            self.read_remaining(identity, at)
+                .map(|view| MemoryRead { view, as_of: at }),
+        )
     }
 }
 

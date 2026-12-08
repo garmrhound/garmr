@@ -171,6 +171,35 @@ async fn a_burst_beyond_the_read_limit_is_turned_away_not_queued() {
 }
 
 #[tokio::test]
+async fn a_read_from_memory_is_never_turned_away_and_says_when_its_spend_was_read() {
+    // Arrange: the database path is slow, but the gate answers from a copy
+    // read at a known time, as Postgres's does while its resync is fresh.
+    let as_of = time::macros::utc_datetime!(2026-12-09 08:00:00.25);
+    let gate = FakeGate::slow_answering_from_memory(
+        Enforcement::Strict,
+        PLENTY,
+        Duration::from_millis(300),
+        as_of,
+    );
+    gate.set_spent(Micros::new(3_000_000));
+    let app = app_with(gate);
+
+    // Act: more reads at once than the database path allows.
+    let replies = futures_util::future::join_all(
+        (0..8).map(|_| send(app.clone(), get(BUDGET, Some(ALICE_KEY)))),
+    )
+    .await;
+
+    // Assert: every one answered, as of the copy's read, not now.
+    for (status, headers, body) in &replies {
+        assert_eq!(*status, StatusCode::OK, "{body}");
+        assert_eq!(headers[header::CACHE_CONTROL], "no-store");
+        assert_eq!(body["as_of"], "2026-12-09T08:00:00.25Z");
+        assert_eq!(body["budgets"][0]["remaining_usd"], "997.00");
+    }
+}
+
+#[tokio::test]
 async fn other_garmr_paths_and_methods_are_not_served() {
     // Act
     let (other, _, _) = send(

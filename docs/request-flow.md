@@ -291,7 +291,12 @@ sequenceDiagram
     C->>A: GET /garmr/v1/budget<br/>x-api-key: sk-garmr-…
     A->>A: same key checks as POST /v1/messages (memory only)
     A->>H: request + identity
-    alt all 4 read slots taken
+    H->>G: remaining_in_memory(identity, now)
+    alt store up and the resync's copy fresh
+        G->>M: spend in the resync's copy
+        G-->>H: view, as_of = when the copy's read began
+        H-->>C: 200 JSON: as_of, budgets, tightest
+    else all 4 read slots taken
         H-->>C: 503 api_error, x-should-retry: true, retry-after: 1
     else a slot is free
         H->>G: remaining(identity, now)
@@ -306,7 +311,7 @@ sequenceDiagram
     end
 ```
 
-A connection lost during the read marks the store down, and the answer comes from memory, as admission does. A busy read gives the same 503 as the first case.
+While the resync's copy is fresh (younger than three resync intervals) and the store is up, the answer comes from the copy, takes no read slot and no connection, and its `as_of` is when the copy's read began (milestone 5a slice 4). Otherwise it reads as before, with `as_of` the time of the answer. A connection lost during the read marks the store down, and the answer comes from memory, as admission does. A busy read gives the same 503 as the slots-taken case. In ephemeral mode (`MemoryBudgetGate`) every read is answered from memory, as of the time of the answer.
 
 ## 8. OpenAI Chat: `POST /v1/chat/completions`
 

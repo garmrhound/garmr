@@ -224,6 +224,14 @@ impl BudgetGate for TimedGate {
     ) -> BoxFuture<'a, Result<BudgetView, AdmitError>> {
         self.inner.remaining(identity, at)
     }
+
+    fn remaining_in_memory(
+        &self,
+        identity: &Identity,
+        at: time::UtcDateTime,
+    ) -> Option<Result<garmr::budget::MemoryRead, AdmitError>> {
+        self.inner.remaining_in_memory(identity, at)
+    }
 }
 
 /// The gateway as `main` builds it, minus the listeners and the refresher.

@@ -326,7 +326,13 @@ curl -s http://127.0.0.1:8080/garmr/v1/budget -H "x-api-key: sk-garmr-…"
 }
 ```
 
-(The figures above are an example.) `budgets` lists your own and your team's budgets, in the order admission applies them. `null` means no limit. `tightest` is the budget with the least left, per measure, and is `null` when no budget limits that measure. The endpoint holds nothing and writes nothing. It reads Postgres while the store is up, and the gateway's memory while the store is down or recovering. At most four of these reads run at once on one gateway; a fifth gets a 503 with `x-should-retry: true` and `retry-after: 1`, so retry it after a second.
+(The figures above are an example.) `budgets` lists your own and your team's budgets, in the order admission applies them. `null` means no limit. `tightest` is the budget with the least left, per measure, and is `null` when no budget limits that measure. The endpoint holds nothing and writes nothing.
+
+`as_of` is when the spend behind the answer was read. While the gateway's copy of every gateway's spend is fresh (the spend resync, `database.spend_resync_interval_ms`, one second by default), the answer comes from that copy, with no database read, and `as_of` is when the copy's read began: other gateways' spend since then is not in it, though this gateway's own is. Otherwise the gateway reads Postgres (or, while the store is down or recovering, its own memory), and `as_of` is the time of the answer. In ephemeral mode memory is the record, and `as_of` is the time of the answer. Only reads that go to Postgres are limited: at most four run at once on one gateway, and a fifth gets a 503 with `x-should-retry: true` and `retry-after: 1`, so retry it after a second.
+
+**The read is advisory.** Admission is what enforces a budget: a request can still be refused (or, under `alert`, flagged) with room showing here, since others spend at the same moment. Poll it; there is no push.
+
+**It is stable.** `GET /garmr/v1/budget` is versioned by its path: within `v1`, fields are only added, never removed, renamed or given a new meaning, and the ones above keep their types (money as decimal-dollar strings, `null` for no limit). A change that breaks that comes as `v2`, beside `v1`.
 
 ## Agents
 

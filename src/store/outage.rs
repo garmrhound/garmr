@@ -213,6 +213,10 @@ struct ResyncState {
     during_read: Option<HashMap<CounterKey, Spent>>,
     /// When the read under way began: the copy it gives is as old as that.
     read_began: Option<Instant>,
+    /// `read_began` on the wall clock, for the budget endpoint's `as_of`.
+    read_began_at: Option<UtcDateTime>,
+    /// `last` on the wall clock: when the copy's spend was read.
+    last_at: Option<UtcDateTime>,
 }
 
 impl Inner {
@@ -550,6 +554,8 @@ impl Outage {
             last: None,
             during_read: None,
             read_began: None,
+            read_began_at: None,
+            last_at: None,
         });
     }
 
@@ -566,6 +572,7 @@ impl Outage {
         };
         resync.during_read = Some(HashMap::new());
         resync.read_began = Some(Instant::now());
+        resync.read_began_at = Some(UtcDateTime::now());
         // Holds counted before the read whose commit may land after it.
         let holds: Vec<Uncommitted> = inner.uncommitted.values().cloned().collect();
         for hold in holds {
@@ -608,8 +615,27 @@ impl Outage {
         }
         if let Some(resync) = inner.resync.as_mut() {
             resync.last = resync.read_began.take().or_else(|| Some(Instant::now()));
+            resync.last_at = resync
+                .read_began_at
+                .take()
+                .or_else(|| Some(UtcDateTime::now()));
         }
         true
+    }
+
+    /// When the copy's spend was read, while the store is up and the copy
+    /// is fresh (as [`Self::resync_fresh`]): the budget endpoint then
+    /// answers from memory and says how old the answer is. `None` otherwise.
+    pub(super) fn fresh_as_of(&self) -> Option<UtcDateTime> {
+        let inner = self.lock();
+        if inner.health != Health::Up {
+            return None;
+        }
+        let resync = inner.resync.as_ref()?;
+        let fresh = resync
+            .last
+            .is_some_and(|last| last.elapsed() <= resync.deadline);
+        if fresh { resync.last_at } else { None }
     }
 
     /// Whether the copy is fresh enough to admit loose requests from: a
@@ -1452,6 +1478,53 @@ mod tests {
         assert!(!replaced);
         assert!(!outage.resync_fresh());
         assert_eq!(outage.stats().resync_age, None);
+    }
+
+    #[test]
+    fn a_fresh_copy_is_as_of_when_its_read_began_and_has_no_age_once_stale_or_down() {
+        // Arrange
+        let outage = Outage::new(8);
+        outage.start_resync(Duration::from_millis(300));
+        let before_any = outage.fresh_as_of();
+
+        // Act
+        let began = UtcDateTime::now();
+        outage.begin_resync_read();
+        std::thread::sleep(Duration::from_millis(20));
+        outage.finish_resync_read(PeriodStarts::at(AT), [alice_daily(50)]);
+        let finished = UtcDateTime::now();
+        let fresh = outage.fresh_as_of();
+        outage.mark_down(&"down");
+        let down = outage.fresh_as_of();
+
+        // Assert
+        assert_eq!(before_any, None, "no copy before the first resync");
+        let as_of = fresh.expect("fresh while up");
+        assert!(as_of >= began, "never before the read began");
+        assert!(
+            finished - as_of >= time::Duration::milliseconds(20),
+            "the read's start, not its end: the others' spend is as old as that"
+        );
+        assert_eq!(
+            down, None,
+            "a store that is down answers through the database path"
+        );
+    }
+
+    #[test]
+    fn a_stale_copy_has_no_as_of() {
+        // Arrange
+        let outage = Outage::new(8);
+        outage.start_resync(Duration::from_millis(50));
+        outage.begin_resync_read();
+        outage.finish_resync_read(PeriodStarts::at(AT), [alice_daily(50)]);
+
+        // Act
+        std::thread::sleep(Duration::from_millis(80));
+        let stale = outage.fresh_as_of();
+
+        // Assert
+        assert_eq!(stale, None);
     }
 
     #[test]

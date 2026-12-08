@@ -353,6 +353,29 @@ pub trait BudgetGate: Send + Sync {
         identity: &'a Identity,
         at: UtcDateTime,
     ) -> BoxFuture<'a, Result<BudgetView, AdmitError>>;
+
+    /// What [`Self::remaining`] answers, when the gate can answer it from
+    /// memory without the database: with `as_of`, when the spend it
+    /// judges by was read. `None` sends the read to the database, under the
+    /// budget endpoint's concurrency limit. Milestone 5a slice 4: the
+    /// stable budget read is served from the resync's copy while it is
+    /// fresh. The default never answers from memory.
+    fn remaining_in_memory(
+        &self,
+        _identity: &Identity,
+        _at: UtcDateTime,
+    ) -> Option<Result<MemoryRead, AdmitError>> {
+        None
+    }
+}
+
+/// A budget read answered from memory: the view, and when the spend it
+/// judges by was read (the resync's read, or `at` where memory is the
+/// record, as in ephemeral mode).
+#[derive(Debug, Clone)]
+pub struct MemoryRead {
+    pub view: BudgetView,
+    pub as_of: UtcDateTime,
 }
 
 /// Admits every request and holds nothing, so no budget is enforced. The

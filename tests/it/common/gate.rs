@@ -13,7 +13,7 @@ use futures_util::future::BoxFuture;
 use garmr::{
     budget::{
         Admission, AdmitError, AdmitRequest, AllowAll, BudgetGate, BudgetScope, BudgetView,
-        DEFAULT_SERVER_TOOL_USES, Remaining,
+        DEFAULT_SERVER_TOOL_USES, MemoryRead, Remaining,
     },
     identity::Identity,
     money::Micros,
@@ -44,6 +44,8 @@ pub struct FakeGate {
     prices: Arc<PriceBook>,
     /// How long each decision takes.
     delay: Duration,
+    /// Answers budget reads from memory, as of this, when set.
+    memory_as_of: Option<UtcDateTime>,
 }
 
 impl FakeGate {
@@ -56,6 +58,7 @@ impl FakeGate {
             calls: AtomicUsize::new(0),
             prices: prices(),
             delay: Duration::ZERO,
+            memory_as_of: None,
         })
     }
 
@@ -72,6 +75,21 @@ impl FakeGate {
     pub fn slow(enforcement: Enforcement, limit: Micros, delay: Duration) -> Arc<Self> {
         Arc::new(Self {
             delay,
+            ..Arc::into_inner(Self::new(enforcement, limit)).expect("fresh")
+        })
+    }
+
+    /// Like [`FakeGate::slow`], but answering budget reads from memory as
+    /// of `as_of`, as the Postgres gate does while its resync is fresh.
+    pub fn slow_answering_from_memory(
+        enforcement: Enforcement,
+        limit: Micros,
+        delay: Duration,
+        as_of: UtcDateTime,
+    ) -> Arc<Self> {
+        Arc::new(Self {
+            delay,
+            memory_as_of: Some(as_of),
             ..Arc::into_inner(Self::new(enforcement, limit)).expect("fresh")
         })
     }
@@ -189,6 +207,19 @@ impl BudgetGate for FakeGate {
         Box::pin(async move {
             tokio::time::sleep(self.delay).await;
             Ok(self.view(self.spent()))
+        })
+    }
+
+    fn remaining_in_memory(
+        &self,
+        _identity: &Identity,
+        _at: UtcDateTime,
+    ) -> Option<Result<MemoryRead, AdmitError>> {
+        self.memory_as_of.map(|as_of| {
+            Ok(MemoryRead {
+                view: self.view(self.spent()),
+                as_of,
+            })
         })
     }
 }
