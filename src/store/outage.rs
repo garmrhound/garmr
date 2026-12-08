@@ -623,15 +623,24 @@ impl Outage {
         true
     }
 
-    /// When the copy's spend was read, while the store is up and the copy
-    /// is fresh (as [`Self::resync_fresh`]): the budget endpoint then
-    /// answers from memory and says how old the answer is. `None` otherwise.
-    pub(super) fn fresh_as_of(&self) -> Option<UtcDateTime> {
+    /// Whether the budget endpoint answers from memory, and as of when:
+    /// `Some(when the copy's read began)` while the store is up and the copy
+    /// is fresh (as [`Self::resync_fresh`]), `None` while it is up and the
+    /// copy stale or never read (Postgres answers). While the store is down
+    /// or recovering memory is the only answer: `Some` of the last resync's
+    /// read, the others' spend being as old as that (this gateway's own
+    /// since then is counted), or `Some(now)` with no resync yet.
+    pub(super) fn memory_as_of(&self) -> Option<UtcDateTime> {
         let inner = self.lock();
+        let resync = inner.resync.as_ref();
         if inner.health != Health::Up {
-            return None;
+            return Some(
+                resync
+                    .and_then(|resync| resync.last_at)
+                    .unwrap_or_else(UtcDateTime::now),
+            );
         }
-        let resync = inner.resync.as_ref()?;
+        let resync = resync?;
         let fresh = resync
             .last
             .is_some_and(|last| last.elapsed() <= resync.deadline);
@@ -1481,11 +1490,11 @@ mod tests {
     }
 
     #[test]
-    fn a_fresh_copy_is_as_of_when_its_read_began_and_has_no_age_once_stale_or_down() {
+    fn a_fresh_copy_is_as_of_when_its_read_began() {
         // Arrange
         let outage = Outage::new(8);
         outage.start_resync(Duration::from_millis(300));
-        let before_any = outage.fresh_as_of();
+        let before_any = outage.memory_as_of();
 
         // Act
         let began = UtcDateTime::now();
@@ -1493,26 +1502,20 @@ mod tests {
         std::thread::sleep(Duration::from_millis(20));
         outage.finish_resync_read(PeriodStarts::at(AT), [alice_daily(50)]);
         let finished = UtcDateTime::now();
-        let fresh = outage.fresh_as_of();
-        outage.mark_down(&"down");
-        let down = outage.fresh_as_of();
+        let fresh = outage.memory_as_of();
 
         // Assert
-        assert_eq!(before_any, None, "no copy before the first resync");
+        assert_eq!(before_any, None, "up with no copy yet: Postgres answers");
         let as_of = fresh.expect("fresh while up");
         assert!(as_of >= began, "never before the read began");
         assert!(
             finished - as_of >= time::Duration::milliseconds(20),
             "the read's start, not its end: the others' spend is as old as that"
         );
-        assert_eq!(
-            down, None,
-            "a store that is down answers through the database path"
-        );
     }
 
     #[test]
-    fn a_stale_copy_has_no_as_of() {
+    fn up_with_a_stale_copy_the_budget_read_goes_to_postgres() {
         // Arrange
         let outage = Outage::new(8);
         outage.start_resync(Duration::from_millis(50));
@@ -1520,11 +1523,48 @@ mod tests {
         outage.finish_resync_read(PeriodStarts::at(AT), [alice_daily(50)]);
 
         // Act
-        std::thread::sleep(Duration::from_millis(80));
-        let stale = outage.fresh_as_of();
+        std::thread::sleep(Duration::from_millis(120));
+        let stale = outage.memory_as_of();
 
         // Assert
         assert_eq!(stale, None);
+    }
+
+    #[test]
+    fn down_or_recovering_the_budget_read_is_memory_as_of_the_last_resync_however_old() {
+        // Arrange: one resync, then the copy goes stale before the outage.
+        let outage = Outage::new(8);
+        outage.start_resync(Duration::from_millis(50));
+        outage.begin_resync_read();
+        outage.finish_resync_read(PeriodStarts::at(AT), [alice_daily(50)]);
+        let read = outage.memory_as_of().expect("fresh");
+        std::thread::sleep(Duration::from_millis(120));
+
+        // Act
+        outage.mark_down(&"down");
+        let down = outage.memory_as_of();
+        outage.recovering();
+        let recovering = outage.memory_as_of();
+
+        // Assert
+        assert_eq!(outage.health(), Health::Recovering);
+        assert_eq!(down, Some(read), "never now: the others' spend is that old");
+        assert_eq!(recovering, Some(read));
+    }
+
+    #[test]
+    fn down_with_no_resync_yet_the_budget_read_is_memory_as_of_now() {
+        // Arrange
+        let outage = Outage::new(8);
+        outage.start_resync(Duration::from_millis(300));
+        let before = UtcDateTime::now();
+
+        // Act
+        outage.mark_down(&"down");
+        let down = outage.memory_as_of();
+
+        // Assert
+        assert!(down.is_some_and(|as_of| as_of >= before));
     }
 
     #[test]

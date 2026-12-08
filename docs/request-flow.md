@@ -292,18 +292,18 @@ sequenceDiagram
     A->>A: same key checks as POST /v1/messages (memory only)
     A->>H: request + identity
     H->>G: remaining_in_memory(identity, now)
-    alt store up and the resync's copy fresh
-        G->>M: spend in the resync's copy
-        G-->>H: view, as_of = when the copy's read began
+    alt store up and the resync's copy fresh, or store down or recovering
+        G->>M: spend in memory (the resync's copy, or the outage counters)
+        G-->>H: view, as_of = when the last resync's read began
         H-->>C: 200 JSON: as_of, budgets, tightest
     else all 4 read slots taken
         H-->>C: 503 api_error, x-should-retry: true, retry-after: 1
     else a slot is free
         H->>G: remaining(identity, now)
-        alt store up
+        alt store still up
             G->>PG: one unlocked read of the counters<br/>(2 s wait for a connection, then reserve_timeout)
             PG-->>G: spend
-        else store recovering or down
+        else store went down meanwhile
             G->>M: spend held in memory
         end
         G-->>H: view (own and team budgets)
@@ -311,7 +311,7 @@ sequenceDiagram
     end
 ```
 
-While the resync's copy is fresh (younger than three resync intervals) and the store is up, the answer comes from the copy, takes no read slot and no connection, and its `as_of` is when the copy's read began (milestone 5a slice 4). Otherwise it reads as before, with `as_of` the time of the answer. A connection lost during the read marks the store down, and the answer comes from memory, as admission does. A busy read gives the same 503 as the slots-taken case. In ephemeral mode (`MemoryBudgetGate`) every read is answered from memory, as of the time of the answer.
+While the resync's copy is fresh (younger than three resync intervals) and the store is up, the answer comes from the copy, takes no read slot and no connection, and its `as_of` is when the copy's read began (milestone 5a slice 4). While the store is down or recovering it comes from memory the same way, `as_of` the last resync's read however old. Otherwise it reads Postgres, with `as_of` the time of the answer. A connection lost during the read marks the store down, and the answer comes from memory, as admission does. A busy read gives the same 503 as the slots-taken case. In ephemeral mode (`MemoryBudgetGate`) every read is answered from memory, as of the time of the answer.
 
 ## 8. OpenAI Chat: `POST /v1/chat/completions`
 

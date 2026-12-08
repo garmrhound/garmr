@@ -45,7 +45,7 @@ pub struct FakeGate {
     /// How long each decision takes.
     delay: Duration,
     /// Answers budget reads from memory, as of this, when set.
-    memory_as_of: Option<UtcDateTime>,
+    memory_as_of: Mutex<Option<UtcDateTime>>,
 }
 
 impl FakeGate {
@@ -58,7 +58,7 @@ impl FakeGate {
             calls: AtomicUsize::new(0),
             prices: prices(),
             delay: Duration::ZERO,
-            memory_as_of: None,
+            memory_as_of: Mutex::new(None),
         })
     }
 
@@ -79,19 +79,10 @@ impl FakeGate {
         })
     }
 
-    /// Like [`FakeGate::slow`], but answering budget reads from memory as
-    /// of `as_of`, as the Postgres gate does while its resync is fresh.
-    pub fn slow_answering_from_memory(
-        enforcement: Enforcement,
-        limit: Micros,
-        delay: Duration,
-        as_of: UtcDateTime,
-    ) -> Arc<Self> {
-        Arc::new(Self {
-            delay,
-            memory_as_of: Some(as_of),
-            ..Arc::into_inner(Self::new(enforcement, limit)).expect("fresh")
-        })
+    /// From now on, answers budget reads from memory as of `as_of`, as the
+    /// Postgres gate does while its resync is fresh.
+    pub fn answer_from_memory(&self, as_of: UtcDateTime) {
+        *self.memory_as_of.lock().unwrap() = Some(as_of);
     }
 
     /// A gate that refuses every request with `refusal`.
@@ -215,7 +206,8 @@ impl BudgetGate for FakeGate {
         _identity: &Identity,
         _at: UtcDateTime,
     ) -> Option<Result<MemoryRead, AdmitError>> {
-        self.memory_as_of.map(|as_of| {
+        let as_of = *self.memory_as_of.lock().unwrap();
+        as_of.map(|as_of| {
             Ok(MemoryRead {
                 view: self.view(self.spent()),
                 as_of,

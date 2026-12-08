@@ -530,19 +530,17 @@ impl PgBudgetGate {
 }
 
 impl PgBudgetGate {
-    /// What `identity` has left of its own and team budgets at `at`: from
-    /// Postgres while the store is up, from memory while it is recovering
-    /// or down, as admission judges. Holds and writes nothing. Never the
-    /// org's (see [`BudgetView`]).
-    /// The budget read from memory, while the store is up and the
-    /// resync's copy is fresh: the same spend loose admission judges by
-    /// (milestone 5a slice 4). `None` sends it to [`Self::read_remaining`].
+    /// The budget read from memory ([`Outage::memory_as_of`]): while the
+    /// store is up and the resync's copy is fresh, the same spend loose
+    /// admission judges by (milestone 5a slice 4); while it is down or
+    /// recovering, the outage counters, as admission judges. `None` (up, the
+    /// copy stale) sends it to [`Self::read_remaining`].
     fn read_remaining_in_memory(
         &self,
         identity: &Identity,
         at: UtcDateTime,
     ) -> Option<Result<MemoryRead, AdmitError>> {
-        let as_of = self.outage.fresh_as_of()?;
+        let as_of = self.outage.memory_as_of()?;
         let Some(rules) = self.cache.snapshot().rules(identity.org_id).cloned() else {
             tracing::error!("the key's org is missing from the control snapshot");
             return Some(Err(AdmitError::StoreUnavailable));
@@ -555,6 +553,10 @@ impl PgBudgetGate {
         }))
     }
 
+    /// What `identity` has left of its own and team budgets at `at`, from
+    /// Postgres, as admission judges (from memory if the store went down
+    /// since [`Self::read_remaining_in_memory`] looked). Holds and writes
+    /// nothing. Never the org's (see [`BudgetView`]).
     async fn read_remaining(
         &self,
         identity: &Identity,

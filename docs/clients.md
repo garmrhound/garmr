@@ -328,7 +328,14 @@ curl -s http://127.0.0.1:8080/garmr/v1/budget -H "x-api-key: sk-garmr-…"
 
 (The figures above are an example.) `budgets` lists your own and your team's budgets, in the order admission applies them. `null` means no limit. `tightest` is the budget with the least left, per measure, and is `null` when no budget limits that measure. The endpoint holds nothing and writes nothing.
 
-`as_of` is when the spend behind the answer was read. While the gateway's copy of every gateway's spend is fresh (the spend resync, `database.spend_resync_interval_ms`, one second by default), the answer comes from that copy, with no database read, and `as_of` is when the copy's read began: other gateways' spend since then is not in it, though this gateway's own is. Otherwise the gateway reads Postgres (or, while the store is down or recovering, its own memory), and `as_of` is the time of the answer. In ephemeral mode memory is the record, and `as_of` is the time of the answer. Only reads that go to Postgres are limited: at most four run at once on one gateway, and a fifth gets a 503 with `x-should-retry: true` and `retry-after: 1`, so retry it after a second.
+`as_of` is when the spend behind the answer was read:
+
+- While the gateway's copy of every gateway's spend is fresh (the spend resync, `database.spend_resync_interval_ms`, one second by default), the answer comes from that copy, with no database read, and `as_of` is when the copy's read began. Other gateways' spend since then is not in it; this gateway's own is.
+- While the store is down or recovering, the answer comes from the gateway's memory, and `as_of` is when its last resync read began, however long ago (or the time of the answer if none has run since the gateway started). Again only this gateway's own spend since then is in it.
+- Otherwise (the store is up and the copy stale) the gateway reads Postgres, and `as_of` is the time of the answer.
+- In ephemeral mode memory is the record, and `as_of` is the time of the answer.
+
+Only reads that go to Postgres are limited: at most four run at once on one gateway, and a fifth gets a 503 with `x-should-retry: true` and `retry-after: 1`, so retry it after a second. Just after midnight UTC a copy read before midnight has none of the new day's spend, so a daily budget can show more left than it has until the next resync.
 
 **The read is advisory.** Admission is what enforces a budget: a request can still be refused (or, under `alert`, flagged) with room showing here, since others spend at the same moment. Poll it; there is no push.
 
