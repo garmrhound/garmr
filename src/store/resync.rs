@@ -384,14 +384,63 @@ impl SpendResync {
             Err(_) => return Err(ResyncError::TimedOut),
         };
         std::mem::forget(read_guard);
-        Ok(self.outage.finish_resync_read(
+        let replaced = self.outage.finish_resync_read(
             starts,
             rows.into_iter()
                 .filter_map(|(subject, period, start, micros, tokens)| {
                     let period = Period::from_stored(&period)?;
                     Some(((subject, period, start), Spent { micros, tokens }))
                 }),
-        ))
+        );
+        if replaced {
+            self.forget_ended_holds(&mut conn, deadline).await;
+        }
+        Ok(replaced)
+    }
+
+    /// Asks Postgres about each hold whose commit nobody could confirm
+    /// ([`Outage::unanswered_transactions`]) and forgets those whose
+    /// transaction ended: the next read, begun after this answer, sees
+    /// what each left (its hold if it committed, nothing if it rolled
+    /// back). One still in progress is asked again next time. If Postgres
+    /// can't say now, every hold stays counted (over, never under): this
+    /// never fails the resync.
+    ///
+    /// Committed counts only once it is visible to a new snapshot:
+    /// Postgres marks a commit in its log before it ends the transaction
+    /// for other sessions (with synchronous replication, the wait for the
+    /// standby sits between the two), and a read in that gap would miss
+    /// it. A transaction ID at or past the snapshot's `xmax` was never
+    /// assigned on this server (a failover to a standby that was behind):
+    /// nothing there holds it, so it counts as ended, and
+    /// `pg_xact_status`, which refuses such an ID, is never asked about
+    /// it. Too old to remember (NULL) has ended too.
+    async fn forget_ended_holds(&self, conn: &mut PgConnection, deadline: Instant) {
+        let asked = self.outage.unanswered_transactions();
+        if asked.is_empty() {
+            return;
+        }
+        let ask = sqlx::query_scalar::<_, String>(
+            "SELECT x FROM unnest($1::text[]) AS x,
+                 LATERAL (SELECT pg_current_snapshot() AS snap) AS s,
+                 LATERAL (SELECT CASE WHEN x::xid8 < pg_snapshot_xmax(s.snap)
+                                      THEN pg_xact_status(x::xid8) END AS status) AS t
+             WHERE t.status IS NULL
+                OR t.status = 'aborted'
+                OR (t.status = 'committed' AND pg_visible_in_snapshot(x::xid8, s.snap))",
+        )
+        .bind(&asked)
+        .fetch_all(&mut *conn);
+        let limit = deadline.min(Instant::now() + self.timeout() + CLIENT_MARGIN);
+        match tokio::time::timeout_at(limit.into(), ask).await {
+            Ok(Ok(ended)) => self.outage.transactions_ended(&ended),
+            Ok(Err(error)) => {
+                tracing::debug!(%error, "cannot ask whether unanswered budget holds committed");
+            }
+            Err(_) => {
+                tracing::debug!("asking whether unanswered budget holds committed timed out");
+            }
+        }
     }
 
     /// Runs the resync every interval until the handle is dropped. Loose

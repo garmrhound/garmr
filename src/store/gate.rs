@@ -462,7 +462,7 @@ impl PgBudgetGate {
                 Err(unanswered)
             }
             Outcome::Unknown => {
-                self.outage.hold_unanswered(hold, request_id);
+                self.outage.hold_unanswered(hold, request_id, xact);
                 tracing::warn!(
                     "a budget reservation's commit got no answer and its outcome is unknown; \
                      its hold stays counted"
@@ -779,12 +779,20 @@ enum Outcome {
 /// Transaction `xact`'s outcome, asked again while it is in progress.
 async fn settled_status(conn: &mut PgConnection, xact: &str) -> Result<Outcome, sqlx::Error> {
     loop {
-        let status: Option<String> = sqlx::query_scalar("SELECT pg_xact_status($1::xid8)")
-            .bind(xact)
-            .fetch_one(&mut *conn)
-            .await?;
+        // Committed only once a new snapshot sees it: Postgres marks a
+        // commit in its log before it ends the transaction for other
+        // sessions (with synchronous replication, the standby's wait sits
+        // between the two), and a resync read in that gap would miss it.
+        let (status, visible): (Option<String>, bool) = sqlx::query_as(
+            "SELECT pg_xact_status($1::xid8),
+                    pg_visible_in_snapshot($1::xid8, pg_current_snapshot())",
+        )
+        .bind(xact)
+        .fetch_one(&mut *conn)
+        .await?;
         match status.as_deref() {
-            Some("committed") => return Ok(Outcome::Committed),
+            Some("committed") if visible => return Ok(Outcome::Committed),
+            Some("committed") => tokio::time::sleep(RESOLVE_POLL).await,
             Some("aborted") => return Ok(Outcome::RolledBack),
             Some("in progress") => tokio::time::sleep(RESOLVE_POLL).await,
             // None: too old for Postgres to remember, which a transaction

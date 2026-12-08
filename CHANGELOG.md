@@ -23,6 +23,7 @@ All notable changes to Garmr are listed here. The format follows [Keep a Changel
 
 ### Fixed
 
+- A hard-cap reservation whose commit nobody could confirm was added on top of every resync of the in-memory counters until all its periods ended, up to a month, so admission from memory could refuse early by up to one estimate per such reservation. Each resync now asks Postgres whether the reservation's transaction ended, and stops adding it once Postgres reports it ended, normally within seconds. At most 1,024 such holds are kept. A change made during a resync is also no longer added again to counters of other periods on every read.
 - `audit.py compare` (and the audit's repeatability check) missed a line that only the earlier of the two runs has, so a run with a burst missing passed. A line in either run alone is now a difference.
 - The stub provider (`scripts/stub-upstream.py`) answered about 40 ms late on Linux: it wrote each answer's headers and body separately with Nagle's algorithm on, so the body waited for the client's delayed acknowledgement. It now sets `TCP_NODELAY`. The benchmark measured a tenth of its load because of it; `docs/benchmarks.md` has the rerun.
 

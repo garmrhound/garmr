@@ -16,8 +16,8 @@ use garmr::{
     period::Period,
     policy::StoreUnavailable,
     store::{
-        Failpoint, Failpoints, HOLD_EXPIRED, HoldReaper, ReaperTiming, SpendResync, WriterTiming,
-        ledger_with_failpoints,
+        Failpoint, Failpoints, HOLD_EXPIRED, Health, HoldReaper, ReaperTiming, SpendResync,
+        WriterTiming, ledger_with_failpoints,
     },
 };
 
@@ -466,4 +466,72 @@ async fn a_replayed_hold_whose_answer_was_lost_then_whose_retry_failed_counts_on
         ]),
     )
     .await;
+}
+
+/// Admits one request whose reservation fails at `points` (ending with an
+/// unanswered lookup, so its hold stays counted in memory), then runs two
+/// resyncs: returns what Postgres and memory count after them.
+async fn resynced_after_unanswered(pool: &PgPool, points: &[Failpoint]) -> (Left, i64) {
+    let outage = fresh_outage();
+    let left =
+        admit_failing_under(pool, StoreUnavailable::Block, Arc::clone(&outage), points).await;
+    // The failed admission marked the store down: a writer's probe brings
+    // it back up, as in production, before any resync may read.
+    let (sink, writer) = ledger_with_failpoints(
+        PgStore::from_pool(pool.clone()),
+        16,
+        Arc::clone(&outage),
+        REPLAY_TIMING,
+        Failpoints::default(),
+    );
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    while outage.health() != Health::Up {
+        assert!(tokio::time::Instant::now() < deadline, "never back up");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let resync = SpendResync::new(
+        &PgStore::from_pool(pool.clone()),
+        Arc::clone(&outage),
+        Duration::from_millis(100),
+    );
+    // The first read adds the hold on top and asks about its transaction;
+    // the second, begun after the answer, sees Postgres alone.
+    for _ in 0..2 {
+        assert!(resync.once().await.expect("resync"), "the copy is replaced");
+    }
+    let after = in_memory(&outage, &left.who, left.now);
+    drop(sink);
+    writer.finish(Duration::from_secs(5)).await;
+    (left, after)
+}
+
+#[sqlx::test]
+async fn a_resync_stops_adding_an_unanswered_hold_once_its_commit_is_known(pool: PgPool) {
+    // Arrange and act: the hold committed, but its answer and the lookup
+    // were lost, so memory kept adding it on top of every read.
+    let (left, after) = resynced_after_unanswered(
+        &pool,
+        &[Failpoint::AdmitCommitAnswerLost, Failpoint::AdmitLookup],
+    )
+    .await;
+
+    // Assert: memory equals Postgres, not Postgres plus the hold again.
+    assert!(left.counted > 0, "Postgres holds the estimate");
+    assert_eq!(after, left.counted);
+}
+
+#[sqlx::test]
+async fn a_resync_forgets_an_unanswered_hold_whose_transaction_rolled_back(pool: PgPool) {
+    // Arrange and act: the `COMMIT` never left, so Postgres rolled the
+    // reservation back, and the lookup was lost too.
+    let (left, after) = resynced_after_unanswered(
+        &pool,
+        &[Failpoint::AdmitCommitUnsent, Failpoint::AdmitLookup],
+    )
+    .await;
+
+    // Assert: memory counted it until the resync asked, then nothing.
+    assert_eq!(left.counted, 0, "Postgres holds nothing");
+    assert!(left.in_memory > 0, "memory counted the hold meanwhile");
+    assert_eq!(after, 0);
 }
