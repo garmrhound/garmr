@@ -36,19 +36,20 @@ use time::UtcDateTime;
 use super::{
     Exchange, body_rejection, chat,
     context::{Decision, Outcome, Phase},
-    read_facts,
+    estimate, read_facts,
 };
 use crate::{
     AppState,
-    budget::{AdmitFacts, BudgetView, RequestFacts},
+    budget::{AdmitError, AdmitFacts, AdmitRequest, BudgetView, RequestFacts},
     error::{ErrorShape, GatewayError},
     identity::Identity,
+    metrics::EstimateOutcome,
     provider::{
         Provider, Routed, WireFormat,
         anthropic::headers::ANTHROPIC_BETA,
         openai::{ChatFacts, ChatRewrite},
     },
-    record::UsageRecorder,
+    record::{UsageRecord, UsageRecorder, UsageSink},
     request_id::RequestId,
 };
 
@@ -96,6 +97,9 @@ pub(super) struct Kernel<'a> {
     /// When the handler was entered: the request's budget period and
     /// prices are as of then.
     started_at: UtcDateTime,
+    /// Where the request's one usage record goes: the gateway's sink, or
+    /// nowhere for a pre-flight cost read ([`Kernel::estimate`]).
+    sink: Arc<dyn UsageSink>,
 }
 
 impl<'a> Kernel<'a> {
@@ -111,7 +115,82 @@ impl<'a> Kernel<'a> {
             request_id,
             identity,
             started_at: UtcDateTime::now(),
+            sink: Arc::clone(&state.usage_sink),
         }
+    }
+
+    /// The pre-flight cost read (milestone 5a slice 4, part D): the same
+    /// phases as [`Kernel::run`] up to admission (pin, read, route,
+    /// prepare), then the gate's [`crate::budget::BudgetGate::preview`]
+    /// instead of its admission, and nothing after it. It holds, sends and
+    /// writes nothing: no usage record (its recorder's sink discards), no
+    /// spend, no admission refusal counted; only `garmr_estimates_total`.
+    /// Its phases' decision records are written as a real request's are,
+    /// under the estimate's own request ID.
+    pub(super) async fn estimate(
+        self,
+        headers: HeaderMap,
+        body: Result<Bytes, BytesRejection>,
+    ) -> Response {
+        let kernel = Self {
+            sink: Arc::new(Unrecorded),
+            ..self
+        };
+        let (response, outcome) = kernel
+            .estimate_phases(&headers, body)
+            .await
+            .unwrap_or_else(|ended| (*ended, EstimateOutcome::Failed));
+        kernel.state.metrics.estimated(outcome);
+        response
+    }
+
+    async fn estimate_phases(
+        &self,
+        headers: &HeaderMap,
+        body: Result<Bytes, BytesRejection>,
+    ) -> Step<(Response, EstimateOutcome)> {
+        let recorder = self.recorder();
+        let (recorder, pinned) = self.pin(recorder)?;
+        let (recorder, body, facts) = self.read(recorder, pinned, body, headers).await?;
+        let (recorder, routed) = self.route(recorder, pinned, &facts)?;
+        // The rewrite is only decided: a provider it can't be made for
+        // refuses here, as the real request would be refused.
+        let (recorder, _rewrite) = self.prepare(recorder, &facts, routed)?;
+        let request = AdmitRequest {
+            request_id: &self.request_id,
+            identity: &self.identity,
+            provider: routed.provider.slug(),
+            facts: &facts,
+            body_len: body.len(),
+            started_at: self.started_at,
+            forwarded: routed.forwarded,
+        };
+        let previewed = self
+            .state
+            .budget
+            .preview(request, &self.state.budget_reads)
+            .await;
+        let answer = match previewed {
+            Ok(preview) => estimate::Answer::Previewed(preview),
+            // An unavailable or busy store: no estimate, a retryable 503 in
+            // the endpoint's shape, as the request itself would get.
+            Err(AdmitError::StoreUnavailable) => {
+                return Err(Box::new(recorder.fail(
+                    AdmitError::StoreUnavailable.into_gateway_error(self.started_at),
+                    None,
+                    false,
+                )));
+            }
+            // Refused before any spend is read: no estimate to give.
+            Err(error) => estimate::Answer::Unpriced(error),
+        };
+        drop(recorder);
+        Ok(estimate::render(
+            answer,
+            routed.provider.slug(),
+            facts.model_label(),
+            self.started_at,
+        ))
     }
 
     /// Runs every phase in order. Exactly one usage record is written,
@@ -158,7 +237,7 @@ impl<'a> Kernel<'a> {
     /// The request's recorder, rendering errors in the endpoint's shape.
     fn recorder(&self) -> UsageRecorder {
         UsageRecorder::start(
-            Arc::clone(&self.state.usage_sink),
+            Arc::clone(&self.sink),
             self.request_id.clone(),
             Arc::clone(&self.identity),
         )
@@ -325,6 +404,14 @@ impl<'a> Kernel<'a> {
         // The client's body is dropped here, before the send: only the
         // rewritten one is held while the provider answers.
     }
+}
+
+/// A pre-flight cost read's recorder writes here: nowhere. It holds
+/// nothing and sends nothing, so it has nothing to record.
+struct Unrecorded;
+
+impl UsageSink for Unrecorded {
+    fn record(&self, _record: UsageRecord) {}
 }
 
 /// Ends the request before admission, in `phase`: nothing was held, so

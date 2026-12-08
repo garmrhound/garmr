@@ -22,16 +22,17 @@ use std::{
 
 use futures_util::future::BoxFuture;
 use time::UtcDateTime;
+use tokio::sync::Semaphore;
 
 use super::{
     check::{Charge, Judged},
-    gate::{Planned, check_for, plan, refusal_reason},
+    gate::{Planned, check_for, plan, preview_of, refusal_reason},
     ledger::Pending,
     spend::SpendCounters,
 };
 use crate::{
     budget::{
-        Admission, AdmitError, AdmitRequest, BudgetGate, BudgetView, MemoryRead,
+        Admission, AdmitError, AdmitRequest, BudgetGate, BudgetView, MemoryRead, Preview,
         settle::budget_spend,
     },
     control::ControlCache,
@@ -152,6 +153,21 @@ impl BudgetGate for MemoryBudgetGate {
         at: UtcDateTime,
     ) -> BoxFuture<'a, Result<BudgetView, AdmitError>> {
         Box::pin(std::future::ready(self.read_remaining(identity, at)))
+    }
+
+    /// Judged by the same counters admission holds against, holding
+    /// nothing. Memory is the record: no database permit is taken.
+    fn preview<'a>(
+        &'a self,
+        request: AdmitRequest<'a>,
+        _database_reads: &'a Semaphore,
+    ) -> BoxFuture<'a, Result<Preview, AdmitError>> {
+        let previewed =
+            plan(&self.cache, self.default_tool_uses, &request, |_| {}).map(|planned| {
+                let spent = lock(&self.spend).spent(&planned.check.counters);
+                preview_of(planned, &spent)
+            });
+        Box::pin(std::future::ready(previewed))
     }
 
     /// Memory is the record in ephemeral mode: always answered here, as of

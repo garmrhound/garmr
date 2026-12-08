@@ -366,6 +366,7 @@ A model no provider lists is a 404 unless one provider sets `unlisted_models = "
 | Budget store down, policy allow | as if up: admitted from the in-memory counters (or 403 if a budget refuses), flagged `during_outage` | as usual | yes |
 | Budget store down, policy allow, outage buffer full | 503 `api_error`, `x-should-retry: true`, `retry-after: 1` | none | yes, no ticket |
 | Admitted, any response (success, streamed, upstream error) | the response, plus `x-garmr-budget-*` headers for the tightest own or team budget | as usual | as usual |
+| `POST /garmr/v1/estimate/messages`, `POST /garmr/v1/estimate/chat/completions` | 200 JSON, admitted or refused (a refusal's reason, message and reset time in the body); the real route's 400, 404 and 401 in its shape; 503 when the store is busy or down under `block`, or a read it needs finds the budget read's four slots taken | none | no |
 | `GET /garmr/v1/budget` | 200 JSON; 503 when its reads (a quarter of the pool, four at most) are all running, or the store is busy; 401 without a valid key | none | no |
 | `GET /v1/messages` | 401 without a key, 405 with a valid one (auth runs first) | none | no |
 | Cannot connect (refused, DNS) | 502 | none | yes |

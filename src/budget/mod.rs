@@ -19,6 +19,7 @@ use std::sync::Arc;
 
 use futures_util::future::BoxFuture;
 use time::UtcDateTime;
+use tokio::sync::Semaphore;
 
 pub use self::view::{BudgetView, Remaining, Tightest};
 pub use crate::provider::anthropic::facts::{FactsError, RequestFacts, ToolUses};
@@ -367,6 +368,65 @@ pub trait BudgetGate: Send + Sync {
     ) -> Option<Result<MemoryRead, AdmitError>> {
         None
     }
+
+    /// What [`Self::admit`] would decide for `request` now, decided the
+    /// same way (the same plan: limits, policies, estimate, what would be
+    /// held) but holding, writing and counting nothing: the pre-flight cost
+    /// read (milestone 5a slice 4, `POST /garmr/v1/estimate/…`). Advisory:
+    /// a later [`Self::admit`] decides afresh.
+    ///
+    /// A gate that has to read the database for it first takes a permit
+    /// from `database_reads` (the budget endpoint's limit), without
+    /// waiting: none free is [`AdmitError::StoreUnavailable`], a retryable
+    /// 503. A gate that judges from memory takes none.
+    ///
+    /// # Errors
+    /// Refusals decided before the spend is read (an unpriced model, a
+    /// provider with no prices, an unpriceable estimate) and an unavailable
+    /// store; a budget refusal is a [`Preview`] with `refused` set.
+    fn preview<'a>(
+        &'a self,
+        request: AdmitRequest<'a>,
+        database_reads: &'a Semaphore,
+    ) -> BoxFuture<'a, Result<Preview, AdmitError>>;
+}
+
+/// What admission would decide for a request, without deciding it
+/// ([`BudgetGate::preview`]).
+#[derive(Debug, Clone)]
+pub struct Preview {
+    /// The ticket admission would issue: the estimate and what it would
+    /// hold. When admitted, its `view` is what the caller would have left
+    /// once that is held, and `over_limit` whether an `alert` limit would
+    /// be passed; when refused, its `view` is empty, as a refusal's
+    /// headers show none.
+    pub admission: Admission,
+    /// `None` if it would be admitted now; else the budget refusal.
+    pub refused: Option<AdmitError>,
+}
+
+impl Preview {
+    /// Admitted now: `admission` with its verdict.
+    #[must_use]
+    pub fn admitted(admission: Admission) -> Self {
+        Self {
+            admission,
+            refused: None,
+        }
+    }
+
+    /// Refused now by a budget: `admission` as planned, its view cleared.
+    #[must_use]
+    pub fn refused(admission: Admission, error: AdmitError) -> Self {
+        Self {
+            admission: Admission {
+                view: BudgetView::default(),
+                over_limit: false,
+                ..admission
+            },
+            refused: Some(error),
+        }
+    }
 }
 
 /// A budget read answered from memory: the view, and when the spend it
@@ -438,6 +498,15 @@ impl BudgetGate for AllowAll {
                 AdmitError::Unpriceable
             });
         Box::pin(std::future::ready(admitted))
+    }
+
+    /// What [`Self::admit`] would answer: it holds nothing anyway.
+    fn preview<'a>(
+        &'a self,
+        request: AdmitRequest<'a>,
+        _database_reads: &'a Semaphore,
+    ) -> BoxFuture<'a, Result<Preview, AdmitError>> {
+        Box::pin(async move { self.admit(request).await.map(Preview::admitted) })
     }
 
     /// No budgets are enforced, so there are none to show.

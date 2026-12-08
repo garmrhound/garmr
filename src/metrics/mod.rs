@@ -10,7 +10,9 @@ mod sink;
 
 pub use exposition::{CONTENT_TYPE, Exposition};
 pub use labels::{ModelLabels, UNROUTED};
-pub use registry::{Event, MAX_SERIES, Metrics, OTHER, ReaperFailure, Refusal, Series};
+pub use registry::{
+    EstimateOutcome, Event, MAX_SERIES, Metrics, OTHER, ReaperFailure, Refusal, Series,
+};
 pub use sink::MetricsSink;
 
 use exposition::{Kind, Value};

@@ -225,6 +225,14 @@ impl BudgetGate for TimedGate {
         self.inner.remaining(identity, at)
     }
 
+    fn preview<'a>(
+        &'a self,
+        request: AdmitRequest<'a>,
+        database_reads: &'a tokio::sync::Semaphore,
+    ) -> BoxFuture<'a, Result<garmr::budget::Preview, AdmitError>> {
+        self.inner.preview(request, database_reads)
+    }
+
     fn remaining_in_memory(
         &self,
         identity: &Identity,

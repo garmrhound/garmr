@@ -13,7 +13,7 @@ use futures_util::future::BoxFuture;
 use garmr::{
     budget::{
         Admission, AdmitError, AdmitRequest, AllowAll, BudgetGate, BudgetScope, BudgetView,
-        DEFAULT_SERVER_TOOL_USES, MemoryRead, Remaining,
+        DEFAULT_SERVER_TOOL_USES, MemoryRead, Preview, Remaining,
     },
     identity::Identity,
     money::Micros,
@@ -22,6 +22,7 @@ use garmr::{
     pricing::{Catalog, PriceBook},
 };
 use time::UtcDateTime;
+use tokio::sync::Semaphore;
 
 pub fn prices() -> Arc<PriceBook> {
     Arc::new(PriceBook::new(
@@ -123,8 +124,12 @@ impl FakeGate {
         }
     }
 
-    fn decide(&self, request: &AdmitRequest<'_>) -> Result<Admission, AdmitError> {
-        self.calls.fetch_add(1, Ordering::SeqCst);
+    /// Admits `request`, holding its estimate under strict when `hold`
+    /// (a preview holds nothing). `calls` counts admissions only.
+    fn decide(&self, request: &AdmitRequest<'_>, hold: bool) -> Result<Admission, AdmitError> {
+        if hold {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+        }
         if let Some(refusal) = self.refusal {
             return Err(refusal);
         }
@@ -143,24 +148,26 @@ impl FakeGate {
             Enforcement::Strict => costed.estimate.input_tokens + costed.estimate.output_tokens,
             Enforcement::Loose => 0,
         };
-        let held = match self.enforcement {
+        let (held, counted) = match self.enforcement {
             Enforcement::Strict => {
                 let after = spent.checked_add(costed.amount).ok_or(exhausted)?;
                 if after > self.limit {
                     return Err(exhausted);
                 }
-                *spent = after;
-                costed.amount
+                if hold {
+                    *spent = after;
+                }
+                (costed.amount, after)
             }
             Enforcement::Loose => {
                 if *spent >= self.limit {
                     return Err(exhausted);
                 }
-                Micros::ZERO
+                (Micros::ZERO, *spent)
             }
         };
         // What is left once this request's hold is counted.
-        let view = self.view(*spent);
+        let view = self.view(counted);
         Ok(Admission {
             enforcement: self.enforcement,
             started_at: request.started_at,
@@ -186,8 +193,19 @@ impl BudgetGate for FakeGate {
     ) -> BoxFuture<'a, Result<Admission, AdmitError>> {
         Box::pin(async move {
             tokio::time::sleep(self.delay).await;
-            self.decide(&request)
+            self.decide(&request, true)
         })
+    }
+
+    /// As `admit`, holding nothing. A test double: a refusal comes back as
+    /// an error, not as a refused preview with its estimate (the real
+    /// gates' previews are tested in `estimate`).
+    fn preview<'a>(
+        &'a self,
+        request: AdmitRequest<'a>,
+        _database_reads: &'a Semaphore,
+    ) -> BoxFuture<'a, Result<Preview, AdmitError>> {
+        Box::pin(async move { self.decide(&request, false).map(Preview::admitted) })
     }
 
     fn remaining<'a>(

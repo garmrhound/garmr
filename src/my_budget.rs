@@ -45,6 +45,14 @@ pub fn budget_reads_for(connections: u32) -> usize {
 struct MyBudget {
     #[serde(with = "time::serde::rfc3339")]
     as_of: OffsetDateTime,
+    #[serde(flatten)]
+    left: Left,
+}
+
+/// What is left, as `budgets` and `tightest`: this endpoint's fields, and
+/// the pre-flight cost read's (`crate::proxy`), so both say it alike.
+#[derive(Serialize)]
+pub(crate) struct Left {
     budgets: Vec<Budget>,
     tightest: Tightest,
 }
@@ -79,10 +87,9 @@ struct TightestTokens {
     remaining_tokens: u64,
 }
 
-impl MyBudget {
-    fn new(as_of: OffsetDateTime, view: &BudgetView) -> Self {
+impl Left {
+    pub(crate) fn new(view: &BudgetView) -> Self {
         Self {
-            as_of,
             budgets: view.budgets.iter().map(Budget::from).collect(),
             tightest: Tightest {
                 usd: view.tightest_usd().map(|tightest| TightestUsd {
@@ -96,6 +103,15 @@ impl MyBudget {
                     remaining_tokens: tightest.remaining,
                 }),
             },
+        }
+    }
+}
+
+impl MyBudget {
+    fn new(as_of: OffsetDateTime, view: &BudgetView) -> Self {
+        Self {
+            as_of,
+            left: Left::new(view),
         }
     }
 }
