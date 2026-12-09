@@ -338,7 +338,7 @@ sequenceDiagram
     H->>H: ChatRewrite::for_provider (a config gap → 500, nothing held)
     H->>G: admit(provider = slug, chat estimate)
     G-->>H: ticket + view (or 403 insufficient_quota / 503)<br/>forwarded and unpriced: tokens held, $0 (403 model_not_priced under block)
-    H->>H: rewrite.apply(body): include_usage on streams,<br/>max_tokens for config-priced providers<br/>failure → 500, record not_sent: the hold is released
+    H->>H: rewrite.apply(body): include_usage on streams,<br/>max_tokens for config-priced providers<br/>failure → 500 (the reserved raw-value key → 400),<br/>record not_sent: the hold is released
     H->>P: POST {base_url}/chat/completions<br/>content-type, accept + the provider's Bearer key (or none)<br/>Content-Length of the rewritten body
     P-->>H: 200 JSON or SSE + x-request-id
     H->>H: Meter::for_response(OpenAiChat): chat_summary or ChatSseParser<br/>a non-2xx from a self-hosted provider: body dropped unread,<br/>status kept, static upstream_error body (retry-after, x-ratelimit-* kept)

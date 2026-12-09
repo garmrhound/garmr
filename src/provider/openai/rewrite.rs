@@ -57,7 +57,7 @@ use serde_json::value::RawValue;
 use super::{ChatFacts, RequestedModel, StreamOptions};
 use crate::provider::{
     INLINE_PARSE_MAX_BYTES, Provider, StreamUsage,
-    json::{Name, is_lookalike},
+    json::{Name, is_lookalike, is_reserved_raw_value_key},
 };
 
 const MODEL: &str = "model";
@@ -99,6 +99,11 @@ pub enum RewriteError {
     /// The body isn't one the facts accepted: not one JSON object, or it
     /// repeats or misspells a field the rewrite sets.
     NotParsedBody,
+    /// The body holds serde_json's private raw-value key as an object's
+    /// first key, which serde_json refuses inside a raw value (since 1.0.157,
+    /// RUSTSEC-2026-0649). Only a client sends that, so it is the client's
+    /// error: a 400, never a 500.
+    ReservedKey,
     /// The rewritten body couldn't be written (never expected), or the
     /// blocking task failed.
     Internal,
@@ -110,6 +115,7 @@ impl RewriteError {
         match self {
             Self::UnknownMaximum => "the model's maximum output is not configured",
             Self::NotParsedBody => "the request body changed after it was read",
+            Self::ReservedKey => "the request body holds a reserved JSON key",
             Self::Internal => "the request body could not be rewritten",
         }
     }
@@ -210,7 +216,8 @@ impl ChatRewrite {
     ///
     /// # Errors
     /// [`RewriteError::NotParsedBody`] if `body` isn't one JSON object
-    /// without repeats or odd-case spellings of the fields set here.
+    /// without repeats or odd-case spellings of the fields set here;
+    /// [`RewriteError::ReservedKey`] if it holds serde_json's reserved key.
     pub fn apply_now(&self, body: &Bytes) -> Result<Bytes, RewriteError> {
         if self.is_noop() {
             return Ok(body.clone());
@@ -301,8 +308,8 @@ impl ChatRewrite {
 /// set to `true` in place, or added last.
 fn with_usage(raw: &RawValue) -> Result<Out<'_>, RewriteError> {
     let mut deserializer = serde_json::Deserializer::from_str(raw.get());
-    let Some(Object(entries)) = Option::<Object<'_>>::deserialize(&mut deserializer)
-        .map_err(|_| RewriteError::NotParsedBody)?
+    let Some(Object(entries)) =
+        Option::<Object<'_>>::deserialize(&mut deserializer).map_err(not_parsed)?
     else {
         return Ok(with_usage_only());
     };
@@ -337,12 +344,20 @@ fn check_unique(entries: &[(Name<'_>, &RawValue)], name: &str) -> Result<(), Rew
 /// The body's top level, in order, values borrowed raw.
 fn parse_object(body: &[u8]) -> Result<Vec<(Name<'_>, &RawValue)>, RewriteError> {
     let mut deserializer = serde_json::Deserializer::from_slice(body);
-    let Object(entries) =
-        Object::deserialize(&mut deserializer).map_err(|_| RewriteError::NotParsedBody)?;
-    deserializer
-        .end()
-        .map_err(|_| RewriteError::NotParsedBody)?;
+    let Object(entries) = Object::deserialize(&mut deserializer).map_err(not_parsed)?;
+    deserializer.end().map_err(not_parsed)?;
     Ok(entries)
+}
+
+/// Why serde_json couldn't read a body the facts accepted: the reserved
+/// key, which the facts never look for (they skip values unread), else a
+/// drift between the two.
+fn not_parsed(error: serde_json::Error) -> RewriteError {
+    if is_reserved_raw_value_key(&error) {
+        RewriteError::ReservedKey
+    } else {
+        RewriteError::NotParsedBody
+    }
 }
 
 /// A JSON object as an ordered list, repeats kept.

@@ -152,9 +152,20 @@ impl<'a> Rewriting<'a> {
 }
 
 /// A rewrite that can't be done is Garmr's fault (a config gap, or a
-/// drift between the facts and the rewrite), never the client's: a 500
-/// with static text. Logged with the reason, never the body.
+/// drift between the facts and the rewrite): a 500 with static text,
+/// logged with the reason, never the body. The one exception is a body
+/// holding serde_json's reserved key, which only a client sends: a static
+/// 400, logged at debug. Either way the record is not sent, so the hold
+/// is released.
 pub(super) fn rewrite_failure(error: RewriteError, provider: &Provider) -> GatewayError {
+    if error == RewriteError::ReservedKey {
+        tracing::debug!(
+            provider = provider.slug(),
+            reason = error.message(),
+            "refused the request body"
+        );
+        return GatewayError::BadRequest(error.message());
+    }
     tracing::error!(
         provider = provider.slug(),
         reason = error.message(),
@@ -335,7 +346,7 @@ max_output_tokens = 100
     }
 
     #[test]
-    fn every_rewrite_error_is_an_internal_error() {
+    fn every_rewrite_error_but_the_reserved_key_is_an_internal_error() {
         // Arrange
         let providers = providers();
 
@@ -350,5 +361,23 @@ max_output_tokens = 100
             // Assert: never a 400 carrying body text.
             assert!(matches!(mapped, GatewayError::Internal), "{error:?}");
         }
+    }
+
+    #[test]
+    fn the_reserved_key_is_the_clients_error_with_static_text() {
+        // Arrange
+        let providers = providers();
+
+        // Act
+        let mapped = rewrite_failure(RewriteError::ReservedKey, ollama(&providers));
+
+        // Assert
+        assert!(
+            matches!(
+                mapped,
+                GatewayError::BadRequest("the request body holds a reserved JSON key")
+            ),
+            "{mapped:?}"
+        );
     }
 }
