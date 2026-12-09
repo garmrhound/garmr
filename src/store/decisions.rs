@@ -37,6 +37,7 @@ use crate::{
         DecisionRow,
         outbox::{Completed, Consumer},
     },
+    request_id::RequestId,
 };
 
 /// Requests waiting to have their decisions written. Rows are a few
@@ -82,7 +83,7 @@ impl Consumer for DecisionSink {
         let record = event.record();
         // A request no phase decided on (none today) has nothing to keep;
         // an ID not of the gateway's shape would fail its whole batch.
-        if record.decisions.is_empty() || !is_request_id(&record.request_id) {
+        if record.decisions.is_empty() || !RequestId::is_gateway_id(&record.request_id) {
             return;
         }
         let pending = Pending {
@@ -192,17 +193,6 @@ async fn insert(pool: &PgPool, batch: &[Pending]) -> Result<(), sqlx::Error> {
     .execute(pool)
     .await
     .map(|_| ())
-}
-
-/// The gateway's own request ID shape (`request_id::RequestId::generate`),
-/// which the table's `request_decisions_id_shape` checks too.
-fn is_request_id(id: &str) -> bool {
-    id.strip_prefix("req_garmr_").is_some_and(|hex| {
-        hex.len() == 32
-            && hex
-                .bytes()
-                .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
-    })
 }
 
 /// The rows as a JSON array, one object per phase, at most
@@ -395,19 +385,5 @@ mod tests {
         let value: Vec<serde_json::Value> = serde_json::from_str(&json).unwrap();
         assert_eq!(value.len(), MAX_ROWS_PER_REQUEST);
         assert!(json.len() < 16_384, "inside the table's bound");
-    }
-
-    #[test]
-    fn only_the_gateways_own_request_ids_are_stored() {
-        assert!(is_request_id("req_garmr_0123456789abcdef0123456789abcdef"));
-        for id in [
-            "",
-            "req_garmr_",
-            "req_garmr_0123456789ABCDEF0123456789abcdef",
-            "req_garmr_0123456789abcdef0123456789abcde",
-            "req_other_0123456789abcdef0123456789abcdef",
-        ] {
-            assert!(!is_request_id(id), "{id}");
-        }
     }
 }
