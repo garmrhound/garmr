@@ -446,23 +446,31 @@ impl PgBudgetGate {
         // with; ask Postgres on another.
         conn.close_on_drop();
         drop(conn);
-        self.resolve(&xact, unanswered, &check.counters, hold)
-            .await
-            .map(|()| judged)
+        self.resolve(
+            &xact,
+            unanswered,
+            &check.counters,
+            hold,
+            request.request_id.as_str(),
+        )
+        .await
+        .map(|()| judged)
     }
 
     /// Settles a reservation whose `COMMIT` (in transaction `xact`) got no
     /// answer, failing with `unanswered`: `Ok` if it committed after all.
     /// If it rolled back, its hold leaves memory; if nobody can say, it
     /// stays counted there, as Postgres may hold it (over-count, never
-    /// under). A hold that did commit with no request to settle it is
-    /// released by a planned cleanup job.
+    /// under), until request `request_id`'s hold is replayed or settled, or
+    /// its periods end. A hold that did commit with no request to settle it
+    /// is settled by the reaper.
     async fn resolve(
         &self,
         xact: &str,
         unanswered: Failure,
         counters: &Counters,
         hold: HoldTicket,
+        request_id: &str,
     ) -> Result<(), Failure> {
         match self.commit_outcome(xact).await {
             Outcome::Committed => {
@@ -474,7 +482,7 @@ impl PgBudgetGate {
                 Err(unanswered)
             }
             Outcome::Unknown => {
-                self.outage.hold_unanswered(hold);
+                self.outage.hold_unanswered(hold, request_id);
                 tracing::warn!(
                     "a budget reservation's commit got no answer and its outcome is unknown; \
                      its hold stays counted"

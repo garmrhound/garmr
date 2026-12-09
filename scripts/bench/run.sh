@@ -26,6 +26,8 @@
 #                     label gains /two-zone                     [0]
 #   BENCH_OUT         where the JSON lines go [target/bench/results-<time>.jsonl]
 #                     (each run's gateway log is kept beside it)
+#   BENCH_BUILD_FLAGS extra flags for the release build, such as
+#                     --ignore-rust-version on a machine without the MSRV []
 #
 # Exit 0 if every run met its target, 2 if one missed, 1 on any failure.
 set -euo pipefail
@@ -134,7 +136,8 @@ load_averages() {
 }
 
 echo "== building garmr (release)"
-cargo build --release --locked --bin garmr >/dev/null 2>&1 || fail "cargo build --release failed"
+# shellcheck disable=SC2086 # BENCH_BUILD_FLAGS is a list of flags
+cargo build --release --locked ${BENCH_BUILD_FLAGS:-} --bin garmr >/dev/null 2>&1 || fail "cargo build --release failed"
 garmr="$root/target/release/garmr"
 
 echo "== starting the stub upstream"
@@ -297,6 +300,8 @@ done
 
 echo "== machine"
 machine
+# The build measured, so a run's printed output names its own commit.
+echo "garmr: $("$garmr" version 2>/dev/null | awk '/^garmr /{v=$2} /^commit /{c=$2} END{print (v ? v : "unknown") ", commit " (c ? c : "unknown")}')"
 echo "load averages before: $load_before"
 echo "load averages after:  $(load_averages)"
 echo "== results ($OUT)"
