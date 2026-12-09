@@ -34,7 +34,8 @@ use axum::{body::Bytes, extract::rejection::BytesRejection, http::HeaderMap, res
 use time::UtcDateTime;
 
 use super::{
-    Exchange, body_rejection, chat,
+    Exchange, body_rejection,
+    chat::{self, ChatRoute},
     context::{Decision, Outcome, Phase},
     estimate, read_facts,
 };
@@ -44,6 +45,7 @@ use crate::{
     error::{ErrorShape, GatewayError},
     identity::Identity,
     metrics::EstimateOutcome,
+    model_name,
     provider::{
         Provider, Routed, WireFormat,
         anthropic::headers::ANTHROPIC_BETA,
@@ -153,10 +155,11 @@ impl<'a> Kernel<'a> {
         let recorder = self.recorder();
         let (recorder, pinned) = self.pin(recorder)?;
         let (recorder, body, facts) = self.read(recorder, pinned, body, headers).await?;
-        let (recorder, routed) = self.route(recorder, pinned, &facts)?;
+        let (recorder, to, facts) = self.route(recorder, pinned, facts)?;
+        let routed = to.routed;
         // The rewrite is only decided: a provider it can't be made for
         // refuses here, as the real request would be refused.
-        let (recorder, _rewrite) = self.prepare(recorder, &facts, routed)?;
+        let (recorder, _rewrite) = self.prepare(recorder, &facts, to)?;
         let request = AdmitRequest {
             request_id: &self.request_id,
             identity: &self.identity,
@@ -214,8 +217,9 @@ impl<'a> Kernel<'a> {
         let recorder = self.recorder();
         let (recorder, pinned) = self.pin(recorder)?;
         let (recorder, body, facts) = self.read(recorder, pinned, body, headers).await?;
-        let (recorder, routed) = self.route(recorder, pinned, &facts)?;
-        let (recorder, rewrite) = self.prepare(recorder, &facts, routed)?;
+        let (recorder, to, facts) = self.route(recorder, pinned, facts)?;
+        let routed = to.routed;
+        let (recorder, rewrite) = self.prepare(recorder, &facts, to)?;
         let exchange = Exchange::new(
             self.state,
             routed.provider,
@@ -316,26 +320,33 @@ impl<'a> Kernel<'a> {
     }
 
     /// Phase 3: the pinned provider, else the one the model name routes
-    /// to ([`chat::route`]); none is a 404 with no fallback.
+    /// to ([`chat::route`]); none is a 404 with no fallback. An alias's
+    /// facts come back aimed at its target ([`ChatFacts::aimed_at`]), and
+    /// the record names the target's model: from here on the request is
+    /// one for that model, sized, priced, held, rewritten and settled as
+    /// such.
     fn route(
         &self,
         recorder: UsageRecorder,
         pinned: Option<&'a Provider>,
-        facts: &AdmitFacts,
-    ) -> Step<(UsageRecorder, Routed<'a>)> {
+        facts: AdmitFacts,
+    ) -> Step<(UsageRecorder, ChatRoute<'a>, AdmitFacts)> {
         if let Some(provider) = pinned {
-            let routed = Routed {
-                provider,
-                forwarded: false,
+            let to = ChatRoute {
+                routed: Routed {
+                    provider,
+                    forwarded: false,
+                },
+                aliased: None,
             };
-            return Ok((recorder, routed));
+            return Ok((recorder, to, facts));
         }
-        let routed = match facts {
+        let to = match &facts {
             AdmitFacts::Chat(facts) => chat::route(&self.state.providers, facts),
             // Messages always pins its provider; nothing else routes it.
             AdmitFacts::Messages(_) => None,
         };
-        let Some(routed) = routed else {
+        let Some(to) = to else {
             tracing::info!(
                 model = facts.model_label(),
                 "no OpenAI Chat provider serves the requested model"
@@ -347,7 +358,15 @@ impl<'a> Kernel<'a> {
                 GatewayError::ModelNotFound,
             ));
         };
-        Ok((recorder.with_provider(routed.provider.slug()), routed))
+        let recorder = recorder.with_provider(to.routed.provider.slug());
+        let (recorder, facts) = match (to.aliased, facts) {
+            (Some(model), AdmitFacts::Chat(facts)) => (
+                recorder.with_model(Some(model_name::label(model))),
+                AdmitFacts::Chat(facts.aimed_at(model)),
+            ),
+            (_, facts) => (recorder, facts),
+        };
+        Ok((recorder, to, facts))
     }
 
     /// Phase 4: the body rewrite the provider needs, decided before
@@ -359,13 +378,17 @@ impl<'a> Kernel<'a> {
         &self,
         recorder: UsageRecorder,
         facts: &AdmitFacts,
-        routed: Routed<'_>,
+        to: ChatRoute<'_>,
     ) -> Step<(UsageRecorder, Option<ChatRewrite>)> {
+        let ChatRoute { routed, aliased } = to;
         let provider = routed.provider;
         let rewrite = match facts {
             AdmitFacts::Messages(_) => None,
             AdmitFacts::Chat(facts) => match ChatRewrite::for_provider(facts, provider) {
-                Ok(rewrite) => Some(rewrite),
+                Ok(rewrite) => Some(match aliased {
+                    Some(model) => rewrite.with_model(model),
+                    None => rewrite,
+                }),
                 Err(error) => {
                     return Err(ended(
                         Phase::Route,
@@ -378,6 +401,8 @@ impl<'a> Kernel<'a> {
         };
         let outcome = if routed.forwarded {
             Outcome::Forwarded
+        } else if aliased.is_some() {
+            Outcome::Aliased
         } else {
             Outcome::Routed
         };

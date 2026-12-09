@@ -248,9 +248,11 @@ fn provider_row(provider: &Provider) -> ProviderRow {
     }
 }
 
-/// Every listed model, by endpoint then name, then the forwarding row.
-/// Listed names only, as `GET /v1/models` shows them: dated snapshots and
-/// Ollama spellings that also route are left out.
+/// Every listed model and alias, by endpoint then name, then the
+/// forwarding row. An alias's row names its first target's provider and
+/// every target in the order tried. Listed names only, as `GET /v1/models`
+/// shows them: dated snapshots and Ollama spellings that also route are
+/// left out.
 fn routes(providers: &Providers) -> Vec<RouteRow> {
     let mut rows: Vec<RouteRow> = providers
         .iter()
@@ -264,6 +266,20 @@ fn routes(providers: &Providers) -> Vec<RouteRow> {
             })
         })
         .collect();
+    rows.extend(providers.alias_names().filter_map(|name| {
+        let targets = providers.alias(name)?;
+        let first = targets.first()?;
+        let order: Vec<String> = targets
+            .iter()
+            .map(|target| format!("{}:{}", target.provider.slug(), target.model))
+            .collect();
+        Some(RouteRow {
+            endpoint: endpoint(first.provider.format()),
+            model: name.to_owned(),
+            provider: first.provider.slug().to_owned(),
+            prices: format!("alias: {}", order.join(", then ")),
+        })
+    }));
     rows.sort_by(|a, b| (a.endpoint, &a.model).cmp(&(b.endpoint, &b.model)));
     rows.dedup();
     rows.extend(providers.forward().map(|provider| RouteRow {

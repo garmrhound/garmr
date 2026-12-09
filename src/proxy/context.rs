@@ -31,6 +31,8 @@ pub enum Outcome {
     Routed,
     /// Route: an unlisted model, sent to the forwarding provider.
     Forwarded,
+    /// Route: an `[aliases]` name, sent to its target (5a slice 5).
+    Aliased,
     /// Admit: the budget gate let the request through.
     Admitted,
     /// The phase ended the request before anything reached the provider.
@@ -50,6 +52,7 @@ impl Outcome {
             Self::Accepted => "accepted",
             Self::Routed => "routed",
             Self::Forwarded => "forwarded",
+            Self::Aliased => "aliased",
             Self::Admitted => "admitted",
             Self::Refused => "refused",
             Self::Answered => "answered",

@@ -54,6 +54,14 @@ catalog = "anthropic"
 # context_window = 131072
 # max_output_tokens = 8192
 
+# Model aliases: a name clients send, mapped to one to four targets, each
+# "<provider slug>:<model>" that provider lists (openai_chat providers only).
+# A request for the alias goes to the first target with model set to the
+# target's, and is priced and recorded as that model. One target is a pinned
+# alias. An alias may not reuse a name a provider lists.
+# [aliases]
+# chat = ["ollama:llama3.1:latest"]
+
 # OpenAI (hosted): add a [[providers]] table with these fields, and no models
 # or default_model (the built-in catalog prices it):
 #   slug = "openai", format = "openai_chat", base_url = "https://api.openai.com/v1",

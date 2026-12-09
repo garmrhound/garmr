@@ -333,7 +333,7 @@ sequenceDiagram
     A->>H: request + identity + request ID
     H->>Rec: start(…), error shape OpenAI
     H->>H: ChatFacts::parse (blocking thread above 1 MiB)<br/>bad field → 400 with its param
-    H->>H: providers.route(OpenAiChat, model.exact)<br/>listed → its provider, unlisted → the forward provider, if any<br/>none (unlisted with no forward, malformed, missing) → 404 model_not_found
+    H->>H: providers.route(OpenAiChat, model.exact)<br/>an [aliases] name → its first target, model set to the target's<br/>listed → its provider, unlisted → the forward provider, if any<br/>none (unlisted with no forward, malformed, missing) → 404 model_not_found
     H->>Rec: with_model(label), with_provider(slug)
     H->>H: ChatRewrite::for_provider (a config gap → 500, nothing held)
     H->>G: admit(provider = slug, chat estimate)
@@ -347,7 +347,7 @@ sequenceDiagram
     B->>Rec: finish_body(report): usage, the usage chunk passed through
 ```
 
-A model no provider lists is a 404 unless one provider sets `unlisted_models = "forward"`; then it goes there, and if nothing prices it, it is held on tokens only and settles at its real tokens and $0, flagged `unpriced`. The rules, and how they compose with `on_unpriced_model`, are in [usage accounting](usage-accounting.md#forwarded-unlisted-models).
+A name in the config's `[aliases]` goes to its first target with `model` replaced by the target's, and from routing on is a request for that model: admitted, rewritten, recorded and settled as one (5a slice 5; falling back to the next target before the first byte comes in part 3). A model no provider lists is a 404 unless one provider sets `unlisted_models = "forward"`; then it goes there, and if nothing prices it, it is held on tokens only and settles at its real tokens and $0, flagged `unpriced`. The rules, and how they compose with `on_unpriced_model`, are in [usage accounting](usage-accounting.md#forwarded-unlisted-models).
 
 ## Status codes at a glance
 

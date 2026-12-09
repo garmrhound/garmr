@@ -20,16 +20,16 @@ The words Garmr uses in its config, its API, its logs and these docs. Where an o
 - **unlisted**: a model no provider lists. A request for one is a `404` and is never sent, unless one `openai_chat` provider sets `unlisted_models = "forward"`. A question about routing.
 - **unpriced**: a model nothing prices. The org's `on_unpriced_model` decides: `hold_estimate` (the default) holds the estimate at the catalog's dearest rates and settles at the real cost, or at $0 flagged `unpriced` when nothing ever prices it; `block` refuses with `403 model_not_priced`. A question about pricing: a model can be listed and unpriced, or unlisted and still priced (a dated snapshot of a listed model).
 - **request kind**: what kind of request finished, as the usage log line's `kind` field shows it. Today every request is a `model_call` (`/v1/messages` or `/v1/chat/completions`); milestone 17's MCP gateway adds `tool_call`. Each finished request is one completed event of its kind, which metrics, the log line and the ledger each receive once.
+- **model alias**: a name the operator configures for clients to send, in the config's `[aliases]` table, mapped to one to four targets, each `<provider slug>:<model>` that provider lists (`openai_chat` providers, so `/v1/chat/completions`, until milestone 8). A request naming it goes to its first target with `model` set to the target's, and is held, priced, recorded and settled as a request for that model. Trying the next target when one fails before the first byte comes later in milestone 5a. The name is matched exactly and may not be one a provider lists.
+- **pinned alias**: an alias with one target, which never falls back to another provider. Once fallback lands, a pinned alias whose provider is down fails with a retryable `503`.
 - **extension**: operator code added as an `[[extensions]]` entry, with the capabilities it is granted. Proposed for milestone 5 ([ADR 0005](adr/0005-extensions-config.md)); the config refuses the table today.
 - **`unknown_model`**: the ledger's name for a response model the price book doesn't list, with no `default_model` to price it. It is a stored value, so it keeps its name; it is not the old name of `unpriced`, and no input takes it.
 
 ## Reserved for milestone 8
 
-[ADR 0006](adr/0006-one-model-many-providers.md) fixes four names now, so milestone 8 adds them without renaming anything after the first public release. Nothing reads or accepts them yet.
+[ADR 0006](adr/0006-one-model-many-providers.md) fixed four names, so milestone 8 adds them without renaming anything after the first public release. Two are configurable since milestone 5a (model alias and pinned alias, above); nothing reads or accepts these two yet.
 
 - **canonical model**: one model however many providers serve it, named once (reserved, not configurable before milestone 8).
-- **model alias**: any name an operator configures for clients to send. The canonical name is the default alias (reserved, not configurable before milestone 8).
-- **pinned alias**: an alias that goes to one provider and never falls back to another. If that provider is down the request fails with a retryable `503` (reserved, not configurable before milestone 8).
 - **provider location**: one provider slug per location, such as `vertex-global` and `vertex-us-east5`, since locations can differ in price and quota. It adds no new concept (reserved, not configurable before milestone 8).
 
 Until then a model name is exactly a name a provider lists.

@@ -793,3 +793,96 @@ fn the_serde_json_deep_input_advisory_never_reaches_the_rewrite() {
         }
     }
 }
+
+// ---- An alias's target model (5a slice 5) ----
+
+#[test]
+fn an_alias_target_replaces_the_model_in_place_and_nothing_else() {
+    // Arrange: the client asked for the alias `chat`; the target is
+    // `llama3.1:latest`. No other change is due (hosted, not streamed).
+    let body = r#"{"model":"chat","messages":[{"role":"user","content":"chat"}],"x":1}"#;
+    let to = plan(body, INJECT).with_model("llama3.1:latest");
+
+    // Act
+    let out = to.apply_now(&Bytes::from_static(body.as_bytes())).unwrap();
+    let out = String::from_utf8(out.to_vec()).unwrap();
+
+    // Assert: the model is the target's, in its place; the messages (which
+    // also say "chat") and the other keys go as sent.
+    assert!(!to.is_noop());
+    assert_eq!(
+        entries(&out),
+        [
+            ("model".to_owned(), r#""llama3.1:latest""#.to_owned()),
+            (
+                "messages".to_owned(),
+                r#"[{"role":"user","content":"chat"}]"#.to_owned()
+            ),
+            ("x".to_owned(), "1".to_owned()),
+        ]
+    );
+}
+
+#[test]
+fn an_alias_target_comes_with_the_usual_stream_and_cap_changes() {
+    // Arrange
+    let to = plan(STREAMED, CAPPED).with_model("target");
+
+    // Act
+    let out = to
+        .apply_now(&Bytes::from_static(STREAMED.as_bytes()))
+        .unwrap();
+    let out = String::from_utf8(out.to_vec()).unwrap();
+
+    // Assert
+    assert_eq!(value_of(&out, "model").as_deref(), Some(r#""target""#));
+    assert_eq!(
+        value_of(&out, "stream_options").as_deref(),
+        Some(r#"{"include_usage":true}"#)
+    );
+    assert_eq!(value_of(&out, "max_tokens"), Some(MAX_OUTPUT.to_string()));
+}
+
+#[test]
+fn an_alias_target_is_escaped_as_a_json_string() {
+    // Arrange: a listed name can't hold a quote, but the writer never
+    // trusts that.
+    let body = r#"{"model":"chat"}"#;
+    let to = plan(body, INJECT).with_model(r#"a"b"#);
+
+    // Act
+    let out = to.apply_now(&Bytes::from_static(body.as_bytes())).unwrap();
+
+    // Assert
+    assert_eq!(&out[..], br#"{"model":"a\"b"}"#);
+}
+
+#[test]
+fn a_body_whose_model_is_repeated_or_misspelt_is_not_retargeted() {
+    // Arrange: bodies the facts would have refused, as if the two drifted.
+    for body in [
+        r#"{"model":"chat","model":"other"}"#,
+        r#"{"model":"chat","MODEL":"other"}"#,
+    ] {
+        let to = plan(r#"{"model":"chat"}"#, INJECT).with_model("target");
+
+        // Act
+        let out = to.apply_now(&Bytes::copy_from_slice(body.as_bytes()));
+
+        // Assert
+        assert_eq!(out, Err(RewriteError::NotParsedBody), "{body}");
+    }
+}
+
+#[test]
+fn an_alias_target_for_a_body_with_no_model_is_refused_not_sent_without_one() {
+    // Arrange: an alias always arrives with a model; a body without one
+    // means the facts and the rewrite drifted apart, so it fails closed.
+    let to = plan(r#"{"model":"chat"}"#, INJECT).with_model("target");
+
+    // Act
+    let out = to.apply_now(&Bytes::from_static(br#"{"messages":[]}"#));
+
+    // Assert
+    assert_eq!(out, Err(RewriteError::NotParsedBody));
+}

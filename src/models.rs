@@ -12,7 +12,9 @@
 //! Only listed names appear: configured models and catalog models. A
 //! provider forwarding unlisted models shows its listed ones only (what it
 //! forwards is open-ended), and dated snapshots and Ollama spellings that
-//! also route are left out. One page, sorted by ID, the same every time;
+//! also route are left out. An `[aliases]` name is listed too, owned by
+//! its first target's provider, the one tried first. One page, sorted by
+//! ID, the same every time;
 //! pagination parameters are ignored and `has_more` is always false.
 //!
 //! The list comes from configuration alone: it never reaches a provider,
@@ -117,13 +119,22 @@ fn anthropic_list(providers: &Providers) -> AnthropicList<'_> {
 
 /// The models `/v1/chat/completions` routes by name, by ID. A model
 /// belongs to one provider per format (the registry refuses otherwise),
-/// so each ID has one owner.
+/// so each ID has one owner. An alias never reuses a listed name (refused
+/// at load) and is owned by its first target's provider.
 fn openai_list(providers: &Providers) -> OpenAiList<'_> {
-    let owners: BTreeMap<&str, &str> = providers
+    let mut owners: BTreeMap<&str, &str> = providers
         .iter()
         .filter(|provider| provider.format() == WireFormat::OpenAiChat)
         .flat_map(|provider| provider.model_names().map(move |id| (id, provider.slug())))
         .collect();
+    for name in providers.alias_names() {
+        let first = providers
+            .alias(name)
+            .and_then(|targets| targets.first().map(|target| target.provider.slug()));
+        if let Some(owner) = first {
+            owners.entry(name).or_insert(owner);
+        }
+    }
     OpenAiList {
         object: "list",
         data: owners
@@ -192,6 +203,52 @@ mod tests {
         assert!(anthropic.data.is_empty());
         assert_eq!((anthropic.first_id, anthropic.last_id), (None, None));
         assert!(openai_list(&providers).data.is_empty());
+    }
+
+    #[test]
+    fn an_alias_is_listed_owned_by_its_first_target_s_provider() {
+        // Arrange
+        let source = r#"
+[server]
+listen_addr = "127.0.0.1:0"
+[[providers]]
+slug = "vllm"
+format = "openai_chat"
+base_url = "http://127.0.0.1:9/v1"
+[providers.models."qwen3"]
+input_usd_per_mtok = "0"
+output_usd_per_mtok = "0"
+context_window = 1000
+max_output_tokens = 100
+[[providers]]
+slug = "local"
+format = "openai_chat"
+base_url = "http://127.0.0.1:8/v1"
+[providers.models."llama"]
+input_usd_per_mtok = "0"
+output_usd_per_mtok = "0"
+context_window = 1000
+max_output_tokens = 100
+[aliases]
+chat = ["local:llama", "vllm:qwen3"]
+"#;
+        let config = crate::config::Config::parse(source, |name| {
+            (name == crate::config::DATABASE_URL_ENV).then(|| "postgres://localhost/x".to_owned())
+        })
+        .expect("config");
+        let providers = Providers::from_config(None, &config.providers)
+            .and_then(|providers| providers.with_aliases(&config.aliases))
+            .expect("providers");
+
+        // Act
+        let list = openai_list(&providers);
+
+        // Assert
+        let listed: Vec<_> = list.data.iter().map(|m| (m.id, m.owned_by)).collect();
+        assert_eq!(
+            listed,
+            [("chat", "local"), ("llama", "local"), ("qwen3", "vllm")]
+        );
     }
 
     #[test]

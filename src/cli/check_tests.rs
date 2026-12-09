@@ -758,6 +758,17 @@ fn a_valid_alias_passes_the_check() {
     // Act
     let report = check(Some(&path), env(&secrets()), no_default_file);
 
-    // Assert
-    assert!(report.is_ok(), "{report:?}");
+    // Assert: the alias has a row naming its targets in order.
+    let report = report.expect("valid");
+    let row = report
+        .routes
+        .iter()
+        .find(|row| row.model == "local")
+        .expect("the alias's row");
+    assert_eq!(row.endpoint, "/v1/chat/completions");
+    assert_eq!(row.provider, "ollama");
+    assert_eq!(
+        row.prices,
+        "alias: ollama:llama3.1:latest, then ollama:qwen3:8b"
+    );
 }

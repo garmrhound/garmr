@@ -734,3 +734,22 @@ fn the_serde_json_deep_input_advisory_never_reaches_the_facts() {
         ]
     );
 }
+
+#[test]
+fn facts_aimed_at_an_alias_target_change_only_the_model() {
+    // Arrange
+    let sent = ok(r#"{"model":"chat","max_tokens":7,"n":2,"stream":true}"#);
+
+    // Act
+    let aimed = sent.aimed_at("llama3.1:latest");
+
+    // Assert: the target is the exact name and the label; every other fact
+    // is the client's.
+    let model = aimed.model().expect("a model");
+    assert_eq!(model.exact(), Some("llama3.1:latest"));
+    assert_eq!(model.label(), "llama3.1:latest");
+    assert_eq!(aimed.max_tokens(), Some(7));
+    assert_eq!(aimed.n(), 2);
+    assert!(aimed.stream());
+    assert_eq!(aimed.stream_options(), sent.stream_options());
+}
