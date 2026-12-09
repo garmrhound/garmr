@@ -274,6 +274,7 @@ Settings come from a TOML file. Its path is `GARMR_CONFIG`, defaulting to `confi
 ```sh
 garmr init                                       # writes garmr.toml
 ANTHROPIC_API_KEY=... DATABASE_URL=... garmr check --config garmr.toml
+ANTHROPIC_API_KEY=... GARMR_ALLOW_EPHEMERAL=1 garmr check --config garmr.toml   # no database
 garmr version                                    # version, build commit, built-in catalogs, MSRV
 ```
 
