@@ -7,6 +7,7 @@
 use crate::control::fixtures;
 
 mod claims;
+mod decision_expiry;
 mod decisions;
 mod detail;
 mod failpoints;

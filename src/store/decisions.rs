@@ -11,6 +11,12 @@
 //! queue or a failed insert drops those rows and counts them
 //! (`garmr_decision_records_dropped_total`); nothing retries, buffers
 //! through an outage or waits at shutdown, so a row can be missing.
+//!
+//! [`DecisionExpiry`] deletes rows older than `[database]
+//! decision_retention_days` once a minute, on a connection of its own, in
+//! batches of at most [`EXPIRY_BATCH`] and at most [`EXPIRY_BATCHES`] per
+//! pass, only while the store is up; `garmr_decision_records_expired_total`
+//! counts them. With retention 0 it deletes every row left.
 
 use std::{sync::Arc, time::Duration};
 
@@ -21,7 +27,10 @@ use tokio::{
     task::JoinHandle,
 };
 
-use super::PgStore;
+use super::{
+    PgStore,
+    outage::{Health, Outage},
+};
 use crate::{
     metrics::{DecisionDrop, Metrics},
     record::{
@@ -215,6 +224,126 @@ fn to_json(rows: &[DecisionRow]) -> String {
         })
         .collect();
     serde_json::Value::Array(rows).to_string()
+}
+
+/// The most rows one expiry statement deletes.
+pub const EXPIRY_BATCH: i64 = 1_000;
+/// The most expiry statements one pass runs; the rest wait a minute.
+pub const EXPIRY_BATCHES: usize = 20;
+/// How often the expiry pass runs.
+const EXPIRY_EVERY: Duration = Duration::from_secs(60);
+
+/// Deletes decision rows past their retention: see the module's comment.
+pub struct DecisionExpiry {
+    pool: PgPool,
+    outage: Arc<Outage>,
+    retention_days: u32,
+    batch: i64,
+    metrics: Option<Arc<Metrics>>,
+}
+
+impl DecisionExpiry {
+    /// The pass for `store`'s database, on a one-connection pool of its own.
+    #[must_use]
+    pub fn new(store: &PgStore, outage: Arc<Outage>, retention_days: u32) -> Self {
+        let timeout_ms = (WRITE_TIMEOUT * 5).as_millis().to_string();
+        let pool = PgPoolOptions::new()
+            .max_connections(1)
+            .acquire_timeout(WRITE_TIMEOUT)
+            .connect_lazy_with(
+                (*store.pool().connect_options())
+                    .clone()
+                    .options([("statement_timeout", timeout_ms.as_str())]),
+            );
+        Self {
+            pool,
+            outage,
+            retention_days,
+            batch: EXPIRY_BATCH,
+            metrics: None,
+        }
+    }
+
+    /// Counts what it deletes in `garmr_decision_records_expired_total`.
+    #[must_use]
+    pub fn with_metrics(self, metrics: Arc<Metrics>) -> Self {
+        Self {
+            metrics: Some(metrics),
+            ..self
+        }
+    }
+
+    /// Deletes at most `batch` rows per statement (tests pass smaller).
+    #[must_use]
+    pub fn with_batch(self, batch: i64) -> Self {
+        Self {
+            batch: batch.max(1),
+            ..self
+        }
+    }
+
+    /// One pass: up to [`EXPIRY_BATCHES`] statements, stopping at the first
+    /// that deletes less than a batch. Nothing while the store isn't up.
+    /// Returns how many rows it deleted.
+    ///
+    /// # Errors
+    /// The statement's error; rows deleted before it stay deleted and
+    /// counted.
+    pub async fn once(&self) -> Result<u64, sqlx::Error> {
+        if self.outage.health() != Health::Up {
+            return Ok(0);
+        }
+        let mut total = 0;
+        for _ in 0..EXPIRY_BATCHES {
+            let deleted = sqlx::query(
+                "DELETE FROM request_decisions WHERE ctid = ANY(ARRAY(
+                     SELECT ctid FROM request_decisions
+                     WHERE recorded_at < now() - make_interval(days => $1)
+                     LIMIT $2))",
+            )
+            .bind(i32::try_from(self.retention_days).unwrap_or(i32::MAX))
+            .bind(self.batch)
+            .execute(&self.pool)
+            .await?
+            .rows_affected();
+            total += deleted;
+            if let Some(metrics) = &self.metrics {
+                metrics.decisions_expired(usize::try_from(deleted).unwrap_or(usize::MAX));
+            }
+            if i64::try_from(deleted).unwrap_or(i64::MAX) < self.batch {
+                break;
+            }
+        }
+        Ok(total)
+    }
+
+    /// Runs a pass every minute until the handle is dropped.
+    #[must_use]
+    pub fn spawn(self) -> DecisionExpiryHandle {
+        let task = tokio::spawn(async move {
+            let mut tick = tokio::time::interval(EXPIRY_EVERY);
+            tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            loop {
+                tick.tick().await;
+                if let Err(error) = self.once().await {
+                    tracing::debug!(%error, "decision records expiry pass stopped short");
+                }
+            }
+        });
+        DecisionExpiryHandle { task }
+    }
+}
+
+/// The running expiry pass. Dropping it stops the task.
+#[derive(Debug)]
+pub struct DecisionExpiryHandle {
+    task: JoinHandle<()>,
+}
+
+impl Drop for DecisionExpiryHandle {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
 }
 
 #[cfg(test)]

@@ -34,8 +34,8 @@ use garmr::{
     shutdown::{self, ShutdownClock},
     single_port,
     store::{
-        DECISION_QUEUE_ENTRIES, HoldReaper, Outage, PgBudgetGate, PgStore, PoolSettings, Refresher,
-        SpendResync, TwoZone, decision_store, ledger, memory_store,
+        DECISION_QUEUE_ENTRIES, DecisionExpiry, HoldReaper, Outage, PgBudgetGate, PgStore,
+        PoolSettings, Refresher, SpendResync, TwoZone, decision_store, ledger, memory_store,
     },
     store_mode::StoreMode,
 };
@@ -184,6 +184,18 @@ async fn run_durable(
         None => reaper,
     };
     let _reaper = reaper.spawn();
+    // Deletes decision records past `decision_retention_days` (all of them
+    // at 0) once a minute; stopped when `run` returns.
+    let expiry = DecisionExpiry::new(
+        &store,
+        Arc::clone(&outage),
+        database.decision_retention_days,
+    );
+    let _expiry = match &metrics {
+        Some(metrics) => expiry.with_metrics(Arc::clone(metrics)),
+        None => expiry,
+    }
+    .spawn();
     // Rereads every gateway's spend into memory about once a second, so the
     // soft cap admits without asking Postgres; stopped when `run` returns.
     let resync = SpendResync::new(&store, Arc::clone(&outage), database.spend_resync_interval);

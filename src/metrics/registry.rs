@@ -330,6 +330,7 @@ pub struct Metrics {
     holds_expired: AtomicU64,
     reaper_failures: [AtomicU64; ReaperFailure::ALL.len()],
     decisions_dropped: [AtomicU64; DecisionDrop::ALL.len()],
+    decisions_expired: AtomicU64,
     estimates: [AtomicU64; EstimateOutcome::ALL.len()],
     /// When the hold reaper last read up to its cut-off, or started; `None`
     /// with no reaper (ephemeral mode, tests).
@@ -367,6 +368,7 @@ impl Metrics {
             holds_expired: AtomicU64::new(0),
             reaper_failures: Default::default(),
             decisions_dropped: Default::default(),
+            decisions_expired: AtomicU64::new(0),
             estimates: Default::default(),
             reaper_caught_up: Mutex::new(None),
             admission: Histogram::new(ADMISSION_BOUNDS),
@@ -452,6 +454,12 @@ impl Metrics {
     pub fn decisions_dropped(&self, reason: DecisionDrop, count: usize) {
         let count = u64::try_from(count).unwrap_or(u64::MAX);
         self.decisions_dropped[reason.index()].fetch_add(count, Ordering::Relaxed);
+    }
+
+    /// `count` decision rows deleted past their retention.
+    pub fn decisions_expired(&self, count: usize) {
+        let count = u64::try_from(count).unwrap_or(u64::MAX);
+        self.decisions_expired.fetch_add(count, Ordering::Relaxed);
     }
 
     /// A hold reaper pass that stopped short.
@@ -551,6 +559,15 @@ impl Metrics {
                 let count = self.decisions_dropped[reason.index()].load(Ordering::Relaxed);
                 (vec![("reason", reason.as_str())], Value::Int(count))
             }),
+        );
+        out.family(
+            "garmr_decision_records_expired_total",
+            Kind::Counter,
+            "Decision records deleted after database.decision_retention_days.",
+            [(
+                vec![],
+                Value::Int(self.decisions_expired.load(Ordering::Relaxed)),
+            )],
         );
     }
 
@@ -944,6 +961,12 @@ mod tests {
             after.contains("garmr_decision_records_dropped_total{reason=\"write_failed\"} 3\n")
         );
         assert!(after.contains("garmr_decision_records_dropped_total{reason=\"queue_full\"} 0\n"));
+        assert!(
+            before.contains("garmr_decision_records_expired_total 0\n"),
+            "{before}"
+        );
+        metrics.decisions_expired(4);
+        assert!(scrape(&metrics).contains("garmr_decision_records_expired_total 4\n"));
     }
 
     /// The value of the reaper's lag gauge in `text`, if written.
