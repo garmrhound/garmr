@@ -119,6 +119,7 @@ fn completed(
         identity: Arc::clone(who),
         provider: Some("anthropic".into()),
         model: Some(MODEL.into()),
+        alias: None,
         response_model: Some(MODEL.into()),
         status: Some(StatusCode::OK),
         upstream_status: Some(StatusCode::OK),

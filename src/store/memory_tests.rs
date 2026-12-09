@@ -104,6 +104,7 @@ fn record(admission: Admission, usage: Option<Usage>) -> UsageRecord {
         identity: Arc::new(alice()),
         provider: Some("anthropic".into()),
         model: Some("claude-haiku-5-5".into()),
+        alias: None,
         response_model: sent.then(|| "claude-haiku-5-5".into()),
         status: Some(StatusCode::OK),
         upstream_status: sent.then_some(StatusCode::OK),

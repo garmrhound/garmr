@@ -360,9 +360,11 @@ impl<'a> Kernel<'a> {
         };
         let recorder = recorder.with_provider(to.routed.provider.slug());
         let (recorder, facts) = match (to.aliased, facts) {
-            (Some(model), AdmitFacts::Chat(facts)) => (
-                recorder.with_model(Some(model_name::label(model))),
-                AdmitFacts::Chat(facts.aimed_at(model)),
+            (Some(alias), AdmitFacts::Chat(facts)) => (
+                recorder
+                    .with_model(Some(model_name::label(alias.model)))
+                    .with_alias(alias.name),
+                AdmitFacts::Chat(facts.aimed_at(alias.model)),
             ),
             (_, facts) => (recorder, facts),
         };
@@ -386,7 +388,7 @@ impl<'a> Kernel<'a> {
             AdmitFacts::Messages(_) => None,
             AdmitFacts::Chat(facts) => match ChatRewrite::for_provider(facts, provider) {
                 Ok(rewrite) => Some(match aliased {
-                    Some(model) => rewrite.with_model(model),
+                    Some(alias) => rewrite.with_model(alias.model),
                     None => rewrite,
                 }),
                 Err(error) => {
@@ -406,7 +408,9 @@ impl<'a> Kernel<'a> {
         } else {
             Outcome::Routed
         };
-        Decision::passed(Phase::Route, outcome, Some(provider.slug())).write();
+        Decision::passed(Phase::Route, outcome, Some(provider.slug()))
+            .for_alias(aliased.map(|alias| alias.name))
+            .write();
         Ok((recorder, rewrite))
     }
 

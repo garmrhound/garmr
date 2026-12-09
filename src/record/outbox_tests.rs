@@ -14,6 +14,7 @@ fn record(request_id: &str) -> UsageRecord {
         identity: alice(),
         provider: Some("anthropic".into()),
         model: Some("claude-sonnet-5-5".into()),
+        alias: None,
         response_model: None,
         status: Some(StatusCode::OK),
         upstream_status: None,

@@ -79,6 +79,10 @@ pub struct Decision<'a> {
     pub reason: Option<ReasonCode>,
     /// The provider's status, for `Answered` and `Failed` after an answer.
     pub status: Option<u16>,
+    /// The `[aliases]` name the client sent, on the route's record when
+    /// the request named one (its outcome is then `aliased`): the
+    /// operator's own configured name, never request text.
+    pub alias: Option<&'a str>,
 }
 
 impl<'a> Decision<'a> {
@@ -91,6 +95,7 @@ impl<'a> Decision<'a> {
             provider,
             reason: None,
             status: None,
+            alias: None,
         }
     }
 
@@ -103,6 +108,7 @@ impl<'a> Decision<'a> {
             provider,
             reason: Some(reason),
             status: None,
+            alias: None,
         }
     }
 
@@ -124,6 +130,12 @@ impl<'a> Decision<'a> {
         }
     }
 
+    /// The same record naming the `[aliases]` name the request used.
+    #[must_use]
+    pub const fn for_alias(self, alias: Option<&'a str>) -> Self {
+        Self { alias, ..self }
+    }
+
     /// Writes the record: one debug event, target [`DECISION_TARGET`], in
     /// the current span (the request's, which carries its ID).
     pub fn write(&self) {
@@ -134,6 +146,7 @@ impl<'a> Decision<'a> {
             provider = self.provider,
             reason = self.reason.map(ReasonCode::as_str),
             upstream_status = self.status,
+            alias = self.alias,
             "decision"
         );
     }

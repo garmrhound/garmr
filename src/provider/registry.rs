@@ -419,8 +419,15 @@ impl Providers {
     /// take precedence over forwarding.
     #[must_use]
     pub fn alias(&self, name: &str) -> Option<Vec<Candidate<'_>>> {
-        let targets = self.aliases.get(name)?;
-        targets
+        self.alias_entry(name).map(|(_, targets)| targets)
+    }
+
+    /// [`Self::alias`], with the alias's own name as the registry holds it,
+    /// so a caller can keep it for as long as the registry lives.
+    #[must_use]
+    pub fn alias_entry(&self, name: &str) -> Option<(&str, Vec<Candidate<'_>>)> {
+        let (name, targets) = self.aliases.get_key_value(name)?;
+        let targets = targets
             .iter()
             .map(|(index, model)| {
                 self.others.get(*index).map(|provider| Candidate {
@@ -428,7 +435,8 @@ impl Providers {
                     model: model.as_str(),
                 })
             })
-            .collect()
+            .collect::<Option<Vec<_>>>()?;
+        Some((name.as_str(), targets))
     }
 
     /// Every alias name, sorted.

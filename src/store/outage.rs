@@ -957,6 +957,7 @@ mod tests {
                 identity: Arc::new(alice()),
                 provider: Some("anthropic".into()),
                 model: Some("claude-sonnet-5-5".into()),
+                alias: None,
                 response_model: Some("claude-sonnet-5-5".into()),
                 status: Some(StatusCode::OK),
                 upstream_status: Some(StatusCode::OK),

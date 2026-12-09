@@ -57,10 +57,20 @@ pub async fn chat_completions(
 #[derive(Clone, Copy)]
 pub(super) struct ChatRoute<'p> {
     pub(super) routed: Routed<'p>,
-    /// The model the provider is asked for when the name sent was an
-    /// `[aliases]` entry: its target's. `None` for any other name, which
-    /// goes as sent.
-    pub(super) aliased: Option<&'p str>,
+    /// The `[aliases]` entry the name sent was, and the target chosen.
+    /// `None` for any other name, which goes as sent.
+    pub(super) aliased: Option<Aliased<'p>>,
+}
+
+/// An `[aliases]` name and the target a request for it goes to.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct Aliased<'p> {
+    /// The alias's name, as the operator configured it (and the client
+    /// sent it): on the decision record and the usage log line, so an
+    /// operator sees which alias each request used.
+    pub(super) name: &'p str,
+    /// The model the provider is asked for: the target's.
+    pub(super) model: &'p str,
 }
 
 /// The provider for the exact model name sent, never its label: a cut or
@@ -72,14 +82,17 @@ pub(super) struct ChatRoute<'p> {
 /// provider forwards.
 pub(super) fn route<'p>(providers: &'p Providers, facts: &ChatFacts) -> Option<ChatRoute<'p>> {
     let model = facts.model()?.exact()?;
-    if let Some(targets) = providers.alias(model) {
+    if let Some((name, targets)) = providers.alias_entry(model) {
         let first = targets.first()?;
         return Some(ChatRoute {
             routed: Routed {
                 provider: first.provider,
                 forwarded: false,
             },
-            aliased: Some(first.model),
+            aliased: Some(Aliased {
+                name,
+                model: first.model,
+            }),
         });
     }
     providers.route_chat(model).map(|routed| ChatRoute {

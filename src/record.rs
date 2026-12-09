@@ -102,8 +102,12 @@ pub struct UsageRecord {
     /// The slug of the provider the request was routed to; `None` if it
     /// never got that far (an unreadable body, an unrouted model).
     pub provider: Option<String>,
-    /// Model named in the request body (client-supplied, at most 128 bytes).
+    /// Model named in the request body (client-supplied, at most 128 bytes),
+    /// or, when that name was an `[aliases]` entry, the target's model.
     pub model: Option<String>,
+    /// The `[aliases]` name the request sent, as the operator configured
+    /// it; `None` when the name sent was no alias.
+    pub alias: Option<String>,
     /// Model Anthropic reports in its response; the one that is priced.
     pub response_model: Option<String>,
     /// Status sent to the client; `None` if it left before any response.
@@ -161,6 +165,7 @@ macro_rules! log_usage_record {
             key_label = record.identity.key_label.as_str(),
             provider = record.provider.as_deref(),
             model = record.model.as_deref(),
+            alias = record.alias.as_deref(),
             response_model = record.response_model.as_deref(),
             status = record.status.map(|status| status.as_u16()),
             upstream_status = record.upstream_status.map(|status| status.as_u16()),
@@ -230,6 +235,7 @@ struct Draft {
     identity: Arc<Identity>,
     provider: Option<String>,
     model: Option<String>,
+    alias: Option<String>,
     /// How [`UsageRecorder::fail`] renders its error.
     shape: ErrorShape,
     start: Instant,
@@ -249,6 +255,7 @@ impl UsageRecorder {
                 identity,
                 provider: None,
                 model: None,
+                alias: None,
                 shape: ErrorShape::Anthropic,
                 start: Instant::now(),
                 sent_upstream: false,
@@ -280,6 +287,15 @@ impl UsageRecorder {
     pub fn with_model(mut self, model: Option<String>) -> Self {
         if let Some(draft) = self.draft.as_mut() {
             draft.model = model;
+        }
+        self
+    }
+
+    /// The `[aliases]` name the request sent.
+    #[must_use]
+    pub fn with_alias(mut self, alias: &str) -> Self {
+        if let Some(draft) = self.draft.as_mut() {
+            draft.alias = Some(alias.to_owned());
         }
         self
     }
@@ -460,6 +476,7 @@ impl Draft {
             identity: self.identity,
             provider: self.provider,
             model: self.model,
+            alias: self.alias,
             status,
             upstream_status,
             stream: body.as_ref().is_some_and(|body| body.stream),
@@ -656,6 +673,7 @@ mod tests {
             identity: alice(),
             provider: Some("anthropic".to_string()),
             model: Some("claude-sonnet-5-5".to_string()),
+            alias: None,
             response_model: Some("claude-sonnet-5-5-20261001".to_string()),
             status: Some(StatusCode::OK),
             upstream_status: Some(StatusCode::OK),
@@ -682,6 +700,24 @@ mod tests {
             admission: None,
             upstream_request_id: Some("req_011CUpstream".to_string()),
         }
+    }
+
+    #[test]
+    fn the_log_line_names_the_alias_sent_and_leaves_it_out_otherwise() {
+        // Arrange
+        let aliased = UsageRecord {
+            alias: Some("chat".to_string()),
+            ..complete_record()
+        };
+
+        // Act
+        let (with_alias, _) = log_as_json(aliased);
+        let (without, _) = log_as_json(complete_record());
+
+        // Assert
+        assert_eq!(with_alias["fields"]["alias"], "chat");
+        assert_eq!(with_alias["fields"]["model"], "claude-sonnet-5-5");
+        assert!(without["fields"].get("alias").is_none());
     }
 
     #[test]
