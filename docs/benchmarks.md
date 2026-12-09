@@ -53,10 +53,28 @@ It needs `python3`, `psql`, `curl` and `cargo`; only durable mode uses Postgres.
 | `BENCH_DELAY_MS` | `0` | The stub's wait before each answer |
 | `BENCH_TWO_ZONE` | `0` | `1`: durable runs set `[database] two_zone_strict`, so the hard cap admits from memory within its claims; the run's label gains `/two-zone`, and the script prints how many reserves the far zone admitted |
 | `BENCH_OUT` | `target/bench/results-<time>.jsonl` | One JSON line per measurement. Each run's gateway log is kept beside it, for diagnosis (Garmr's logs never hold keys or prompts). |
+| `BENCH_BUILD_FLAGS` | (none) | Extra flags for the release build, such as `--ignore-rust-version` on a machine that cannot install the minimum Rust version; say so beside the results |
 
-It prints the machine (CPU, cores, memory, OS), the load averages before and after, and a table. It exits 0 if every run met its target, 2 if one missed, and 1 if something failed. To report a single results file again: `python3 scripts/bench/load.py report target/bench/<file>.jsonl`.
+It prints the machine (CPU, cores, memory, OS), the load averages before and after, the Garmr version and commit it measured, and a table. It exits 0 if every run met its target, 2 if one missed, and 1 if something failed. To report a single results file again: `python3 scripts/bench/load.py report target/bench/<file>.jsonl`.
 
 For numbers worth comparing, run it on an otherwise idle machine, twice, and check that the two runs agree.
+
+## Comparing two commits
+
+A change that could cost latency is accepted on a comparison with `main`, not on one run: the bar and the run count are the 5a plan's Acceptance line (`.claude/plans/ai-gateway-m5a-kernel.plan.md`). Two scripts do it:
+
+```sh
+git worktree add ../bench-base main
+git worktree add ../bench-head <branch>
+scripts/bench/pairs.sh ../bench-base ../bench-head 16 docs/benchmarks/runs/<date>-<name>
+python3 scripts/bench/compare.py docs/benchmarks/runs/<date>-<name>            # overhead p99, no more than 5% slower
+python3 scripts/bench/compare.py docs/benchmarks/runs/<date>-<name> --floor-ms 0.25   # with a floor, if the plan sets one
+```
+
+- **`pairs.sh BASE HEAD PAIRS OUT`** runs `run.sh` in each checkout, alternately: odd pairs base then head, even pairs head then base, and the strategies' order flips with them. Fix `PAIRS` before the first run and never raise it after seeing a result. Before every run it sits idle for `BENCH_SETTLE_SECS` (30) and then waits, up to as long again, until the 1-minute load average is at most `BENCH_SETTLE_LOAD` (half the cores), so one run's tail does not load the next. `OUT` gets each run's raw lines (`<side>-NN.jsonl`), its printed output (`<side>-NN.txt`, which names the commit measured), and `order.txt`: the two commits, the settle rule, and each run's start, end, exit status and load just before it. Other `BENCH_*` settings pass through to `run.sh`. Delete the `*.gateway.log` files before committing the folder (hundreds of MB).
+- **`compare.py OUT`** prints, per cell, each side's p99 median with its interquartile range, the change, and whether head is within the bar. The bar is one-sided, "no more than N% slower" (head may be any amount faster), the larger of `--pct` (5) percent of base's median and `--floor-ms` milliseconds (0). `--metric gateway_ms` compares the latency a client sees instead of the overhead. It exits 2 if a cell misses.
+
+Commit the folder with a README beside the raw files: the two commits, the machine (CPU, cores, OS, Postgres and Rust versions, and any `BENCH_BUILD_FLAGS`), that the runs were back to back on that machine with the settle rule above and the range of load averages `order.txt` shows, the command lines, and `compare.py`'s table as printed. A result is reported as measured: no run is added or dropped after it is seen.
 
 ## Results
 
