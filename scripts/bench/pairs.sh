@@ -27,6 +27,9 @@
 # run's gateway logs beside its .jsonl (*.gateway.log, hundreds of MB over a
 # full set): delete them before committing the folder.
 #
+# OUT_DIR must hold no results yet: a folder with order.txt or any <side>-*
+# file is refused before anything runs, so two sets are never mixed.
+#
 # Exit 0 when every run exited 0 or 2 (a missed absolute target is reported in
 # the run's output, not here), 1 otherwise or on bad usage.
 set -euo pipefail
@@ -43,6 +46,12 @@ pairs="$3"
 [[ "$pairs" =~ ^[1-9][0-9]?$ ]] || { echo "FAIL: PAIRS is a whole number from 1 to 99" >&2; exit 1; }
 mkdir -p "$4"
 out="$(cd "$4" && pwd)"
+for used in "$out"/order.txt "$out"/base-* "$out"/head-*; do
+  if [[ -e "$used" ]]; then
+    echo "FAIL: $4 already holds results ($(basename "$used")); use a new folder, results are never mixed" >&2
+    exit 1
+  fi
+done
 for dir in "$base_dir" "$head_dir"; do
   [[ -x "$dir/scripts/bench/run.sh" ]] || { echo "FAIL: $dir has no scripts/bench/run.sh" >&2; exit 1; }
 done
@@ -51,6 +60,7 @@ cores="$(getconf _NPROCESSORS_ONLN 2>/dev/null || echo 2)"
 SETTLE_SECS="${BENCH_SETTLE_SECS:-30}"
 SETTLE_LOAD="${BENCH_SETTLE_LOAD-$(awk -v c="$cores" 'BEGIN { print c / 2 }')}"
 [[ "$SETTLE_SECS" =~ ^[0-9]+$ ]] || { echo "FAIL: BENCH_SETTLE_SECS is a whole number" >&2; exit 1; }
+[[ -z "$SETTLE_LOAD" || "$SETTLE_LOAD" =~ ^[0-9]+(\.[0-9]+)?$ ]] || { echo "FAIL: BENCH_SETTLE_LOAD is a number, or empty to skip" >&2; exit 1; }
 forward="${BENCH_STRATEGIES:-strict loose}"
 reverse="$(echo "$forward" | awk '{ for (i = NF; i > 0; i--) printf "%s%s", $i, (i > 1 ? " " : "") }')"
 

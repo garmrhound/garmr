@@ -11,14 +11,21 @@ slower than base. The bar is one-sided (head may be any amount faster): the
 larger of --pct percent of base's median and --floor-ms milliseconds. The bar
 in force is the 5a plan's Acceptance line; pass the numbers it states.
 
-Exit 0 when every cell passes, 2 when one does not, 1 on bad input.
-Stdlib only.
+The folder must be whole: DIR/order.txt names the pairs, and each side has
+exactly one run with result lines per pair. A folder with more runs than
+order.txt names (a second set run into it), or with a run missing on either
+side (one that exited 1 leaves no lines), is refused rather than judged.
+
+Exit 0 when every cell passes and no request failed, 2 when a cell misses or
+any request failed (the side is named: a side that drops requests can show a
+better p99), 1 on bad input. Stdlib only.
 """
 
 import argparse
 import glob
 import json
 import os
+import re
 import statistics
 import sys
 
@@ -27,13 +34,28 @@ STRATEGIES = ("strict", "loose")
 FORMATS = ("messages", "chat")
 
 
+def pair_count(directory):
+    """The pairs order.txt names: its "pairs: N" line (pairs.sh), else the
+    distinct pair numbers its "== pair NN" lines start (folders from before
+    pairs.sh wrote the count)."""
+    with open(os.path.join(directory, "order.txt"), encoding="utf-8") as order:
+        text = order.read()
+    stated = re.search(r"^pairs: (\d+),", text, re.MULTILINE)
+    if stated:
+        return int(stated.group(1))
+    started = set(re.findall(r"^== pair (\d+) ", text, re.MULTILINE))
+    if not started:
+        raise ValueError("order.txt names no pairs")
+    return len(started)
+
+
 def load(directory, metric):
-    cells, failures = {}, 0
+    pairs = pair_count(directory)
+    cells, failures, runs = {}, {"base": 0, "head": 0}, {"base": 0, "head": 0}
     for side in ("base", "head"):
         files = sorted(glob.glob(os.path.join(directory, f"{side}-*.jsonl")))
-        if not files:
-            raise ValueError(f"no {side}-*.jsonl in {directory}")
         for path in files:
+            lines_read = 0
             with open(path, encoding="utf-8") as lines:
                 for line in lines:
                     if not line.strip():
@@ -41,7 +63,16 @@ def load(directory, metric):
                     row = json.loads(line)
                     cell = cells.setdefault((row["label"], row["format"]), {"base": [], "head": []})
                     cell[side].append(float(row[metric]["p99"]))
-                    failures += int(row.get("failures", 0))
+                    failures[side] += int(row.get("failures", 0))
+                    lines_read += 1
+            runs[side] += 1 if lines_read else 0
+    for side in ("base", "head"):
+        if runs[side] != pairs:
+            noun = "pair" if pairs == 1 else "pairs"
+            raise ValueError(
+                f"order.txt names {pairs} {noun}, but {side} has {runs[side]} runs with result lines"
+                f" (base {runs['base']}, head {runs['head']}): a run missing, or a second set in this folder"
+            )
     if not cells:
         raise ValueError(f"no result lines in {directory}")
     return cells, failures
@@ -93,7 +124,7 @@ def main(argv):
         allowed = max(abs(base[0]) * args.pct / 100, args.floor_ms)
         passed = delta <= allowed
         all_pass &= passed
-        change = f"{delta / base[0] * 100:+.1f}%" if base[0] else f"{delta:+.2f} ms"
+        change = f"{delta / abs(base[0]) * 100:+.1f}%" if base[0] else f"{delta:+.2f} ms"
         print(
             f"| {label} | {fmt} | {len(cell['base'])}/{len(cell['head'])}"
             f" | {base[0]:.2f} ({base[1]:.2f}–{base[2]:.2f})"
@@ -101,7 +132,12 @@ def main(argv):
             f" | {change} | {'yes' if passed else '**no**'} |"
         )
     print()
-    print(f"failed requests: {failures}")
+    total = failures["base"] + failures["head"]
+    print(f"failed requests: {total} (base: {failures['base']}, head: {failures['head']})")
+    if total:
+        sides = " and ".join(side for side in ("base", "head") if failures[side])
+        print(f"FAIL: requests failed on {sides}; the comparison does not pass", file=sys.stderr)
+        return 2
     return 0 if all_pass else 2
 
 
