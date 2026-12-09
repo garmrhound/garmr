@@ -23,8 +23,10 @@ use crate::{
     toml_error::RedactedParseError,
 };
 
+mod aliases;
 mod database;
 mod database_tls;
+pub use aliases::{AliasConfig, AliasTarget, MAX_ALIAS_TARGETS};
 pub(crate) use database::MIN_TWO_ZONE_RESYNC_INTERVAL_MS;
 mod providers;
 
@@ -149,6 +151,9 @@ pub struct Config {
     pub upstream: Option<UpstreamConfig>,
     /// Every other `[[providers]]` entry, in file order.
     pub providers: Vec<ProviderConfig>,
+    /// `[aliases]`: names clients send on `/v1/chat/completions`, each
+    /// tried at its targets in order, sorted by name.
+    pub aliases: Vec<AliasConfig>,
     pub store: StoreConfig,
     pub budget: BudgetConfig,
     /// The admin API; `None` when the file has no `[admin]` section.
@@ -346,6 +351,8 @@ struct FileConfig {
     upstream: Option<FileUpstream>,
     #[serde(default)]
     providers: Vec<providers::FileProvider>,
+    #[serde(default)]
+    aliases: std::collections::BTreeMap<String, Vec<String>>,
     /// Kept apart from the defaults, so a `[database]` without
     /// `DATABASE_URL` can be refused.
     database: Option<FileDatabase>,
@@ -449,6 +456,7 @@ impl Config {
             spellings.saw(UPSTREAM_TABLE, true);
         }
         let (upstream, providers) = providers::validate(file.upstream, file.providers, &env)?;
+        let aliases = aliases::validate(file.aliases, &providers)?;
         let single_port = file
             .server
             .as_ref()
@@ -494,6 +502,7 @@ impl Config {
             listen_addr,
             upstream,
             providers,
+            aliases,
             store,
             budget,
             admin,

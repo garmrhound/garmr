@@ -729,3 +729,35 @@ fn the_store_line_says_whether_two_zone_strict_is_on_and_on_warns_about_older_ga
     );
     assert!(!warned(&report_off), "{:?}", report_off.warnings);
 }
+
+#[test]
+fn an_alias_whose_target_its_provider_does_not_list_fails_the_check() {
+    // Arrange: `ollama` lists `llama3.1:latest`, not `gpt-6-luna`.
+    let path = file(&format!(
+        "{TWO_PROVIDERS}\n[aliases]\nchat = [\"ollama:gpt-6-luna\"]\n"
+    ));
+
+    // Act
+    let error = check(Some(&path), env(&secrets()), no_default_file).unwrap_err();
+
+    // Assert
+    assert_eq!(
+        format!("{error:#}"),
+        "cannot set up the providers: [aliases] chat: a target's model is not one its provider \
+         lists"
+    );
+}
+
+#[test]
+fn a_valid_alias_passes_the_check() {
+    // Arrange
+    let path = file(&format!(
+        "{TWO_PROVIDERS}\n[aliases]\nlocal = [\"ollama:llama3.1:latest\", \"ollama:qwen3:8b\"]\n"
+    ));
+
+    // Act
+    let report = check(Some(&path), env(&secrets()), no_default_file);
+
+    // Assert
+    assert!(report.is_ok(), "{report:?}");
+}

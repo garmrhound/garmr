@@ -127,6 +127,7 @@ async fn run() -> anyhow::Result<()> {
     }
     let providers = Arc::new(
         Providers::from_config(config.upstream.as_ref(), &config.providers)
+            .and_then(|providers| providers.with_aliases(&config.aliases))
             .context("failed to set up the providers")?,
     );
     log_providers(&providers);

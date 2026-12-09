@@ -87,6 +87,7 @@ pub fn check(
     let loaded =
         Config::load_from(location.file.as_deref(), &env).context("invalid configuration")?;
     let providers = Providers::from_config(loaded.upstream.as_ref(), &loaded.providers)
+        .and_then(|providers| providers.with_aliases(&loaded.aliases))
         .context("cannot set up the providers")?;
     let StoreSummary {
         mode: store,
