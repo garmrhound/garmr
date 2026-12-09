@@ -146,7 +146,9 @@ impl<'a> Rewriting<'a> {
             Ok(Err(error)) => rewrite_failure(error, self.provider),
             Err(error) => error,
         };
-        Decision::refused(Phase::Send, Some(self.provider.slug()), error.reason()).write();
+        let mut recorder = recorder;
+        Decision::refused(Phase::Send, Some(self.provider.slug()), error.reason())
+            .write(&mut recorder);
         Err(Box::new(with_view(recorder.fail(error, None, false), view)))
     }
 }

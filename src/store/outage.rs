@@ -1076,6 +1076,7 @@ mod tests {
                 latency: Duration::from_millis(5),
                 admission: Some(admission.clone()),
                 upstream_request_id: None,
+                decisions: Vec::new(),
             },
             admission,
             settlement: Settlement {

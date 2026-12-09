@@ -116,6 +116,7 @@ fn record(admission: Admission, usage: Option<Usage>) -> UsageRecord {
         latency: Duration::from_millis(5),
         admission: Some(admission),
         upstream_request_id: None,
+        decisions: Vec::new(),
     }
 }
 

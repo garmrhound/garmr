@@ -16,7 +16,10 @@
 
 use std::fmt;
 
-use crate::error::ReasonCode;
+use crate::{
+    error::ReasonCode,
+    record::{DecisionRow, UsageRecorder},
+};
 
 /// The tracing target of decision records, so an operator can turn them on
 /// alone (`RUST_LOG=garmr::decision=debug`).
@@ -137,8 +140,16 @@ impl<'a> Decision<'a> {
     }
 
     /// Writes the record: one debug event, target [`DECISION_TARGET`], in
-    /// the current span (the request's, which carries its ID).
-    pub fn write(&self) {
+    /// the current span (the request's, which carries its ID), and the same
+    /// record on the request's usage record, for the decision store.
+    pub fn write(&self, recorder: &mut UsageRecorder) {
+        self.log();
+        recorder.decided(self.row());
+    }
+
+    /// The debug event alone, for a request whose recorder is gone (its
+    /// admission task failed, and its record was written on drop).
+    pub fn log(&self) {
         tracing::debug!(
             target: DECISION_TARGET,
             phase = self.phase.as_str(),
@@ -149,6 +160,20 @@ impl<'a> Decision<'a> {
             alias = self.alias,
             "decision"
         );
+    }
+
+    /// The owned record the usage record carries.
+    #[must_use]
+    pub fn row(&self) -> DecisionRow {
+        DecisionRow {
+            phase: self.phase.as_str(),
+            outcome: self.outcome.as_str(),
+            provider: self.provider.map(str::to_owned),
+            reason: self.reason,
+            status: self.status,
+            alias: self.alias.map(str::to_owned),
+            at: time::UtcDateTime::now(),
+        }
     }
 }
 

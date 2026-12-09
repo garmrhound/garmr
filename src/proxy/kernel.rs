@@ -311,7 +311,8 @@ impl<'a> Kernel<'a> {
         };
         match facts {
             Ok(facts) => {
-                Decision::passed(Phase::Read, Outcome::Accepted, pinned).write();
+                let mut recorder = recorder;
+                Decision::passed(Phase::Read, Outcome::Accepted, pinned).write(&mut recorder);
                 let model = facts.model_label().map(str::to_owned);
                 Ok((recorder.with_model(model), body, facts))
             }
@@ -408,9 +409,10 @@ impl<'a> Kernel<'a> {
         } else {
             Outcome::Routed
         };
+        let mut recorder = recorder;
         Decision::passed(Phase::Route, outcome, Some(provider.slug()))
             .for_alias(aliased.map(|alias| alias.name))
-            .write();
+            .write(&mut recorder);
         Ok((recorder, rewrite))
     }
 
@@ -452,7 +454,8 @@ fn ended(
     recorder: UsageRecorder,
     error: GatewayError,
 ) -> Box<Response> {
-    Decision::refused(phase, provider, error.reason()).write();
+    let mut recorder = recorder;
+    Decision::refused(phase, provider, error.reason()).write(&mut recorder);
     Box::new(recorder.fail(error, None, false))
 }
 

@@ -26,6 +26,7 @@ fn record(request_id: &str) -> UsageRecord {
         latency: Duration::from_millis(1),
         admission: None,
         upstream_request_id: None,
+        decisions: Vec::new(),
     }
 }
 

@@ -29,7 +29,7 @@ use crate::{
         headers::{Cost, cost_headers},
         settle::budget_spend,
     },
-    error::{ErrorShape, GatewayError},
+    error::{ErrorShape, GatewayError, ReasonCode},
     identity::Identity,
     request_id::RequestId,
     usage::{StreamOutcome, Usage},
@@ -38,6 +38,29 @@ use crate::{
 pub mod outbox;
 
 use outbox::{Completed, Consumer, RequestKind};
+
+/// One phase's decision as the record carries it (5a slice 5): owned, so
+/// it outlives the request for `GET /admin/v1/requests/{id}`. Never request
+/// or response text: the phase and outcome are fixed names, the provider
+/// and alias are the operator's configured names, the reason a
+/// [`ReasonCode`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DecisionRow {
+    /// The phase's name (`proxy::context::Phase::as_str`).
+    pub phase: &'static str,
+    /// What it decided (`proxy::context::Outcome::as_str`).
+    pub outcome: &'static str,
+    /// The provider's slug, once the request had one.
+    pub provider: Option<String>,
+    /// Why the request ended here, or why a send failed.
+    pub reason: Option<ReasonCode>,
+    /// The provider's status, once it answered.
+    pub status: Option<u16>,
+    /// The `[aliases]` name the request used, on the route's row.
+    pub alias: Option<String>,
+    /// When the phase decided.
+    pub at: time::UtcDateTime,
+}
 
 /// How a response body ended.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -132,6 +155,8 @@ pub struct UsageRecord {
     /// `invalid` if the header was malformed, `None` if Anthropic never
     /// answered.
     pub upstream_request_id: Option<String>,
+    /// Each phase's decision, in the order the phases ran.
+    pub decisions: Vec<DecisionRow>,
 }
 
 /// Where usage records go: a log line today, budget accounting in M2.
@@ -243,6 +268,7 @@ struct Draft {
     sent_upstream: bool,
     admission: Option<Admission>,
     upstream_request_id: Option<String>,
+    decisions: Vec<DecisionRow>,
 }
 
 impl UsageRecorder {
@@ -261,7 +287,15 @@ impl UsageRecorder {
                 sent_upstream: false,
                 admission: None,
                 upstream_request_id: None,
+                decisions: Vec::new(),
             }),
+        }
+    }
+
+    /// Adds one phase's decision to the record, after the ones before it.
+    pub fn decided(&mut self, row: DecisionRow) {
+        if let Some(draft) = self.draft.as_mut() {
+            draft.decisions.push(row);
         }
     }
 
@@ -488,6 +522,7 @@ impl Draft {
             latency: self.start.elapsed(),
             admission: self.admission,
             upstream_request_id: self.upstream_request_id,
+            decisions: self.decisions,
         };
         (self.sink, record)
     }
@@ -699,6 +734,7 @@ mod tests {
             latency: Duration::from_millis(1234),
             admission: None,
             upstream_request_id: Some("req_011CUpstream".to_string()),
+            decisions: Vec::new(),
         }
     }
 

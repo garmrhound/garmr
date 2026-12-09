@@ -300,6 +300,7 @@ mod tests {
             latency: Duration::from_millis(5),
             admission: Some(admission()),
             upstream_request_id: Some("req_up".into()),
+            decisions: Vec::new(),
         }
     }
 

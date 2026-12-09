@@ -304,6 +304,26 @@ async fn the_record_and_the_route_decision_name_the_alias_sent() {
     assert_eq!(routes[0]["provider"], "vllm");
     assert_eq!(routes[1]["outcome"], "routed");
     assert!(routes[1].get("alias").is_none(), "{:?}", routes[1]);
+    // The record's own route row names it too, for the decision store.
+    let route_row = |record: &garmr::record::UsageRecord| {
+        record
+            .decisions
+            .iter()
+            .find(|row| row.phase == "route")
+            .cloned()
+            .expect("a route row")
+    };
+    let aliased = route_row(&records[0]);
+    assert_eq!(
+        (
+            aliased.outcome,
+            aliased.alias.as_deref(),
+            aliased.provider.as_deref()
+        ),
+        ("aliased", Some("chat"), Some("vllm"))
+    );
+    let routed = route_row(&records[1]);
+    assert_eq!((routed.outcome, routed.alias), ("routed", None));
 }
 
 #[tokio::test]
