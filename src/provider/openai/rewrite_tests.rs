@@ -979,3 +979,18 @@ fn the_reserved_key_anywhere_but_first_is_rewritten() {
     );
     assert!(out.contains(r#""include_usage":true"#), "{out}");
 }
+
+#[test]
+fn an_alias_only_rewrite_still_refuses_serde_jsons_reserved_key() {
+    // Arrange: hosted and not streamed, so the target model is the only
+    // change; the reserved key sits in an unknown field.
+    let key = crate::provider::json::RESERVED_RAW_VALUE_KEY;
+    let body = format!(r#"{{"model":"chat","x":{{"{key}":"x"}}}}"#);
+    let to = plan(&body, INJECT).with_model("target");
+
+    // Act
+    let out = to.apply_now(&Bytes::copy_from_slice(body.as_bytes()));
+
+    // Assert: the client's 400, as for any other rewrite.
+    assert_eq!(out.err(), Some(RewriteError::ReservedKey));
+}
