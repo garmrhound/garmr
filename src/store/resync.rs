@@ -44,6 +44,7 @@ use uuid::Uuid;
 use super::{PgStore, claims::BudgetClaims, counters::Spent, outage::Outage, two_zone::TwoZone};
 use crate::{
     control::{AlreadySet, ControlCache},
+    logging::LogThrottle,
     period::{Period, PeriodStarts},
 };
 
@@ -406,39 +407,37 @@ impl SpendResync {
     /// can't say now, every hold stays counted (over, never under): this
     /// never fails the resync.
     ///
-    /// Committed counts only once it is visible to a new snapshot:
-    /// Postgres marks a commit in its log before it ends the transaction
-    /// for other sessions (with synchronous replication, the wait for the
-    /// standby sits between the two), and a read in that gap would miss
-    /// it. A transaction ID at or past the snapshot's `xmax` was never
-    /// assigned on this server (a failover to a standby that was behind):
-    /// nothing there holds it, so it counts as ended, and
-    /// `pg_xact_status`, which refuses such an ID, is never asked about
-    /// it. Too old to remember (NULL) has ended too.
+    /// What counts as ended is [`ended_transactions`]'s rule. A check that
+    /// fails or times out is logged at warn, at most once a minute, with
+    /// how many were suppressed: one that fails every pass (a permissions
+    /// change) would otherwise leave early refusals with no line saying why.
     async fn forget_ended_holds(&self, conn: &mut PgConnection, deadline: Instant) {
         let asked = self.outage.unanswered_transactions();
         if asked.is_empty() {
             return;
         }
-        let ask = sqlx::query_scalar::<_, String>(
-            "SELECT x FROM unnest($1::text[]) AS x,
-                 LATERAL (SELECT pg_current_snapshot() AS snap) AS s,
-                 LATERAL (SELECT CASE WHEN x::xid8 < pg_snapshot_xmax(s.snap)
-                                      THEN pg_xact_status(x::xid8) END AS status) AS t
-             WHERE t.status IS NULL
-                OR t.status = 'aborted'
-                OR (t.status = 'committed' AND pg_visible_in_snapshot(x::xid8, s.snap))",
-        )
-        .bind(&asked)
-        .fetch_all(&mut *conn);
         let limit = deadline.min(Instant::now() + self.timeout() + CLIENT_MARGIN);
+        let ask = ended_transactions(conn, &asked);
         match tokio::time::timeout_at(limit.into(), ask).await {
             Ok(Ok(ended)) => self.outage.transactions_ended(&ended),
             Ok(Err(error)) => {
-                tracing::debug!(%error, "cannot ask whether unanswered budget holds committed");
+                if let Some(suppressed) = ENDED_CHECK_FAILED.allow() {
+                    tracing::warn!(
+                        %error,
+                        suppressed,
+                        "cannot ask whether unanswered budget holds committed: \
+                         they stay counted in memory (an over-count) until it works"
+                    );
+                }
             }
             Err(_) => {
-                tracing::debug!("asking whether unanswered budget holds committed timed out");
+                if let Some(suppressed) = ENDED_CHECK_FAILED.allow() {
+                    tracing::warn!(
+                        suppressed,
+                        "asking whether unanswered budget holds committed timed out: \
+                         they stay counted in memory (an over-count) until it works"
+                    );
+                }
             }
         }
     }
@@ -475,6 +474,47 @@ impl SpendResync {
         });
         ResyncHandle { task }
     }
+}
+
+/// One warn line a minute for a failing ended-transactions check.
+static ENDED_CHECK_FAILED: LogThrottle = LogThrottle::per(60);
+
+/// Of `asked` (transaction IDs as text), the ones Postgres says have
+/// ended, so a read begun after this answer sees what each left.
+///
+/// Ended means rolled back (`aborted`), too old to remember (`NULL` from
+/// `pg_xact_status`), or committed *and* visible to a new snapshot:
+/// Postgres marks a commit in its log before it ends the transaction for
+/// other sessions (with synchronous replication, the wait for the standby
+/// sits between the two), and a read in that gap would miss it.
+///
+/// An ID at or past the snapshot's `xmax` is never reported. `xmax` is
+/// one past the highest *completed* transaction ID, not the next one to
+/// be assigned: a transaction still in progress and newer than everything
+/// completed sits there, and so does an ID never assigned on this server
+/// (a failover to a standby that was behind), which `pg_xact_status`
+/// refuses. Either way it is "can't say yet": the hold stays counted (an
+/// over-count) and is asked about again next pass. A promoted standby's
+/// IDs pass the old ones within its next transactions (each resync's
+/// heartbeat assigns one), so that case heals itself.
+#[doc(hidden)]
+pub async fn ended_transactions(
+    conn: &mut PgConnection,
+    asked: &[String],
+) -> Result<Vec<String>, sqlx::Error> {
+    sqlx::query_scalar::<_, String>(
+        "SELECT x FROM unnest($1::text[]) AS x,
+             LATERAL (SELECT pg_current_snapshot() AS snap) AS s,
+             LATERAL (SELECT CASE WHEN x::xid8 < pg_snapshot_xmax(s.snap)
+                                  THEN pg_xact_status(x::xid8) END AS status) AS t
+         WHERE x::xid8 < pg_snapshot_xmax(s.snap)
+           AND (t.status IS NULL
+                OR t.status = 'aborted'
+                OR (t.status = 'committed' AND pg_visible_in_snapshot(x::xid8, s.snap)))",
+    )
+    .bind(asked)
+    .fetch_all(&mut *conn)
+    .await
 }
 
 /// The running resync. Dropping it stops the task; the copy then goes

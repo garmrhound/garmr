@@ -17,7 +17,7 @@ use garmr::{
     policy::StoreUnavailable,
     store::{
         Failpoint, Failpoints, HOLD_EXPIRED, Health, HoldReaper, ReaperTiming, SpendResync,
-        WriterTiming, ledger_with_failpoints,
+        WriterTiming, ended_transactions, ledger_with_failpoints,
     },
 };
 
@@ -534,4 +534,95 @@ async fn a_resync_forgets_an_unanswered_hold_whose_transaction_rolled_back(pool:
     assert_eq!(left.counted, 0, "Postgres holds nothing");
     assert!(left.in_memory > 0, "memory counted the hold meanwhile");
     assert_eq!(after, 0);
+}
+
+/// Starts a transaction on its own connection, assigns it an ID and
+/// returns both: the transaction stays open while the connection is held.
+async fn open_transaction(pool: &PgPool) -> (sqlx::pool::PoolConnection<sqlx::Postgres>, String) {
+    let mut conn = pool.acquire().await.expect("connection");
+    sqlx::query("BEGIN")
+        .execute(&mut *conn)
+        .await
+        .expect("begin");
+    let id: String = sqlx::query_scalar("SELECT pg_current_xact_id()::text")
+        .fetch_one(&mut *conn)
+        .await
+        .expect("transaction id");
+    (conn, id)
+}
+
+#[sqlx::test]
+async fn a_transaction_still_in_progress_is_never_reported_ended(pool: PgPool) {
+    // Arrange: a transaction holds its ID open on a second connection.
+    // On a quiet server it is at the snapshot's xmax (nothing newer has
+    // completed), where the check once read "no status" as ended; on a
+    // busy one it is below xmax and in progress. Neither may be returned.
+    let (mut open, id) = open_transaction(&pool).await;
+    let mut asker = pool.acquire().await.expect("connection");
+
+    // Act
+    let ended = ended_transactions(&mut asker, std::slice::from_ref(&id))
+        .await
+        .expect("check");
+
+    // Assert
+    assert!(ended.is_empty(), "{id} is in progress, reported {ended:?}");
+    sqlx::query("ROLLBACK")
+        .execute(&mut *open)
+        .await
+        .expect("rollback");
+}
+
+#[sqlx::test]
+async fn an_id_this_server_never_assigned_is_kept_until_it_can_say(pool: PgPool) {
+    // Arrange: an ID far past anything assigned (a failover to a standby
+    // that was behind).
+    let mut conn = pool.acquire().await.expect("connection");
+    let next: i64 =
+        sqlx::query_scalar("SELECT pg_snapshot_xmax(pg_current_snapshot())::text::bigint")
+            .fetch_one(&mut *conn)
+            .await
+            .expect("xmax");
+    let unassigned = (next + 1_000_000).to_string();
+
+    // Act
+    let ended = ended_transactions(&mut conn, std::slice::from_ref(&unassigned))
+        .await
+        .expect("check");
+
+    // Assert: "can't say yet" keeps the hold (an over-count), never drops it.
+    assert!(ended.is_empty(), "{ended:?}");
+}
+
+#[sqlx::test]
+async fn committed_and_rolled_back_transactions_are_reported_ended(pool: PgPool) {
+    // Arrange: one transaction committed, one rolled back.
+    let (mut committed, committed_id) = open_transaction(&pool).await;
+    sqlx::query("COMMIT")
+        .execute(&mut *committed)
+        .await
+        .expect("commit");
+    let (mut aborted, aborted_id) = open_transaction(&pool).await;
+    sqlx::query("ROLLBACK")
+        .execute(&mut *aborted)
+        .await
+        .expect("rollback");
+    // A later completed transaction moves xmax past both on a quiet server.
+    let (mut later, _) = open_transaction(&pool).await;
+    sqlx::query("COMMIT")
+        .execute(&mut *later)
+        .await
+        .expect("commit");
+    let mut asker = pool.acquire().await.expect("connection");
+
+    // Act
+    let mut ended = ended_transactions(&mut asker, &[committed_id.clone(), aborted_id.clone()])
+        .await
+        .expect("check");
+    ended.sort();
+
+    // Assert
+    let mut expected = vec![committed_id, aborted_id];
+    expected.sort();
+    assert_eq!(ended, expected);
 }
