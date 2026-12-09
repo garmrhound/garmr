@@ -16,7 +16,7 @@ use garmr::{
     period::Period,
     policy::StoreUnavailable,
     store::{
-        Failpoint, Failpoints, HOLD_EXPIRED, HoldReaper, ReaperTiming, WriterTiming,
+        Failpoint, Failpoints, HOLD_EXPIRED, HoldReaper, ReaperTiming, SpendResync, WriterTiming,
         ledger_with_failpoints,
     },
 };
@@ -343,6 +343,23 @@ async fn admitted_and_replayed_once(
         "{points:?}: memory moved other than once"
     );
     assert!(replay.all_fired(), "{replay:?} never reached");
+
+    // A resync then reads Postgres into memory: a hold whose commit nobody
+    // could confirm, replayed and settled since, is not added on top.
+    let resync = SpendResync::new(
+        &PgStore::from_pool(pool.clone()),
+        Arc::clone(&outage),
+        Duration::from_secs(1),
+    );
+    assert!(
+        resync.once().await.expect("the resync reads"),
+        "{points:?}: the store is up again"
+    );
+    assert_eq!(
+        in_memory(&outage, &left.who, left.now),
+        cost,
+        "{points:?}: memory differs from Postgres after a resync"
+    );
 }
 
 #[sqlx::test]
