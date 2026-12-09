@@ -160,6 +160,40 @@ impl Event {
     }
 }
 
+/// How a pre-flight cost read (`POST /garmr/v1/estimate/…`) ended: the
+/// `outcome` label of `garmr_estimates_total`. Estimates are counted here
+/// only, never as requests, spend or admission refusals.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EstimateOutcome {
+    /// It would be admitted now.
+    Admitted,
+    /// A budget, or the model's or provider's lack of prices, would refuse
+    /// it (still a 200: the estimate is the answer).
+    Refused,
+    /// No estimate: a bad body, an unrouted model, a busy or unavailable
+    /// store.
+    Failed,
+}
+
+impl EstimateOutcome {
+    /// In declaration order, so a variant's index is `self as usize`.
+    pub const ALL: [Self; 3] = [Self::Admitted, Self::Refused, Self::Failed];
+
+    /// The `outcome` label.
+    #[must_use]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Admitted => "admitted",
+            Self::Refused => "refused",
+            Self::Failed => "failed",
+        }
+    }
+
+    fn index(self) -> usize {
+        self as usize
+    }
+}
+
 /// Why a hold reaper pass stopped short: the `reason` label of
 /// `garmr_reaper_pass_failures_total`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -267,6 +301,7 @@ pub struct Metrics {
     /// Strict holds the reaper settled at their estimate (`hold_expired`).
     holds_expired: AtomicU64,
     reaper_failures: [AtomicU64; ReaperFailure::ALL.len()],
+    estimates: [AtomicU64; EstimateOutcome::ALL.len()],
     /// When the hold reaper last read up to its cut-off, or started; `None`
     /// with no reaper (ephemeral mode, tests).
     reaper_caught_up: Mutex<Option<Instant>>,
@@ -302,6 +337,7 @@ impl Metrics {
             events: Default::default(),
             holds_expired: AtomicU64::new(0),
             reaper_failures: Default::default(),
+            estimates: Default::default(),
             reaper_caught_up: Mutex::new(None),
             admission: Histogram::new(ADMISSION_BOUNDS),
             request_duration: Histogram::new(REQUEST_BOUNDS),
@@ -371,6 +407,11 @@ impl Metrics {
         self.events[event.index()].fetch_add(1, Ordering::Relaxed);
     }
 
+    /// A pre-flight cost read ended with `outcome`.
+    pub fn estimated(&self, outcome: EstimateOutcome) {
+        self.estimates[outcome.index()].fetch_add(1, Ordering::Relaxed);
+    }
+
     /// `count` strict holds settled at their estimate by the reaper.
     pub fn holds_expired(&self, count: usize) {
         let count = u64::try_from(count).unwrap_or(u64::MAX);
@@ -433,6 +474,16 @@ impl Metrics {
             Refusal::ALL.map(|reason| {
                 let count = self.refusals[reason.index()].load(Ordering::Relaxed);
                 (vec![("reason", reason.as_str())], Value::Int(count))
+            }),
+        );
+        out.family(
+            "garmr_estimates_total",
+            Kind::Counter,
+            "Pre-flight cost reads (POST /garmr/v1/estimate/...), by outcome; they hold, \
+             send and record nothing.",
+            EstimateOutcome::ALL.map(|outcome| {
+                let count = self.estimates[outcome.index()].load(Ordering::Relaxed);
+                (vec![("outcome", outcome.as_str())], Value::Int(count))
             }),
         );
         for event in Event::ALL {

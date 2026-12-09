@@ -326,7 +326,61 @@ curl -s http://127.0.0.1:8080/garmr/v1/budget -H "x-api-key: sk-garmr-…"
 }
 ```
 
-(The figures above are an example.) `budgets` lists your own and your team's budgets, in the order admission applies them. `null` means no limit. `tightest` is the budget with the least left, per measure, and is `null` when no budget limits that measure. The endpoint holds nothing and writes nothing. It reads Postgres while the store is up, and the gateway's memory while the store is down or recovering. At most four of these reads run at once on one gateway; a fifth gets a 503 with `x-should-retry: true` and `retry-after: 1`, so retry it after a second.
+(The figures above are an example.) `budgets` lists your own and your team's budgets, in the order admission applies them. `null` means no limit. `tightest` is the budget with the least left, per measure, and is `null` when no budget limits that measure. The endpoint holds nothing and writes nothing.
+
+`as_of` is when the spend behind the answer was read:
+
+- While the gateway's copy of every gateway's spend is fresh (the spend resync, `database.spend_resync_interval_ms`, one second by default), the answer comes from that copy, with no database read, and `as_of` is when the copy's read began. Other gateways' spend since then is not in it; this gateway's own is.
+- While the store is down or recovering, the answer comes from the gateway's memory, and `as_of` is when its last resync read began, however long ago (or the time of the answer if none has run since the gateway started). Again only this gateway's own spend since then is in it. (With no resync since the gateway started, the copy is the one it loaded at startup, though `as_of` says now.)
+- Otherwise (the store is up and the copy stale) the gateway reads Postgres, and `as_of` is the time of the answer.
+- In ephemeral mode memory is the record, and `as_of` is the time of the answer.
+
+Only reads that go to Postgres are limited: at most four run at once on one gateway, and a fifth gets a 503 with `x-should-retry: true` and `retry-after: 1`, so retry it after a second. Just after midnight UTC a copy read before midnight has none of the new day's spend, so a daily budget can show more left than it has until the next resync.
+
+**The read is advisory.** Admission is what enforces a budget: a request can still be refused (or, under `alert`, flagged) with room showing here, since others spend at the same moment. Poll it; there is no push.
+
+**It is stable.** `GET /garmr/v1/budget` is versioned by its path: within `v1`, fields are only added, never removed, renamed or given a new meaning, and the ones above keep their types (money as decimal-dollar strings, `null` for no limit). A change that breaks that comes as `v2`, beside `v1`.
+
+### What a request would cost, before sending it
+
+Post the body you would send to `/v1/messages` to `POST /garmr/v1/estimate/messages`, or the one you would send to `/v1/chat/completions` to `POST /garmr/v1/estimate/chat/completions`, with your gateway key. Garmr reads and routes it exactly as it would the real request, works out its estimate and what it would hold, and judges it against your budgets now. It holds nothing, sends nothing to any provider and records nothing:
+
+```sh
+curl -s http://127.0.0.1:8080/garmr/v1/estimate/messages -H "x-api-key: sk-garmr-…" \
+  -H "content-type: application/json" \
+  -d '{"model": "claude-haiku-5-5", "max_tokens": 1000, "messages": [{"role": "user", "content": "hi"}]}'
+```
+
+```json
+{
+  "admitted": true,
+  "provider": "anthropic",
+  "model": "claude-haiku-5-5",
+  "estimate": { "input_tokens": 41, "output_tokens": 1000,
+                "cost_usd": "0.005041", "basis": "estimate" },
+  "hold": { "usd": "0.005041", "tokens": 1041 },
+  "over_limit": false,
+  "budgets": [
+    { "scope": "member", "period": "daily", "limit_usd": "5.00",
+      "remaining_usd": "4.094959", "limit_tokens": null, "remaining_tokens": null }
+  ],
+  "tightest": {
+    "usd": { "scope": "member", "period": "daily", "remaining_usd": "4.094959" },
+    "tokens": null
+  },
+  "refusal": null
+}
+```
+
+(The figures above are an example.)
+
+- `estimate` is what the request's own `x-garmr-cost-usd` would say on a stream (`basis` `estimate`, or `unpriced` for a forwarded model nothing prices, whose `cost_usd` is `0.00` while its tokens are still held). `hold` is what admission would hold against your budgets: the estimate under `strict`, nothing under `loose`.
+- `budgets` and `tightest` are what the request's `x-garmr-budget-*` headers would show: your own and your team's budgets with the hold taken off. Never the organisation's.
+- `over_limit` is `true` when an `alert` policy would let it past one of your own or your team's budgets (never the organisation's), as `x-garmr-budget-over-limit` would say.
+- **Refused** is still a 200: `admitted` is `false`, `budgets` is empty (a refusal's headers show no amounts), and `refusal` has the `reason` code, `message` and, for a budget, `resets_at` the request itself would get. An unpriced model under `on_unpriced_model = "block"` is refused with no `estimate` or `hold`.
+- **Errors** are the real route's: a bad body is a 400 and a model no provider serves a 404, in Anthropic's shape on `/garmr/v1/estimate/messages` and OpenAI's on `/garmr/v1/estimate/chat/completions`. A busy or unavailable budget store is a 503 with `x-should-retry: true`; reads that need Postgres share the budget read's limit of four at once.
+
+**It is advisory**, like the budget read: the real request is admitted afresh, so others' spend in between can change the answer. Under `strict` it judges by the same spend the budget read uses (the resync's copy while it is fresh), not the locked counters admission holds against. With `two_zone_strict` on, both count this gateway's own unsettled holds, as the headers do, but neither judges the budget claims other gateways hold, which a real request near the cap is judged against, so near a cap it can call admitted what the real request finds refused. It doesn't judge the settlement backlog or a full outage buffer either, so a request it calls admitted can still get a retryable 503. A refusal by the organisation's budget says so, as the real 403 does: since an estimate costs nothing, a member can learn roughly how much of the organisation's budget is left by asking repeatedly with different `max_tokens`. Garmr has no rate limiting yet (see "Not there yet" in the README). Each estimate is counted in `garmr_estimates_total{outcome}` (`admitted`, `refused`, `failed`), never as a request, spend or a refusal. It is stable within `v1`, as the budget read is.
 
 ## Agents
 

@@ -30,6 +30,7 @@ mod control;
 mod cost_header;
 mod deployment_docs;
 mod ephemeral;
+mod estimate;
 mod example_config;
 mod healthz;
 mod init_check;
