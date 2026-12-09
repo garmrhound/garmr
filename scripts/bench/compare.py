@@ -14,7 +14,9 @@ in force is the 5a plan's Acceptance line; pass the numbers it states.
 The folder must be whole: DIR/order.txt names the pairs, and each side has
 exactly one run with result lines per pair. A folder with more runs than
 order.txt names (a second set run into it), or with a run missing on either
-side (one that exited 1 leaves no lines), is refused rather than judged.
+side (one that exited 1 leaves no lines), is refused rather than judged, as
+is a cell without exactly one value per run on each side (a run that stopped
+after its first cells, or a line written twice).
 
 Exit 0 when every cell passes and no request failed, 2 when a cell misses or
 any request failed (the side is named: a side that drops requests can show a
@@ -75,6 +77,13 @@ def load(directory, metric):
             )
     if not cells:
         raise ValueError(f"no result lines in {directory}")
+    for (label, fmt), cell in cells.items():
+        for side in ("base", "head"):
+            if len(cell[side]) != pairs:
+                raise ValueError(
+                    f"{label} {fmt}: {side} has {len(cell[side])} of {pairs} values, one per run:"
+                    " a run that stopped partway, or a line written twice"
+                )
     return cells, failures
 
 

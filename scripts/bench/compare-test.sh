@@ -80,6 +80,23 @@ d="$(folder empty-run 3 "10.0 10.0 10.0" "10.0 10.0 10.0")"
 : > "$d/head-03.jsonl"
 expect "a run that left no lines is refused" 1 "head has 2 runs" -- "$d"
 
+# A second cell, durable/loose, beside each run's durable/strict line.
+loose_line() {
+  printf '{"label": "durable/loose", "format": "messages", "failures": 0, "overhead_ms": {"p50": 1.0, "p90": 1.0, "p99": %s}, "gateway_ms": {"p50": 2.0, "p90": 2.0, "p99": 3.0}}\n' "$1"
+}
+
+d="$(folder partial-run 2 "10.0 10.0" "10.0 10.0")"
+for f in "$d"/base-*.jsonl "$d"/head-01.jsonl; do loose_line 5.0 >> "$f"; done
+expect "a run that stopped after its first cells is refused" 1 "durable/loose messages: head has 1 of 2" -- "$d"
+
+d="$(folder doubled-line 2 "10.0 10.0" "10.0 10.0")"
+run_line 10.0 >> "$d/head-02.jsonl"
+expect "a run with a doubled line is refused" 1 "durable/strict messages: head has 3 of 2" -- "$d"
+
+d="$(folder whole-two-cells 2 "10.0 10.0" "10.0 10.0")"
+for f in "$d"/*.jsonl; do loose_line 5.0 >> "$f"; done
+expect "every cell with one value per run on each side passes" 0 "durable/loose | messages | 2/2" -- "$d"
+
 d="$(folder no-order 2 "10.0 10.0" "10.0 10.0")"
 rm "$d/order.txt"
 expect "a folder without order.txt is refused" 1 "order.txt" -- "$d"
