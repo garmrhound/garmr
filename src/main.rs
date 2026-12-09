@@ -184,18 +184,22 @@ async fn run_durable(
         None => reaper,
     };
     let _reaper = reaper.spawn();
-    // Deletes decision records past `decision_retention_days` (all of them
-    // at 0) once a minute; stopped when `run` returns.
-    let expiry = DecisionExpiry::new(
-        &store,
-        Arc::clone(&outage),
-        database.decision_retention_days,
-    );
-    let _expiry = match &metrics {
-        Some(metrics) => expiry.with_metrics(Arc::clone(metrics)),
-        None => expiry,
-    }
-    .spawn();
+    // Deletes decision records past `decision_retention_days` once a
+    // minute; stopped when `run` returns. Not at 0: a replica that stores
+    // none must not delete the others' (the shortest retention among the
+    // replicas that run it wins).
+    let _expiry = (database.decision_retention_days > 0).then(|| {
+        let expiry = DecisionExpiry::new(
+            &store,
+            Arc::clone(&outage),
+            database.decision_retention_days,
+        );
+        match &metrics {
+            Some(metrics) => expiry.with_metrics(Arc::clone(metrics)),
+            None => expiry,
+        }
+        .spawn()
+    });
     // Rereads every gateway's spend into memory about once a second, so the
     // soft cap admits without asking Postgres; stopped when `run` returns.
     let resync = SpendResync::new(&store, Arc::clone(&outage), database.spend_resync_interval);

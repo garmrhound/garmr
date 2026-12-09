@@ -202,11 +202,13 @@ pub enum DecisionDrop {
     QueueFull,
     /// The insert failed or timed out; it is never retried.
     WriteFailed,
+    /// The writer task is gone (a bug): nothing is stored until restart.
+    WriterStopped,
 }
 
 impl DecisionDrop {
     /// In declaration order, so a variant's index is `self as usize`.
-    pub const ALL: [Self; 2] = [Self::QueueFull, Self::WriteFailed];
+    pub const ALL: [Self; 3] = [Self::QueueFull, Self::WriteFailed, Self::WriterStopped];
 
     /// The `reason` label.
     #[must_use]
@@ -214,6 +216,7 @@ impl DecisionDrop {
         match self {
             Self::QueueFull => "queue_full",
             Self::WriteFailed => "write_failed",
+            Self::WriterStopped => "writer_stopped",
         }
     }
 
@@ -331,6 +334,7 @@ pub struct Metrics {
     reaper_failures: [AtomicU64; ReaperFailure::ALL.len()],
     decisions_dropped: [AtomicU64; DecisionDrop::ALL.len()],
     decisions_expired: AtomicU64,
+    decision_expiry_failures: AtomicU64,
     estimates: [AtomicU64; EstimateOutcome::ALL.len()],
     /// When the hold reaper last read up to its cut-off, or started; `None`
     /// with no reaper (ephemeral mode, tests).
@@ -369,6 +373,7 @@ impl Metrics {
             reaper_failures: Default::default(),
             decisions_dropped: Default::default(),
             decisions_expired: AtomicU64::new(0),
+            decision_expiry_failures: AtomicU64::new(0),
             estimates: Default::default(),
             reaper_caught_up: Mutex::new(None),
             admission: Histogram::new(ADMISSION_BOUNDS),
@@ -460,6 +465,12 @@ impl Metrics {
     pub fn decisions_expired(&self, count: usize) {
         let count = u64::try_from(count).unwrap_or(u64::MAX);
         self.decisions_expired.fetch_add(count, Ordering::Relaxed);
+    }
+
+    /// A decision expiry pass that stopped short.
+    pub fn decision_expiry_failed(&self) {
+        self.decision_expiry_failures
+            .fetch_add(1, Ordering::Relaxed);
     }
 
     /// A hold reaper pass that stopped short.
@@ -567,6 +578,15 @@ impl Metrics {
             [(
                 vec![],
                 Value::Int(self.decisions_expired.load(Ordering::Relaxed)),
+            )],
+        );
+        out.family(
+            "garmr_decision_expiry_failures_total",
+            Kind::Counter,
+            "Decision expiry passes that stopped short; the rows wait for the next pass.",
+            [(
+                vec![],
+                Value::Int(self.decision_expiry_failures.load(Ordering::Relaxed)),
             )],
         );
     }
@@ -967,6 +987,12 @@ mod tests {
         );
         metrics.decisions_expired(4);
         assert!(scrape(&metrics).contains("garmr_decision_records_expired_total 4\n"));
+        assert!(
+            before.contains("garmr_decision_expiry_failures_total 0\n"),
+            "{before}"
+        );
+        metrics.decision_expiry_failed();
+        assert!(scrape(&metrics).contains("garmr_decision_expiry_failures_total 1\n"));
     }
 
     /// The value of the reaper's lag gauge in `text`, if written.

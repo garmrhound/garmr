@@ -1,10 +1,7 @@
 //! The decision store's expiry pass (milestone 5a slice 5): rows past
 //! `decision_retention_days` are deleted in bounded batches, nothing newer.
 
-use garmr::{
-    metrics::Metrics,
-    store::{DecisionExpiry, EXPIRY_BATCHES},
-};
+use garmr::{metrics::Metrics, store::DecisionExpiry};
 
 use super::*;
 
@@ -53,21 +50,42 @@ async fn rows_past_their_retention_are_deleted_and_newer_ones_kept(pool: PgPool)
 }
 
 #[sqlx::test]
-async fn a_pass_deletes_in_bounded_batches_and_leaves_the_rest_for_the_next(pool: PgPool) {
-    // Arrange: more expired rows than one pass may delete at a batch of 2.
-    let batches = i64::try_from(EXPIRY_BATCHES).unwrap();
-    rows(&pool, batches * 2 + 3, 30).await;
+async fn a_pass_deletes_batch_after_batch_until_none_is_full(pool: PgPool) {
+    // Arrange: many batches' worth at a batch of 2.
+    rows(&pool, 23, 30).await;
     let expiry =
         DecisionExpiry::new(&PgStore::from_pool(pool.clone()), fresh_outage(), 7).with_batch(2);
 
     // Act
-    let first = expiry.once().await.expect("first pass");
-    let second = expiry.once().await.expect("second pass");
+    let deleted = expiry.once().await.expect("pass");
 
     // Assert
-    assert_eq!(first, u64::try_from(batches * 2).unwrap());
-    assert_eq!(second, 3);
+    assert_eq!(deleted, 23);
     assert_eq!(left(&pool).await, 0);
+}
+
+#[sqlx::test]
+async fn a_pass_skips_rows_another_replica_is_deleting_and_never_waits_for_them(pool: PgPool) {
+    // Arrange: another replica's pass holds 3 expired rows locked.
+    rows(&pool, 3, 30).await;
+    let mut other = pool.begin().await.expect("other replica");
+    sqlx::query("SELECT ctid FROM request_decisions FOR UPDATE")
+        .execute(&mut *other)
+        .await
+        .expect("locked");
+    rows(&pool, 4, 30).await;
+    let expiry = DecisionExpiry::new(&PgStore::from_pool(pool.clone()), fresh_outage(), 7);
+
+    // Act
+    let deleted = tokio::time::timeout(Duration::from_secs(5), expiry.once())
+        .await
+        .expect("never waits on the other's locks")
+        .expect("pass");
+
+    // Assert: this pass took the rows nobody held; the others are left.
+    assert_eq!(deleted, 4);
+    other.rollback().await.expect("rollback");
+    assert_eq!(left(&pool).await, 3);
 }
 
 #[sqlx::test]

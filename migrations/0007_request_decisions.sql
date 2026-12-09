@@ -27,6 +27,7 @@ CREATE TABLE request_decisions (
         CHECK (octet_length(decisions::text) <= 16384)
 );
 
--- The expiry pass deletes by age; rows arrive in time order.
-CREATE INDEX request_decisions_by_age
-    ON request_decisions USING brin (recorded_at);
+-- The expiry pass deletes by age. A btree, not BRIN: rows are deleted all
+-- the time, so new ones reuse freed pages and physical order stops
+-- following time.
+CREATE INDEX request_decisions_by_age ON request_decisions (recorded_at);

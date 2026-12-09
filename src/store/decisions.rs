@@ -14,8 +14,8 @@
 //!
 //! [`DecisionExpiry`] deletes rows older than `[database]
 //! decision_retention_days` once a minute, on a connection of its own, in
-//! batches of at most [`EXPIRY_BATCH`] and at most [`EXPIRY_BATCHES`] per
-//! pass, only while the store is up; `garmr_decision_records_expired_total`
+//! batches of at most [`EXPIRY_BATCH`] for at most [`EXPIRY_PASS_LIMIT`] a
+//! pass, split between replicas, only while the store is up; `garmr_decision_records_expired_total`
 //! counts them. With retention 0 it deletes every row left.
 
 use std::{sync::Arc, time::Duration};
@@ -32,6 +32,7 @@ use super::{
     outage::{Health, Outage},
 };
 use crate::{
+    logging::LogThrottle,
     metrics::{DecisionDrop, Metrics},
     record::{
         DecisionRow,
@@ -92,8 +93,15 @@ impl Consumer for DecisionSink {
         };
         match self.queue.try_send(pending) {
             Ok(()) => {}
-            Err(TrySendError::Full(_) | TrySendError::Closed(_)) => {
-                self.dropped(DecisionDrop::QueueFull);
+            Err(TrySendError::Full(_)) => self.dropped(DecisionDrop::QueueFull),
+            Err(TrySendError::Closed(_)) => {
+                self.dropped(DecisionDrop::WriterStopped);
+                if let Some(suppressed) = WRITER_STOPPED.allow() {
+                    tracing::warn!(
+                        suppressed,
+                        "the decision writer has stopped: decision records are not stored"
+                    );
+                }
             }
         }
     }
@@ -155,18 +163,28 @@ async fn write_loop(
                 Err(_) => break,
             }
         }
-        let written = tokio::time::timeout(WRITE_TIMEOUT + Duration::from_millis(500), async {
+        // The pool's acquire and the statement are each bounded by
+        // WRITE_TIMEOUT: this outer bound covers both.
+        let written = tokio::time::timeout(WRITE_TIMEOUT * 2 + Duration::from_millis(500), async {
             insert(&pool, &batch).await
         })
         .await;
         let failed = match written {
             Ok(Ok(())) => false,
             Ok(Err(error)) => {
-                tracing::debug!(%error, rows = batch.len(), "decision records not stored");
+                if let Some(suppressed) = WRITE_FAILED.allow() {
+                    tracing::warn!(%error, rows = batch.len(), suppressed, "decision records not stored");
+                }
                 true
             }
             Err(_) => {
-                tracing::debug!(rows = batch.len(), "decision records not stored: timed out");
+                if let Some(suppressed) = WRITE_FAILED.allow() {
+                    tracing::warn!(
+                        rows = batch.len(),
+                        suppressed,
+                        "decision records not stored: timed out"
+                    );
+                }
                 true
             }
         };
@@ -218,8 +236,14 @@ fn to_json(rows: &[DecisionRow]) -> String {
 
 /// The most rows one expiry statement deletes.
 pub const EXPIRY_BATCH: i64 = 1_000;
-/// The most expiry statements one pass runs; the rest wait a minute.
-pub const EXPIRY_BATCHES: usize = 20;
+/// How long one pass keeps deleting full batches; the rest wait a minute.
+/// Replicas' passes split the rows (`SKIP LOCKED`), so the cluster keeps up
+/// with more traffic as it grows.
+pub const EXPIRY_PASS_LIMIT: Duration = Duration::from_secs(10);
+/// One warn line a minute for each repeated failure.
+static WRITE_FAILED: LogThrottle = LogThrottle::per(60);
+static WRITER_STOPPED: LogThrottle = LogThrottle::per(60);
+static EXPIRY_FAILED: LogThrottle = LogThrottle::per(60);
 /// How often the expiry pass runs.
 const EXPIRY_EVERY: Duration = Duration::from_secs(60);
 
@@ -272,8 +296,8 @@ impl DecisionExpiry {
         }
     }
 
-    /// One pass: up to [`EXPIRY_BATCHES`] statements, stopping at the first
-    /// that deletes less than a batch. Nothing while the store isn't up.
+    /// One pass: full batches for up to [`EXPIRY_PASS_LIMIT`], stopping at
+    /// the first statement that deletes less than a batch. Nothing while the store isn't up.
     /// Returns how many rows it deleted.
     ///
     /// # Errors
@@ -284,12 +308,13 @@ impl DecisionExpiry {
             return Ok(0);
         }
         let mut total = 0;
-        for _ in 0..EXPIRY_BATCHES {
+        let started = std::time::Instant::now();
+        while started.elapsed() < EXPIRY_PASS_LIMIT {
             let deleted = sqlx::query(
                 "DELETE FROM request_decisions WHERE ctid = ANY(ARRAY(
                      SELECT ctid FROM request_decisions
                      WHERE recorded_at < now() - make_interval(days => $1)
-                     LIMIT $2))",
+                     LIMIT $2 FOR UPDATE SKIP LOCKED))",
             )
             .bind(i32::try_from(self.retention_days).unwrap_or(i32::MAX))
             .bind(self.batch)
@@ -316,7 +341,12 @@ impl DecisionExpiry {
             loop {
                 tick.tick().await;
                 if let Err(error) = self.once().await {
-                    tracing::debug!(%error, "decision records expiry pass stopped short");
+                    if let Some(metrics) = &self.metrics {
+                        metrics.decision_expiry_failed();
+                    }
+                    if let Some(suppressed) = EXPIRY_FAILED.allow() {
+                        tracing::warn!(%error, suppressed, "decision records expiry pass stopped short");
+                    }
                 }
             }
         });

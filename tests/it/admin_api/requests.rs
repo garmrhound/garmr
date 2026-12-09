@@ -16,7 +16,7 @@ use sqlx::PgPool;
 use tower::ServiceExt;
 use wiremock::ResponseTemplate;
 
-use super::fixtures::{admin, call};
+use super::fixtures::{admin, call, call_as};
 use crate::common::{
     alice_store,
     openai::{self, OLLAMA_MODEL, chat},
@@ -157,4 +157,28 @@ async fn a_request_through_the_gateway_can_be_looked_up_without_its_prompt(pool:
             .expect("row");
     assert!(!stored.contains(marker), "no prompt text stored");
     assert!(!reply.body.to_string().contains(marker), "none returned");
+}
+
+#[sqlx::test]
+async fn the_lookup_needs_the_admin_token(pool: PgPool) {
+    // Arrange
+    sqlx::query("INSERT INTO request_decisions (request_id, decisions) VALUES ($1, '[]')")
+        .bind(ID)
+        .execute(&pool)
+        .await
+        .expect("row");
+
+    // Act
+    let reply = call_as(
+        &admin(&pool),
+        "sk-garmr-not-an-admin-token",
+        "GET",
+        &format!("/admin/v1/requests/{ID}"),
+        None,
+    )
+    .await;
+
+    // Assert
+    assert_eq!(reply.status, StatusCode::UNAUTHORIZED);
+    assert!(!reply.body.to_string().contains("decisions"));
 }
