@@ -2,7 +2,8 @@
 //! that the first-run check and the benchmark put behind Garmr: the real
 //! binary, in durable mode with a seed, meters what the stub reports for
 //! both wire formats, streamed and not. `demo.rs` runs `scripts/demo.sh`,
-//! the binary in ephemeral mode, with no database.
+//! the binary in ephemeral mode, with no database. `dense_input.rs` runs
+//! only `scripts/audit/dense_input.py`, no gateway.
 //!
 //! Skipped, with a message, where `python3` is missing. Each
 //! `#[sqlx::test]` gets a fresh database (migrations applied), which the
@@ -10,6 +11,7 @@
 
 mod audit_report;
 mod demo;
+mod dense_input;
 mod harness;
 mod scenarios;
 
