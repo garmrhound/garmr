@@ -83,8 +83,9 @@ struct Estimated<'a> {
     hold: Option<Hold>,
     /// An `alert` policy would let it past one of the caller's own or team
     /// budgets (`x-garmr-budget-over-limit`): the view's flag, never the
-    /// org's. Neither the enforcement nor an outage is said, as the
-    /// response's headers say neither.
+    /// org's. Neither the enforcement nor an outage is said outright, as
+    /// the response's headers say neither, though `hold` shows the
+    /// enforcement (nothing is held under `loose`).
     over_limit: bool,
     /// What would be left once the hold is counted; empty when refused.
     #[serde(flatten)]

@@ -124,7 +124,8 @@ impl<'a> Kernel<'a> {
     /// prepare), then the gate's [`crate::budget::BudgetGate::preview`]
     /// instead of its admission, and nothing after it. It holds, sends and
     /// writes nothing: no usage record (its recorder's sink discards), no
-    /// spend, no admission refusal counted; only `garmr_estimates_total`.
+    /// spend, no admission refusal counted; only `garmr_estimates_total`
+    /// (and, as any read of the store, a lost connection marks it down).
     /// Its phases' decision records are written as a real request's are,
     /// under the estimate's own request ID.
     pub(super) async fn estimate(
