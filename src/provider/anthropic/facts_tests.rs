@@ -371,3 +371,41 @@ fn the_serde_json_deep_input_advisory_never_reaches_the_facts() {
         ]
     );
 }
+
+#[test]
+fn the_deep_input_advisory_s_own_shape_never_reaches_the_facts() {
+    // Arrange: RUSTSEC-2026-0650's shape (the reserved key chained through
+    // strings, which restarted serde_json's 128-level limit when building
+    // a `Value`, so our own depth check would not notice one being built),
+    // 12 links, in each place a client controls.
+    let chain = crate::provider::json::reserved_key_chain(12);
+    let bodies = [
+        ("the whole body", chain.clone()),
+        (
+            "an unknown field",
+            format!(r#"{{"max_tokens":1,"x":{chain}}}"#),
+        ),
+        (
+            "message content",
+            format!(r#"{{"max_tokens":1,"messages":[{{"role":"user","content":{chain}}}]}}"#),
+        ),
+        ("system", format!(r#"{{"max_tokens":1,"system":{chain}}}"#)),
+    ];
+
+    // Act
+    let outcomes: Vec<_> = bodies
+        .iter()
+        .map(|(at, body)| (*at, parse(body).map(|_| ())))
+        .collect();
+
+    // Assert: each answered without following a link.
+    assert_eq!(
+        outcomes,
+        [
+            ("the whole body", Err(FactsError::NotJson)),
+            ("an unknown field", Ok(())),
+            ("message content", Ok(())),
+            ("system", Ok(())),
+        ]
+    );
+}
