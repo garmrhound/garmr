@@ -518,3 +518,88 @@ async fn heartbeat(pool: &PgPool, gw: &Gateway) -> OffsetDateTime {
         .await
         .expect("heartbeat")
 }
+
+/// The far-zone headers test's setup: a team cap beside the org's, one
+/// request through Postgres, the far zone opened, and one request admitted
+/// from memory that hasn't settled. Returns the team cap less what
+/// Postgres holds, and that unsettled far-zone request.
+async fn one_unsettled_far_zone_hold(pool: &PgPool, gw: &Gateway) -> (i64, Admission) {
+    const TEAM_CAP: i64 = 1_000_000_000;
+    team_budget(pool, gw.who.org_id, gw.who.team_id, TEAM_CAP).await;
+    let snapshot = PgStore::from_pool(pool.clone())
+        .load_snapshot(&catalog())
+        .await
+        .expect("snapshot");
+    gw.cache.replace(snapshot);
+    admit_at(
+        &gw.gate,
+        &gw.who,
+        &RequestId::generate(),
+        UtcDateTime::now(),
+    )
+    .await
+    .expect("admitted");
+    gw.open().await;
+    let far = gw.admit().await;
+    assert!(far.far_zone, "from memory");
+    let in_postgres = spent_on(pool, &gw.who, UtcDateTime::now())
+        .await
+        .map_or(0, |(micros, _)| micros);
+    (TEAM_CAP - in_postgres, far)
+}
+
+#[sqlx::test]
+async fn a_preview_counts_this_gateways_unsettled_far_zone_holds(pool: PgPool) {
+    // Arrange
+    let gw = gateway(&pool).await;
+    let (left_in_postgres, far) = one_unsettled_far_zone_hold(&pool, &gw).await;
+    let facts = AdmitFacts::from(RequestFacts::parse(BODY.as_bytes()).expect("facts"));
+
+    // Act
+    let previewed = gw
+        .gate
+        .preview(
+            AdmitRequest {
+                forwarded: false,
+                request_id: &RequestId::generate(),
+                identity: &gw.who,
+                provider: garmr::provider::ANTHROPIC,
+                facts: &facts,
+                body_len: BODY.len(),
+                started_at: UtcDateTime::now(),
+            },
+            &tokio::sync::Semaphore::new(1),
+        )
+        .await
+        .expect("previewed");
+
+    // Assert: what the next far-zone admission's headers would show.
+    assert_eq!(previewed.refused, None);
+    assert_eq!(
+        headers_left(&previewed.admission),
+        left_in_postgres - far.held.get() - previewed.admission.held.get()
+    );
+}
+
+#[sqlx::test]
+async fn the_budget_read_from_memory_counts_this_gateways_unsettled_far_zone_holds(pool: PgPool) {
+    // Arrange
+    let gw = gateway(&pool).await;
+    let (left_in_postgres, far) = one_unsettled_far_zone_hold(&pool, &gw).await;
+
+    // Act
+    let read = gw
+        .gate
+        .remaining_in_memory(&gw.who, UtcDateTime::now())
+        .expect("from memory: the resync is fresh")
+        .expect("read");
+
+    // Assert
+    let left = read
+        .view
+        .tightest_usd()
+        .expect("a dollar budget is shown")
+        .remaining
+        .get();
+    assert_eq!(left, left_in_postgres - far.held.get());
+}
