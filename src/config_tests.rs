@@ -131,6 +131,7 @@ fn database_settings_override_defaults() {
          refresh_interval_secs = 7\nmigrate_on_start = false\n\
          spend_resync_interval_ms = 1500\n\
          two_zone_strict = true\n\
+         decision_retention_days = 30\n\
          seed_file = \"config/seed.toml\"\n",
     );
 
@@ -143,7 +144,23 @@ fn database_settings_override_defaults() {
     assert!(!database.migrate_on_start);
     assert_eq!(database.spend_resync_interval, Duration::from_millis(1500));
     assert!(database.two_zone_strict);
+    assert_eq!(database.decision_retention_days, 30);
     assert_eq!(database.seed_file, Some(PathBuf::from("config/seed.toml")));
+}
+
+#[test]
+fn decision_records_are_kept_seven_days_unless_set_and_zero_keeps_none() {
+    // Arrange
+    let default = config_toml("[database]\n");
+    let off = config_toml("[database]\ndecision_retention_days = 0\n");
+
+    // Act
+    let default = Config::parse(&default, env_with_secrets).unwrap();
+    let off = Config::parse(&off, env_with_secrets).unwrap();
+
+    // Assert
+    assert_eq!(default.database().unwrap().decision_retention_days, 7);
+    assert_eq!(off.database().unwrap().decision_retention_days, 0);
 }
 
 #[test]
@@ -212,6 +229,10 @@ fn database_settings_out_of_range_are_rejected() {
         (
             "outage_buffer_entries = 1",
             "database.outage_buffer_entries must be from 2 to 200000",
+        ),
+        (
+            "decision_retention_days = 91",
+            "database.decision_retention_days must be from 0 to 90",
         ),
         ("seed_file = \"\"", "database.seed_file must not be empty"),
     ];

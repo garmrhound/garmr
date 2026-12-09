@@ -40,6 +40,11 @@ pub const MIN_TWO_ZONE_RESYNC_INTERVAL_MS: u64 = 1_000;
 /// revocation can take while the listener is reconnecting.
 const REFRESH_INTERVAL_SECS: std::ops::RangeInclusive<u64> = 1..=300;
 const DEFAULT_REFRESH_INTERVAL_SECS: u64 = 30;
+/// How long each request's decision records are kept for the admin
+/// lookup (5a slice 5): best-effort rows, deleted after this many days.
+/// 0 stores none.
+const DECISION_RETENTION_DAYS: std::ops::RangeInclusive<u32> = 0..=90;
+const DEFAULT_DECISION_RETENTION_DAYS: u32 = 7;
 
 /// Postgres: the control plane and the ledger.
 #[derive(Debug, Clone)]
@@ -73,6 +78,10 @@ pub struct DatabaseConfig {
     pub outage_buffer_entries: usize,
     /// Applied at startup while the database has no orgs.
     pub seed_file: Option<PathBuf>,
+    /// `[database] decision_retention_days`: how many days each request's
+    /// decision records are kept for `GET /admin/v1/requests/{id}`; 0
+    /// stores none.
+    pub decision_retention_days: u32,
     /// `[database] allow_insecure_tls`: the URL may reach a non-local
     /// server without `sslmode=verify-full`.
     pub allow_insecure_tls: bool,
@@ -103,6 +112,7 @@ pub(super) struct FileDatabase {
     settle_queue_entries: Option<usize>,
     outage_buffer_entries: Option<usize>,
     seed_file: Option<PathBuf>,
+    decision_retention_days: Option<u32>,
     allow_insecure_tls: Option<bool>,
 }
 
@@ -177,6 +187,12 @@ pub(super) fn validate_database(
             OUTAGE_BUFFER_ENTRIES,
         )?,
         seed_file: raw.seed_file,
+        decision_retention_days: in_range(
+            "database.decision_retention_days",
+            raw.decision_retention_days
+                .unwrap_or(DEFAULT_DECISION_RETENTION_DAYS),
+            DECISION_RETENTION_DAYS,
+        )?,
         allow_insecure_tls,
         cleartext_remote,
     })
