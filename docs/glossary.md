@@ -12,6 +12,7 @@ The words Garmr uses in its config, its API, its logs and these docs. Where an o
 - **budget**: a dollar limit, a token limit or both, for one period (daily, weekly or monthly, in UTC) at one scope: the `org`, a `team`, a `member` (one membership) or the `team_default_member` (every member of the team without a budget of their own). A request must fit every budget that applies to it.
 - **enforcement**: how a budget is checked before a request is sent, per org (a team can only tighten it). `strict` holds the request's estimate first, so spend stays near the cap; `loose` holds nothing and refuses only a budget that is already used up, so it can overshoot by what is in flight. The PRD and the README call them the **hard cap** (`strict`) and the **soft cap** (`loose`). The config, the API, the logs and the metrics keep the names `strict` and `loose`.
 - **policy**: an org's rules for the cases a budget doesn't cover: `enforcement`, `on_budget_exhausted`, `on_store_unavailable` (an outage) and `on_unpriced_model`. Setting one again adds a new version; a team can have its own.
+- **pre-flight cost** (an **estimate** read): what a request would be estimated at and hold, and whether it would be admitted now, asked of `POST /garmr/v1/estimate/messages` or `/garmr/v1/estimate/chat/completions` with the body the client would send. It holds, sends and records nothing, and is advisory: the real request is admitted afresh.
 
 ## Where requests go and what they cost
 

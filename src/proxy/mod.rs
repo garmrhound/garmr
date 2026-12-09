@@ -24,6 +24,7 @@
 
 mod chat;
 pub mod context;
+mod estimate;
 mod kernel;
 mod large_body;
 
@@ -40,6 +41,7 @@ use futures_util::{StreamExt, TryStreamExt};
 use time::UtcDateTime;
 
 pub use self::chat::chat_completions;
+pub use self::estimate::{estimate_chat_completions, estimate_messages};
 pub use self::large_body::{LARGE_BODY_WAIT, LargeBodies, MAX_CONCURRENT_LARGE_BODIES};
 use self::{
     context::{Decision, Outcome, Phase},

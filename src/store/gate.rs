@@ -46,6 +46,7 @@ use sqlx::{
     AssertSqlSafe, Connection, PgConnection, PgPool, Postgres, Transaction, pool::PoolConnection,
 };
 use time::{UtcDateTime, UtcOffset};
+use tokio::sync::Semaphore;
 
 use super::{
     Fault, PgStore, begin_with_timeouts,
@@ -60,8 +61,8 @@ use super::{
 };
 use crate::{
     budget::{
-        Admission, AdmitError, AdmitRequest, BudgetGate, BudgetScope, BudgetView, rules::OrgRules,
-        settle::DURING_OUTAGE_FLAG,
+        Admission, AdmitError, AdmitRequest, BudgetGate, BudgetScope, BudgetView, MemoryRead,
+        Preview, rules::OrgRules, settle::DURING_OUTAGE_FLAG,
     },
     control::{AlreadySet, ControlCache},
     identity::Identity,
@@ -192,17 +193,36 @@ impl PgBudgetGate {
         // never claims. The resync's copy lacks this gateway's unsettled
         // far-zone holds, this request's included, so they are added and
         // nothing is charged again.
-        let own = two_zone.own_holds(request.identity, &check.limits, request.started_at);
-        let view = check.view(
-            Enforcement::Strict,
-            Charge::NOTHING,
-            &self.outage.spent(&check.counters).with_held(own),
+        let spent = self.with_own_holds(
+            request.identity,
+            check,
+            request.started_at,
+            self.outage.spent(&check.counters),
         );
+        let view = check.view(Enforcement::Strict, Charge::NOTHING, &spent);
         Some(Admission {
             far_zone: true,
             view,
             ..admission.clone()
         })
+    }
+
+    /// `spent` with this gateway's unsettled far-zone holds on `check`'s
+    /// budgets added: neither Postgres nor the resync's copy counts them
+    /// until their settlements commit, while a far-zone admission's headers
+    /// do. The budget reads and the preview judge by it, so they show what
+    /// the real headers would. Unchanged without a far zone.
+    fn with_own_holds(
+        &self,
+        identity: &Identity,
+        check: &Check,
+        at: UtcDateTime,
+        spent: SpentBy,
+    ) -> SpentBy {
+        match &self.two_zone {
+            Some(two_zone) => spent.with_held(two_zone.own_holds(identity, &check.limits, at)),
+            None => spent,
+        }
     }
 
     /// This gate, failing the points `failpoints` plans (tests only).
@@ -530,10 +550,33 @@ impl PgBudgetGate {
 }
 
 impl PgBudgetGate {
-    /// What `identity` has left of its own and team budgets at `at`: from
-    /// Postgres while the store is up, from memory while it is recovering
-    /// or down, as admission judges. Holds and writes nothing. Never the
-    /// org's (see [`BudgetView`]).
+    /// The budget read from memory ([`Outage::memory_as_of`]): while the
+    /// store is up and the resync's copy is fresh, the same spend loose
+    /// admission judges by (milestone 5a slice 4); while it is down or
+    /// recovering, the outage counters, as admission judges. `None` (up, the
+    /// copy stale) sends it to [`Self::read_remaining`].
+    fn read_remaining_in_memory(
+        &self,
+        identity: &Identity,
+        at: UtcDateTime,
+    ) -> Option<Result<MemoryRead, AdmitError>> {
+        let as_of = self.outage.memory_as_of()?;
+        let Some(rules) = self.cache.snapshot().rules(identity.org_id).cloned() else {
+            tracing::error!("the key's org is missing from the control snapshot");
+            return Some(Err(AdmitError::StoreUnavailable));
+        };
+        let check = check_for(&rules, identity, at);
+        let spent = self.with_own_holds(identity, &check, at, self.outage.spent(&check.counters));
+        Some(Ok(MemoryRead {
+            view: check.view(Enforcement::Loose, Charge::NOTHING, &spent),
+            as_of,
+        }))
+    }
+
+    /// What `identity` has left of its own and team budgets at `at`, from
+    /// Postgres, as admission judges (from memory if the store went down
+    /// since [`Self::read_remaining_in_memory`] looked). Holds and writes
+    /// nothing. Never the org's (see [`BudgetView`]).
     async fn read_remaining(
         &self,
         identity: &Identity,
@@ -554,6 +597,7 @@ impl PgBudgetGate {
         }
         if self.outage.health() != Health::Up {
             let spent = self.outage.spent(&check.counters);
+            let spent = self.with_own_holds(identity, &check, at, spent);
             return Ok(check.view(Enforcement::Loose, Charge::NOTHING, &spent));
         }
         let spent = match self.read_spent(&check).await {
@@ -569,7 +613,70 @@ impl PgBudgetGate {
             Err(Failure::Busy(why)) => return Err(unavailable(&why)),
             Err(failure) => return Err(read_failed(failure)),
         };
+        let spent = self.with_own_holds(identity, &check, at, spent);
         Ok(check.view(Enforcement::Loose, Charge::NOTHING, &spent))
+    }
+
+    /// What [`Self::decide`] would decide now, holding, writing and
+    /// counting nothing ([`BudgetGate::preview`]): judged by the spend
+    /// loose admission reads (the resync's copy while it is fresh, memory
+    /// while the store is down or recovering, else one unlocked read of
+    /// Postgres under a permit from `database_reads`), plus this gateway's
+    /// unsettled far-zone holds, as the headers count them. A strict
+    /// request is judged by that same spend, not the locked counters, the
+    /// other gateways' live claims or the far zone its admission would use:
+    /// the answer is advisory.
+    async fn preview_request(
+        &self,
+        request: AdmitRequest<'_>,
+        database_reads: &Semaphore,
+    ) -> Result<Preview, AdmitError> {
+        // Nothing is refused, so nothing is counted as a refusal.
+        let planned = plan(&self.cache, self.default_tool_uses, &request, |_| {})?;
+        let spent = match self.outage.health() {
+            Health::Down => return self.preview_during_outage(&request, planned),
+            Health::Up if !self.outage.resync_fresh() && !planned.check.limits.is_empty() => {
+                let Ok(_permit) = database_reads.try_acquire() else {
+                    return Err(AdmitError::StoreUnavailable);
+                };
+                match self.read_spent(&planned.check).await {
+                    Ok(spent) => spent,
+                    // As admission does: a lost connection marks the store
+                    // down, and memory answers from then on.
+                    Err(Failure::Down(why)) => {
+                        self.outage.mark_down(&why);
+                        return self.preview_during_outage(&request, planned);
+                    }
+                    // Busy: a 503, but no probe, as for the budget read.
+                    Err(failure) => return Err(read_failed(failure)),
+                }
+            }
+            Health::Up | Health::Recovering => self.outage.spent(&planned.check.counters),
+        };
+        let spent =
+            self.with_own_holds(request.identity, &planned.check, request.started_at, spent);
+        Ok(preview_of(planned, &spent))
+    }
+
+    /// The store is down: `block` would refuse with a 503, `allow` would
+    /// judge by memory, flagged `during_outage`.
+    fn preview_during_outage(
+        &self,
+        request: &AdmitRequest<'_>,
+        planned: Planned,
+    ) -> Result<Preview, AdmitError> {
+        if planned.on_outage == StoreUnavailable::Block {
+            return Err(AdmitError::StoreUnavailable);
+        }
+        let spent = self.with_own_holds(
+            request.identity,
+            &planned.check,
+            request.started_at,
+            self.outage.spent(&planned.check.counters),
+        );
+        let mut preview = preview_of(planned, &spent);
+        preview.admission.during_outage = true;
+        Ok(preview)
     }
 
     /// One unlocked read of the nine counters, under the gate's timeouts.
@@ -707,6 +814,26 @@ fn read_failed(failure: Failure) -> AdmitError {
     }
 }
 
+/// A planned request judged against `spent`, holding nothing: what
+/// admission would answer ([`BudgetGate::preview`]). Shared by every gate
+/// that judges with [`Check`].
+pub(super) fn preview_of(planned: Planned, spent: &SpentBy) -> Preview {
+    let Planned {
+        check,
+        admission,
+        charge,
+        on_outage: _,
+    } = planned;
+    match check.assess(admission.enforcement, charge, spent) {
+        Ok(Judged { over_limit, view }) => Preview::admitted(Admission {
+            over_limit,
+            view,
+            ..admission
+        }),
+        Err(error) => Preview::refused(admission, error),
+    }
+}
+
 /// What [`plan`] decided.
 pub(super) struct Planned {
     pub(super) check: Check,
@@ -748,6 +875,22 @@ impl BudgetGate for PgBudgetGate {
         at: UtcDateTime,
     ) -> BoxFuture<'a, Result<BudgetView, AdmitError>> {
         Box::pin(self.read_remaining(identity, at))
+    }
+
+    fn preview<'a>(
+        &'a self,
+        request: AdmitRequest<'a>,
+        database_reads: &'a Semaphore,
+    ) -> BoxFuture<'a, Result<Preview, AdmitError>> {
+        Box::pin(self.preview_request(request, database_reads))
+    }
+
+    fn remaining_in_memory(
+        &self,
+        identity: &Identity,
+        at: UtcDateTime,
+    ) -> Option<Result<MemoryRead, AdmitError>> {
+        self.read_remaining_in_memory(identity, at)
     }
 }
 

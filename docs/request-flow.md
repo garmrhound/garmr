@@ -291,14 +291,19 @@ sequenceDiagram
     C->>A: GET /garmr/v1/budget<br/>x-api-key: sk-garmr-…
     A->>A: same key checks as POST /v1/messages (memory only)
     A->>H: request + identity
-    alt all 4 read slots taken
+    H->>G: remaining_in_memory(identity, now)
+    alt store up and the resync's copy fresh, or store down or recovering
+        G->>M: spend in memory (the resync's copy, or the outage counters)
+        G-->>H: view, as_of = when the last resync's read began
+        H-->>C: 200 JSON: as_of, budgets, tightest
+    else all 4 read slots taken
         H-->>C: 503 api_error, x-should-retry: true, retry-after: 1
     else a slot is free
         H->>G: remaining(identity, now)
-        alt store up
+        alt store still up
             G->>PG: one unlocked read of the counters<br/>(2 s wait for a connection, then reserve_timeout)
             PG-->>G: spend
-        else store recovering or down
+        else store went down meanwhile
             G->>M: spend held in memory
         end
         G-->>H: view (own and team budgets)
@@ -306,7 +311,7 @@ sequenceDiagram
     end
 ```
 
-A connection lost during the read marks the store down, and the answer comes from memory, as admission does. A busy read gives the same 503 as the first case.
+While the resync's copy is fresh (younger than three resync intervals) and the store is up, the answer comes from the copy, takes no read slot and no connection, and its `as_of` is when the copy's read began (milestone 5a slice 4). While the store is down or recovering it comes from memory the same way, `as_of` the last resync's read however old. Otherwise it reads Postgres, with `as_of` the time of the answer. A connection lost during the read marks the store down, and the answer comes from memory, as admission does. A busy read gives the same 503 as the slots-taken case. In ephemeral mode (`MemoryBudgetGate`) every read is answered from memory, as of the time of the answer.
 
 ## 8. OpenAI Chat: `POST /v1/chat/completions`
 
@@ -361,6 +366,7 @@ A model no provider lists is a 404 unless one provider sets `unlisted_models = "
 | Budget store down, policy allow | as if up: admitted from the in-memory counters (or 403 if a budget refuses), flagged `during_outage` | as usual | yes |
 | Budget store down, policy allow, outage buffer full | 503 `api_error`, `x-should-retry: true`, `retry-after: 1` | none | yes, no ticket |
 | Admitted, any response (success, streamed, upstream error) | the response, plus `x-garmr-budget-*` headers for the tightest own or team budget | as usual | as usual |
+| `POST /garmr/v1/estimate/messages`, `POST /garmr/v1/estimate/chat/completions` | 200 JSON, admitted or refused (a refusal's reason, message and reset time in the body); the real route's 400, 404 and 401 in its shape; 503 when the store is busy or down under `block`, or a read it needs finds the budget read's four slots taken | none | no |
 | `GET /garmr/v1/budget` | 200 JSON; 503 when its reads (a quarter of the pool, four at most) are all running, or the store is busy; 401 without a valid key | none | no |
 | `GET /v1/messages` | 401 without a key, 405 with a valid one (auth runs first) | none | no |
 | Cannot connect (refused, DNS) | 502 | none | yes |
