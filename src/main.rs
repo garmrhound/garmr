@@ -34,8 +34,8 @@ use garmr::{
     shutdown::{self, ShutdownClock},
     single_port,
     store::{
-        HoldReaper, Outage, PgBudgetGate, PgStore, PoolSettings, Refresher, SpendResync, TwoZone,
-        ledger, memory_store,
+        DECISION_QUEUE_ENTRIES, HoldReaper, Outage, PgBudgetGate, PgStore, PoolSettings, Refresher,
+        SpendResync, TwoZone, decision_store, ledger, memory_store,
     },
     store_mode::StoreMode,
 };
@@ -264,7 +264,16 @@ async fn run_durable(
         database.settle_queue_entries,
         Arc::clone(&outage),
     );
-    let sink = outbox(Arc::new(sink), metrics.as_ref(), &providers);
+    // Each request's decisions for the admin lookup: only with the admin
+    // API to read them and a retention above 0; best-effort, on a queue,
+    // task and connection of their own, never the ledger's.
+    let decisions = (config.admin.is_some() && database.decision_retention_days > 0)
+        .then(|| decision_store(&store, DECISION_QUEUE_ENTRIES, metrics.clone()));
+    let (decision_sink, _decision_writer) = match decisions {
+        Some((sink, writer)) => (Some(Arc::new(sink) as Arc<dyn Consumer>), Some(writer)),
+        None => (None, None),
+    };
+    let sink = outbox(Arc::new(sink), metrics.as_ref(), &providers, decision_sink);
     let metrics_app = metrics_app(
         config,
         metrics.as_ref(),
@@ -369,7 +378,7 @@ async fn run_ephemeral(config: &Config, providers: Arc<Providers>) -> anyhow::Re
         two_zone_strict: None,
     };
 
-    let sink = outbox(Arc::new(sink), metrics.as_ref(), &providers);
+    let sink = outbox(Arc::new(sink), metrics.as_ref(), &providers, None);
     let metrics_app = metrics_app(
         config,
         metrics.as_ref(),
@@ -542,11 +551,13 @@ fn seed_control(path: &Path, catalogs: &Catalogs) -> anyhow::Result<(ControlSnap
 }
 
 /// The completed event's outbox (`Outbox::gateway`): metrics when the
-/// metrics listener is configured, then the usage log line, then `money`.
+/// metrics listener is configured, then the usage log line, then `money`,
+/// then, in durable mode with the admin API, the decision store.
 fn outbox(
     money: Arc<dyn Consumer>,
     metrics: Option<&Arc<Metrics>>,
     providers: &Providers,
+    decisions: Option<Arc<dyn Consumer>>,
 ) -> Arc<dyn UsageSink> {
     let metrics = metrics.map(|metrics| {
         Arc::new(MetricsSink::new(
@@ -554,7 +565,11 @@ fn outbox(
             Arc::new(ModelLabels::from_providers(providers)),
         )) as Arc<dyn Consumer>
     });
-    Arc::new(Outbox::gateway(metrics, money))
+    let outbox = Outbox::gateway(metrics, money);
+    Arc::new(match decisions {
+        Some(decisions) => outbox.then(decisions),
+        None => outbox,
+    })
 }
 
 /// The metrics listener's router, when `[metrics]` is set. `outage` is

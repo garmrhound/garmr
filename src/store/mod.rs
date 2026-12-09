@@ -8,6 +8,7 @@ mod batch;
 mod check;
 mod claims;
 mod counters;
+mod decisions;
 mod detail;
 mod failpoint;
 mod far_zone;
@@ -34,6 +35,9 @@ use sqlx::{
 };
 
 pub use claims::{BudgetClaims, BudgetKey, Claim, ClaimError, ClaimTotal, Held};
+pub use decisions::{
+    BATCH as DECISION_BATCH, DECISION_QUEUE_ENTRIES, DecisionSink, DecisionWriter, decision_store,
+};
 #[cfg(feature = "failpoints")]
 pub use failpoint::{Failpoint, Failpoints};
 pub use far_zone::{ClaimOutcome, FarHold, FarZone, FarZoneStats, Renewal};

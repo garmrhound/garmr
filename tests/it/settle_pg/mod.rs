@@ -7,6 +7,7 @@
 use crate::control::fixtures;
 
 mod claims;
+mod decisions;
 mod detail;
 mod failpoints;
 mod far_zone;

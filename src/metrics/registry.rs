@@ -194,6 +194,34 @@ impl EstimateOutcome {
     }
 }
 
+/// Why a request's decision records were not stored: the `reason` label
+/// of `garmr_decision_records_dropped_total` (5a slice 5).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DecisionDrop {
+    /// The decision writer's queue was full.
+    QueueFull,
+    /// The insert failed or timed out; it is never retried.
+    WriteFailed,
+}
+
+impl DecisionDrop {
+    /// In declaration order, so a variant's index is `self as usize`.
+    pub const ALL: [Self; 2] = [Self::QueueFull, Self::WriteFailed];
+
+    /// The `reason` label.
+    #[must_use]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::QueueFull => "queue_full",
+            Self::WriteFailed => "write_failed",
+        }
+    }
+
+    fn index(self) -> usize {
+        self as usize
+    }
+}
+
 /// Why a hold reaper pass stopped short: the `reason` label of
 /// `garmr_reaper_pass_failures_total`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -301,6 +329,7 @@ pub struct Metrics {
     /// Strict holds the reaper settled at their estimate (`hold_expired`).
     holds_expired: AtomicU64,
     reaper_failures: [AtomicU64; ReaperFailure::ALL.len()],
+    decisions_dropped: [AtomicU64; DecisionDrop::ALL.len()],
     estimates: [AtomicU64; EstimateOutcome::ALL.len()],
     /// When the hold reaper last read up to its cut-off, or started; `None`
     /// with no reaper (ephemeral mode, tests).
@@ -337,6 +366,7 @@ impl Metrics {
             events: Default::default(),
             holds_expired: AtomicU64::new(0),
             reaper_failures: Default::default(),
+            decisions_dropped: Default::default(),
             estimates: Default::default(),
             reaper_caught_up: Mutex::new(None),
             admission: Histogram::new(ADMISSION_BOUNDS),
@@ -418,6 +448,12 @@ impl Metrics {
         self.holds_expired.fetch_add(count, Ordering::Relaxed);
     }
 
+    /// `count` requests' decision records not stored, for `reason`.
+    pub fn decisions_dropped(&self, reason: DecisionDrop, count: usize) {
+        let count = u64::try_from(count).unwrap_or(u64::MAX);
+        self.decisions_dropped[reason.index()].fetch_add(count, Ordering::Relaxed);
+    }
+
     /// A hold reaper pass that stopped short.
     pub fn reaper_failed(&self, failure: ReaperFailure) {
         self.reaper_failures[failure.index()].fetch_add(1, Ordering::Relaxed);
@@ -492,6 +528,7 @@ impl Metrics {
             out.family(name, Kind::Counter, help, [(vec![], Value::Int(count))]);
         }
         self.write_reaper(out);
+        self.write_decisions(out);
         out.histogram(
             "garmr_admission_duration_seconds",
             "Time to admit or refuse a request (the budget check).",
@@ -501,6 +538,19 @@ impl Metrics {
             "garmr_request_duration_seconds",
             "Time from request to the end of the response, streams included.",
             &self.request_duration.sample(),
+        );
+    }
+
+    fn write_decisions(&self, out: &mut Exposition) {
+        out.family(
+            "garmr_decision_records_dropped_total",
+            Kind::Counter,
+            "Requests whose decision records were not stored for the admin lookup, by reason; \
+             never retried.",
+            DecisionDrop::ALL.map(|reason| {
+                let count = self.decisions_dropped[reason.index()].load(Ordering::Relaxed);
+                (vec![("reason", reason.as_str())], Value::Int(count))
+            }),
         );
     }
 
@@ -868,6 +918,32 @@ mod tests {
         assert!(after.contains("garmr_holds_expired_total 3\n"), "{after}");
         assert!(after.contains("garmr_reaper_pass_failures_total{reason=\"timeout\"} 1\n"));
         assert!(after.contains("garmr_reaper_pass_failures_total{reason=\"read\"} 0\n"));
+    }
+
+    #[test]
+    fn dropped_decision_records_are_counted_by_reason_from_the_first_scrape() {
+        // Arrange
+        let metrics = Metrics::new(false);
+
+        // Act
+        let before = scrape(&metrics);
+        metrics.decisions_dropped(DecisionDrop::WriteFailed, 3);
+        let after = scrape(&metrics);
+
+        // Assert
+        for reason in DecisionDrop::ALL {
+            assert!(
+                before.contains(&format!(
+                    "garmr_decision_records_dropped_total{{reason=\"{}\"}} 0\n",
+                    reason.as_str()
+                )),
+                "{reason:?} in\n{before}"
+            );
+        }
+        assert!(
+            after.contains("garmr_decision_records_dropped_total{reason=\"write_failed\"} 3\n")
+        );
+        assert!(after.contains("garmr_decision_records_dropped_total{reason=\"queue_full\"} 0\n"));
     }
 
     /// The value of the reaper's lag gauge in `text`, if written.

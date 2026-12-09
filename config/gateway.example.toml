@@ -130,6 +130,10 @@ catalog = "anthropic"
 # every gateway on this database runs a version that counts claims. It needs
 # spend_resync_interval_ms of 1000 or more.
 # two_zone_strict = false
+# Days each request's per-phase decisions are kept for the admin API's
+# request lookup (0 to 90; 0 keeps none). Stored only with [admin] set,
+# best-effort, never in the ledger's way.
+# decision_retention_days = 7
 # Settlements (the real cost of finished requests) waiting to be written
 # (64 to 1000000; about 1 KB each). Requests in flight count against it too:
 # past three quarters, new requests get 503 until the writer catches up, so
