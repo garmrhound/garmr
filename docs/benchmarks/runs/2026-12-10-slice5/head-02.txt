@@ -1,0 +1,24 @@
+== building garmr (release)
+== starting the stub upstream
+== durable, loose
+decisions: 6600 decision records stored
+== durable, strict
+decisions: 6600 decision records stored
+== ephemeral, loose
+== ephemeral, strict
+== machine
+cpu:  Intel(R) Xeon(R) Processor @ 2.30GHz, 2 cores, Linux 6.18.44-fc-v1478
+garmr: 0.1.0, commit 559c382fe838
+load averages before: 0.99, 1.43, 1.10
+load averages after:  2.13, 1.66, 1.18
+== results (/home/claude/garmr/docs/benchmarks/runs/2026-12-10-slice5/head-02.jsonl)
+| run | format | stub p50 / p99 | gateway p50 / p99 | overhead p50 / p99 | failed | target p99 | met |
+|---|---|---|---|---|---|---|---|
+| durable/loose | messages | 0.41 / 1.38 | 1.32 / 3.62 | 0.91 / 2.24 | 0 | < 10 | yes |
+| durable/loose | chat | 0.47 / 1.53 | 1.29 / 4.07 | 0.81 / 2.54 | 0 | < 10 | yes |
+| durable/strict | messages | 0.51 / 2.44 | 7.68 / 15.96 | 7.17 / 13.52 | 0 | < 50 | yes |
+| durable/strict | chat | 0.56 / 2.33 | 7.46 / 14.18 | 6.91 / 11.85 | 0 | < 50 | yes |
+| ephemeral/loose | messages | 0.55 / 1.83 | 0.88 / 2.13 | 0.33 / 0.30 | 0 | < 10 | yes |
+| ephemeral/loose | chat | 0.52 / 1.50 | 0.84 / 2.03 | 0.32 / 0.53 | 0 | < 10 | yes |
+| ephemeral/strict | messages | 0.53 / 1.83 | 0.86 / 2.98 | 0.33 / 1.14 | 0 | < 50 | yes |
+| ephemeral/strict | chat | 0.49 / 1.41 | 0.87 / 2.20 | 0.37 / 0.79 | 0 | < 50 | yes |
