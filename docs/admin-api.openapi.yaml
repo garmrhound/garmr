@@ -604,8 +604,11 @@ paths:
         `garmr_decision_records_dropped_total`), expired after
         `database.decision_retention_days` (7 by default), or never stored
         (a gateway in ephemeral mode, without the admin API, or with
-        retention 0). An id not shaped like a gateway request id is the
-        same 404. The ledger is the record of spend.
+        retention 0). Retention 0 stores no new records and deletes none:
+        records already stored stay until a gateway with retention above 0
+        expires them, or until an operator runs
+        `TRUNCATE request_decisions`. An id not shaped like a gateway
+        request id is the same 404. The ledger is the record of spend.
       parameters:
         - name: id
           in: path

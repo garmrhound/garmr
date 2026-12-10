@@ -1,9 +1,15 @@
 //! The decision store's expiry pass (milestone 5a slice 5): rows past
 //! `decision_retention_days` are deleted in bounded batches, nothing newer.
 
+use std::num::NonZeroU32;
+
 use garmr::{metrics::Metrics, store::DecisionExpiry};
 
 use super::*;
+
+/// The production default. A retention of 0 is not a pass: it can't be
+/// built (`NonZeroU32`), and `main` starts none.
+const WEEK: NonZeroU32 = NonZeroU32::new(7).expect("non-zero");
 
 /// `count` rows recorded `days_ago` days ago, with fresh IDs.
 async fn rows(pool: &PgPool, count: i64, days_ago: i32) {
@@ -33,7 +39,7 @@ async fn rows_past_their_retention_are_deleted_and_newer_ones_kept(pool: PgPool)
     rows(&pool, 5, 8).await;
     rows(&pool, 3, 6).await;
     let metrics = Arc::new(Metrics::new(false));
-    let expiry = DecisionExpiry::new(&PgStore::from_pool(pool.clone()), fresh_outage(), 7)
+    let expiry = DecisionExpiry::new(&PgStore::from_pool(pool.clone()), fresh_outage(), WEEK)
         .with_metrics(Arc::clone(&metrics));
 
     // Act
@@ -54,7 +60,7 @@ async fn a_pass_deletes_batch_after_batch_until_none_is_full(pool: PgPool) {
     // Arrange: many batches' worth at a batch of 2.
     rows(&pool, 23, 30).await;
     let expiry =
-        DecisionExpiry::new(&PgStore::from_pool(pool.clone()), fresh_outage(), 7).with_batch(2);
+        DecisionExpiry::new(&PgStore::from_pool(pool.clone()), fresh_outage(), WEEK).with_batch(2);
 
     // Act
     let deleted = expiry.once().await.expect("pass");
@@ -74,7 +80,7 @@ async fn a_pass_skips_rows_another_replica_is_deleting_and_never_waits_for_them(
         .await
         .expect("locked");
     rows(&pool, 4, 30).await;
-    let expiry = DecisionExpiry::new(&PgStore::from_pool(pool.clone()), fresh_outage(), 7);
+    let expiry = DecisionExpiry::new(&PgStore::from_pool(pool.clone()), fresh_outage(), WEEK);
 
     // Act
     let deleted = tokio::time::timeout(Duration::from_secs(5), expiry.once())
@@ -86,20 +92,4 @@ async fn a_pass_skips_rows_another_replica_is_deleting_and_never_waits_for_them(
     assert_eq!(deleted, 4);
     other.rollback().await.expect("rollback");
     assert_eq!(left(&pool).await, 3);
-}
-
-#[sqlx::test]
-async fn a_retention_of_zero_deletes_every_row_left(pool: PgPool) {
-    // Arrange
-    rows(&pool, 4, 0).await;
-
-    // Act
-    let deleted = DecisionExpiry::new(&PgStore::from_pool(pool.clone()), fresh_outage(), 0)
-        .once()
-        .await
-        .expect("pass");
-
-    // Assert
-    assert_eq!(deleted, 4);
-    assert_eq!(left(&pool).await, 0);
 }

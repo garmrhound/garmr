@@ -3,7 +3,10 @@
 
 use std::{sync::Arc, time::Duration};
 
-use axum::http::StatusCode;
+use axum::{
+    body::Body,
+    http::{HeaderValue, Request, StatusCode},
+};
 use garmr::{
     AppState, build_app,
     record::outbox::Outbox,
@@ -16,7 +19,7 @@ use sqlx::PgPool;
 use tower::ServiceExt;
 use wiremock::ResponseTemplate;
 
-use super::fixtures::{admin, call, call_as};
+use super::fixtures::{Reply, admin, call, call_as};
 use crate::common::{
     alice_store,
     openai::{self, OLLAMA_MODEL, chat},
@@ -84,10 +87,65 @@ async fn an_id_not_held_is_a_404_that_says_a_record_can_be_missing(pool: PgPool)
     }
 }
 
+/// Sends `request` through `gateway`, reads its body, and returns its
+/// request ID and status.
+async fn send(gateway: &axum::Router, request: Request<Body>) -> (String, StatusCode) {
+    let response = gateway.clone().oneshot(request).await.unwrap();
+    let status = response.status();
+    let id = response.headers()[REQUEST_ID_HEADER]
+        .to_str()
+        .unwrap()
+        .to_owned();
+    response.into_body().collect().await.unwrap();
+    (id, status)
+}
+
+/// The lookup for `id`, waiting for the writer, which runs apart from the
+/// request.
+async fn looked_up(pool: &PgPool, id: &str) -> Reply {
+    let path = format!("/admin/v1/requests/{id}");
+    let mut reply = call(&admin(pool), "GET", &path, None).await;
+    for _ in 0..100 {
+        if reply.status == StatusCode::OK {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        reply = call(&admin(pool), "GET", &path, None).await;
+    }
+    reply
+}
+
+/// Each phase's phase, outcome, provider and upstream status.
+fn phases(reply: &Reply) -> Vec<serde_json::Value> {
+    reply.body["decisions"]
+        .as_array()
+        .expect("decisions")
+        .iter()
+        .map(|row| {
+            json!([
+                row["phase"],
+                row["outcome"],
+                row["provider"],
+                row["upstream_status"]
+            ])
+        })
+        .collect()
+}
+
+async fn stored(pool: &PgPool, id: &str) -> String {
+    sqlx::query_scalar("SELECT decisions::text FROM request_decisions WHERE request_id = $1")
+        .bind(id)
+        .fetch_one(pool)
+        .await
+        .expect("row")
+}
+
 #[sqlx::test]
 async fn a_request_through_the_gateway_can_be_looked_up_without_its_prompt(pool: PgPool) {
     // Arrange: a gateway whose outbox stores decisions, a provider that
-    // answers, and a marker in the prompt that must never be stored.
+    // answers, and a marker that must never be stored: in the prompt and a
+    // header of an answered request, and as the model name of an unrouted
+    // one (the 404's route row is where a client-chosen name comes nearest).
     let marker = "decision-lookup-prompt-marker";
     let ollama = openai::openai_answering(ResponseTemplate::new(200).set_body_raw(
         openai::fixture("ollama_chat_completion.json"),
@@ -102,46 +160,30 @@ async fn a_request_through_the_gateway_can_be_looked_up_without_its_prompt(pool:
         AppState::from_providers(Arc::new(alice_store()), providers, gate)
             .with_usage_sink(Arc::new(outbox)),
     );
-    let body = json!({
+    let mut answered = chat(&json!({
         "model": OLLAMA_MODEL,
         "messages": [{"role": "user", "content": marker}],
-    });
-    let response = gateway.oneshot(chat(&body)).await.unwrap();
-    assert_eq!(response.status(), StatusCode::OK);
-    let id = response.headers()[REQUEST_ID_HEADER]
-        .to_str()
-        .unwrap()
-        .to_owned();
-    response.into_body().collect().await.unwrap();
-    let path = format!("/admin/v1/requests/{id}");
+    }));
+    answered
+        .headers_mut()
+        .insert("x-client-note", HeaderValue::from_static(marker));
+    let unrouted = chat(&json!({
+        "model": marker,
+        "messages": [{"role": "user", "content": "hi"}],
+    }));
+    let (answered_id, answered_status) = send(&gateway, answered).await;
+    let (unrouted_id, unrouted_status) = send(&gateway, unrouted).await;
+    assert_eq!(answered_status, StatusCode::OK);
+    assert_eq!(unrouted_status, StatusCode::NOT_FOUND);
 
-    // Act: the writer runs apart from the request, so wait for the row.
-    let mut reply = call(&admin(&pool), "GET", &path, None).await;
-    for _ in 0..100 {
-        if reply.status == StatusCode::OK {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(20)).await;
-        reply = call(&admin(&pool), "GET", &path, None).await;
-    }
+    // Act
+    let answered = looked_up(&pool, &answered_id).await;
+    let unrouted = looked_up(&pool, &unrouted_id).await;
 
     // Assert
-    assert_eq!(reply.status, StatusCode::OK, "{reply:?}");
-    let phases: Vec<_> = reply.body["decisions"]
-        .as_array()
-        .expect("decisions")
-        .iter()
-        .map(|row| {
-            json!([
-                row["phase"],
-                row["outcome"],
-                row["provider"],
-                row["upstream_status"]
-            ])
-        })
-        .collect();
+    assert_eq!(answered.status, StatusCode::OK, "{answered:?}");
     assert_eq!(
-        phases,
+        phases(&answered),
         [
             json!(["read", "accepted", null, null]),
             json!(["route", "routed", "ollama", null]),
@@ -149,14 +191,18 @@ async fn a_request_through_the_gateway_can_be_looked_up_without_its_prompt(pool:
             json!(["send", "answered", "ollama", 200]),
         ]
     );
-    let stored: String =
-        sqlx::query_scalar("SELECT decisions::text FROM request_decisions WHERE request_id = $1")
-            .bind(&id)
-            .fetch_one(&pool)
-            .await
-            .expect("row");
-    assert!(!stored.contains(marker), "no prompt text stored");
-    assert!(!reply.body.to_string().contains(marker), "none returned");
+    assert_eq!(unrouted.status, StatusCode::OK, "{unrouted:?}");
+    assert_eq!(
+        phases(&unrouted),
+        [
+            json!(["read", "accepted", null, null]),
+            json!(["route", "refused", null, null]),
+        ]
+    );
+    for (id, reply) in [(&answered_id, &answered), (&unrouted_id, &unrouted)] {
+        assert!(!stored(&pool, id).await.contains(marker), "nothing stored");
+        assert!(!reply.body.to_string().contains(marker), "nothing returned");
+    }
 }
 
 #[sqlx::test]

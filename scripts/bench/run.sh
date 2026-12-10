@@ -236,7 +236,11 @@ base_url = "$stub/v1"
 catalog = "openai"
 EOF
   # Durable mode reads the seed from the config, ephemeral from GARMR_SEED_FILE.
+  # Durable mode also serves the admin API, so each request's decisions are
+  # stored (decision_retention_days defaults to 7): the request path a
+  # production gateway with [admin] runs (5a slice 5's acceptance).
   if [[ "$2" == durable ]]; then
+    printf '\n[admin]\nlisten_addr = "127.0.0.1:%s"\n' "$(free_port)" >>"$work/garmr.toml"
     printf '\n[database]\nseed_file = "%s"\n' "$work/seed.toml" >>"$work/garmr.toml"
     if [[ "$TWO_ZONE" == 1 ]]; then
       printf 'two_zone_strict = true\n' >>"$work/garmr.toml"
@@ -253,7 +257,9 @@ start_gateway() { # $1 = mode, $2 = strategy; sets gateway_pid and gateway_port
     database="garmr_bench_${2}_$$"
     psql_admin -c "CREATE DATABASE $database" >/dev/null \
       || fail "cannot create database $database (is Postgres up, may the user create databases?)"
-    store=("DATABASE_URL=$(database_url "$database")")
+    # A throwaway token for this run's admin API, never printed.
+    store=("DATABASE_URL=$(database_url "$database")"
+      "GARMR_ADMIN_TOKEN=$(python3 -c 'import secrets; print(secrets.token_hex(32))')")
   else
     # No DATABASE_URL: the seed's keys, budgets and policy, held in memory.
     store=(GARMR_ALLOW_EPHEMERAL=1 "GARMR_SEED_FILE=$work/seed.toml")
@@ -291,6 +297,14 @@ for mode in $MODES; do
         "SELECT count(*) FILTER (WHERE 'far_zone' = ANY(flags)) || ' of ' || count(*)
            FROM ledger_entries WHERE kind = 'reserve'")"
       echo "far zone: $far reserves admitted from memory"
+    fi
+    if [[ "$mode" == durable ]]; then
+      # Decision rows stored (slice 5): a commit without the table says so.
+      stored="$(DATABASE_URL="$(database_url "$database")" psql_admin -tAc \
+        "SELECT CASE WHEN to_regclass('request_decisions') IS NULL THEN 'no decision store'
+                ELSE (SELECT count(*) FROM request_decisions) || ' decision records stored' END" \
+        2>/dev/null || echo "decision records not read")"
+      echo "decisions: $stored"
     fi
     # Garmr's log holds no keys or prompts; kept for a run that failed.
     cp "$work/gateway.log" "${OUT%.jsonl}.$mode-$strategy.gateway.log"

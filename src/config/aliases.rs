@@ -26,9 +26,11 @@ use std::collections::{BTreeMap, HashSet};
 use super::{ConfigError, providers::ProviderConfig};
 use crate::{model_name, provider::ANTHROPIC};
 
-/// At most this many targets per alias. Admission holds at the dearest
-/// target's prices, and each failed attempt adds its time before the first
-/// byte, so a long list costs budget headroom and latency.
+/// At most this many targets per alias. Today only the first target is
+/// sent, and admission holds at its prices; once fallback lands (5a slice
+/// 5, parts 3b and 3c) admission will hold at the dearest target's prices
+/// and each failed attempt will add its time before the first byte, so a
+/// long list will cost budget headroom and latency.
 pub const MAX_ALIAS_TARGETS: usize = 4;
 
 /// One alias, validated, in file order (the table's, which TOML sorts).

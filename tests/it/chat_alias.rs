@@ -558,3 +558,47 @@ catalog = "anthropic"
     assert_eq!(record.model.as_deref(), Some("chat"));
     assert_eq!(record.alias, None);
 }
+
+#[tokio::test]
+async fn an_aliased_request_refused_at_admission_holds_nothing_and_names_alias_and_target() {
+    // Arrange: the alias `local` (vLLM's `qwen3`) under a strict budget
+    // already used up; neither provider may be called.
+    let vllm = untouched().await;
+    let openai = untouched().await;
+    let providers = providers(&openai.uri(), &vllm.uri());
+    let gate = common::gate::FakeGate::priced_by(
+        garmr::policy::Enforcement::Strict,
+        Micros::new(1),
+        common::openai::book(&providers, "vllm"),
+    );
+    gate.set_spent(Micros::new(1));
+    let (app, sink) = app(Arc::clone(&providers), gate.clone());
+
+    // Act
+    let response = app.oneshot(chat(&asking_for("local"))).await.unwrap();
+    let status = response.status();
+    let reason = response.headers()["x-garmr-reason"].clone();
+    let _ = text(response).await;
+
+    // Assert: a budget refusal, nothing more held, and a record naming the
+    // alias beside its target's model, its admit row refused.
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    assert_eq!(reason, "budget_exhausted");
+    assert_eq!(gate.spent(), Micros::new(1), "nothing held");
+    let record = &sink.reports()[0];
+    assert_eq!(record.alias.as_deref(), Some("local"));
+    assert_eq!(record.model.as_deref(), Some("qwen3"));
+    let rows: Vec<_> = record
+        .decisions
+        .iter()
+        .map(|row| (row.phase, row.outcome, row.alias.as_deref()))
+        .collect();
+    assert_eq!(
+        rows,
+        [
+            ("read", "accepted", None),
+            ("route", "aliased", Some("local")),
+            ("admit", "refused", None),
+        ]
+    );
+}

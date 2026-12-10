@@ -15,10 +15,15 @@
 //! [`DecisionExpiry`] deletes rows older than `[database]
 //! decision_retention_days` once a minute, on a connection of its own, in
 //! batches of at most [`EXPIRY_BATCH`] for at most [`EXPIRY_PASS_LIMIT`] a
-//! pass, split between replicas, only while the store is up; `garmr_decision_records_expired_total`
-//! counts them. With retention 0 it deletes every row left.
+//! pass, split between replicas, only while the store is up;
+//! `garmr_decision_records_expired_total` counts them. Its retention is a
+//! [`NonZeroU32`], so there is no pass at 0: retention 0 stores no new
+//! records and deletes none, and a gateway set to 0 never deletes another
+//! replica's rows. Rows already stored stay until a gateway with retention
+//! above 0 expires them, or until an operator clears the table
+//! (`TRUNCATE request_decisions`).
 
-use std::{sync::Arc, time::Duration};
+use std::{num::NonZeroU32, sync::Arc, time::Duration};
 
 use sqlx::{PgPool, postgres::PgPoolOptions};
 use time::format_description::well_known::Rfc3339;
@@ -251,7 +256,7 @@ const EXPIRY_EVERY: Duration = Duration::from_secs(60);
 pub struct DecisionExpiry {
     pool: PgPool,
     outage: Arc<Outage>,
-    retention_days: u32,
+    retention_days: NonZeroU32,
     batch: i64,
     metrics: Option<Arc<Metrics>>,
 }
@@ -259,7 +264,7 @@ pub struct DecisionExpiry {
 impl DecisionExpiry {
     /// The pass for `store`'s database, on a one-connection pool of its own.
     #[must_use]
-    pub fn new(store: &PgStore, outage: Arc<Outage>, retention_days: u32) -> Self {
+    pub fn new(store: &PgStore, outage: Arc<Outage>, retention_days: NonZeroU32) -> Self {
         let timeout_ms = (WRITE_TIMEOUT * 5).as_millis().to_string();
         let pool = PgPoolOptions::new()
             .max_connections(1)
@@ -316,7 +321,7 @@ impl DecisionExpiry {
                      WHERE recorded_at < now() - make_interval(days => $1)
                      LIMIT $2 FOR UPDATE SKIP LOCKED))",
             )
-            .bind(i32::try_from(self.retention_days).unwrap_or(i32::MAX))
+            .bind(i32::try_from(self.retention_days.get()).unwrap_or(i32::MAX))
             .bind(self.batch)
             .execute(&self.pool)
             .await?

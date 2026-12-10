@@ -79,8 +79,8 @@ pub struct DatabaseConfig {
     /// Applied at startup while the database has no orgs.
     pub seed_file: Option<PathBuf>,
     /// `[database] decision_retention_days`: how many days each request's
-    /// decision records are kept for `GET /admin/v1/requests/{id}`; 0
-    /// stores none.
+    /// decision records are kept for `GET /admin/v1/requests/{id}`. 0
+    /// stores no new records and deletes none (`store::decisions`).
     pub decision_retention_days: u32,
     /// `[database] allow_insecure_tls`: the URL may reach a non-local
     /// server without `sslmode=verify-full`.

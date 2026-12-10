@@ -252,6 +252,61 @@ chat = ["local:llama", "vllm:qwen3"]
     }
 
     #[test]
+    fn the_anthropic_shape_lists_no_alias() {
+        // Arrange: Anthropic configured beside an OpenAI Chat alias whose
+        // name could pass for a Claude model.
+        let source = r#"
+[server]
+listen_addr = "127.0.0.1:0"
+[[providers]]
+slug = "anthropic"
+format = "anthropic_messages"
+base_url = "http://127.0.0.1:7"
+api_key_env = "ANTHROPIC_API_KEY"
+catalog = "anthropic"
+[[providers]]
+slug = "vllm"
+format = "openai_chat"
+base_url = "http://127.0.0.1:9/v1"
+[providers.models."qwen3"]
+input_usd_per_mtok = "0"
+output_usd_per_mtok = "0"
+context_window = 1000
+max_output_tokens = 100
+[aliases]
+claude-house = ["vllm:qwen3"]
+"#;
+        let config = crate::config::Config::parse(source, |name| match name {
+            crate::config::DATABASE_URL_ENV => Some("postgres://localhost/x".to_owned()),
+            crate::config::ANTHROPIC_API_KEY_ENV => Some("sk-ant-unused".to_owned()),
+            _ => None,
+        })
+        .expect("config");
+        let providers = Providers::from_config(config.upstream.as_ref(), &config.providers)
+            .and_then(|providers| providers.with_aliases(&config.aliases))
+            .expect("providers");
+
+        // Act
+        let anthropic = anthropic_list(&providers);
+
+        // Assert: Claude's catalog only; the alias is a Chat name.
+        assert!(!anthropic.data.is_empty());
+        assert!(
+            anthropic
+                .data
+                .iter()
+                .all(|model| model.id != "claude-house"),
+            "no alias in Anthropic's shape"
+        );
+        assert!(
+            openai_list(&providers)
+                .data
+                .iter()
+                .any(|model| model.id == "claude-house")
+        );
+    }
+
+    #[test]
     fn only_the_presence_of_anthropic_version_picks_anthropic_s_shape() {
         // Arrange
         let mut anthropic = HeaderMap::new();
