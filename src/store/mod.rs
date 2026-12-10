@@ -37,7 +37,8 @@ use sqlx::{
 pub use claims::{BudgetClaims, BudgetKey, Claim, ClaimError, ClaimTotal, Held};
 pub use decisions::{
     BATCH as DECISION_BATCH, DECISION_QUEUE_ENTRIES, DecisionExpiry, DecisionExpiryHandle,
-    DecisionSink, DecisionWriter, EXPIRY_BATCH, EXPIRY_PASS_LIMIT, decision_store,
+    DecisionSink, DecisionTiming, DecisionWriter, EXPIRY_BATCH, EXPIRY_PASS_LIMIT,
+    LINGER as DECISION_LINGER, decision_store, decision_store_with_timing,
 };
 #[cfg(feature = "failpoints")]
 pub use failpoint::{Failpoint, Failpoints};

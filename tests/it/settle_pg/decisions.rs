@@ -8,7 +8,7 @@ use garmr::{
         DecisionRow,
         outbox::{Completed, Consumer, Outbox},
     },
-    store::decision_store,
+    store::{DecisionTiming, decision_store, decision_store_with_timing},
 };
 use sqlx::postgres::PgPoolOptions;
 
@@ -297,7 +297,16 @@ async fn requests_finishing_a_few_milliseconds_apart_are_written_in_one_statemen
     let mut conn = conn(&pool).await;
     tenant(&mut conn, "acme", ALICE_KEY).await;
     let who = identity(&pool, ALICE_KEY).await;
-    let (sink, _writer) = decision_store(&PgStore::from_pool(pool.clone()), 16, None);
+    // A linger far longer than the gaps, so the test never depends on the
+    // machine keeping 2 ms gaps inside production's 50 ms.
+    let (sink, _writer) = decision_store_with_timing(
+        &PgStore::from_pool(pool.clone()),
+        16,
+        None,
+        DecisionTiming {
+            linger: Duration::from_secs(1),
+        },
+    );
     let mut ids = Vec::new();
 
     // Act
@@ -318,4 +327,91 @@ async fn requests_finishing_a_few_milliseconds_apart_are_written_in_one_statemen
             .await
             .expect("count");
     assert_eq!(transactions, 1);
+}
+
+#[sqlx::test]
+async fn finish_writes_what_is_queued_at_once_without_waiting_out_the_linger(pool: PgPool) {
+    // Arrange: a writer that would gather for a minute, holding three
+    // requests' decisions when shutdown comes.
+    let mut conn = conn(&pool).await;
+    tenant(&mut conn, "acme", ALICE_KEY).await;
+    let who = identity(&pool, ALICE_KEY).await;
+    let (sink, writer) = decision_store_with_timing(
+        &PgStore::from_pool(pool.clone()),
+        16,
+        None,
+        DecisionTiming {
+            linger: Duration::from_secs(60),
+        },
+    );
+    let mut ids = Vec::new();
+    for _ in 0..3 {
+        let (id, record) = refused_record(&who, decided());
+        sink.consume(&Completed::model_call(record));
+        ids.push(id);
+    }
+
+    // Act
+    let started = std::time::Instant::now();
+    writer.finish(Duration::from_secs(5)).await;
+    let took = started.elapsed();
+
+    // Assert: every row is there the moment `finish` returns, well inside
+    // its budget.
+    assert!(took < Duration::from_secs(4), "{took:?}");
+    for id in &ids {
+        assert!(stored(&pool, id).await.is_some(), "stored by finish");
+    }
+}
+
+#[sqlx::test]
+async fn finish_returns_within_its_budget_when_the_database_never_answers(pool: PgPool) {
+    // Arrange: a "database" that accepts connections and never answers, so
+    // the insert hangs. A 1 ms linger, so the first two rows' insert is
+    // already under way (up to 4.5 s on its own) when shutdown comes, and a
+    // third row waits in the queue behind it.
+    let silent = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind");
+    let port = silent.local_addr().expect("addr").port();
+    let held = tokio::spawn(async move {
+        let mut open = Vec::new();
+        while let Ok((socket, _)) = silent.accept().await {
+            open.push(socket);
+        }
+    });
+    let options = (*pool.connect_options()).clone().port(port);
+    let hanging = PgStore::from_pool(PgPoolOptions::new().connect_lazy_with(options));
+    let metrics = Arc::new(Metrics::new(false));
+    let (sink, writer) = decision_store_with_timing(
+        &hanging,
+        16,
+        Some(Arc::clone(&metrics)),
+        DecisionTiming {
+            linger: Duration::from_millis(1),
+        },
+    );
+    let mut conn = conn(&pool).await;
+    tenant(&mut conn, "acme", ALICE_KEY).await;
+    let who = identity(&pool, ALICE_KEY).await;
+    for _ in 0..2 {
+        let (_, record) = refused_record(&who, decided());
+        sink.consume(&Completed::model_call(record));
+    }
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let (_, record) = refused_record(&who, decided());
+    sink.consume(&Completed::model_call(record));
+
+    // Act
+    let started = std::time::Instant::now();
+    writer.finish(Duration::from_millis(400)).await;
+    let took = started.elapsed();
+
+    // Assert: back within its budget (plus scheduling slack), and all three
+    // rows it could not write, in flight or queued, are counted, not
+    // silently gone with an aborted task.
+    assert!(took < Duration::from_millis(900), "{took:?}");
+    let lost = dropped(&metrics, "write_failed") + dropped(&metrics, "writer_stopped");
+    assert_eq!(lost, 3);
+    held.abort();
 }

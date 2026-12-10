@@ -284,7 +284,7 @@ async fn run_durable(
     // task and connection of their own, never the ledger's.
     let decisions = (config.admin.is_some() && database.decision_retention_days > 0)
         .then(|| decision_store(&store, DECISION_QUEUE_ENTRIES, metrics.clone()));
-    let (decision_sink, _decision_writer) = match decisions {
+    let (decision_sink, decision_writer) = match decisions {
         Some((sink, writer)) => (Some(Arc::new(sink) as Arc<dyn Consumer>), Some(writer)),
         None => (None, None),
     };
@@ -335,9 +335,18 @@ async fn run_durable(
     // what is left of the shutdown deadline (after a server error before
     // any signal, a deadline that starts then). Connection tasks the drain cut short may
     // still hold a sink; anything they record from now on is refused and
-    // logged for replay.
+    // logged for replay. The decision writer writes what it has queued in
+    // the same time, beside it: its own queue, task and connection, never
+    // the ledger's, though its inserts share the Postgres server (one
+    // connection, `synchronous_commit = off`).
     let (clock, served) = served;
-    writer.finish(clock.remaining()).await;
+    let left = clock.remaining();
+    let decisions_finished = async {
+        if let Some(decision_writer) = decision_writer {
+            decision_writer.finish(left).await;
+        }
+    };
+    tokio::join!(writer.finish(left), decisions_finished);
     served
 }
 
