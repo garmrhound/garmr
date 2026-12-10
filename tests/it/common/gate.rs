@@ -182,6 +182,8 @@ impl FakeGate {
             far_zone: false,
             view,
             prices: Arc::clone(&self.prices),
+            // One book and one limit: alias targets aren't priced here.
+            fallbacks: Vec::new(),
         })
     }
 }

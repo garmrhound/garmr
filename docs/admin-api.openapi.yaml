@@ -1301,7 +1301,7 @@ components:
         phase: { type: string, enum: [read, route, admit, send] }
         outcome:
           type: string
-          description: accepted, routed, forwarded, aliased, admitted, refused, answered or failed.
+          description: accepted, routed, forwarded, aliased, admitted, refused, answered, failed or fell_back (an alias's target failed before the first byte and the next was tried).
         provider: { type: [string, 'null'], description: The provider's slug, once the request had one. }
         reason: { type: [string, 'null'], description: The reason code that ended the request here, as in the error body's `garmr.reason`. }
         upstream_status: { type: [integer, 'null'], description: The provider's HTTP status, once it answered. }

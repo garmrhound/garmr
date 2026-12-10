@@ -62,7 +62,7 @@ use super::{
 use crate::{
     budget::{
         Admission, AdmitError, AdmitRequest, BudgetGate, BudgetScope, BudgetView, Dearest,
-        MemoryRead, Preview, rules::OrgRules, settle::DURING_OUTAGE_FLAG,
+        Fallback, MemoryRead, Preview, rules::OrgRules, settle::DURING_OUTAGE_FLAG,
     },
     control::{AlreadySet, ControlCache},
     identity::Identity,
@@ -756,6 +756,20 @@ pub(super) fn plan(
         .iter()
         .map(Dearest::of)
         .fold(Dearest::of(&costed), Dearest::max);
+    // Each later target's book goes on the ticket (part 3c), so whichever
+    // target answers settles by its own provider's prices.
+    let fallbacks = request
+        .alternates
+        .iter()
+        .zip(&alternates)
+        .map(|(alternate, costed)| {
+            let book = rules.prices.get(&alternate.provider)?;
+            Some(Fallback::of(costed, Arc::clone(book)))
+        })
+        // Every book was found by `cost_alternates`; one missing now would
+        // shift the targets' order, so refuse rather than misprice.
+        .collect::<Option<Vec<_>>>()
+        .ok_or(AdmitError::NoPriceBook)?;
     let enforcement = team_policies.enforcement;
     let charge = match enforcement {
         Enforcement::Strict => Charge {
@@ -780,6 +794,7 @@ pub(super) fn plan(
             during_outage: false,
             far_zone: false,
             view: BudgetView::default(),
+            fallbacks,
         },
         charge,
         on_outage: team_policies.on_store_unavailable,

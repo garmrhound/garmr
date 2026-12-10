@@ -47,7 +47,7 @@ use crate::{
     metrics::EstimateOutcome,
     model_name,
     provider::{
-        Provider, Routed, WireFormat,
+        Candidate, Provider, Routed, WireFormat,
         anthropic::headers::ANTHROPIC_BETA,
         openai::{ChatFacts, ChatRewrite},
     },
@@ -157,10 +157,11 @@ impl<'a> Kernel<'a> {
         let (recorder, body, facts) = self.read(recorder, pinned, body, headers).await?;
         let (recorder, to, facts) = self.route(recorder, pinned, facts)?;
         let routed = to.routed;
-        let alternates = self.alternates(to, &facts);
-        // The rewrite is only decided: a provider it can't be made for
+        let (alternates, later) = self.alternates(to, &facts);
+        // The rewrites are only decided: a provider one can't be made for
         // refuses here, as the real request would be refused.
-        let (recorder, _rewrite) = self.prepare(recorder, &facts, to)?;
+        let (recorder, _rewrite, _later) =
+            self.prepare(recorder, &facts, to, &alternates, later)?;
         let request = AdmitRequest {
             request_id: &self.request_id,
             identity: &self.identity,
@@ -221,25 +222,99 @@ impl<'a> Kernel<'a> {
         let (recorder, body, facts) = self.read(recorder, pinned, body, headers).await?;
         let (recorder, to, facts) = self.route(recorder, pinned, facts)?;
         let routed = to.routed;
-        let alternates = self.alternates(to, &facts);
-        let (recorder, rewrite) = self.prepare(recorder, &facts, to)?;
-        let exchange = Exchange::new(
+        let (alternates, later) = self.alternates(to, &facts);
+        let (recorder, rewrite, later) = self.prepare(recorder, &facts, to, &alternates, later)?;
+        let exchange = self.exchange(routed.provider);
+        let (recorder, view) = exchange
+            .admit(recorder, facts, alternates, body.len(), routed.forwarded)
+            .await?;
+        if !later.is_empty() {
+            return self
+                .attempts(
+                    recorder,
+                    &view,
+                    (routed.provider, rewrite),
+                    later,
+                    body,
+                    headers,
+                )
+                .await;
+        }
+        let (recorder, body) = self
+            .rewrite(recorder, &view, rewrite, routed.provider, body)
+            .await?;
+        Ok(exchange.send(recorder, &view, body, headers).await)
+    }
+
+    /// The core that admits the request and sends it to `provider`.
+    fn exchange(&self, provider: &'a Provider) -> Exchange<'a> {
+        Exchange::new(
             self.state,
-            routed.provider,
+            provider,
             (
                 self.request_id.clone(),
                 Arc::clone(&self.identity),
                 self.started_at,
             ),
             self.endpoint.shape(),
-        );
-        let (recorder, view) = exchange
-            .admit(recorder, facts, alternates, body.len(), routed.forwarded)
-            .await?;
-        let (recorder, body) = self
-            .rewrite(recorder, &view, rewrite, routed.provider, body)
-            .await?;
-        Ok(exchange.send(recorder, &view, body, headers).await)
+        )
+    }
+
+    /// Phases 6 and 7 for an alias with more than one target (5a slice 5,
+    /// part 3c): each target in order, its body rewritten from the
+    /// client's, until one answers. The next is tried only when an attempt
+    /// fails before the first byte ([`Exchange::try_send`]) and the ticket
+    /// can price that target; then the record names it and settlement uses
+    /// its book, under the one hold admission took for the dearest. The
+    /// last target's answer, whatever it is, goes to the client. The
+    /// client's body is kept until the attempts end, so each target's is
+    /// made from it.
+    async fn attempts(
+        &self,
+        recorder: UsageRecorder,
+        view: &BudgetView,
+        (first, first_rewrite): (&'a Provider, Option<ChatRewrite>),
+        later: Vec<Target<'a>>,
+        body: Bytes,
+        headers: &HeaderMap,
+    ) -> Step<Response> {
+        let mut recorder = recorder;
+        let (mut provider, mut rewrite) = (first, first_rewrite);
+        let mut later = later.into_iter().enumerate().peekable();
+        loop {
+            let (attempt, sent) = self
+                .rewrite(recorder, view, rewrite, provider, body.clone())
+                .await?;
+            let may_fall_back = later
+                .peek()
+                .is_some_and(|(index, _)| attempt.can_fall_back(*index));
+            let tried = self
+                .exchange(provider)
+                .try_send(attempt, view, sent, headers, may_fall_back)
+                .await;
+            let mut attempt = match tried {
+                Ok(response) => return Ok(response),
+                Err(attempt) => attempt,
+            };
+            let Some((index, target)) = later.next() else {
+                // `try_send` falls back only when a next target exists.
+                tracing::error!("an alias attempt fell back with no target left");
+                return Ok(attempt.fail(GatewayError::UpstreamUnavailable, None, false));
+            };
+            let moved = attempt.fall_back(
+                index,
+                target.provider.slug(),
+                Some(model_name::label(target.model)),
+            );
+            if !moved {
+                // Checked by `can_fall_back`; never send where the ticket
+                // can't price the answer.
+                tracing::error!("an alias attempt fell back to a target its ticket can't price");
+                return Ok(attempt.fail(GatewayError::Internal, None, false));
+            }
+            recorder = attempt;
+            (provider, rewrite) = (target.provider, target.rewrite);
+        }
     }
 
     /// The request's recorder, rendering errors in the endpoint's shape.
@@ -377,37 +452,50 @@ impl<'a> Kernel<'a> {
 
     /// The providers an alias's request may go to after its first target
     /// (5a slice 5, part 3b), each with the facts aimed at that target's
-    /// model, for admission to hold at the dearest of them; empty for any
-    /// other request. Part of the route phase: the targets are the
-    /// operator's configured ones, never client text.
-    fn alternates(&self, to: ChatRoute<'_>, facts: &AdmitFacts) -> Vec<Alternate> {
+    /// model, for admission to hold at the dearest of them, and the same
+    /// targets for the send to try (part 3c); both empty for any other
+    /// request. Part of the route phase: the targets are the operator's
+    /// configured ones, never client text.
+    fn alternates(
+        &self,
+        to: ChatRoute<'_>,
+        facts: &AdmitFacts,
+    ) -> (Vec<Alternate>, Vec<Candidate<'a>>) {
         let (Some(alias), AdmitFacts::Chat(facts)) = (to.aliased, facts) else {
-            return Vec::new();
+            return (Vec::new(), Vec::new());
         };
-        self.state
+        let later: Vec<Candidate<'a>> = self
+            .state
             .providers
             .alias(alias.name)
             .into_iter()
             .flatten()
             .skip(1)
+            .collect();
+        let alternates = later
+            .iter()
             .map(|target| Alternate {
                 provider: target.provider.slug().to_owned(),
                 facts: AdmitFacts::Chat(facts.aimed_at(target.model)),
             })
-            .collect()
+            .collect();
+        (alternates, later)
     }
 
-    /// Phase 4: the body rewrite the provider needs, decided before
-    /// admission so a config gap holds nothing. Messages bodies go as
-    /// sent. It completes the route phase, so the route's one decision
-    /// record is written here: routed (or forwarded) once the rewrite is
-    /// known to be possible, refused if it isn't.
+    /// Phase 4: the body rewrite the provider needs, and each later alias
+    /// target's (part 3c), decided before admission so a config gap holds
+    /// nothing. Messages bodies go as sent. It completes the route phase,
+    /// so the route's one decision record is written here: routed (or
+    /// forwarded, or aliased) once every rewrite is known to be possible,
+    /// refused if one isn't.
     fn prepare(
         &self,
         recorder: UsageRecorder,
         facts: &AdmitFacts,
         to: ChatRoute<'_>,
-    ) -> Step<(UsageRecorder, Option<ChatRewrite>)> {
+        alternates: &[Alternate],
+        later: Vec<Candidate<'a>>,
+    ) -> Step<(UsageRecorder, Option<ChatRewrite>, Vec<Target<'a>>)> {
         let ChatRoute { routed, aliased } = to;
         let provider = routed.provider;
         let rewrite = match facts {
@@ -427,6 +515,31 @@ impl<'a> Kernel<'a> {
                 }
             },
         };
+        let mut targets = Vec::with_capacity(later.len());
+        for (target, alternate) in later.into_iter().zip(alternates) {
+            // Only Chat Completions has aliases; a target is never skipped,
+            // so the targets stay in the ticket's order.
+            let rewrite = match &alternate.facts {
+                AdmitFacts::Chat(facts) => ChatRewrite::for_provider(facts, target.provider)
+                    .map(|rewrite| Some(rewrite.with_model(target.model))),
+                AdmitFacts::Messages(_) => Ok(None),
+            };
+            match rewrite {
+                Ok(rewrite) => targets.push(Target {
+                    provider: target.provider,
+                    model: target.model,
+                    rewrite,
+                }),
+                Err(error) => {
+                    return Err(ended(
+                        Phase::Route,
+                        Some(target.provider.slug()),
+                        recorder,
+                        chat::rewrite_failure(error, target.provider),
+                    ));
+                }
+            }
+        }
         let outcome = if routed.forwarded {
             Outcome::Forwarded
         } else if aliased.is_some() {
@@ -438,7 +551,7 @@ impl<'a> Kernel<'a> {
         Decision::passed(Phase::Route, outcome, Some(provider.slug()))
             .for_alias(aliased.map(|alias| alias.name))
             .write(&mut recorder);
-        Ok((recorder, rewrite))
+        Ok((recorder, rewrite, targets))
     }
 
     /// Phase 6: the prepared rewrite applied ([`chat::Rewriting`]), after
@@ -459,8 +572,17 @@ impl<'a> Kernel<'a> {
             .run(recorder, view, &body)
             .await
         // The client's body is dropped here, before the send: only the
-        // rewritten one is held while the provider answers.
+        // rewritten one is held while the provider answers. An alias with
+        // later targets keeps it until its attempts end (`attempts`).
     }
+}
+
+/// An alias's later target, as the send tries it (5a slice 5, part 3c).
+struct Target<'a> {
+    provider: &'a Provider,
+    /// The model as the operator listed it, sent and recorded.
+    model: &'a str,
+    rewrite: Option<ChatRewrite>,
 }
 
 /// A pre-flight cost read's recorder writes here: nowhere. It holds
