@@ -211,6 +211,16 @@ seed_file = "{seed}"
 /// provider key from the environment; under coverage, where to write its
 /// profile), logging to `log`.
 pub fn spawn_gateway(config: &Path, database_url: &str, log: &Path) -> Running {
+    spawn_gateway_with(config, database_url, log, &[])
+}
+
+/// [`spawn_gateway`], plus the variables in `extra` (an admin token, say).
+pub fn spawn_gateway_with(
+    config: &Path,
+    database_url: &str,
+    log: &Path,
+    extra: &[(&str, &str)],
+) -> Running {
     let stdout = std::fs::File::create(log).expect("gateway log");
     let stderr = stdout.try_clone().expect("gateway log");
     let child = Command::new(env!("CARGO_BIN_EXE_garmr"))
@@ -220,6 +230,7 @@ pub fn spawn_gateway(config: &Path, database_url: &str, log: &Path) -> Running {
         .env("DATABASE_URL", database_url)
         .env("ANTHROPIC_API_KEY", STUB_PROVIDER_KEY)
         .env("RUST_LOG", "info")
+        .envs(extra.iter().copied())
         .stdin(Stdio::null())
         .stdout(stdout)
         .stderr(stderr)

@@ -9,6 +9,7 @@
 //! spawned gateway then uses. Needs the compose Postgres.
 
 mod audit_report;
+mod decisions;
 mod demo;
 mod harness;
 mod scenarios;
