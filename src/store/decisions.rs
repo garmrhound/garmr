@@ -5,7 +5,8 @@
 //! engineering-20261209-decision-lookup-store): [`DecisionSink`], the
 //! outbox's last consumer, only `try_send`s into a bounded queue of its
 //! own, and one writer task on a one-connection pool of its own inserts
-//! what is queued, up to [`BATCH`] rows in one statement. Nothing here
+//! what arrives within [`LINGER`] of the first, up to [`BATCH`] rows in
+//! one statement, committed without waiting for the WAL flush. Nothing here
 //! shares the ledger's queue, pool, connection or transaction, so a slow or
 //! failing insert can never delay, roll back or reorder a settlement. A full
 //! queue or a failed insert drops those rows and counts them
@@ -25,7 +26,10 @@
 
 use std::{num::NonZeroU32, sync::Arc, time::Duration};
 
-use sqlx::{PgPool, postgres::PgPoolOptions};
+use sqlx::{
+    PgPool,
+    postgres::{PgConnectOptions, PgPoolOptions},
+};
 use time::format_description::well_known::Rfc3339;
 use tokio::{
     sync::mpsc::{self, error::TrySendError},
@@ -53,6 +57,12 @@ pub const DECISION_QUEUE_ENTRIES: usize = 16_384;
 pub const BATCH: usize = 100;
 /// How long one insert may take, server-side and client-side.
 const WRITE_TIMEOUT: Duration = Duration::from_secs(2);
+/// How long the writer waits after a request's decisions arrive for more
+/// to share its statement (up to [`BATCH`]). Without it, under steady
+/// load each request was its own insert and commit, and slice 5's bench
+/// (2026-12-10) put the durable cells' p99 0.6 to 1.6 ms behind `main`. A
+/// row is readable this much later; nothing waits on it.
+const LINGER: Duration = Duration::from_millis(50);
 /// A request has a handful of phases; more than this is a bug, and is cut
 /// rather than let one oversized row fail its whole batch.
 const MAX_ROWS_PER_REQUEST: usize = 32;
@@ -134,15 +144,10 @@ pub fn decision_store(
     queue: usize,
     metrics: Option<Arc<Metrics>>,
 ) -> (DecisionSink, DecisionWriter) {
-    let timeout_ms = WRITE_TIMEOUT.as_millis().to_string();
     let pool = PgPoolOptions::new()
         .max_connections(1)
         .acquire_timeout(WRITE_TIMEOUT)
-        .connect_lazy_with(
-            (*store.pool().connect_options())
-                .clone()
-                .options([("statement_timeout", timeout_ms.as_str())]),
-        );
+        .connect_lazy_with(writer_options(store));
     let (sender, receiver) = mpsc::channel(queue.max(1));
     let task = tokio::spawn(write_loop(pool, receiver, metrics.clone()));
     (
@@ -154,6 +159,18 @@ pub fn decision_store(
     )
 }
 
+/// The writer's session: its own statement timeout, and commits that
+/// don't wait for the WAL flush. The rows are best-effort (a crash may lose
+/// the last fraction of a second of them, which a dropped row already
+/// allows), and the ledger's commits keep waiting for theirs.
+fn writer_options(store: &PgStore) -> PgConnectOptions {
+    let timeout_ms = WRITE_TIMEOUT.as_millis().to_string();
+    (*store.pool().connect_options()).clone().options([
+        ("statement_timeout", timeout_ms.as_str()),
+        ("synchronous_commit", "off"),
+    ])
+}
+
 async fn write_loop(
     pool: PgPool,
     mut receiver: mpsc::Receiver<Pending>,
@@ -162,10 +179,15 @@ async fn write_loop(
     let mut batch = Vec::with_capacity(BATCH);
     while let Some(first) = receiver.recv().await {
         batch.push(first);
+        let linger = tokio::time::sleep(LINGER);
+        tokio::pin!(linger);
         while batch.len() < BATCH {
-            match receiver.try_recv() {
-                Ok(next) => batch.push(next),
-                Err(_) => break,
+            tokio::select! {
+                next = receiver.recv() => match next {
+                    Some(next) => batch.push(next),
+                    None => break,
+                },
+                () = &mut linger => break,
             }
         }
         // The pool's acquire and the statement are each bounded by
@@ -420,5 +442,26 @@ mod tests {
         let value: Vec<serde_json::Value> = serde_json::from_str(&json).unwrap();
         assert_eq!(value.len(), MAX_ROWS_PER_REQUEST);
         assert!(json.len() < 16_384, "inside the table's bound");
+    }
+
+    #[tokio::test]
+    async fn the_writer_s_session_commits_without_waiting_for_the_flush() {
+        // Arrange: a lazy pool, never connected.
+        let store = PgStore::from_pool(
+            PgPoolOptions::new().connect_lazy_with(
+                "postgres://garmr@127.0.0.1:9/garmr"
+                    .parse::<sqlx::postgres::PgConnectOptions>()
+                    .unwrap(),
+            ),
+        );
+
+        // Act
+        let options = writer_options(&store);
+
+        // Assert: best-effort rows, so no WAL flush to wait for; and its
+        // own statement timeout.
+        let set = options.get_options().unwrap_or_default();
+        assert!(set.contains("synchronous_commit=off"), "{set}");
+        assert!(set.contains("statement_timeout=2000"), "{set}");
     }
 }

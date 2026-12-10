@@ -288,3 +288,34 @@ async fn a_request_already_stored_keeps_its_first_row_and_the_batch_still_lands(
     assert!(stored_soon(&pool, &second).await.is_some());
     assert_eq!(stored(&pool, &first).await, Some(serde_json::json!([])));
 }
+
+#[sqlx::test]
+async fn requests_finishing_a_few_milliseconds_apart_are_written_in_one_statement(pool: PgPool) {
+    // Arrange: five requests ending 2 ms apart, as under steady load, where
+    // a writer that never waits would commit one row at a time (and one
+    // WAL flush each, beside the ledger's).
+    let mut conn = conn(&pool).await;
+    tenant(&mut conn, "acme", ALICE_KEY).await;
+    let who = identity(&pool, ALICE_KEY).await;
+    let (sink, _writer) = decision_store(&PgStore::from_pool(pool.clone()), 16, None);
+    let mut ids = Vec::new();
+
+    // Act
+    for _ in 0..5 {
+        let (id, record) = refused_record(&who, decided());
+        sink.consume(&Completed::model_call(record));
+        ids.push(id);
+        tokio::time::sleep(Duration::from_millis(2)).await;
+    }
+
+    // Assert: every row stored, all by one transaction.
+    for id in &ids {
+        stored_soon(&pool, id).await.expect("stored");
+    }
+    let transactions: i64 =
+        sqlx::query_scalar("SELECT count(DISTINCT xmin::text) FROM request_decisions")
+            .fetch_one(&pool)
+            .await
+            .expect("count");
+    assert_eq!(transactions, 1);
+}
