@@ -80,6 +80,8 @@ Commit the folder with a README beside the raw files: the two commits, the machi
 
 Every result on this page is the default path, `database.two_zone_strict` off (each hard-cap request reserved in Postgres), except the rows labelled **with two_zone_strict on**.
 
+Every durable result on this page was taken before 5a slice 5, so none of them stored decision records: the bench's durable gateway serves `[admin]` only from that slice on (see Method), and its runs print how many records they stored. Compare a later durable result with these knowing that.
+
 ### 2026-12-01, 2-core cloud machine, both modes, five runs
 
 - **Machine:** Intel Xeon at 2.10 GHz, 2 cores, 7 GiB, Linux 6.18 (a cloud sandbox). The load client, the stub, the gateway and Postgres share the 2 cores. Load averages 1.9 before the first run and 3.6 after the fifth: the runs' own load, nothing else was running.

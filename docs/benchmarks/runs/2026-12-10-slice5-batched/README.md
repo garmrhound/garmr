@@ -5,10 +5,12 @@ The second sixteen-pair acceptance for #71, at the commit that batches the decis
 - **Base:** 276a28c (main, with #66).
 - **Head:** 755ba3c (#71: the decision writer gathers up to 50 ms of requests into one insert and commits with `synchronous_commit = off`).
 - **Machine, load, order, scripts and the one local change:** as in [`../2026-12-10-slice5/README.md`](../2026-12-10-slice5/README.md): the same 2-core sandbox, Postgres 16.15, Rust 1.97 with `--ignore-rust-version`, `run.sh` defaults in both modes, head's `run.sh` (durable runs serve `[admin]`, so the decision insert is on) copied into the base checkout, #68's `pairs.sh` and `compare.py`. The 1-minute load average was 0.86 to 1.00 before each run. **All 32 runs exited 0** (`order.txt`), no failed request.
-- **Decisions stored:** every head durable run printed between 6,550 and 6,600 records stored of 6,600 requests; 23 of 32 printed all 6,600. The rest are requests whose decisions were still in the writer's 50 ms window when `run.sh` stopped the gateway, which the store allows (a record can be missing; nothing waits for it at shutdown).
+- **Decisions stored:** every head durable run printed between 6,550 and 6,600 records stored of 6,600 requests; 23 of 32 printed all 6,600. The rest are requests whose decisions were still in the writer's 50 ms window when `run.sh` stopped the gateway, which the store allowed at 755ba3c (a record can be missing; nothing waited for it at shutdown then; the next push gave the writer a bounded flush at shutdown).
 - **Commands:** as before, into `docs/benchmarks/runs/2026-12-10-slice5-batched`.
 
 Files: `base-NN.jsonl` and `head-NN.jsonl` are each run's raw result lines; `*.txt` is each run's printed output, which names the commit measured. The gateways' logs are not kept.
+
+**The head outputs name the wrong commit.** Every `head-NN.txt` here prints `commit 559c382fe838`, the first acceptance's head, not 755ba3c. The stamp is stale, not the code: `build.rs` reads the commit when it runs, and it watches only `.git/HEAD` and `packed-refs`, so moving a branch whose ref was packed (the next commit writes a loose ref) doesn't rerun it, and the binary rebuilt for 755ba3c kept 559c382's stamp (the Reviewer reproduced this in a scratch project). The record counts show 755ba3c's code ran: nine head runs stored fewer than 6,600 records, which only 755ba3c's 50 ms gather explains (559c382 wrote each request's row as it ended). The folder can't prove it beyond that. The confirming run is built with `GARMR_GIT_COMMIT` set to each checkout's `HEAD`, and its outputs checked against it; the stamp's fix is its own pull request (the 5a plan's Review follow-ups).
 
 ## Result
 
