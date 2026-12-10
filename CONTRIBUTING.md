@@ -77,7 +77,7 @@ scripts/readme-stub.sh                        # then the README's "Try it withou
 - A draft pull request runs no Rust checks. Marking it ready for review starts the full run.
 - `DATABASE_URL` comes from `.cargo/config.toml` for local runs, or from the environment.
 - If you changed a diagram in `docs/`, run `scripts/check-diagrams.sh`. It needs Node, and the first run downloads Chromium. In a sequence diagram, a `;` in message text ends the statement, so use `,`.
-- Changed `scripts/check-dco.sh`? Run `scripts/check-dco-test.sh`. Changed `scripts/ci-changes.sh`, which decides which CI jobs run? Run `scripts/ci-changes-test.sh`. Changed the README check in `scripts/first-run.sh`? Run `scripts/first-run-test.sh`. Changed the one in `scripts/readme-stub.sh`? Run `scripts/readme-stub-test.sh`.
+- Changed `scripts/check-dco.sh`? Run `scripts/check-dco-test.sh`. Changed `scripts/ci-changes.sh`, which decides which CI jobs run? Run `scripts/ci-changes-test.sh`. Changed the README check in `scripts/first-run.sh`? Run `scripts/first-run-test.sh`. Changed the one in `scripts/readme-stub.sh`? Run `scripts/readme-stub-test.sh`. Changed `scripts/bench/pairs.sh` or `scripts/bench/compare.py`? Run `scripts/bench/compare-test.sh`.
 
 Other commands you may want:
 
