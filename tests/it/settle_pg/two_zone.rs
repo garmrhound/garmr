@@ -561,6 +561,7 @@ async fn a_preview_counts_this_gateways_unsettled_far_zone_holds(pool: PgPool) {
         .preview(
             AdmitRequest {
                 forwarded: false,
+                alternates: &[],
                 request_id: &RequestId::generate(),
                 identity: &gw.who,
                 provider: garmr::provider::ANTHROPIC,

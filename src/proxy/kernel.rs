@@ -41,7 +41,7 @@ use super::{
 };
 use crate::{
     AppState,
-    budget::{AdmitError, AdmitFacts, AdmitRequest, BudgetView, RequestFacts},
+    budget::{AdmitError, AdmitFacts, AdmitRequest, Alternate, BudgetView, RequestFacts},
     error::{ErrorShape, GatewayError},
     identity::Identity,
     metrics::EstimateOutcome,
@@ -157,6 +157,7 @@ impl<'a> Kernel<'a> {
         let (recorder, body, facts) = self.read(recorder, pinned, body, headers).await?;
         let (recorder, to, facts) = self.route(recorder, pinned, facts)?;
         let routed = to.routed;
+        let alternates = self.alternates(to, &facts);
         // The rewrite is only decided: a provider it can't be made for
         // refuses here, as the real request would be refused.
         let (recorder, _rewrite) = self.prepare(recorder, &facts, to)?;
@@ -168,6 +169,7 @@ impl<'a> Kernel<'a> {
             body_len: body.len(),
             started_at: self.started_at,
             forwarded: routed.forwarded,
+            alternates: &alternates,
         };
         let previewed = self
             .state
@@ -219,6 +221,7 @@ impl<'a> Kernel<'a> {
         let (recorder, body, facts) = self.read(recorder, pinned, body, headers).await?;
         let (recorder, to, facts) = self.route(recorder, pinned, facts)?;
         let routed = to.routed;
+        let alternates = self.alternates(to, &facts);
         let (recorder, rewrite) = self.prepare(recorder, &facts, to)?;
         let exchange = Exchange::new(
             self.state,
@@ -231,7 +234,7 @@ impl<'a> Kernel<'a> {
             self.endpoint.shape(),
         );
         let (recorder, view) = exchange
-            .admit(recorder, facts, body.len(), routed.forwarded)
+            .admit(recorder, facts, alternates, body.len(), routed.forwarded)
             .await?;
         let (recorder, body) = self
             .rewrite(recorder, &view, rewrite, routed.provider, body)
@@ -370,6 +373,28 @@ impl<'a> Kernel<'a> {
             (_, facts) => (recorder, facts),
         };
         Ok((recorder, to, facts))
+    }
+
+    /// The providers an alias's request may go to after its first target
+    /// (5a slice 5, part 3b), each with the facts aimed at that target's
+    /// model, for admission to hold at the dearest of them; empty for any
+    /// other request. Part of the route phase: the targets are the
+    /// operator's configured ones, never client text.
+    fn alternates(&self, to: ChatRoute<'_>, facts: &AdmitFacts) -> Vec<Alternate> {
+        let (Some(alias), AdmitFacts::Chat(facts)) = (to.aliased, facts) else {
+            return Vec::new();
+        };
+        self.state
+            .providers
+            .alias(alias.name)
+            .into_iter()
+            .flatten()
+            .skip(1)
+            .map(|target| Alternate {
+                provider: target.provider.slug().to_owned(),
+                facts: AdmitFacts::Chat(facts.aimed_at(target.model)),
+            })
+            .collect()
     }
 
     /// Phase 4: the body rewrite the provider needs, decided before

@@ -99,6 +99,7 @@ async fn admit_at(
     let facts = RequestFacts::parse(BODY.as_bytes()).expect("facts");
     gate.admit(AdmitRequest {
         forwarded: false,
+        alternates: &[],
         request_id: id,
         identity: who,
         provider: garmr::provider::ANTHROPIC,

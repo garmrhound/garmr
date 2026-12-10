@@ -57,6 +57,7 @@ async fn admit(
     let facts = ChatFacts::parse(BODY.as_bytes()).expect("facts");
     gate.admit(AdmitRequest {
         forwarded: true,
+        alternates: &[],
         request_id: id,
         identity: who,
         provider: OPENAI,

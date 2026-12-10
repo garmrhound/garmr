@@ -56,6 +56,55 @@ pub struct AdmitRequest<'a> {
     /// `unlisted_models = "forward"` ([`crate::provider::Routed`]). Only
     /// such a request can be admitted unpriced ([`AdmitRequest::cost`]).
     pub forwarded: bool,
+    /// The other providers the request may go to, in order: an `[aliases]`
+    /// entry's targets after the first (5a slice 5, part 3b), empty for any
+    /// other request. Admission holds once, at the dearest of `provider`'s
+    /// reservation and each of these, so whichever answers the hold covers
+    /// it, and refuses if any of them can't be priced.
+    pub alternates: &'a [Alternate],
+}
+
+/// Another provider an alias's request may go to if the one before it
+/// fails before the first byte, and the request as that provider would get
+/// it (its facts aimed at the target's model).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Alternate {
+    /// The provider's slug: the request is priced from its book.
+    pub provider: String,
+    pub facts: AdmitFacts,
+}
+
+/// The dearest of a request's reservations, one per provider it may go to:
+/// what a strict hold takes, so it covers whichever provider answers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Dearest {
+    pub micros: Micros,
+    /// The estimate's input and output tokens, for token budgets.
+    pub tokens: u64,
+}
+
+impl Dearest {
+    /// The reservation of one costed target.
+    #[must_use]
+    pub fn of(costed: &estimate::Costed) -> Self {
+        Self {
+            micros: costed.amount,
+            tokens: costed
+                .estimate
+                .input_tokens
+                .saturating_add(costed.estimate.output_tokens),
+        }
+    }
+
+    /// The larger of each: dollars and tokens are held apart, so each is
+    /// the most any one target could take (never less than either alone).
+    #[must_use]
+    pub fn max(self, other: Self) -> Self {
+        Self {
+            micros: self.micros.max(other.micros),
+            tokens: self.tokens.max(other.tokens),
+        }
+    }
 }
 
 impl AdmitRequest<'_> {
@@ -88,6 +137,43 @@ impl AdmitRequest<'_> {
             unpriced: self.forwarded && !costed.model_listed,
             ..costed
         })
+    }
+
+    /// Each alternate sized and priced with its own provider's book,
+    /// found by `book` (`None`: that provider has none), in order.
+    /// An alternate is never forwarded: an alias's targets are models
+    /// their providers list.
+    ///
+    /// # Errors
+    /// [`AdmitError::NoPriceBook`] for an alternate whose provider has no
+    /// book, [`AdmitError::Unpriceable`] for one its book can't price.
+    pub fn cost_alternates<'b>(
+        &self,
+        book: impl Fn(&str) -> Option<&'b PriceBook>,
+        default_tool_uses: u64,
+    ) -> Result<Vec<estimate::Costed>, AdmitError> {
+        self.alternates
+            .iter()
+            .map(|alternate| {
+                let Some(prices) = book(&alternate.provider) else {
+                    tracing::warn!(
+                        provider = alternate.provider,
+                        "no price book for an alias target's provider"
+                    );
+                    return Err(AdmitError::NoPriceBook);
+                };
+                alternate
+                    .facts
+                    .cost(prices, self.body_len, self.started_at, default_tool_uses)
+                    .map_err(|unpriced| {
+                        tracing::warn!(
+                            reason = unpriced.as_str(),
+                            "cannot price an alias target's estimate"
+                        );
+                        AdmitError::Unpriceable
+                    })
+            })
+            .collect()
     }
 }
 
@@ -473,6 +559,13 @@ impl BudgetGate for AllowAll {
             );
             return Box::pin(std::future::ready(Err(AdmitError::NoPriceBook)));
         }
+        // One book: an alias target at another provider can't be priced.
+        let book = |provider: &str| {
+            (provider == self.prices.catalog().provider()).then_some(&*self.prices)
+        };
+        if let Err(error) = request.cost_alternates(book, self.default_tool_uses) {
+            return Box::pin(std::future::ready(Err(error)));
+        }
         let admitted = request
             .cost(&self.prices, self.default_tool_uses)
             .map(|costed| Admission {
@@ -625,6 +718,7 @@ mod tests {
         let admission = gate
             .admit(AdmitRequest {
                 forwarded: false,
+                alternates: &[],
                 request_id: &request_id,
                 identity: &identity,
                 provider: crate::provider::ANTHROPIC,
@@ -661,6 +755,7 @@ mod tests {
         let refused = gate
             .admit(AdmitRequest {
                 forwarded: false,
+                alternates: &[],
                 request_id: &request_id,
                 identity: &identity,
                 provider: "ollama",
@@ -759,6 +854,7 @@ mod tests {
             body_len,
             started_at: at,
             forwarded,
+            alternates: &[],
         }
         .cost(prices, 0)
         .expect("costed")

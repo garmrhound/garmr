@@ -2,8 +2,9 @@
 //! operator maps to `<provider>:<model>` targets is sent to its first
 //! target, with `model` set to the target's, and is held, priced, recorded
 //! and settled exactly as a request naming that target would be, and the
-//! record and the route's decision name the alias. Falling back to a later
-//! target is part 3. No real API is ever called.
+//! record and the route's decision name the alias. An alias with several
+//! targets is held at the dearest of them (part 3b, [`dearest_hold`]);
+//! falling back to a later target is part 3c. No real API is ever called.
 
 use crate::common;
 
@@ -601,4 +602,146 @@ async fn an_aliased_request_refused_at_admission_holds_nothing_and_names_alias_a
             ("admit", "refused", None),
         ]
     );
+}
+
+/// Part 3b: an alias with several targets is held once, at the dearest
+/// target's reservation, against the real in-memory gate (ephemeral mode's
+/// dev key, a strict $5 daily cap), and settles at the book of the target
+/// that answered, releasing the rest. Aliases of one name length each, so
+/// every body is the same size and only the targets differ.
+mod dearest_hold {
+    use super::*;
+    use crate::ephemeral::{DEV_KEY, budget, dev_gateway, send};
+
+    const EXTRA: &str = "\n---\nastr = [\"openai:gpt-6-astra\"]\nqwen = [\"vllm:qwen3\"]\n";
+
+    fn gateway(openai: &str, vllm: &str) -> axum::Router {
+        dev_gateway(
+            providers_with(openai, vllm, EXTRA),
+            &[("GARMR_DEV_KEY", DEV_KEY), ("GARMR_DEV_DAILY_USD", "5")],
+        )
+    }
+
+    fn post(path: &str, model: &str) -> Request<Body> {
+        Request::post(path)
+            .header(header::AUTHORIZATION, format!("Bearer {DEV_KEY}"))
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(asking_for(model).to_string()))
+            .unwrap()
+    }
+
+    fn usd(value: &Value) -> Micros {
+        Micros::parse_usd(value.as_str().expect("a decimal string")).expect("dollars")
+    }
+
+    async fn estimate(app: &axum::Router, model: &str) -> Value {
+        let (status, answer) = send(app, post("/garmr/v1/estimate/chat/completions", model)).await;
+        assert_eq!(status, StatusCode::OK, "{model}: {answer}");
+        assert_eq!(answer["admitted"], true, "{model}: {answer}");
+        answer
+    }
+
+    /// What the dev key has left today, from `GET /garmr/v1/budget`.
+    async fn remaining(app: &axum::Router) -> Micros {
+        let (status, answer) = send(app, budget(DEV_KEY)).await;
+        assert_eq!(status, StatusCode::OK, "{answer}");
+        usd(&answer["budgets"][0]["remaining_usd"])
+    }
+
+    #[tokio::test]
+    async fn an_alias_is_held_at_its_dearest_target_and_estimated_at_its_first() {
+        // Arrange: nothing is sent.
+        let (openai, vllm) = (untouched().await, untouched().await);
+        let app = gateway(&openai.uri(), &vllm.uri());
+
+        // Act
+        let chat = estimate(&app, "chat").await;
+        let first = estimate(&app, "qwen").await;
+        let dearest = estimate(&app, "astr").await;
+
+        // Assert: the hold is OpenAI's (the dearer), the estimate vLLM's
+        // (where the request goes); the dearer is dearer.
+        assert!(
+            usd(&dearest["hold"]["usd"]) > usd(&first["hold"]["usd"]),
+            "the test needs OpenAI dearer: {dearest} {first}"
+        );
+        assert_eq!(chat["hold"], dearest["hold"], "{chat}");
+        assert_eq!(chat["estimate"], first["estimate"], "{chat}");
+    }
+
+    #[tokio::test]
+    async fn an_alias_settles_at_the_target_that_answered_releasing_the_rest_of_its_hold() {
+        // Arrange: the same request twice, by the alias and by a pinned
+        // alias of its first target, each on a fresh gateway and vLLM.
+        let mut seen = Vec::new();
+        for model in ["chat", "qwen"] {
+            let vllm = openai_answering(completion("qwen3")).await;
+            let openai = untouched().await;
+            let app = gateway(&openai.uri(), &vllm.uri());
+            let limit = remaining(&app).await;
+            let held = usd(&estimate(&app, model).await["hold"]["usd"]);
+
+            // Act
+            let response = app
+                .clone()
+                .oneshot(post("/v1/chat/completions", model))
+                .await;
+            let response = response.unwrap();
+
+            // Assert (each): vLLM answered; the hold was the estimate's;
+            // what is spent afterwards is the settled cost alone.
+            assert_eq!(response.status(), StatusCode::OK, "{model}");
+            let headers = response.headers().clone();
+            let _ = text(response).await;
+            assert_eq!(headers["x-garmr-cost-basis"], "settled", "{model}");
+            let cost = usd(&Value::String(
+                headers["x-garmr-cost-usd"].to_str().unwrap().to_owned(),
+            ));
+            let left_while_held = usd(&Value::String(
+                headers["x-garmr-budget-remaining-usd"]
+                    .to_str()
+                    .unwrap()
+                    .to_owned(),
+            ));
+            assert_eq!(left_while_held, limit.checked_sub(held).unwrap(), "{model}");
+            let spent = limit.checked_sub(remaining(&app).await).unwrap();
+            assert_eq!(spent, cost, "{model}: settled, the rest released");
+            seen.push((held, cost));
+        }
+
+        // Assert: the alias held more (OpenAI's reservation) but cost
+        // exactly what vLLM's answer costs by vLLM's book.
+        let ((alias_held, alias_cost), (first_held, first_cost)) = (seen[0], seen[1]);
+        assert!(alias_held > first_held, "{alias_held} vs {first_held}");
+        assert_eq!(alias_cost, first_cost);
+        assert!(alias_cost > Micros::ZERO);
+    }
+
+    #[tokio::test]
+    async fn an_alias_whose_dearest_target_would_pass_the_cap_is_refused_and_nothing_is_sent() {
+        // Arrange: a daily cap between the first target's hold and the
+        // dearest's.
+        let (openai, vllm) = (untouched().await, untouched().await);
+        let probe = gateway(&openai.uri(), &vllm.uri());
+        let first = usd(&estimate(&probe, "qwen").await["hold"]["usd"]);
+        let dearest = usd(&estimate(&probe, "astr").await["hold"]["usd"]);
+        let cap = Micros::new((first.get() + dearest.get()) / 2).to_string();
+        let app = dev_gateway(
+            providers_with(&openai.uri(), &vllm.uri(), EXTRA),
+            &[("GARMR_DEV_KEY", DEV_KEY), ("GARMR_DEV_DAILY_USD", &cap)],
+        );
+
+        // Act
+        let first_alone = estimate(&app, "qwen").await;
+        let (status, answer) = send(&app, post("/v1/chat/completions", "chat")).await;
+
+        // Assert: its first target alone would fit; the alias does not,
+        // and neither provider is called (the mocks check).
+        assert_eq!(first_alone["admitted"], true);
+        assert_eq!(status, StatusCode::FORBIDDEN, "{answer}");
+        assert_eq!(
+            answer["error"]["garmr"]["reason"], "budget_exhausted",
+            "{answer}"
+        );
+    }
 }

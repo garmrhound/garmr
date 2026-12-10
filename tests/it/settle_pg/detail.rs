@@ -72,6 +72,7 @@ async fn admit_chat(gate: &PgBudgetGate, who: &Identity, id: &RequestId, model: 
     let facts = ChatFacts::parse(body.as_bytes()).expect("facts");
     gate.admit(AdmitRequest {
         forwarded: false,
+        alternates: &[],
         request_id: id,
         identity: who,
         provider: OLLAMA,

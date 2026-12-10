@@ -50,7 +50,7 @@ use self::{
 use crate::{
     AppState,
     budget::{
-        AdmitFacts, AdmitRequest, BudgetGate, BudgetView,
+        AdmitFacts, AdmitRequest, Alternate, BudgetGate, BudgetView,
         headers::{Cost, cost_headers, refusal_headers, view_headers},
     },
     error::{ErrorShape, GatewayError, REASON_HEADER, ReasonCode, reason_header},
@@ -125,6 +125,7 @@ impl<'a> Exchange<'a> {
         &self,
         recorder: UsageRecorder,
         facts: AdmitFacts,
+        alternates: Vec<Alternate>,
         body_len: usize,
         forwarded: bool,
     ) -> Result<(UsageRecorder, BudgetView), Box<Response>> {
@@ -135,6 +136,7 @@ impl<'a> Exchange<'a> {
             identity: Arc::clone(&self.identity),
             provider: self.provider.slug().to_owned(),
             facts,
+            alternates,
             body_len,
             started_at: self.started_at,
             forwarded,
@@ -379,6 +381,8 @@ struct AdmissionTask {
     /// The slug of the provider the request goes to.
     provider: String,
     facts: AdmitFacts,
+    /// An alias's later targets, held for too ([`AdmitRequest::alternates`]).
+    alternates: Vec<Alternate>,
     body_len: usize,
     started_at: UtcDateTime,
     /// Routed only because its provider forwards unlisted models.
@@ -409,6 +413,7 @@ impl AdmissionTask {
                     .gate
                     .admit(AdmitRequest {
                         forwarded: self.forwarded,
+                        alternates: &self.alternates,
                         request_id: &self.request_id,
                         identity: &self.identity,
                         provider: &self.provider,

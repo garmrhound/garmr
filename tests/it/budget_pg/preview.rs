@@ -17,6 +17,7 @@ async fn preview(
     gate.preview(
         AdmitRequest {
             forwarded: false,
+            alternates: &[],
             request_id: &RequestId::generate(),
             identity: who,
             provider: garmr::provider::ANTHROPIC,

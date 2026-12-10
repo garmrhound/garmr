@@ -347,7 +347,7 @@ sequenceDiagram
     B->>Rec: finish_body(report): usage, the usage chunk passed through
 ```
 
-A name in the config's `[aliases]` goes to its first target with `model` replaced by the target's, and from routing on is a request for that model: admitted, rewritten, recorded and settled as one (5a slice 5; falling back to the next target before the first byte comes in part 3). A model no provider lists is a 404 unless one provider sets `unlisted_models = "forward"`; then it goes there, and if nothing prices it, it is held on tokens only and settles at its real tokens and $0, flagged `unpriced`. The rules, and how they compose with `on_unpriced_model`, are in [usage accounting](usage-accounting.md#forwarded-unlisted-models).
+A name in the config's `[aliases]` goes to its first target with `model` replaced by the target's, and from routing on is a request for that model: admitted, rewritten, recorded and settled as one (5a slice 5). An alias with several targets is held at the dearest of their reservations, each priced by its own provider's book, so the hold covers whichever answers (part 3b); falling back to the next target before the first byte comes in part 3c. A model no provider lists is a 404 unless one provider sets `unlisted_models = "forward"`; then it goes there, and if nothing prices it, it is held on tokens only and settles at its real tokens and $0, flagged `unpriced`. The rules, and how they compose with `on_unpriced_model`, are in [usage accounting](usage-accounting.md#forwarded-unlisted-models).
 
 ## Status codes at a glance
 

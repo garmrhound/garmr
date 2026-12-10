@@ -57,8 +57,8 @@ catalog = "anthropic"
 # Model aliases: a name clients send, mapped to one to four targets, each
 # "<provider slug>:<model>" that provider lists (openai_chat providers only).
 # A request for the alias goes to the first target with model set to the
-# target's, and is priced and recorded as that model. One target is a pinned
-# alias. An alias may not reuse a name a provider lists.
+# target's, and is priced and recorded as that model. With several targets
+# the hold is the dearest target's. One target is a pinned alias. An alias may not reuse a name a provider lists.
 # [aliases]
 # chat = ["ollama:llama3.1:latest"]
 
