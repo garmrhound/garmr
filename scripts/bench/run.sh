@@ -143,7 +143,12 @@ load_averages() {
 
 echo "== building garmr (release)"
 # shellcheck disable=SC2086 # BENCH_BUILD_FLAGS is a list of flags
-cargo build --release --locked ${BENCH_BUILD_FLAGS:-} --bin garmr >/dev/null 2>&1 || fail "cargo build --release failed"
+# The checkout's own commit, passed in so `garmr version` names what was
+# measured: build.rs's git fallback can keep a stale stamp when a packed
+# branch ref moves. A GARMR_GIT_COMMIT already set wins.
+GARMR_GIT_COMMIT="${GARMR_GIT_COMMIT:-$(git rev-parse HEAD 2>/dev/null || true)}" \
+  cargo build --release --locked ${BENCH_BUILD_FLAGS:-} --bin garmr >/dev/null 2>&1 \
+  || fail "cargo build --release failed"
 garmr="$root/target/release/garmr"
 
 echo "== starting the stub upstream"
