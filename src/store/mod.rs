@@ -48,6 +48,8 @@ pub use reaper::{
     ReaperTiming, ensure_index,
 };
 pub use refresh::{RefreshTiming, Refresher};
+#[cfg(feature = "failpoints")]
+pub use resync::ended_transactions;
 pub use resync::{ResyncError, ResyncHandle, STALE_AFTER, SpendResync};
 pub use timing::{GateTiming, WriterTiming};
 pub use two_zone::TwoZone;

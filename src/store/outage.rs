@@ -71,6 +71,15 @@ use crate::{
 /// The smallest buffer: one strict request's hold and settlement.
 pub const MIN_OUTAGE_BUFFER: usize = 2;
 
+/// The most unanswered holds kept ([`Outage::hold_unanswered`]). Each
+/// resync that replaces the copy asks Postgres about every one and forgets
+/// those whose transaction ended, so the list normally holds only the last
+/// interval's or so. Past the cap the oldest leaves first, logged: an
+/// under-count of one hold if its transaction has still not ended (a
+/// `COMMIT` stuck waiting on a synchronous standby, or more than this many
+/// unknown outcomes while resyncs fail).
+pub(super) const MAX_UNANSWERED_HOLDS: usize = 1024;
+
 /// Whether Postgres is serving budget checks.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Health {
@@ -187,12 +196,23 @@ struct Inner {
     /// ([`Outage::hold_unanswered`]), by request ID: Postgres may or may
     /// not have them, so each read adds them again on top, until the
     /// request's buffered hold is replayed ([`Outage::hold_written`]), its
-    /// settlement commits, or their periods end.
-    unanswered: HashMap<String, Uncommitted>,
+    /// settlement commits, the resync finds its transaction ended
+    /// ([`Outage::transactions_ended`]), or their periods end. At most
+    /// [`MAX_UNANSWERED_HOLDS`].
+    unanswered: HashMap<String, Unanswered>,
     next_hold: u64,
     /// How many times a resync has replaced the copy: a change committed
     /// before a replace may already be in it ([`Outage::counted_since`]).
     replaced: u64,
+}
+
+/// A strict hold whose commit nobody could confirm.
+struct Unanswered {
+    hold: Uncommitted,
+    /// The reservation's transaction ID, as `pg_current_xact_id()` gave it.
+    xact: String,
+    /// Order of arrival, so the oldest leaves first at the cap.
+    seq: u64,
 }
 
 /// A strict hold counted in memory before its commit is answered.
@@ -584,19 +604,67 @@ impl Outage {
         HoldTicket(ticket)
     }
 
-    /// Nobody can say whether request `request_id`'s hold committed: it
-    /// may still commit after any later read, so every resync adds it again
-    /// until its buffered hold is replayed or its settlement commits
-    /// ([`Self::hold_written`]), or, if neither comes (refused under
-    /// `block`, refused from memory under `allow`, or a commit that timed
-    /// out while the store stayed up), until its periods end: at most the
-    /// month. Over-counted until then, as `docs/limitations.md` says of
-    /// such a hold.
-    pub(super) fn hold_unanswered(&self, ticket: HoldTicket, request_id: &str) {
+    /// Nobody can say whether request `request_id`'s hold, in transaction
+    /// `xact`, committed: it may still commit after any later read, so
+    /// every resync adds it again until its buffered hold is replayed or
+    /// its settlement commits ([`Self::hold_written`]), or the resync finds
+    /// its transaction ended ([`Self::transactions_ended`]; within seconds,
+    /// as `idle_in_transaction_session_timeout` ends one whose `COMMIT`
+    /// never arrives), or its periods end. At most
+    /// [`MAX_UNANSWERED_HOLDS`] are kept; past that the oldest leaves.
+    pub(super) fn hold_unanswered(&self, ticket: HoldTicket, request_id: &str, xact: &str) {
         let mut inner = self.lock();
-        if let Some(hold) = inner.uncommitted.remove(&ticket.0) {
-            inner.unanswered.insert(request_id.to_owned(), hold);
+        let Some(hold) = inner.uncommitted.remove(&ticket.0) else {
+            return;
+        };
+        if inner.unanswered.len() >= MAX_UNANSWERED_HOLDS
+            && !inner.unanswered.contains_key(request_id)
+        {
+            let oldest = inner
+                .unanswered
+                .iter()
+                .min_by_key(|(_, held)| held.seq)
+                .map(|(id, _)| id.clone());
+            if let Some(oldest) = oldest {
+                inner.unanswered.remove(&oldest);
+                tracing::warn!(
+                    "too many budget holds with an unanswered commit; the oldest is no longer \
+                     counted again on each resync"
+                );
+            }
         }
+        let seq = inner.next_hold;
+        inner.next_hold = inner.next_hold.wrapping_add(1);
+        inner.unanswered.insert(
+            request_id.to_owned(),
+            Unanswered {
+                hold,
+                xact: xact.to_owned(),
+                seq,
+            },
+        );
+    }
+
+    /// The transactions of the holds whose commit is still unanswered, for
+    /// the resync to ask Postgres about.
+    pub(super) fn unanswered_transactions(&self) -> Vec<String> {
+        self.lock()
+            .unanswered
+            .values()
+            .map(|held| held.xact.clone())
+            .collect()
+    }
+
+    /// Postgres says these transactions ended, committed or rolled back:
+    /// a read begun after now sees what they left, so their holds are no
+    /// longer added on top.
+    pub(super) fn transactions_ended(&self, ended: &[String]) {
+        if ended.is_empty() {
+            return;
+        }
+        self.lock()
+            .unanswered
+            .retain(|_, held| !ended.contains(&held.xact));
     }
 
     /// Request `request_id`'s hold is in Postgres for sure (its replay
@@ -652,7 +720,8 @@ impl Outage {
         // Holds counted before the read whose commit may land after it, or
         // may have landed unseen.
         let during = resync.during_read.insert(HashMap::new());
-        for hold in inner.uncommitted.values().chain(inner.unanswered.values()) {
+        let unanswered = inner.unanswered.values().map(|held| &held.hold);
+        for hold in inner.uncommitted.values().chain(unanswered) {
             keep_increase(during, &hold.counters, hold.micros, hold.tokens);
         }
         true
@@ -687,17 +756,27 @@ impl Outage {
             return false;
         }
         inner.mirror.replace(starts, spent);
-        for (key, change) in during {
-            inner.mirror.add_to(key, change.micros, change.tokens);
+        // Only counters the read replaced: any other already holds every
+        // change (adding it again would count it twice, each read).
+        for ((subject, period, start), change) in during {
+            if start == starts.get(period) {
+                inner
+                    .mirror
+                    .add_to((subject, period, start), change.micros, change.tokens);
+            }
         }
         inner.replaced = inner.replaced.wrapping_add(1);
-        // An unanswered hold whose periods have all ended counts against
-        // nothing a request checks.
-        inner.unanswered.retain(|_, hold| {
-            hold.counters
+        // A hold whose periods have all ended counts against nothing a
+        // request checks; one with any period still current is kept.
+        let current = |counters: &[CounterKey]| {
+            counters
                 .iter()
                 .any(|&(_, period, start)| start >= starts.get(period))
-        });
+        };
+        inner
+            .unanswered
+            .retain(|_, held| current(&held.hold.counters));
+        inner.uncommitted.retain(|_, hold| current(&hold.counters));
         if let Some(resync) = inner.resync.as_mut() {
             resync.last = resync.read_began.take().or_else(|| Some(Instant::now()));
             resync.last_at = resync
@@ -1855,10 +1934,122 @@ mod tests {
     }
 
     /// A strict hold of 7 whose reservation's commit nobody could confirm,
-    /// for request `request_id` (the gate's `Outcome::Unknown`).
+    /// for request `request_id` (the gate's `Outcome::Unknown`), in a
+    /// transaction named after the request.
     fn unanswered_hold(outage: &Outage, request_id: &str) {
         let hold = outage.count_hold(&counters(), 7, 0);
-        outage.hold_unanswered(hold, request_id);
+        outage.hold_unanswered(hold, request_id, &format!("xact-{request_id}"));
+    }
+
+    #[test]
+    fn an_unanswered_hold_whose_transaction_ended_is_no_longer_added_on_top() {
+        // Arrange: the resync asked Postgres, and the transaction is over
+        // (committed or rolled back): the next read sees Postgres's truth.
+        let outage = Outage::new(8);
+        outage.start_resync(Duration::from_secs(60));
+        unanswered_hold(&outage, "req-1");
+        unanswered_hold(&outage, "req-2");
+        let asked = outage.unanswered_transactions();
+
+        // Act: req-1's transaction ended; req-2's is still in progress.
+        outage.transactions_ended(&["xact-req-1".to_owned()]);
+        outage.begin_resync_read();
+        outage.finish_resync_read(PeriodStarts::at(AT), [alice_daily(50)]);
+
+        // Assert: only req-2's hold is still added on top.
+        let mut asked = asked;
+        asked.sort();
+        assert_eq!(
+            asked,
+            vec!["xact-req-1".to_owned(), "xact-req-2".to_owned()]
+        );
+        assert_eq!(daily_spent(&outage), 57);
+        assert_eq!(
+            outage.unanswered_transactions(),
+            vec!["xact-req-2".to_owned()]
+        );
+    }
+
+    #[test]
+    fn the_unanswered_holds_are_capped_and_the_oldest_leaves_first() {
+        // Arrange
+        let outage = Outage::new(8);
+        for n in 0..=MAX_UNANSWERED_HOLDS {
+            unanswered_hold(&outage, &format!("req-{n}"));
+        }
+
+        // Act
+        let kept = outage.unanswered_transactions();
+
+        // Assert: never more than the cap, and the first one went.
+        assert_eq!(kept.len(), MAX_UNANSWERED_HOLDS);
+        assert!(!kept.contains(&"xact-req-0".to_owned()));
+        assert!(kept.contains(&format!("xact-req-{MAX_UNANSWERED_HOLDS}")));
+    }
+
+    #[test]
+    fn an_unanswered_hold_is_kept_while_any_of_its_periods_is_current() {
+        // Arrange: a hold from yesterday; today's read has a new day but the
+        // same week and month.
+        let outage = Outage::new(8);
+        outage.start_resync(Duration::from_secs(60));
+        unanswered_hold(&outage, "req-1");
+        let next_day = PeriodStarts::at(utc_datetime!(2026-11-07 12:00));
+        assert_eq!(
+            next_day.get(Period::Monthly),
+            PeriodStarts::at(AT).get(Period::Monthly)
+        );
+
+        // Act
+        outage.begin_resync_read();
+        outage.finish_resync_read(next_day, std::iter::empty());
+
+        // Assert: still kept, as the month's counters still see it.
+        assert_eq!(
+            outage.unanswered_transactions(),
+            vec!["xact-req-1".to_owned()]
+        );
+    }
+
+    #[test]
+    fn a_read_adds_holds_again_only_under_the_periods_it_replaced() {
+        // Arrange: a hold from yesterday whose commit is unanswered; today's
+        // read replaces today's counters only.
+        let outage = Outage::new(8);
+        outage.start_resync(Duration::from_secs(60));
+        unanswered_hold(&outage, "req-1");
+        let yesterday = (
+            alice().membership_id,
+            Period::Daily,
+            PeriodStarts::at(AT).get(Period::Daily),
+        );
+        let next_day = PeriodStarts::at(utc_datetime!(2026-11-07 12:00));
+
+        // Act: two reads.
+        for _ in 0..2 {
+            outage.begin_resync_read();
+            outage.finish_resync_read(next_day, std::iter::empty());
+        }
+
+        // Assert: yesterday's counter, which no read replaced, keeps the
+        // hold once, not once more per read.
+        assert_eq!(outage.lock().mirror.get(&yesterday).micros, 7);
+    }
+
+    #[test]
+    fn an_uncommitted_hold_is_forgotten_once_its_periods_have_ended() {
+        // Arrange: a ticket never settled (a bug, or a task gone).
+        let outage = Outage::new(8);
+        outage.start_resync(Duration::from_secs(60));
+        let _lost = outage.count_hold(&counters(), 7, 0);
+        let next_month = PeriodStarts::at(utc_datetime!(2026-12-02 12:00));
+
+        // Act
+        outage.begin_resync_read();
+        outage.finish_resync_read(next_month, std::iter::empty());
+
+        // Assert: nothing left to add on later reads.
+        assert!(outage.lock().uncommitted.is_empty());
     }
 
     #[test]
