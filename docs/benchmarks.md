@@ -80,6 +80,19 @@ Commit the folder with a README beside the raw files: the two commits, the machi
 
 Every result on this page is the default path, `database.two_zone_strict` off (each hard-cap request reserved in Postgres), except the rows labelled **with two_zone_strict on**.
 
+### Decision storage (5a slice 5): what turning it on costs
+
+Decision storage (`[database] decision_retention_days` above 0, with `[admin]`) is off by default because storing each request's decisions costs latency in durable mode. Measured on the 2-core sandbox, sixteen interleaved pairs against main (276a28c), overhead p99 medians:
+
+| cell | format | main | storage on (755ba3c) | storage off, the default (b4aa2da) |
+|---|---|---|---|---|
+| durable/strict | messages | 11.13 / 12.82 ms | 12.17 ms (+1.04) | 12.86 ms (+0.04) |
+| durable/strict | chat | 11.63 / 12.79 ms | 12.10 ms (+0.47) | 12.37 ms (-0.42) |
+| durable/loose | messages | 2.89 / 3.08 ms | 3.41 ms (+0.52) | 3.41 ms (+0.33) |
+| durable/loose | chat | 2.95 / 3.19 ms | 3.36 ms (+0.41) | 3.29 ms (+0.10) |
+
+Main's two figures are from each comparison's own base runs (the storage-on one first); each change is against its own base. The ephemeral cells store nothing in either case and are within the bar in both. With storage on, the insert's CPU shares two cores with Postgres, the stub and the load client; a machine with Postgres on its own host has not been measured. Raw results and full tables: [`runs/2026-12-10-slice5-batched/`](benchmarks/runs/2026-12-10-slice5-batched/README.md) (storage on) and [`runs/2026-12-10-slice5-default-off/`](benchmarks/runs/2026-12-10-slice5-default-off/README.md) (storage off, where durable/loose messages misses the 0.25 ms floor by 0.08 ms).
+
 Every durable result on this page was taken before 5a slice 5, so none of them stored decision records: the bench's durable gateway serves `[admin]` only from that slice on (see Method), and its runs print how many records they stored. Compare a later durable result with these knowing that.
 
 ### 2026-12-01, 2-core cloud machine, both modes, five runs
