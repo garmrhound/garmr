@@ -16,8 +16,8 @@ use garmr::{
     cli::{self, Command, USAGE, parse_args},
     config::{
         AdminConfig, CONFIG_PATH_ENV, Config, ConfigLocation, DATABASE_URL_ENV,
-        DEFAULT_CONFIG_PATH, DEPRECATED_CONFIG_PATH_ENV, DatabaseConfig, MetricsConfig,
-        StoreConfig, probe_default_file,
+        DEFAULT_CONFIG_PATH, DEPRECATED_CONFIG_PATH_ENV, DatabaseConfig, DecisionStorage,
+        MetricsConfig, StoreConfig, probe_default_file,
     },
     control::{
         ControlCache, ControlSnapshot,
@@ -272,6 +272,7 @@ async fn run_durable(
             config.metrics.as_ref().map(|m| m.listen_addr),
         ),
         two_zone_strict: Some(two_zone.is_some()),
+        decisions: Some(DecisionStorage::of(database, config.admin.is_some())),
     };
 
     let (sink, writer) = ledger(
@@ -282,7 +283,9 @@ async fn run_durable(
     // Each request's decisions for the admin lookup: only with the admin
     // API to read them and a retention above 0; best-effort, on a queue,
     // task and connection of their own, never the ledger's.
-    let decisions = (config.admin.is_some() && database.decision_retention_days > 0)
+    let decision_storage = DecisionStorage::of(database, config.admin.is_some());
+    let decisions = decision_storage
+        .is_on()
         .then(|| decision_store(&store, DECISION_QUEUE_ENTRIES, metrics.clone()));
     let (decision_sink, decision_writer) = match decisions {
         Some((sink, writer)) => (Some(Arc::new(sink) as Arc<dyn Consumer>), Some(writer)),
@@ -400,6 +403,7 @@ async fn run_ephemeral(config: &Config, providers: Arc<Providers>) -> anyhow::Re
             config.metrics.as_ref().map(|m| m.listen_addr),
         ),
         two_zone_strict: None,
+        decisions: None,
     };
 
     let sink = outbox(Arc::new(sink), metrics.as_ref(), &providers, None);

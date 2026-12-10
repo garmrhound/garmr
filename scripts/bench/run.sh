@@ -24,6 +24,9 @@
 #   BENCH_TWO_ZONE    1: durable runs set [database] two_zone_strict, so
 #                     strict admits from memory within its claims; the
 #                     label gains /two-zone                     [0]
+#   BENCH_DECISION_DAYS durable runs set [database] decision_retention_days,
+#                     so each request's decisions are stored (off, 0, by
+#                     default); empty leaves the default            []
 #   BENCH_OUT         where the JSON lines go [target/bench/results-<time>.jsonl]
 #                     (each run's gateway log is kept beside it)
 #   BENCH_BUILD_FLAGS extra flags for the release build, such as
@@ -51,6 +54,9 @@ ROUNDS="${BENCH_ROUNDS:-3}"
 DELAY_MS="${BENCH_DELAY_MS:-0}"
 TWO_ZONE="${BENCH_TWO_ZONE:-0}"
 case "$TWO_ZONE" in 0 | 1) ;; *) echo "FAIL: BENCH_TWO_ZONE is 0 or 1" >&2; exit 1 ;; esac
+DECISION_DAYS="${BENCH_DECISION_DAYS:-}"
+[[ -z "$DECISION_DAYS" || "$DECISION_DAYS" =~ ^[0-9]{1,2}$ ]] \
+  || { echo "FAIL: BENCH_DECISION_DAYS is empty or a whole number from 0 to 90" >&2; exit 1; }
 mkdir -p target/bench
 OUT="${BENCH_OUT:-target/bench/results-$(date +%Y%m%dT%H%M%S).jsonl}"
 : >"$OUT"
@@ -236,14 +242,17 @@ base_url = "$stub/v1"
 catalog = "openai"
 EOF
   # Durable mode reads the seed from the config, ephemeral from GARMR_SEED_FILE.
-  # Durable mode also serves the admin API, so each request's decisions are
-  # stored (decision_retention_days defaults to 7): the request path a
-  # production gateway with [admin] runs (5a slice 5's acceptance).
+  # Durable mode also serves the admin API, as a production gateway with
+  # [admin] does. Decision storage is off by default (decision_retention_days
+  # 0); BENCH_DECISION_DAYS above 0 turns it on, to measure what it costs.
   if [[ "$2" == durable ]]; then
     printf '\n[admin]\nlisten_addr = "127.0.0.1:%s"\n' "$(free_port)" >>"$work/garmr.toml"
     printf '\n[database]\nseed_file = "%s"\n' "$work/seed.toml" >>"$work/garmr.toml"
     if [[ "$TWO_ZONE" == 1 ]]; then
       printf 'two_zone_strict = true\n' >>"$work/garmr.toml"
+    fi
+    if [[ -n "$DECISION_DAYS" ]]; then
+      printf 'decision_retention_days = %s\n' "$DECISION_DAYS" >>"$work/garmr.toml"
     fi
   fi
 }

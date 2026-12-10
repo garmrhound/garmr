@@ -1,6 +1,6 @@
 //! `main`'s wiring of the decision store (5a slice 5), in the real binary:
 //! records are stored only in durable mode with `[admin]` and
-//! `decision_retention_days` above 0, and a SIGTERM straight after a
+//! `decision_retention_days` above 0 (0 by default), and a SIGTERM straight after a
 //! request still stores that request's record, because `main` runs
 //! `DecisionWriter::finish` in the shutdown flush (dropping the writer
 //! instead would lose what it had queued).
@@ -22,12 +22,13 @@ const ADMIN_TOKEN: &str = "stub-test-admin-token-0123456789abcdef";
 
 /// How the gateway's `[admin]` and retention are set for one run.
 enum Store {
-    /// `[admin]` and the default retention: decisions stored.
+    /// `[admin]` and `decision_retention_days = 7`: decisions stored.
     On,
-    /// No `[admin]` section: nothing serves the lookup, so nothing stored.
+    /// A retention but no `[admin]` section: nothing serves the lookup, so
+    /// nothing stored.
     NoAdmin,
-    /// `[admin]` with `decision_retention_days = 0`: storing turned off.
-    RetentionZero,
+    /// `[admin]` and no retention set: storing is off by default.
+    Default,
 }
 
 /// Runs the real binary against the stub as `store` says, sends one
@@ -42,8 +43,8 @@ async fn one_request_then_sigterm(pool: &PgPool, store: Store) -> (String, i64, 
     let config = write_config(&dir, stub_port, gateway_port, &seed(&key));
     let mut text = std::fs::read_to_string(&config).expect("config");
     // `write_config` ends inside `[database]`, so its keys go first.
-    if matches!(store, Store::RetentionZero) {
-        text.push_str("decision_retention_days = 0\n");
+    if !matches!(store, Store::Default) {
+        text.push_str("decision_retention_days = 7\n");
     }
     if !matches!(store, Store::NoAdmin) {
         let admin_port = free_port();
@@ -136,14 +137,14 @@ async fn without_an_admin_section_the_real_binary_stores_no_decision_records(poo
 }
 
 #[sqlx::test]
-async fn with_retention_zero_the_real_binary_stores_no_decision_records(pool: PgPool) {
+async fn by_default_the_real_binary_stores_no_decision_records(pool: PgPool) {
     if !python3_available() {
         return;
     }
     // Arrange, Act
-    let (request_id, stored, settled) = one_request_then_sigterm(&pool, Store::RetentionZero).await;
+    let (request_id, stored, settled) = one_request_then_sigterm(&pool, Store::Default).await;
 
     // Assert
-    assert_eq!(stored, 0, "{request_id} stored with retention 0");
+    assert_eq!(stored, 0, "{request_id} stored with storage off by default");
     assert_eq!(settled, 1, "the request still settled");
 }

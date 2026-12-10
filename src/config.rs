@@ -14,7 +14,7 @@ use url::Url;
 
 use self::database::{FileDatabase, validate_database};
 pub use self::{
-    database::DatabaseConfig,
+    database::{DatabaseConfig, DecisionStorage},
     providers::{ModelConfig, ProviderConfig},
 };
 use crate::{
@@ -187,6 +187,13 @@ impl Config {
             StoreConfig::Ephemeral => None,
             StoreConfig::Durable(database) => Some(database),
         }
+    }
+
+    /// Whether this gateway stores decision records, in durable mode.
+    #[must_use]
+    pub fn decision_storage(&self) -> Option<DecisionStorage> {
+        self.database()
+            .map(|database| DecisionStorage::of(database, self.admin.is_some()))
     }
 }
 

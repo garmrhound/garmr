@@ -149,7 +149,7 @@ fn database_settings_override_defaults() {
 }
 
 #[test]
-fn decision_records_are_kept_seven_days_unless_set_and_zero_keeps_none() {
+fn decision_storage_is_off_by_default_and_on_when_a_retention_is_set() {
     // Arrange
     let default = config_toml("[database]\n");
     let off = config_toml("[database]\ndecision_retention_days = 0\n");
@@ -159,8 +159,32 @@ fn decision_records_are_kept_seven_days_unless_set_and_zero_keeps_none() {
     let off = Config::parse(&off, env_with_secrets).unwrap();
 
     // Assert
-    assert_eq!(default.database().unwrap().decision_retention_days, 7);
+    assert_eq!(default.database().unwrap().decision_retention_days, 0);
     assert_eq!(off.database().unwrap().decision_retention_days, 0);
+    assert_eq!(default.decision_storage(), Some(DecisionStorage::Off));
+}
+
+#[test]
+fn decisions_are_stored_only_with_admin_and_a_retention_above_zero() {
+    // Arrange
+    let seven = config_toml("[database]\ndecision_retention_days = 7\n");
+    let zero = config_toml("[database]\ndecision_retention_days = 0\n");
+    let seven = Config::parse(&seven, env_with_secrets).unwrap();
+    let zero = Config::parse(&zero, env_with_secrets).unwrap();
+    let (seven, zero) = (seven.database().unwrap(), zero.database().unwrap());
+
+    // Act
+    let on = DecisionStorage::of(seven, true);
+    let no_admin = DecisionStorage::of(seven, false);
+    let off = DecisionStorage::of(zero, true);
+
+    // Assert
+    assert_eq!(on, DecisionStorage::On { days: 7 });
+    assert!(on.is_on());
+    assert_eq!(no_admin, DecisionStorage::NoAdmin);
+    assert!(!no_admin.is_on());
+    assert_eq!(off, DecisionStorage::Off);
+    assert!(!off.is_on());
 }
 
 #[test]

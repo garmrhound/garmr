@@ -21,7 +21,8 @@ use crate::{
     alias::Deprecation,
     config::{
         CONFIG_PATH_ENV, Config, ConfigError, ConfigLocation, DATABASE_URL_ENV,
-        DEPRECATED_CONFIG_PATH_ENV, DatabaseConfig, StoreConfig, probe_default_file,
+        DEPRECATED_CONFIG_PATH_ENV, DatabaseConfig, DecisionStorage, StoreConfig,
+        probe_default_file,
     },
     control::dev::{self, EphemeralSource},
     provider::{Provider, Providers, WireFormat},
@@ -157,13 +158,14 @@ fn store_and_keys(
     env: &impl Fn(&str) -> Option<String>,
 ) -> anyhow::Result<StoreSummary> {
     match &config.store {
-        StoreConfig::Durable(database) => durable_store(database, env),
+        StoreConfig::Durable(database) => durable_store(database, config.admin.is_some(), env),
         StoreConfig::Ephemeral => ephemeral_store(providers, env),
     }
 }
 
 fn durable_store(
     database: &DatabaseConfig,
+    admin: bool,
     env: &impl Fn(&str) -> Option<String>,
 ) -> anyhow::Result<StoreSummary> {
     dev::refuse_in_durable_mode(env).context("invalid configuration")?;
@@ -173,6 +175,8 @@ fn durable_store(
     } else {
         "; two_zone_strict off: the hard cap reserves every request in Postgres"
     });
+    mode.push_str("; ");
+    mode.push_str(&DecisionStorage::of(database, admin).describe());
     let Some(path) = &database.seed_file else {
         return Ok(StoreSummary {
             mode,

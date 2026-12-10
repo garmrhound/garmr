@@ -131,11 +131,14 @@ catalog = "anthropic"
 # spend_resync_interval_ms of 1000 or more.
 # two_zone_strict = false
 # Days each request's per-phase decisions are kept for the admin API's
-# request lookup (0 to 90). Stored only with [admin] set, best-effort, never
-# in the ledger's way. 0 stores no new records and deletes none, so it never
-# deletes another gateway's: records already stored stay until a gateway with
-# retention above 0 expires them, or you run TRUNCATE request_decisions.
-# decision_retention_days = 7
+# request lookup, GET /admin/v1/requests/{id} (0 to 90). Off (0) by default:
+# with it on, durable mode's overhead p99 rises by up to about 1 ms on a
+# 2-core bench (docs/benchmarks.md). Set it (7 is a good start) to turn
+# storage on. Stored only with [admin] set, best-effort, never in the
+# ledger's way. 0 stores no new records and deletes none, so it never
+# deletes another gateway's: records already stored stay until a gateway
+# with retention above 0 expires them, or you run TRUNCATE request_decisions.
+# decision_retention_days = 0
 # Settlements (the real cost of finished requests) waiting to be written
 # (64 to 1000000; about 1 KB each). Requests in flight count against it too:
 # past three quarters, new requests get 503 until the writer catches up, so
