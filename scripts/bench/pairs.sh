@@ -30,6 +30,11 @@
 # OUT_DIR must hold no results yet: a folder with order.txt or any <side>-*
 # file is refused before anything runs, so two sets are never mixed.
 #
+# Each run's output must name the commit its checkout is at (run.sh's
+# "garmr: <version>, commit <commit>" line, from `garmr version`): a side
+# whose binary names another commit, or none, was not the code its checkout
+# holds, so the set stops there, says so in order.txt and exits 1.
+#
 # Exit 0 when every run exited 0 or 2 (a missed absolute target is reported in
 # the run's output, not here), 1 otherwise or on bad usage.
 set -euo pipefail
@@ -64,6 +69,15 @@ SETTLE_LOAD="${BENCH_SETTLE_LOAD-$(awk -v c="$cores" 'BEGIN { print c / 2 }')}"
 forward="${BENCH_STRATEGIES:-strict loose}"
 reverse="$(echo "$forward" | awk '{ for (i = NF; i > 0; i--) printf "%s%s", $i, (i > 1 ? " " : "") }')"
 
+# The commit a side's checkout is at, as `garmr version` prints it (12 hex
+# digits), or "unknown" outside git.
+checkout_commit() { git -C "$1" rev-parse --short=12 HEAD 2>/dev/null || echo unknown; }
+
+# The commit a run's output says its binary was built from, or "unknown".
+measured_commit() {
+  sed -n 's/^garmr: .*, commit \([0-9a-f]*\)$/\1/p' "$1" | tail -1 | grep . || echo unknown
+}
+
 load1() { uptime | sed 's/.*load average[s]*: //' | cut -d, -f1 | tr -d ' '; }
 
 settle() {
@@ -80,8 +94,7 @@ settle() {
 failed=0
 {
   # Commits, not paths: the folder is committed, and a path can name a person.
-  echo "pairs: $pairs, base $(git -C "$base_dir" rev-parse --short=12 HEAD 2>/dev/null || echo unknown)," \
-    "head $(git -C "$head_dir" rev-parse --short=12 HEAD 2>/dev/null || echo unknown)"
+  echo "pairs: $pairs, base $(checkout_commit "$base_dir"), head $(checkout_commit "$head_dir")"
   echo "settle: ${SETTLE_SECS}s idle, then until the 1-minute load is at most ${SETTLE_LOAD:-(not checked)} (up to ${SETTLE_SECS}s more)"
 } >"$out/order.txt"
 for n in $(seq 1 "$pairs"); do
@@ -96,7 +109,15 @@ for n in $(seq 1 "$pairs"); do
     (cd "$dir" && BENCH_STRATEGIES="$strategies" BENCH_OUT="$out/$side-$i.jsonl" \
       scripts/bench/run.sh >"$out/$side-$i.txt" 2>&1) || status=$?
     echo "   exit $status end $(date -u +%FT%TZ)" >>"$out/order.txt"
-    case "$status" in 0 | 2) ;; *) failed=1 ;; esac
+    case "$status" in 0 | 2) ;; *) failed=1; continue ;; esac
+    # A stale stamp measures other code under this side's name: stop.
+    expected="$(checkout_commit "$dir")"
+    measured="$(measured_commit "$out/$side-$i.txt")"
+    if [[ "$expected" == unknown || "$measured" != "$expected" ]]; then
+      echo "   stamp mismatch: checkout $expected, binary $measured" >>"$out/order.txt"
+      echo "FAIL: pair $i side $side: the binary names commit $measured, its checkout is at $expected; stopped" >&2
+      exit 1
+    fi
   done
 done
 echo "done" >>"$out/order.txt"
