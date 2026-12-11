@@ -120,6 +120,15 @@ impl Outbox {
         Self::new(consumers)
     }
 
+    /// The same outbox with `consumer` delivered to last: durable mode's
+    /// decision store, after the money consumer, so a request's settlement
+    /// is always queued before its decisions.
+    #[must_use]
+    pub fn then(mut self, consumer: Arc<dyn Consumer>) -> Self {
+        self.consumers.push(consumer);
+        self
+    }
+
     /// The consumers' names, in delivery order.
     #[must_use]
     pub fn names(&self) -> Vec<&'static str> {

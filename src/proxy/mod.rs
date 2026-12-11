@@ -154,7 +154,7 @@ impl<'a> Exchange<'a> {
         body: Bytes,
         client_headers: &HeaderMap,
     ) -> Response {
-        let recorder = recorder.sent_upstream();
+        let mut recorder = recorder.sent_upstream();
         let slug = Some(self.provider.slug());
         let response = match self.post(body, client_headers).await {
             Ok(response) => response,
@@ -162,12 +162,12 @@ impl<'a> Exchange<'a> {
                 let (error, usage_uncertain) = upstream_send_error(error);
                 Decision::passed(Phase::Send, Outcome::Failed, slug)
                     .because(error.reason())
-                    .write();
+                    .write(&mut recorder);
                 return with_view(recorder.fail(error, None, usage_uncertain), view);
             }
         };
         let format = self.provider.format();
-        let recorder =
+        let mut recorder =
             recorder.with_upstream_request_id(upstream_request_id(format, response.headers()));
         let status = response.status();
         if let Err(error) = check_upstream_status(status, self.provider.slug()) {
@@ -175,12 +175,12 @@ impl<'a> Exchange<'a> {
             Decision::passed(Phase::Send, Outcome::Failed, slug)
                 .because(error.reason())
                 .with_status(status.as_u16())
-                .write();
+                .write(&mut recorder);
             return with_view(recorder.fail(error, Some(status), false), view);
         }
         Decision::passed(Phase::Send, Outcome::Answered, slug)
             .with_status(status.as_u16())
-            .write();
+            .write(&mut recorder);
         // After the upstream allowlist, so only Garmr sets these.
         with_view(self.relay(response, recorder).await, view)
     }
@@ -420,16 +420,18 @@ impl AdmissionTask {
                 self.metrics.admission_took(asked.elapsed());
                 match admitted {
                     Ok(admission) => {
+                        let mut recorder = recorder;
                         Decision::passed(Phase::Admit, Outcome::Admitted, Some(&self.provider))
-                            .write();
+                            .write(&mut recorder);
                         let view = admission.view.clone();
                         Ok((recorder.with_admission(admission), view))
                     }
                     // No ticket: nothing was held, so nothing is settled.
                     Err(error) => {
                         let client = error.into_gateway_error(self.started_at);
+                        let mut recorder = recorder;
                         Decision::refused(Phase::Admit, Some(&self.provider), client.reason())
-                            .write();
+                            .write(&mut recorder);
                         let mut refused = recorder.fail(client, None, false);
                         refused.headers_mut().extend(refusal_headers(&error));
                         Err(Box::new(refused))
@@ -442,7 +444,8 @@ impl AdmissionTask {
             // The recorder was dropped in the task, writing the record.
             tracing::error!(%error, "budget admission task failed");
             let failure = GatewayError::Internal;
-            Decision::refused(Phase::Admit, Some(&provider), failure.reason()).write();
+            // The recorder went with the task: this one is logged only.
+            Decision::refused(Phase::Admit, Some(&provider), failure.reason()).log();
             Err(Box::new(failure.into_response_as(shape)))
         })
     }

@@ -16,7 +16,10 @@
 
 use std::fmt;
 
-use crate::error::ReasonCode;
+use crate::{
+    error::ReasonCode,
+    record::{DecisionRow, UsageRecorder},
+};
 
 /// The tracing target of decision records, so an operator can turn them on
 /// alone (`RUST_LOG=garmr::decision=debug`).
@@ -31,6 +34,8 @@ pub enum Outcome {
     Routed,
     /// Route: an unlisted model, sent to the forwarding provider.
     Forwarded,
+    /// Route: an `[aliases]` name, sent to its target (5a slice 5).
+    Aliased,
     /// Admit: the budget gate let the request through.
     Admitted,
     /// The phase ended the request before anything reached the provider.
@@ -50,6 +55,7 @@ impl Outcome {
             Self::Accepted => "accepted",
             Self::Routed => "routed",
             Self::Forwarded => "forwarded",
+            Self::Aliased => "aliased",
             Self::Admitted => "admitted",
             Self::Refused => "refused",
             Self::Answered => "answered",
@@ -76,6 +82,10 @@ pub struct Decision<'a> {
     pub reason: Option<ReasonCode>,
     /// The provider's status, for `Answered` and `Failed` after an answer.
     pub status: Option<u16>,
+    /// The `[aliases]` name the client sent, on the route's record when
+    /// the request named one (its outcome is then `aliased`): the
+    /// operator's own configured name, never request text.
+    pub alias: Option<&'a str>,
 }
 
 impl<'a> Decision<'a> {
@@ -88,6 +98,7 @@ impl<'a> Decision<'a> {
             provider,
             reason: None,
             status: None,
+            alias: None,
         }
     }
 
@@ -100,6 +111,7 @@ impl<'a> Decision<'a> {
             provider,
             reason: Some(reason),
             status: None,
+            alias: None,
         }
     }
 
@@ -121,9 +133,23 @@ impl<'a> Decision<'a> {
         }
     }
 
+    /// The same record naming the `[aliases]` name the request used.
+    #[must_use]
+    pub const fn for_alias(self, alias: Option<&'a str>) -> Self {
+        Self { alias, ..self }
+    }
+
     /// Writes the record: one debug event, target [`DECISION_TARGET`], in
-    /// the current span (the request's, which carries its ID).
-    pub fn write(&self) {
+    /// the current span (the request's, which carries its ID), and the same
+    /// record on the request's usage record, for the decision store.
+    pub fn write(&self, recorder: &mut UsageRecorder) {
+        self.log();
+        recorder.decided(self.row());
+    }
+
+    /// The debug event alone, for a request whose recorder is gone (its
+    /// admission task failed, and its record was written on drop).
+    pub fn log(&self) {
         tracing::debug!(
             target: DECISION_TARGET,
             phase = self.phase.as_str(),
@@ -131,8 +157,23 @@ impl<'a> Decision<'a> {
             provider = self.provider,
             reason = self.reason.map(ReasonCode::as_str),
             upstream_status = self.status,
+            alias = self.alias,
             "decision"
         );
+    }
+
+    /// The owned record the usage record carries.
+    #[must_use]
+    pub fn row(&self) -> DecisionRow {
+        DecisionRow {
+            phase: self.phase.as_str(),
+            outcome: self.outcome.as_str(),
+            provider: self.provider.map(str::to_owned),
+            reason: self.reason,
+            status: self.status,
+            alias: self.alias.map(str::to_owned),
+            at: time::UtcDateTime::now(),
+        }
     }
 }
 

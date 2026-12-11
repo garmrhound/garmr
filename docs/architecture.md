@@ -292,7 +292,7 @@ classDiagram
         -Option~PendingReport~ pending
     }
     class UsageRecord {
-        +request_id, identity, model, response_model
+        +request_id, identity, model, alias, response_model
         +status, upstream_status
         +stream, usage, outcome, body_end
         +usage_uncertain, latency

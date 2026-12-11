@@ -53,14 +53,52 @@ pub async fn chat_completions(
         .await
 }
 
+/// Where a Chat Completions request goes.
+#[derive(Clone, Copy)]
+pub(super) struct ChatRoute<'p> {
+    pub(super) routed: Routed<'p>,
+    /// The `[aliases]` entry the name sent was, and the target chosen.
+    /// `None` for any other name, which goes as sent.
+    pub(super) aliased: Option<Aliased<'p>>,
+}
+
+/// An `[aliases]` name and the target a request for it goes to.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct Aliased<'p> {
+    /// The alias's name, as the operator configured it (and the client
+    /// sent it): on the decision record and the usage log line, so an
+    /// operator sees which alias each request used.
+    pub(super) name: &'p str,
+    /// The model the provider is asked for: the target's.
+    pub(super) model: &'p str,
+}
+
 /// The provider for the exact model name sent, never its label: a cut or
-/// malformed name has no exact form and routes nowhere. A listed name goes
-/// to its provider; any other goes to the provider forwarding unlisted
-/// models, or nowhere. A `default_model` alone routes nothing; it prices
-/// what its own provider forwards.
-pub(super) fn route<'p>(providers: &'p Providers, facts: &ChatFacts) -> Option<Routed<'p>> {
+/// malformed name has no exact form and routes nowhere. An `[aliases]`
+/// name goes to its first target (5a slice 5, part 2; falling back to the
+/// next before the first byte is part 3). A listed name goes to its
+/// provider; any other goes to the provider forwarding unlisted models, or
+/// nowhere. A `default_model` alone routes nothing; it prices what its own
+/// provider forwards.
+pub(super) fn route<'p>(providers: &'p Providers, facts: &ChatFacts) -> Option<ChatRoute<'p>> {
     let model = facts.model()?.exact()?;
-    providers.route_chat(model)
+    if let Some((name, targets)) = providers.alias_entry(model) {
+        let first = targets.first()?;
+        return Some(ChatRoute {
+            routed: Routed {
+                provider: first.provider,
+                forwarded: false,
+            },
+            aliased: Some(Aliased {
+                name,
+                model: first.model,
+            }),
+        });
+    }
+    providers.route_chat(model).map(|routed| ChatRoute {
+        routed,
+        aliased: None,
+    })
 }
 
 /// The body rewrite for one request, run after admission.
@@ -108,7 +146,9 @@ impl<'a> Rewriting<'a> {
             Ok(Err(error)) => rewrite_failure(error, self.provider),
             Err(error) => error,
         };
-        Decision::refused(Phase::Send, Some(self.provider.slug()), error.reason()).write();
+        let mut recorder = recorder;
+        Decision::refused(Phase::Send, Some(self.provider.slug()), error.reason())
+            .write(&mut recorder);
         Err(Box::new(with_view(recorder.fail(error, None, false), view)))
     }
 }
@@ -200,7 +240,7 @@ max_output_tokens = 100
 
         // Act + Assert
         assert_eq!(
-            route(&providers, &listed).map(|routed| routed.provider.slug()),
+            route(&providers, &listed).map(|to| to.routed.provider.slug()),
             Some("ollama")
         );
         for unrouted in [long, claude, missing, invalid] {
@@ -229,7 +269,7 @@ max_output_tokens = 100
         let large = LargeBodies::default();
         let rewriting = || Rewriting {
             large: &large,
-            rewrite,
+            rewrite: rewrite.clone(),
             provider: ollama(&providers),
         };
         let ok = rewriting().run(recorder_into(&sink), &view, &good).await;

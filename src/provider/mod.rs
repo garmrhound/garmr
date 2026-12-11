@@ -17,7 +17,7 @@ mod upstream;
 
 use serde::Deserialize;
 
-pub use registry::{Provider, Providers, ProvidersError, Routed};
+pub use registry::{Candidate, Provider, Providers, ProvidersError, Routed};
 pub(crate) use upstream::has_query_or_fragment;
 pub use upstream::{Upstream, UpstreamInitError, is_cleartext_remote};
 

@@ -54,6 +54,14 @@ catalog = "anthropic"
 # context_window = 131072
 # max_output_tokens = 8192
 
+# Model aliases: a name clients send, mapped to one to four targets, each
+# "<provider slug>:<model>" that provider lists (openai_chat providers only).
+# A request for the alias goes to the first target with model set to the
+# target's, and is priced and recorded as that model. One target is a pinned
+# alias. An alias may not reuse a name a provider lists.
+# [aliases]
+# chat = ["ollama:llama3.1:latest"]
+
 # OpenAI (hosted): add a [[providers]] table with these fields, and no models
 # or default_model (the built-in catalog prices it):
 #   slug = "openai", format = "openai_chat", base_url = "https://api.openai.com/v1",
@@ -122,6 +130,15 @@ catalog = "anthropic"
 # every gateway on this database runs a version that counts claims. It needs
 # spend_resync_interval_ms of 1000 or more.
 # two_zone_strict = false
+# Days each request's per-phase decisions are kept for the admin API's
+# request lookup, GET /admin/v1/requests/{id} (0 to 90). Off (0) by default:
+# with it on, durable mode's overhead p99 rises by up to about 1 ms on a
+# 2-core bench (docs/benchmarks.md). Set it (7 is a good start) to turn
+# storage on. Stored only with [admin] set, best-effort, never in the
+# ledger's way. 0 stores no new records and deletes none, so it never
+# deletes another gateway's: records already stored stay until a gateway
+# with retention above 0 expires them, or you run TRUNCATE request_decisions.
+# decision_retention_days = 0
 # Settlements (the real cost of finished requests) waiting to be written
 # (64 to 1000000; about 1 KB each). Requests in flight count against it too:
 # past three quarters, new requests get 503 until the writer catches up, so

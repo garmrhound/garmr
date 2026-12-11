@@ -1,5 +1,5 @@
 //! The only change Garmr makes to a Chat Completions body before sending
-//! it (the plan's decisions 2 and 4). Exactly two things change:
+//! it (the plan's decisions 2 and 4). At most three things change:
 //!
 //! - **Stream usage.** On a streamed request to a provider whose
 //!   `stream_usage` is `inject`, `stream_options.include_usage` becomes
@@ -17,6 +17,10 @@
 //!   refused ([`RewriteError::UnknownMaximum`]) rather than guessed. A
 //!   catalog-priced (hosted) provider enforces its own published limits, so
 //!   its caps pass through.
+//! - **The model, for an alias** (5a slice 5). A request naming an
+//!   `[aliases]` entry is sent with `model` set, in place, to the target's
+//!   model ([`ChatRewrite::with_model`]); the name the client sent is the
+//!   alias, which no provider lists.
 //!
 //! Everything else passes through: the top level is read once into an
 //! ordered list of keys and raw values (serde_json's `RawValue`, borrowed
@@ -56,6 +60,7 @@ use crate::provider::{
     json::{Name, is_lookalike, is_reserved_raw_value_key},
 };
 
+const MODEL: &str = "model";
 const STREAM_OPTIONS: &str = "stream_options";
 const INCLUDE_USAGE: &str = "include_usage";
 const MAX_TOKENS: &str = "max_tokens";
@@ -64,12 +69,14 @@ const MAX_COMPLETION_TOKENS: &str = "max_completion_tokens";
 /// What one request's body needs, decided from its [`ChatFacts`] and its
 /// provider. Only obtainable from facts, so a rewrite can't run on a body
 /// that wasn't parsed first.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ChatRewrite {
     /// Set `stream_options.include_usage` to `true`.
     inject_usage: bool,
     /// For a provider priced in its config: the `max_tokens` to send.
     max_tokens: Option<u64>,
+    /// For an alias: the target's model, sent as `model`.
+    model: Option<String>,
 }
 
 /// Who enforces a provider's maximum output.
@@ -161,13 +168,25 @@ impl ChatRewrite {
         Ok(Self {
             inject_usage,
             max_tokens,
+            model: None,
         })
+    }
+
+    /// This rewrite, also sending `model` as the request's model: the
+    /// target of the alias the client named. `model` is a name the
+    /// operator's config lists, never client text.
+    #[must_use]
+    pub fn with_model(self, model: &str) -> Self {
+        Self {
+            model: Some(model.to_owned()),
+            ..self
+        }
     }
 
     /// Nothing to change: the body goes as sent.
     #[must_use]
-    pub fn is_noop(self) -> bool {
-        !self.inject_usage && self.max_tokens.is_none()
+    pub fn is_noop(&self) -> bool {
+        !self.inject_usage && self.max_tokens.is_none() && self.model.is_none()
     }
 
     /// Rewrites `body`, on a blocking thread above
@@ -199,7 +218,7 @@ impl ChatRewrite {
     /// [`RewriteError::NotParsedBody`] if `body` isn't one JSON object
     /// without repeats or odd-case spellings of the fields set here;
     /// [`RewriteError::ReservedKey`] if it holds serde_json's reserved key.
-    pub fn apply_now(self, body: &Bytes) -> Result<Bytes, RewriteError> {
+    pub fn apply_now(&self, body: &Bytes) -> Result<Bytes, RewriteError> {
         if self.is_noop() {
             return Ok(body.clone());
         }
@@ -218,32 +237,38 @@ impl ChatRewrite {
     }
 
     /// The fields this rewrite sets or removes.
-    fn fields_set(self) -> impl Iterator<Item = &'static str> {
+    fn fields_set(&self) -> impl Iterator<Item = &'static str> {
+        let model = self.model.as_ref().map(|_| MODEL);
         let usage = self.inject_usage.then_some(STREAM_OPTIONS);
         let caps = self
             .max_tokens
             .map(|_| [MAX_TOKENS, MAX_COMPLETION_TOKENS])
             .into_iter()
             .flatten();
-        usage.into_iter().chain(caps)
+        model.into_iter().chain(usage).chain(caps)
     }
 
     /// Refuses a repeat or odd-case spelling of a field set here.
-    fn check(self, entries: &[(Name<'_>, &RawValue)]) -> Result<(), RewriteError> {
+    fn check(&self, entries: &[(Name<'_>, &RawValue)]) -> Result<(), RewriteError> {
         self.fields_set()
             .try_for_each(|name| check_unique(entries, name))
     }
 
     /// The new top level, and whether it differs from the old.
     fn rewrite_fields<'a>(
-        self,
+        &'a self,
         entries: Vec<(Name<'a>, &'a RawValue)>,
     ) -> Result<(Fields<'a>, bool), RewriteError> {
         let mut fields = Vec::with_capacity(entries.len() + 2);
         let mut changed = false;
-        let (mut usage_seen, mut cap_seen) = (false, false);
+        let (mut usage_seen, mut cap_seen, mut model_seen) = (false, false, false);
         for (Name(key), raw) in entries {
             let value = match (key.as_ref(), self.max_tokens) {
+                (MODEL, _) if let Some(model) = &self.model => {
+                    model_seen = true;
+                    changed = true;
+                    Out::Text(model)
+                }
                 (STREAM_OPTIONS, _) if self.inject_usage => {
                     usage_seen = true;
                     changed = true;
@@ -261,6 +286,11 @@ impl ChatRewrite {
                 _ => Out::Raw(raw),
             };
             fields.push((key, value));
+        }
+        // An alias's request always names a model (it was routed by it):
+        // a body without one isn't the one the facts read.
+        if self.model.is_some() && !model_seen {
+            return Err(RewriteError::NotParsedBody);
         }
         if self.inject_usage && !usage_seen {
             fields.push((Cow::Borrowed(STREAM_OPTIONS), with_usage_only()));
@@ -360,6 +390,7 @@ enum Out<'a> {
     Raw(&'a RawValue),
     True,
     Tokens(u64),
+    Text(&'a str),
     Object(Fields<'a>),
 }
 
@@ -369,6 +400,7 @@ impl Serialize for Out<'_> {
             Self::Raw(raw) => raw.serialize(serializer),
             Self::True => serializer.serialize_bool(true),
             Self::Tokens(tokens) => serializer.serialize_u64(*tokens),
+            Self::Text(text) => serializer.serialize_str(text),
             Self::Object(fields) => {
                 let mut map = serializer.serialize_map(Some(fields.len()))?;
                 for (key, value) in fields {

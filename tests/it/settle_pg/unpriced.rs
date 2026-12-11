@@ -144,6 +144,7 @@ async fn a_forwarded_unpriced_model_holds_tokens_and_settles_its_real_tokens_at_
     sink.record(UsageRecord {
         provider: Some(OPENAI.into()),
         model: Some(FORWARDED.into()),
+        alias: None,
         response_model: Some("gpt-5.4-nano-2026-03-17".into()),
         ..completed(&who, &id, ticket.clone(), usage)
     });
@@ -285,6 +286,7 @@ async fn a_forwarded_request_whose_response_names_a_listed_model_settles_priced(
     sink.record(UsageRecord {
         provider: Some(OPENAI.into()),
         model: Some(FORWARDED.into()),
+        alias: None,
         response_model: Some("gpt-6-luna".into()),
         ..completed(&who, &id, ticket.clone(), usage)
     });

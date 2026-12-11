@@ -87,6 +87,7 @@ mod tests {
             identity: alice(),
             provider: Some("anthropic".into()),
             model: Some(response_model.into()),
+            alias: None,
             response_model: Some(response_model.into()),
             status: Some(StatusCode::OK),
             upstream_status: Some(StatusCode::OK),
@@ -102,6 +103,7 @@ mod tests {
             latency: Duration::from_millis(40),
             admission: admitted.then(admission),
             upstream_request_id: Some("req_011CUpstream".into()),
+            decisions: Vec::new(),
         }
     }
 
