@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
-# Tests scripts/bench/compare.py's verdict and scripts/bench/pairs.sh's refusal
-# of a used folder, on fixture folders under a temporary directory, removed on
-# exit; the checkout is never touched. Needs python3. Runs under macOS's
-# bash 3.2.
+# Tests scripts/bench/compare.py's verdict and scripts/bench/pairs.sh's refusals
+# (a used folder, a side measured at another commit), on fixture folders and
+# git checkouts under a temporary directory, removed on exit; the checkout is
+# never touched. Needs python3 and git. Runs under macOS's bash 3.2.
 #
 #   scripts/bench/compare-test.sh
 set -euo pipefail
@@ -87,10 +87,23 @@ expect "a folder without order.txt is refused" 1 "order.txt" -- "$d"
 d="$(folder failed-requests 3 "10.0 10.0 10.0" "10.0 10.0 10.0" 6)"
 expect "failed requests fail the comparison, naming the side" 2 "base: 18" -- "$d"
 
+# checkout <name> <run.sh's commit line>: a git checkout holding a run.sh
+# that prints the line run.sh prints from `garmr version` and exits 0.
+checkout() {
+  local dir="$work/$1"
+  mkdir -p "$dir/scripts/bench"
+  printf '#!/bin/sh\necho "garmr: 0.0.0, commit %s"\n' "$2" > "$dir/scripts/bench/run.sh"
+  chmod +x "$dir/scripts/bench/run.sh"
+  GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1 git -C "$dir" init -q
+  GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1 git -C "$dir" \
+    -c user.name=bench -c user.email=bench@example.invalid commit -q --allow-empty -m fixture
+}
+# The real stamp: the commit the run's own checkout is at.
+checkout checkout '$(git rev-parse --short=12 HEAD)'
+# A stale stamp: a binary built at another commit.
+checkout stale 000000000000
+
 # pairs.sh refuses a folder that already holds results, before any run.
-mkdir -p "$work/checkout/scripts/bench"
-printf '#!/bin/sh\nexit 0\n' > "$work/checkout/scripts/bench/run.sh"
-chmod +x "$work/checkout/scripts/bench/run.sh"
 d="$(folder used 1 "10.0" "10.0")"
 got=0
 out="$(BENCH_SETTLE_SECS=0 BENCH_SETTLE_LOAD= "$pairs" "$work/checkout" "$work/checkout" 1 "$d" 2>&1)" || got=$?
@@ -114,6 +127,17 @@ if [[ "$got" == 0 && -f "$work/fresh2/order.txt" ]]; then
   echo "ok: pairs.sh runs into a new folder"
 else
   echo "FAIL: pairs.sh into a new folder: exit $got: $out"; failures=$((failures + 1))
+fi
+
+# pairs.sh stops at a side whose binary names a commit its checkout is not at.
+got=0
+out="$(BENCH_SETTLE_SECS=0 BENCH_SETTLE_LOAD= "$pairs" "$work/stale" "$work/checkout" 2 "$work/stamped" 2>&1)" || got=$?
+if [[ "$got" == 1 && "$out" == *"names commit 000000000000"* ]] \
+  && grep -q "stamp mismatch: checkout [0-9a-f]\{12\}, binary 000000000000" "$work/stamped/order.txt" \
+  && [[ ! -e "$work/stamped/head-01.txt" ]]; then
+  echo "ok: pairs.sh stops at a side measured at another commit"
+else
+  echo "FAIL: pairs.sh with a stale stamp: exit $got: $out"; failures=$((failures + 1))
 fi
 
 if ((failures)); then
