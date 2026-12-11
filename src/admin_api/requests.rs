@@ -10,14 +10,11 @@
 //! holds no request or response text: phases, outcomes, configured provider
 //! and alias names, reason codes, upstream statuses and times.
 
-use axum::{
-    Json,
-    extract::{Path, State, rejection::PathRejection},
-};
+use axum::{Json, extract::State};
 use serde::Serialize;
 use time::OffsetDateTime;
 
-use super::{AdminState, error::ApiError};
+use super::{AdminState, error::ApiError, extract::Id};
 use crate::request_id::RequestId;
 
 const NOT_HELD: &str = "no decision record is held for that request id: it may never have \
@@ -37,12 +34,15 @@ pub struct RequestDecisions {
 ///
 /// # Errors
 /// 404 `not_found` for an id not held, including one not shaped like a
-/// gateway request id (which is never stored).
+/// gateway request id (which is never stored). The id is read by name
+/// ([`Id`]), as every admin route's is: in single-port mode the router sits
+/// under `/admin/{*rest}`, whose capture a bare `Path<String>` would also
+/// find, and so refuse every lookup.
 pub async fn request_decisions(
     State(state): State<AdminState>,
-    id: Result<Path<String>, PathRejection>,
+    id: Result<Id<String>, ApiError>,
 ) -> Result<Json<RequestDecisions>, ApiError> {
-    let Path(id) = id.map_err(|_| ApiError::not_found(NOT_HELD))?;
+    let Id(id) = id.map_err(|_| ApiError::not_found(NOT_HELD))?;
     if !RequestId::is_gateway_id(&id) {
         return Err(ApiError::not_found(NOT_HELD));
     }
