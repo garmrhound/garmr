@@ -95,6 +95,82 @@ async fn a_stale_resync_sends_loose_admission_back_to_postgres(pool: PgPool) {
 }
 
 #[sqlx::test]
+async fn the_budget_read_comes_from_a_fresh_copy_as_of_its_read_with_no_postgres(pool: PgPool) {
+    // Arrange: a team cap (the read never shows the org's), $2 of it spent
+    // and settled in Postgres before the resync reads it; the gate's own
+    // pool can't reach Postgres, the resync's can.
+    let mut conn = conn(&pool).await;
+    let t = tenant(&mut conn, "acme", ALICE_KEY).await;
+    team_budget(&pool, t.org, t.team, 10_000_000).await;
+    sqlx::query(
+        "INSERT INTO spend_counters (subject_kind, subject_id, period, period_start, spent_micros, spent_tokens)
+         VALUES ('team', $1, 'daily', $2, 2000000, 0)",
+    )
+    .bind(t.team)
+    .bind(UtcDateTime::now().date())
+    .execute(&pool)
+    .await
+    .expect("spend");
+    let outage = fresh_outage();
+    let before = UtcDateTime::now();
+    let _resync = SpendResync::new(
+        &PgStore::from_pool(pool.clone()),
+        Arc::clone(&outage),
+        INTERVAL,
+    )
+    .spawn();
+    resynced(&outage).await;
+    let gate = gate_without_postgres(&pool, Arc::clone(&outage)).await;
+    let who = identity(&pool, ALICE_KEY).await;
+
+    // Act
+    let now = UtcDateTime::now();
+    let read = gate.remaining_in_memory(&who, now);
+
+    // Assert
+    let read = read.expect("answered from memory").expect("read");
+    assert_eq!(
+        read.view
+            .tightest_usd()
+            .expect("the team cap")
+            .remaining
+            .get(),
+        8_000_000
+    );
+    assert!(
+        read.as_of >= before && read.as_of <= now,
+        "as of the resync's read"
+    );
+    assert_eq!(outage.health(), garmr::store::Health::Up);
+}
+
+#[sqlx::test]
+async fn a_stale_copy_sends_the_budget_read_to_postgres(pool: PgPool) {
+    // Arrange: one resync, then the task stops and the copy goes stale.
+    let mut conn = conn(&pool).await;
+    let t = tenant(&mut conn, "acme", ALICE_KEY).await;
+    team_budget(&pool, t.org, t.team, 10_000_000).await;
+    let outage = fresh_outage();
+    let resync = SpendResync::new(
+        &PgStore::from_pool(pool.clone()),
+        Arc::clone(&outage),
+        INTERVAL,
+    )
+    .spawn();
+    resynced(&outage).await;
+    drop(resync);
+    tokio::time::sleep(INTERVAL * (STALE_AFTER + 1)).await;
+    let gate = gate(&pool).await;
+    let who = identity(&pool, ALICE_KEY).await;
+
+    // Act
+    let from_memory = gate.remaining_in_memory(&who, UtcDateTime::now());
+
+    // Assert
+    assert!(from_memory.is_none(), "a stale copy is not answered from");
+}
+
+#[sqlx::test]
 async fn two_gateways_see_each_others_spend_within_two_resync_intervals(pool: PgPool) {
     // Arrange: a loose org capped at three requests' real cost, and two
     // gateways on one Postgres, each with its own memory and resync.

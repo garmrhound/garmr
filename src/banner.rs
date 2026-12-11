@@ -10,7 +10,10 @@
 use std::{fmt::Write as _, net::SocketAddr};
 
 use crate::{
-    config::DATABASE_URL_ENV, control::dev::DEV_KEY_ENV, provider::Providers, store_mode::StoreMode,
+    config::{DATABASE_URL_ENV, DecisionStorage},
+    control::dev::DEV_KEY_ENV,
+    provider::Providers,
+    store_mode::StoreMode,
 };
 
 /// Where the gateway's keys came from.
@@ -46,6 +49,10 @@ pub struct Banner {
     /// Durable mode: whether `[database] two_zone_strict` is on. `None` in
     /// ephemeral mode, where there is no Postgres path to compare with.
     pub two_zone_strict: Option<bool>,
+    /// Durable mode: whether each request's decision records are stored
+    /// for `GET /admin/v1/requests/{id}`. `None` in ephemeral mode, which
+    /// has no admin API.
+    pub decisions: Option<DecisionStorage>,
 }
 
 impl Banner {
@@ -74,6 +81,9 @@ impl Banner {
         line("store", &self.store_line());
         if let Some(on) = self.two_zone_strict {
             line("hard cap", hard_cap_line(on));
+        }
+        if let Some(decisions) = self.decisions {
+            line("decisions", &decisions.describe());
         }
         line("providers", &self.providers_line());
         line(self.keys_label(), &self.keys_line());
@@ -163,6 +173,7 @@ mod tests {
             admin_addr: None,
             metrics_addr: None,
             two_zone_strict: None,
+            decisions: None,
         }
     }
 
@@ -266,13 +277,47 @@ mod tests {
     }
 
     #[test]
-    fn an_ephemeral_banner_has_no_hard_cap_line() {
+    fn a_durable_banner_says_whether_decision_storage_is_on() {
+        // Arrange
+        let mut off = banner(StoreMode::Durable, KeySource::Database { keys: 1 });
+        off.decisions = Some(DecisionStorage::Off);
+        let mut on = off.clone();
+        on.decisions = Some(DecisionStorage::On { days: 7 });
+        let mut no_admin = off.clone();
+        no_admin.decisions = Some(DecisionStorage::NoAdmin);
+
+        // Act
+        let text_off = off.render();
+        let text_on = on.render();
+        let text_no_admin = no_admin.render();
+
+        // Assert
+        assert!(
+            text_off.contains(
+                "decisions  decision storage off (decision_retention_days = 0, the default)"
+            ),
+            "{text_off}"
+        );
+        assert!(
+            text_on
+                .contains("decisions  decision storage on: each request's decisions kept 7 days"),
+            "{text_on}"
+        );
+        assert!(
+            text_no_admin.contains("decision storage off: decision_retention_days is set"),
+            "{text_no_admin}"
+        );
+    }
+
+    #[test]
+    fn an_ephemeral_banner_has_no_hard_cap_or_decisions_line() {
         // Act
         let text = banner(StoreMode::Ephemeral, KeySource::DevGenerated).render();
 
         // Assert
         assert!(!text.contains("hard cap"), "{text}");
         assert!(!text.contains("two_zone_strict"), "{text}");
+        assert!(!text.contains("decision"), "{text}");
     }
 
     #[test]

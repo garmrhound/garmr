@@ -160,6 +160,71 @@ impl Event {
     }
 }
 
+/// How a pre-flight cost read (`POST /garmr/v1/estimate/…`) ended: the
+/// `outcome` label of `garmr_estimates_total`. Estimates are counted here
+/// only, never as requests, spend or admission refusals.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EstimateOutcome {
+    /// It would be admitted now.
+    Admitted,
+    /// A budget, or the model's or provider's lack of prices, would refuse
+    /// it (still a 200: the estimate is the answer).
+    Refused,
+    /// No estimate: a bad body, an unrouted model, a busy or unavailable
+    /// store.
+    Failed,
+}
+
+impl EstimateOutcome {
+    /// In declaration order, so a variant's index is `self as usize`.
+    pub const ALL: [Self; 3] = [Self::Admitted, Self::Refused, Self::Failed];
+
+    /// The `outcome` label.
+    #[must_use]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Admitted => "admitted",
+            Self::Refused => "refused",
+            Self::Failed => "failed",
+        }
+    }
+
+    fn index(self) -> usize {
+        self as usize
+    }
+}
+
+/// Why a request's decision records were not stored: the `reason` label
+/// of `garmr_decision_records_dropped_total` (5a slice 5).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DecisionDrop {
+    /// The decision writer's queue was full.
+    QueueFull,
+    /// The insert failed or timed out; it is never retried.
+    WriteFailed,
+    /// The writer task is gone (a bug): nothing is stored until restart.
+    WriterStopped,
+}
+
+impl DecisionDrop {
+    /// In declaration order, so a variant's index is `self as usize`.
+    pub const ALL: [Self; 3] = [Self::QueueFull, Self::WriteFailed, Self::WriterStopped];
+
+    /// The `reason` label.
+    #[must_use]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::QueueFull => "queue_full",
+            Self::WriteFailed => "write_failed",
+            Self::WriterStopped => "writer_stopped",
+        }
+    }
+
+    fn index(self) -> usize {
+        self as usize
+    }
+}
+
 /// Why a hold reaper pass stopped short: the `reason` label of
 /// `garmr_reaper_pass_failures_total`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -267,6 +332,10 @@ pub struct Metrics {
     /// Strict holds the reaper settled at their estimate (`hold_expired`).
     holds_expired: AtomicU64,
     reaper_failures: [AtomicU64; ReaperFailure::ALL.len()],
+    decisions_dropped: [AtomicU64; DecisionDrop::ALL.len()],
+    decisions_expired: AtomicU64,
+    decision_expiry_failures: AtomicU64,
+    estimates: [AtomicU64; EstimateOutcome::ALL.len()],
     /// When the hold reaper last read up to its cut-off, or started; `None`
     /// with no reaper (ephemeral mode, tests).
     reaper_caught_up: Mutex<Option<Instant>>,
@@ -302,6 +371,10 @@ impl Metrics {
             events: Default::default(),
             holds_expired: AtomicU64::new(0),
             reaper_failures: Default::default(),
+            decisions_dropped: Default::default(),
+            decisions_expired: AtomicU64::new(0),
+            decision_expiry_failures: AtomicU64::new(0),
+            estimates: Default::default(),
             reaper_caught_up: Mutex::new(None),
             admission: Histogram::new(ADMISSION_BOUNDS),
             request_duration: Histogram::new(REQUEST_BOUNDS),
@@ -371,10 +444,33 @@ impl Metrics {
         self.events[event.index()].fetch_add(1, Ordering::Relaxed);
     }
 
+    /// A pre-flight cost read ended with `outcome`.
+    pub fn estimated(&self, outcome: EstimateOutcome) {
+        self.estimates[outcome.index()].fetch_add(1, Ordering::Relaxed);
+    }
+
     /// `count` strict holds settled at their estimate by the reaper.
     pub fn holds_expired(&self, count: usize) {
         let count = u64::try_from(count).unwrap_or(u64::MAX);
         self.holds_expired.fetch_add(count, Ordering::Relaxed);
+    }
+
+    /// `count` requests' decision records not stored, for `reason`.
+    pub fn decisions_dropped(&self, reason: DecisionDrop, count: usize) {
+        let count = u64::try_from(count).unwrap_or(u64::MAX);
+        self.decisions_dropped[reason.index()].fetch_add(count, Ordering::Relaxed);
+    }
+
+    /// `count` decision rows deleted past their retention.
+    pub fn decisions_expired(&self, count: usize) {
+        let count = u64::try_from(count).unwrap_or(u64::MAX);
+        self.decisions_expired.fetch_add(count, Ordering::Relaxed);
+    }
+
+    /// A decision expiry pass that stopped short.
+    pub fn decision_expiry_failed(&self) {
+        self.decision_expiry_failures
+            .fetch_add(1, Ordering::Relaxed);
     }
 
     /// A hold reaper pass that stopped short.
@@ -435,12 +531,23 @@ impl Metrics {
                 (vec![("reason", reason.as_str())], Value::Int(count))
             }),
         );
+        out.family(
+            "garmr_estimates_total",
+            Kind::Counter,
+            "Pre-flight cost reads (POST /garmr/v1/estimate/...), by outcome; they hold, \
+             send and record nothing.",
+            EstimateOutcome::ALL.map(|outcome| {
+                let count = self.estimates[outcome.index()].load(Ordering::Relaxed);
+                (vec![("outcome", outcome.as_str())], Value::Int(count))
+            }),
+        );
         for event in Event::ALL {
             let (name, help) = event.family();
             let count = self.events[event.index()].load(Ordering::Relaxed);
             out.family(name, Kind::Counter, help, [(vec![], Value::Int(count))]);
         }
         self.write_reaper(out);
+        self.write_decisions(out);
         out.histogram(
             "garmr_admission_duration_seconds",
             "Time to admit or refuse a request (the budget check).",
@@ -450,6 +557,37 @@ impl Metrics {
             "garmr_request_duration_seconds",
             "Time from request to the end of the response, streams included.",
             &self.request_duration.sample(),
+        );
+    }
+
+    fn write_decisions(&self, out: &mut Exposition) {
+        out.family(
+            "garmr_decision_records_dropped_total",
+            Kind::Counter,
+            "Requests whose decision records were not stored for the admin lookup, by reason; \
+             never retried.",
+            DecisionDrop::ALL.map(|reason| {
+                let count = self.decisions_dropped[reason.index()].load(Ordering::Relaxed);
+                (vec![("reason", reason.as_str())], Value::Int(count))
+            }),
+        );
+        out.family(
+            "garmr_decision_records_expired_total",
+            Kind::Counter,
+            "Decision records deleted after database.decision_retention_days.",
+            [(
+                vec![],
+                Value::Int(self.decisions_expired.load(Ordering::Relaxed)),
+            )],
+        );
+        out.family(
+            "garmr_decision_expiry_failures_total",
+            Kind::Counter,
+            "Decision expiry passes that stopped short; the rows wait for the next pass.",
+            [(
+                vec![],
+                Value::Int(self.decision_expiry_failures.load(Ordering::Relaxed)),
+            )],
         );
     }
 
@@ -817,6 +955,44 @@ mod tests {
         assert!(after.contains("garmr_holds_expired_total 3\n"), "{after}");
         assert!(after.contains("garmr_reaper_pass_failures_total{reason=\"timeout\"} 1\n"));
         assert!(after.contains("garmr_reaper_pass_failures_total{reason=\"read\"} 0\n"));
+    }
+
+    #[test]
+    fn dropped_decision_records_are_counted_by_reason_from_the_first_scrape() {
+        // Arrange
+        let metrics = Metrics::new(false);
+
+        // Act
+        let before = scrape(&metrics);
+        metrics.decisions_dropped(DecisionDrop::WriteFailed, 3);
+        let after = scrape(&metrics);
+
+        // Assert
+        for reason in DecisionDrop::ALL {
+            assert!(
+                before.contains(&format!(
+                    "garmr_decision_records_dropped_total{{reason=\"{}\"}} 0\n",
+                    reason.as_str()
+                )),
+                "{reason:?} in\n{before}"
+            );
+        }
+        assert!(
+            after.contains("garmr_decision_records_dropped_total{reason=\"write_failed\"} 3\n")
+        );
+        assert!(after.contains("garmr_decision_records_dropped_total{reason=\"queue_full\"} 0\n"));
+        assert!(
+            before.contains("garmr_decision_records_expired_total 0\n"),
+            "{before}"
+        );
+        metrics.decisions_expired(4);
+        assert!(scrape(&metrics).contains("garmr_decision_records_expired_total 4\n"));
+        assert!(
+            before.contains("garmr_decision_expiry_failures_total 0\n"),
+            "{before}"
+        );
+        metrics.decision_expiry_failed();
+        assert!(scrape(&metrics).contains("garmr_decision_expiry_failures_total 1\n"));
     }
 
     /// The value of the reaper's lag gauge in `text`, if written.

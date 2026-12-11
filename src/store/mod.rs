@@ -8,6 +8,7 @@ mod batch;
 mod check;
 mod claims;
 mod counters;
+mod decisions;
 mod detail;
 mod failpoint;
 mod far_zone;
@@ -34,6 +35,11 @@ use sqlx::{
 };
 
 pub use claims::{BudgetClaims, BudgetKey, Claim, ClaimError, ClaimTotal, Held};
+pub use decisions::{
+    BATCH as DECISION_BATCH, DECISION_QUEUE_ENTRIES, DecisionExpiry, DecisionExpiryHandle,
+    DecisionSink, DecisionTiming, DecisionWriter, EXPIRY_BATCH, EXPIRY_PASS_LIMIT,
+    LINGER as DECISION_LINGER, decision_store, decision_store_with_timing,
+};
 #[cfg(feature = "failpoints")]
 pub use failpoint::{Failpoint, Failpoints};
 pub use far_zone::{ClaimOutcome, FarHold, FarZone, FarZoneStats, Renewal};
@@ -48,6 +54,8 @@ pub use reaper::{
     ReaperTiming, ensure_index,
 };
 pub use refresh::{RefreshTiming, Refresher};
+#[cfg(feature = "failpoints")]
+pub use resync::ended_transactions;
 pub use resync::{ResyncError, ResyncHandle, STALE_AFTER, SpendResync};
 pub use timing::{GateTiming, WriterTiming};
 pub use two_zone::TwoZone;
