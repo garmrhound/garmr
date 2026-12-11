@@ -588,6 +588,44 @@ paths:
             application/json:
               schema: { $ref: '#/components/schemas/AuditList' }
         default: { $ref: '#/components/responses/Error' }
+  /admin/v1/requests/{id}:
+    get:
+      operationId: getRequestDecisions
+      summary: What each phase of one request decided, by its gateway request id
+      description: |
+        The per-phase decisions of one request (read, route, admit, send):
+        the outcome, the provider and `[aliases]` name it was routed by, the
+        reason code that ended it and the provider's status. Never request
+        or response text. The id is the one the gateway sent in
+        `x-garmr-request-id` and in every error body's `garmr.request_id`.
+        A 404 does not mean the request never happened. First, decision
+        storage is off (the default): a gateway stores records only with
+        `[admin]` set and `database.decision_retention_days` above 0, and
+        `garmr check` and the startup banner say whether it is on. Records
+        are kept best-effort, apart from the ledger: one can also be
+        missing because it was dropped under back-pressure, on a failed write or at a
+        shutdown that ran out of time (counted in
+        `garmr_decision_records_dropped_total`), lost when the gateway was
+        killed or crashed, expired after
+        `database.decision_retention_days`, or never stored (a gateway in
+        ephemeral mode, without the admin API, or with retention 0). Retention 0 stores no new records and deletes none:
+        records already stored stay until a gateway with retention above 0
+        expires them, or until an operator runs
+        `TRUNCATE request_decisions`. An id not shaped like a gateway
+        request id is the same 404. The ledger is the record of spend.
+      parameters:
+        - name: id
+          in: path
+          required: true
+          description: The gateway request id, `req_garmr_` and 32 hex digits.
+          schema: { type: string }
+      responses:
+        '200':
+          description: The request's decisions, in the order the phases ran
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/RequestDecisions' }
+        default: { $ref: '#/components/responses/Error' }
   /admin/v1/admin-keys:
     get:
       operationId: listAdminKeys
@@ -1247,6 +1285,28 @@ components:
             - $ref: '#/components/schemas/UsdOut'
             - type: 'null'
         output: { $ref: '#/components/schemas/UsdOut' }
+    RequestDecisions:
+      type: object
+      required: [request_id, recorded_at, decisions]
+      properties:
+        request_id: { type: string }
+        recorded_at: { type: string, format: date-time, description: When Postgres stored the record. }
+        decisions:
+          type: array
+          items: { $ref: '#/components/schemas/Decision' }
+    Decision:
+      type: object
+      required: [phase, outcome]
+      properties:
+        phase: { type: string, enum: [read, route, admit, send] }
+        outcome:
+          type: string
+          description: accepted, routed, forwarded, aliased, admitted, refused, answered or failed.
+        provider: { type: [string, 'null'], description: The provider's slug, once the request had one. }
+        reason: { type: [string, 'null'], description: The reason code that ended the request here, as in the error body's `garmr.reason`. }
+        upstream_status: { type: [integer, 'null'], description: The provider's HTTP status, once it answered. }
+        alias: { type: [string, 'null'], description: The `[aliases]` name the request used, on the route's record. }
+        at: { type: string, format: date-time }
     AuditEntry:
       type: object
       required: [id, at, changed_by, action, entity_kind, entity_id, before, after, request_id]

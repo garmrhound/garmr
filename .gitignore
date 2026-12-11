@@ -25,3 +25,6 @@ sa-key*.json
 application_default_credentials.json
 /.claude/settings.local.json
 /.claude/worktrees/
+
+# Python wheels (tools such as zizmor installed by hand): never commit one
+*.whl

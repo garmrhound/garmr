@@ -21,7 +21,7 @@ The [gateway audit](audit.md) uses the same setup to measure overshoot at a cap 
 
 1. **The upstream** is `scripts/stub-upstream.py`, a stdlib-only fake of Anthropic's Messages API and OpenAI's Chat Completions. It answers at once (unless `BENCH_DELAY_MS` is set) with fixed, small token counts, in the shapes the real APIs use. Garmr reaches it through each provider's `base_url`: `anthropic` (built-in catalog) and `openai` (built-in catalog).
 2. **The gateway** is the release build (`cargo build --release`). It runs in each mode in turn, with the same seed: one org, team, member and key, a budget at each level (org monthly, team daily, member daily; large enough never to refuse), and the org's `[[policies]]` set to `strict` or `loose`.
-   - **Durable:** a fresh Postgres database per enforcement strategy (`garmr_bench_<strategy>_<pid>`, dropped afterwards), migrated and seeded at startup (`[database] seed_file`). Every request takes the real path: authentication, admission against nine spend counters in Postgres, the send, metering, settlement through the ledger writer, and the usage log line (`RUST_LOG=info`).
+   - **Durable:** a fresh Postgres database per enforcement strategy (`garmr_bench_<strategy>_<pid>`, dropped afterwards), migrated and seeded at startup (`[database] seed_file`). Every request takes the real path: authentication, admission against nine spend counters in Postgres, the send, metering, settlement through the ledger writer, and the usage log line (`RUST_LOG=info`). It also serves the admin API on a port of its own (`[admin]`, with a throwaway `GARMR_ADMIN_TOKEN`), as a production gateway with `[admin]` does. Decision storage is off by default (5a slice 5: `decision_retention_days = 0`); `BENCH_DECISION_DAYS=7` turns it on to measure its cost. Each durable run prints how many decision records it stored (0 with storage off), or `no decision store` for a commit from before slice 5.
    - **Ephemeral:** no `DATABASE_URL`; the seed is loaded into memory (`GARMR_SEED_FILE`, with `GARMR_ALLOW_EPHEMERAL=1` since a config file is used). The same path, with admission and settlement against the in-memory counters and no ledger. It shows Garmr's own work without a database round trip.
 3. **The load** comes from `scripts/bench/load.py`, a small stdlib-only Python client. `oha` would also do, but one client everywhere keeps runs comparable between machines, and it needs nothing installed. Each client thread keeps one keep-alive connection. A request's latency runs from sending it to reading the last byte of the response. The request is a fixed, non-streamed one per format: `claude-opus-5-5` on `/v1/messages`, `gpt-6-astra` on `/v1/chat/completions`, each with `max_tokens` 64.
 4. **The overhead** is the gateway's percentile minus the same percentile measured straight to the stub, with the same client, the same request and the same concurrency. The client's own cost and the stub's time cancel out; what is left is Garmr's work plus the extra local hop. The two sides run in alternating rounds (direct, gateway, direct, and so on: 3 rounds by default), so a change in the machine's load during a run hits both sides alike.
@@ -53,14 +53,49 @@ It needs `python3`, `psql`, `curl` and `cargo`; only durable mode uses Postgres.
 | `BENCH_DELAY_MS` | `0` | The stub's wait before each answer |
 | `BENCH_TWO_ZONE` | `0` | `1`: durable runs set `[database] two_zone_strict`, so the hard cap admits from memory within its claims; the run's label gains `/two-zone`, and the script prints how many reserves the far zone admitted |
 | `BENCH_OUT` | `target/bench/results-<time>.jsonl` | One JSON line per measurement. Each run's gateway log is kept beside it, for diagnosis (Garmr's logs never hold keys or prompts). |
+| `BENCH_BUILD_FLAGS` | (none) | Extra flags for the release build, such as `--ignore-rust-version` on a machine that cannot install the minimum Rust version; say so beside the results |
 
-It prints the machine (CPU, cores, memory, OS), the load averages before and after, and a table. It exits 0 if every run met its target, 2 if one missed, and 1 if something failed. To report a single results file again: `python3 scripts/bench/load.py report target/bench/<file>.jsonl`.
+It prints the machine (CPU, cores, memory, OS), the load averages before and after, the Garmr version and commit it measured, and a table. It exits 0 if every run met its target, 2 if one missed, and 1 if something failed. To report a single results file again: `python3 scripts/bench/load.py report target/bench/<file>.jsonl`.
 
 For numbers worth comparing, run it on an otherwise idle machine, twice, and check that the two runs agree.
+
+## Comparing two commits
+
+A change that could cost latency is accepted on a comparison with `main`, not on one run: the bar and the run count are the 5a plan's Acceptance line (`.claude/plans/ai-gateway-m5a-kernel.plan.md`). Two scripts do it:
+
+```sh
+git worktree add ../bench-base main
+git worktree add ../bench-head <branch>
+scripts/bench/pairs.sh ../bench-base ../bench-head 16 docs/benchmarks/runs/<date>-<name>
+python3 scripts/bench/compare.py docs/benchmarks/runs/<date>-<name>            # overhead p99, no more than 5% slower
+python3 scripts/bench/compare.py docs/benchmarks/runs/<date>-<name> --floor-ms 0.25   # with a floor, if the plan sets one
+```
+
+- **`pairs.sh BASE HEAD PAIRS OUT`** runs `run.sh` in each checkout, alternately: odd pairs base then head, even pairs head then base, and the strategies' order flips with them. Fix `PAIRS` before the first run and never raise it after seeing a result. Before every run it sits idle for `BENCH_SETTLE_SECS` (30) and then waits, up to as long again, until the 1-minute load average is at most `BENCH_SETTLE_LOAD` (half the cores), so one run's tail does not load the next. `OUT` gets each run's raw lines (`<side>-NN.jsonl`), its printed output (`<side>-NN.txt`, which names the commit measured: `run.sh` builds with `GARMR_GIT_COMMIT` set to its checkout's `HEAD`, so don't export one for both sides), and `order.txt`: the two commits, the settle rule, and each run's start, end, exit status and load just before it. Other `BENCH_*` settings pass through to `run.sh`. `OUT` must be a new folder: one that already holds `order.txt` or a `base-*` or `head-*` file is refused before anything runs, so two sets are never mixed. After each run it checks the commit that run's binary names against its checkout's `HEAD`: a side measured at another commit (a stale `garmr version` stamp) stops the set there, noted in `order.txt`, exit 1. Delete the `*.gateway.log` files before committing the folder (hundreds of MB).
+- **`compare.py OUT`** prints, per cell, each side's p99 median with its interquartile range, the change, and whether head is within the bar. The bar is one-sided, "no more than N% slower" (head may be any amount faster), the larger of `--pct` (5) percent of base's median and `--floor-ms` milliseconds (0). `--metric gateway_ms` compares the latency a client sees instead of the overhead. It exits 2 if a cell misses or any request failed on either side (it names the side: a side that drops requests can show a better p99), and 1, judging nothing, unless each side has exactly one run with result lines per pair `order.txt` names. `scripts/bench/compare-test.sh` tests both scripts' rules.
+
+Commit the folder with a README beside the raw files: the two commits, the machine (CPU, cores, OS, Postgres and Rust versions, and any `BENCH_BUILD_FLAGS`), that the runs were back to back on that machine with the settle rule above and the range of load averages `order.txt` shows, the command lines, and `compare.py`'s table as printed. A result is reported as measured: no run is added or dropped after it is seen.
 
 ## Results
 
 Every result on this page is the default path, `database.two_zone_strict` off (each hard-cap request reserved in Postgres), except the rows labelled **with two_zone_strict on**.
+
+### Decision storage (5a slice 5): what turning it on costs
+
+Decision storage (`[database] decision_retention_days` above 0, with `[admin]`) is off by default because storing each request's decisions costs latency in durable mode. Measured on the 2-core sandbox, sixteen interleaved pairs against main (276a28c), overhead p99 medians:
+
+| cell | format | main | storage on (755ba3c) | storage off, the default (b4aa2da) |
+|---|---|---|---|---|
+| durable/strict | messages | 11.13 / 12.82 ms | 12.17 ms (+1.04) | 12.86 ms (+0.04) |
+| durable/strict | chat | 11.63 / 12.79 ms | 12.10 ms (+0.47) | 12.37 ms (-0.42) |
+| durable/loose | messages | 2.89 / 3.08 ms | 3.41 ms (+0.52) | 3.41 ms (+0.33) |
+| durable/loose | chat | 2.95 / 3.19 ms | 3.36 ms (+0.41) | 3.29 ms (+0.10) |
+
+Main's two figures are from each comparison's own base runs (the storage-on one first); each change is against its own base. The ephemeral cells store nothing in either case and are within the bar in both. With storage on, the insert's CPU shares two cores with Postgres, the stub and the load client; a machine with Postgres on its own host has not been measured. Raw results and full tables: [`runs/2026-12-10-slice5-batched/`](benchmarks/runs/2026-12-10-slice5-batched/README.md) (storage on) and [`runs/2026-12-10-slice5-default-off/`](benchmarks/runs/2026-12-10-slice5-default-off/README.md) (storage off, where durable/loose messages misses the 0.25 ms floor by 0.08 ms).
+
+With storage off, the default path is not entirely free in durable mode on this machine. A final sixteen-pair run against main 535c6fe ([`runs/2026-12-10-slice5-final/`](benchmarks/runs/2026-12-10-slice5-final/README.md)) has durable/strict messages +0.67 ms (+5.1%, 0.01 ms over the bar) and durable/strict chat +0.50 ms, with durable/loose messages −0.12 ms; in the three earlier full sessions durable/loose messages was the cell about 0.3 ms slower. Run alone on an idle machine, durable/loose messages showed no cost ([`runs/2026-12-10-slice5-loose-messages-bisect/`](benchmarks/runs/2026-12-10-slice5-loose-messages-bisect/README.md)). Read it as a small cost of up to about 0.7 ms at p99 in a durable cell when the two cores are busy, against absolute targets of 10 ms (loose) and 50 ms (strict), not as noise.
+
+Every durable result on this page was taken before 5a slice 5, so none of them stored decision records: the bench's durable gateway serves `[admin]` only from that slice on (see Method), and its runs print how many records they stored. Compare a later durable result with these knowing that.
 
 ### 2026-12-01, 2-core cloud machine, both modes, five runs
 

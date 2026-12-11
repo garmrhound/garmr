@@ -314,3 +314,98 @@ fn nesting_past_the_limit_has_its_own_message() {
     // Act + Assert
     assert_eq!(parse(&deep), Err(FactsError::TooDeep));
 }
+
+#[test]
+fn the_serde_json_deep_input_advisory_never_reaches_the_facts() {
+    // Arrange: RUSTSEC-2026-0650 overflows the stack parsing a
+    // `serde_json::Value` from deeply nested input. The facts never build
+    // one: this sends 100,000 levels, of objects and of arrays, in each
+    // place a client controls, on a test thread's small stack.
+    let objects = format!("{}0{}", r#"{"a":"#.repeat(100_000), "}".repeat(100_000));
+    let arrays = format!("{}0{}", "[".repeat(100_000), "]".repeat(100_000));
+    let place = |deep: &str| {
+        [
+            ("the whole body", deep.to_owned()),
+            (
+                "an unknown field",
+                format!(r#"{{"max_tokens":1,"x":{deep}}}"#),
+            ),
+            (
+                "message content",
+                format!(r#"{{"max_tokens":1,"messages":[{{"role":"user","content":{deep}}}]}}"#),
+            ),
+            ("tools", format!(r#"{{"max_tokens":1,"tools":{deep}}}"#)),
+            ("system", format!(r#"{{"max_tokens":1,"system":{deep}}}"#)),
+        ]
+    };
+
+    // Act
+    let outcome = |body: &str| parse(body).map(|_| ());
+    let from_objects: Vec<_> = place(&objects)
+        .map(|(at, body)| (at, outcome(&body)))
+        .into();
+    let from_arrays: Vec<_> = place(&arrays).map(|(at, body)| (at, outcome(&body))).into();
+
+    // Assert: each is answered (a 400 or read past), none recursed. Tools
+    // that are not a list of objects hold no server tool, so they pass, and
+    // Anthropic refuses them.
+    let too_deep = Err(FactsError::TooDeep);
+    assert_eq!(
+        from_objects,
+        [
+            ("the whole body", too_deep),
+            ("an unknown field", too_deep),
+            ("message content", too_deep),
+            ("tools", Ok(())),
+            ("system", too_deep),
+        ]
+    );
+    assert_eq!(
+        from_arrays,
+        [
+            ("the whole body", Err(FactsError::NotJson)),
+            ("an unknown field", too_deep),
+            ("message content", too_deep),
+            ("tools", Ok(())),
+            ("system", too_deep),
+        ]
+    );
+}
+
+#[test]
+fn the_deep_input_advisory_s_own_shape_never_reaches_the_facts() {
+    // Arrange: RUSTSEC-2026-0650's shape (the reserved key chained through
+    // strings, which restarted serde_json's 128-level limit when building
+    // a `Value`, so our own depth check would not notice one being built),
+    // 12 links, in each place a client controls.
+    let chain = crate::provider::json::reserved_key_chain(12);
+    let bodies = [
+        ("the whole body", chain.clone()),
+        (
+            "an unknown field",
+            format!(r#"{{"max_tokens":1,"x":{chain}}}"#),
+        ),
+        (
+            "message content",
+            format!(r#"{{"max_tokens":1,"messages":[{{"role":"user","content":{chain}}}]}}"#),
+        ),
+        ("system", format!(r#"{{"max_tokens":1,"system":{chain}}}"#)),
+    ];
+
+    // Act
+    let outcomes: Vec<_> = bodies
+        .iter()
+        .map(|(at, body)| (*at, parse(body).map(|_| ())))
+        .collect();
+
+    // Assert: each answered without following a link.
+    assert_eq!(
+        outcomes,
+        [
+            ("the whole body", Err(FactsError::NotJson)),
+            ("an unknown field", Ok(())),
+            ("message content", Ok(())),
+            ("system", Ok(())),
+        ]
+    );
+}

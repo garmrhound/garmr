@@ -4,18 +4,19 @@
 # its cause. No job here reads a secret, and pull_request (never
 # pull_request_target) runs a fork's code with a read-only token.
 #
-# A change that touches nothing but documentation (docs/, *.md, assets/,
-# .claude/), whether a pull request or a push to main, skips the full Rust
-# jobs: `changes` decides, from the pull request's diff or the push's, and
-# `ci` counts a skipped job as passed. It runs `docs-scans` instead, the two
-# tests that scan the docs (tests/it/vocabulary.rs, tests/it/deployment_docs.rs)
-# and the README's quickstart and "Try it without a key" block against the
-# ones First run tests (scripts/first-run.sh --check-readme,
-# scripts/readme-stub.sh --check-readme), so a documentation change is checked
-# before it merges and again on main. The Mermaid diagrams are checked either
-# way. Anything `changes` can't classify runs everything. So a green `ci` on
-# a docs-only push to main does not mean the full suite ran on that commit:
-# it ran on the last commit that changed code.
+# A pull request that touches nothing but documentation (docs/, *.md,
+# assets/, .claude/) skips the full Rust jobs: `changes` decides, from the
+# pull request's diff, and `ci` counts a skipped job as passed. It runs
+# `docs-scans` instead, the two tests that scan the docs
+# (tests/it/vocabulary.rs, tests/it/deployment_docs.rs) and the README's
+# quickstart and "Try it without a key" block against the ones First run
+# tests (scripts/first-run.sh --check-readme, scripts/readme-stub.sh
+# --check-readme), so a documentation change is checked before it merges.
+# The Mermaid diagrams are checked either way. Anything `changes` can't
+# classify runs everything. Every push to main runs everything, whatever it
+# changed, so a green `ci` on main's head means the full suite ran on that
+# commit: a push's run can be cancelled while it waits (below), and a
+# docs-only push can't lean on a run that never happened.
 #
 # A draft pull request runs only `changes`, the diagrams and `ci`: marking it
 # ready for review (`ready_for_review`) starts the full run, whose `CI`
@@ -36,8 +37,10 @@ on:
 # Every job starts from nothing and asks for what it needs.
 permissions: {}
 
-# A new push to a pull request cancels the run it supersedes; runs on main
-# always finish, so every commit there has a result.
+# A new push to a pull request cancels the run it supersedes. Runs on main
+# are never cancelled once started, but GitHub keeps only one waiting run per
+# group: merges pushed seconds apart cancel the waiting ones, and the last
+# push's run, which runs everything, checks their code as merged.
 concurrency:
   group: ci-${{ github.event.pull_request.number || github.ref }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
@@ -52,10 +55,8 @@ env:
 jobs:
   # Whether the change touches anything but documentation. For a pull
   # request two commits are enough: its checkout is the merge of its head
-  # into the base, and HEAD^1 is the base. For a push to main the diff is
-  # from the push's `before` commit; a push with no
-  # usable `before` (a new branch, a force-push whose old tip is gone, a
-  # `before` that isn't an ancestor) runs everything. Anything it can't
+  # into the base, and HEAD^1 is the base. A push to main runs everything
+  # (scripts/ci-changes.sh says why). Anything it can't
   # classify (a path git quotes, a file outside the documentation) counts
   # as code, and a failed diff fails the job, which fails `ci`; neither can
   # skip a Rust job. `rust` runs the full Rust jobs; `docs` runs only the
@@ -72,8 +73,8 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          # The whole history, so a push's `before` commit is here without a
-          # second, authenticated fetch. The repository is small.
+          # The whole history, though the diff needs only HEAD and HEAD^1:
+          # the repository is small.
           fetch-depth: 0
           persist-credentials: false
       - name: Test the decision
@@ -89,7 +90,6 @@ jobs:
         env:
           # Read through the environment, never spliced into the script.
           DRAFT: ${{ github.event.pull_request.draft || false }}
-          BEFORE: ${{ github.event.before || '' }}
         run: scripts/ci-changes.sh
 
   fmt:
@@ -128,6 +128,9 @@ jobs:
           save-if: ${{ github.ref == 'refs/heads/main' }}
       # sqlx's runtime queries need no database to compile.
       - run: cargo clippy --all-targets --locked -- -D warnings
+      # The release build, without the test-only `failpoints` feature that
+      # the tests' dev-dependency turns on above.
+      - run: cargo clippy --lib --bins --locked -- -D warnings
 
   # Every test but the overshoot load scenarios (the next job runs those),
   # under coverage, run by nextest (parallel across the test binaries), so
@@ -181,7 +184,7 @@ jobs:
           key: coverage
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: Install cargo-llvm-cov and cargo-nextest
-        uses: taiki-e/install-action@fe3acb53a98b62c772db35de75ce0e4595e7ca8c # v2.90.8
+        uses: taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83 # v2.90.11
         with:
           tool: cargo-llvm-cov@0.9.1,cargo-nextest@0.9.152
       # --no-fail-fast: one run lists every failing test, not the first.
@@ -227,7 +230,7 @@ jobs:
         with:
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: Install cargo-nextest
-        uses: taiki-e/install-action@fe3acb53a98b62c772db35de75ce0e4595e7ca8c # v2.90.8
+        uses: taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83 # v2.90.11
         with:
           tool: cargo-nextest@0.9.152
       # Builds only this test binary (and the crate it tests).
@@ -247,7 +250,7 @@ jobs:
         with:
           persist-credentials: false
       - name: Install cargo-deny
-        uses: taiki-e/install-action@fe3acb53a98b62c772db35de75ce0e4595e7ca8c # v2.90.8
+        uses: taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83 # v2.90.11
         with:
           tool: cargo-deny@0.20.2
       # Advisories, licenses, bans and sources, as deny.toml sets them.

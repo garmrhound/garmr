@@ -1,6 +1,9 @@
 #![forbid(unsafe_code)]
 
-use std::{ffi::OsString, io::Write, net::SocketAddr, path::Path, process::ExitCode, sync::Arc};
+use std::{
+    ffi::OsString, io::Write, net::SocketAddr, num::NonZeroU32, path::Path, process::ExitCode,
+    sync::Arc,
+};
 
 use anyhow::Context;
 use garmr::{
@@ -13,8 +16,8 @@ use garmr::{
     cli::{self, Command, USAGE, parse_args},
     config::{
         AdminConfig, CONFIG_PATH_ENV, Config, ConfigLocation, DATABASE_URL_ENV,
-        DEFAULT_CONFIG_PATH, DEPRECATED_CONFIG_PATH_ENV, DatabaseConfig, MetricsConfig,
-        StoreConfig, probe_default_file,
+        DEFAULT_CONFIG_PATH, DEPRECATED_CONFIG_PATH_ENV, DatabaseConfig, DecisionStorage,
+        MetricsConfig, StoreConfig, probe_default_file,
     },
     control::{
         ControlCache, ControlSnapshot,
@@ -27,12 +30,15 @@ use garmr::{
     pricing::Catalogs,
     provider::{ANTHROPIC, Providers},
     readiness::Readiness,
-    record::UsageSink,
+    record::{
+        UsageSink,
+        outbox::{Consumer, Outbox},
+    },
     shutdown::{self, ShutdownClock},
     single_port,
     store::{
-        HoldReaper, Outage, PgBudgetGate, PgStore, PoolSettings, Refresher, SpendResync, TwoZone,
-        ledger, memory_store,
+        DECISION_QUEUE_ENTRIES, DecisionExpiry, HoldReaper, Outage, PgBudgetGate, PgStore,
+        PoolSettings, Refresher, SpendResync, TwoZone, decision_store, ledger, memory_store,
     },
     store_mode::StoreMode,
 };
@@ -110,6 +116,9 @@ async fn run() -> anyhow::Result<()> {
              name is read until 1.0)"
         );
     }
+    // Every module's section reads have an owner in an earlier phase.
+    garmr::proxy::context::validate(garmr::proxy::context::BUILT_IN_MODULES)
+        .context("the request kernel's modules don't fit together")?;
     let config = Config::load(location.file.as_deref()).context("failed to load configuration")?;
     warn_deprecated(&config.deprecations);
     match &location.file {
@@ -121,6 +130,7 @@ async fn run() -> anyhow::Result<()> {
     }
     let providers = Arc::new(
         Providers::from_config(config.upstream.as_ref(), &config.providers)
+            .and_then(|providers| providers.with_aliases(&config.aliases))
             .context("failed to set up the providers")?,
     );
     log_providers(&providers);
@@ -177,6 +187,18 @@ async fn run_durable(
         None => reaper,
     };
     let _reaper = reaper.spawn();
+    // Deletes decision records past `decision_retention_days` once a
+    // minute; stopped when `run` returns. Not at 0: a replica that stores
+    // none must not delete the others' (the shortest retention among the
+    // replicas that run it wins; see `store::decisions`).
+    let _expiry = NonZeroU32::new(database.decision_retention_days).map(|days| {
+        let expiry = DecisionExpiry::new(&store, Arc::clone(&outage), days);
+        match &metrics {
+            Some(metrics) => expiry.with_metrics(Arc::clone(metrics)),
+            None => expiry,
+        }
+        .spawn()
+    });
     // Rereads every gateway's spend into memory about once a second, so the
     // soft cap admits without asking Postgres; stopped when `run` returns.
     let resync = SpendResync::new(&store, Arc::clone(&outage), database.spend_resync_interval);
@@ -250,6 +272,7 @@ async fn run_durable(
             config.metrics.as_ref().map(|m| m.listen_addr),
         ),
         two_zone_strict: Some(two_zone.is_some()),
+        decisions: Some(DecisionStorage::of(database, config.admin.is_some())),
     };
 
     let (sink, writer) = ledger(
@@ -257,7 +280,18 @@ async fn run_durable(
         database.settle_queue_entries,
         Arc::clone(&outage),
     );
-    let sink = counted(Arc::new(sink), metrics.as_ref(), &providers);
+    // Each request's decisions for the admin lookup: only with the admin
+    // API to read them and a retention above 0; best-effort, on a queue,
+    // task and connection of their own, never the ledger's.
+    let decision_storage = DecisionStorage::of(database, config.admin.is_some());
+    let decisions = decision_storage
+        .is_on()
+        .then(|| decision_store(&store, DECISION_QUEUE_ENTRIES, metrics.clone()));
+    let (decision_sink, decision_writer) = match decisions {
+        Some((sink, writer)) => (Some(Arc::new(sink) as Arc<dyn Consumer>), Some(writer)),
+        None => (None, None),
+    };
+    let sink = outbox(Arc::new(sink), metrics.as_ref(), &providers, decision_sink);
     let metrics_app = metrics_app(
         config,
         metrics.as_ref(),
@@ -304,9 +338,18 @@ async fn run_durable(
     // what is left of the shutdown deadline (after a server error before
     // any signal, a deadline that starts then). Connection tasks the drain cut short may
     // still hold a sink; anything they record from now on is refused and
-    // logged for replay.
+    // logged for replay. The decision writer writes what it has queued in
+    // the same time, beside it: its own queue, task and connection, never
+    // the ledger's, though its inserts share the Postgres server (one
+    // connection, `synchronous_commit = off`).
     let (clock, served) = served;
-    writer.finish(clock.remaining()).await;
+    let left = clock.remaining();
+    let decisions_finished = async {
+        if let Some(decision_writer) = decision_writer {
+            decision_writer.finish(left).await;
+        }
+    };
+    tokio::join!(writer.finish(left), decisions_finished);
     served
 }
 
@@ -360,9 +403,10 @@ async fn run_ephemeral(config: &Config, providers: Arc<Providers>) -> anyhow::Re
             config.metrics.as_ref().map(|m| m.listen_addr),
         ),
         two_zone_strict: None,
+        decisions: None,
     };
 
-    let sink = counted(Arc::new(sink), metrics.as_ref(), &providers);
+    let sink = outbox(Arc::new(sink), metrics.as_ref(), &providers, None);
     let metrics_app = metrics_app(
         config,
         metrics.as_ref(),
@@ -534,20 +578,26 @@ fn seed_control(path: &Path, catalogs: &Catalogs) -> anyhow::Result<(ControlSnap
     Ok((snapshot, KeySource::SeedFile { keys }))
 }
 
-/// `sink`, counted into `metrics` when the metrics listener is configured.
-fn counted(
-    sink: Arc<dyn UsageSink>,
+/// The completed event's outbox (`Outbox::gateway`): metrics when the
+/// metrics listener is configured, then the usage log line, then `money`,
+/// then, in durable mode with the admin API, the decision store.
+fn outbox(
+    money: Arc<dyn Consumer>,
     metrics: Option<&Arc<Metrics>>,
     providers: &Providers,
+    decisions: Option<Arc<dyn Consumer>>,
 ) -> Arc<dyn UsageSink> {
-    match metrics {
-        Some(metrics) => Arc::new(MetricsSink::new(
-            sink,
+    let metrics = metrics.map(|metrics| {
+        Arc::new(MetricsSink::new(
             Arc::clone(metrics),
             Arc::new(ModelLabels::from_providers(providers)),
-        )),
-        None => sink,
-    }
+        )) as Arc<dyn Consumer>
+    });
+    let outbox = Outbox::gateway(metrics, money);
+    Arc::new(match decisions {
+        Some(decisions) => outbox.then(decisions),
+        None => outbox,
+    })
 }
 
 /// The metrics listener's router, when `[metrics]` is set. `outage` is

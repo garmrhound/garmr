@@ -232,8 +232,13 @@ caption "SDKs read x-should-retry: false and don't retry it"
 beat "4. The burst: $BURST requests at once against the same \$$CAP_USD cap"
 # shellcheck disable=SC2034 # read by the command show evaluates
 BEFORE="$(answers)"
+caption "All at once: one member, one cap, the gateway's spend in memory"
+caption "Each request holds its estimate, at the dearest rates, first"
 show 'DEMO_KEY=$KEY python3 -I scripts/demo-burst.py --port $PORT --burst $BURST \
   --truth $WORK/truth.jsonl --answers-before $BEFORE   # the burst code of scripts/audit/audit.py'
+caption "Once the holds fill the cap, the rest are refused, never sent"
+caption "Counted stays within the cap; true cost is at or under counted"
+caption "Holds are cautious, so a burst leaves much of the cap unspent"
 echo "The audit runs this burst with Postgres, strict and loose, in four usage"
 echo "scenarios and both wire formats: scripts/audit/run.sh (results: docs/audit.md)."
 

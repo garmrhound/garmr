@@ -1,0 +1,21 @@
+== building garmr (release)
+== starting the stub upstream
+== durable, strict
+== durable, loose
+== ephemeral, strict
+== ephemeral, loose
+== machine
+cpu:  Intel(R) Xeon(R) Processor @ 2.30GHz, 2 cores, Linux 6.18.44-fc-v1300
+load averages before: 3.96, 3.15, 1.97
+load averages after:  3.65, 3.14, 2.00
+== results (./head-09.jsonl)
+| run | format | stub p50 / p99 | gateway p50 / p99 | overhead p50 / p99 | failed | target p99 | met |
+|---|---|---|---|---|---|---|---|
+| durable/strict | messages | 0.56 / 2.56 | 7.75 / 20.66 | 7.19 / 18.11 | 0 | < 50 | yes |
+| durable/strict | chat | 0.56 / 1.63 | 8.04 / 23.43 | 7.49 / 21.80 | 0 | < 50 | yes |
+| durable/loose | messages | 0.61 / 2.80 | 1.52 / 5.45 | 0.91 / 2.65 | 0 | < 10 | yes |
+| durable/loose | chat | 0.48 / 1.61 | 1.21 / 4.22 | 0.73 / 2.61 | 0 | < 10 | yes |
+| ephemeral/strict | messages | 0.48 / 1.41 | 0.82 / 2.15 | 0.34 / 0.73 | 0 | < 50 | yes |
+| ephemeral/strict | chat | 0.53 / 1.70 | 0.82 / 2.18 | 0.29 / 0.49 | 0 | < 50 | yes |
+| ephemeral/loose | messages | 0.60 / 1.89 | 0.86 / 2.34 | 0.26 / 0.45 | 0 | < 10 | yes |
+| ephemeral/loose | chat | 0.47 / 1.41 | 0.71 / 1.81 | 0.24 / 0.40 | 0 | < 10 | yes |

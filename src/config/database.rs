@@ -40,6 +40,13 @@ pub const MIN_TWO_ZONE_RESYNC_INTERVAL_MS: u64 = 1_000;
 /// revocation can take while the listener is reconnecting.
 const REFRESH_INTERVAL_SECS: std::ops::RangeInclusive<u64> = 1..=300;
 const DEFAULT_REFRESH_INTERVAL_SECS: u64 = 30;
+/// How long each request's decision records are kept for the admin
+/// lookup (5a slice 5): best-effort rows, deleted after this many days.
+/// 0 stores none, and is the default: with the store on, slice 5's bench
+/// missed the relative latency bar in durable mode (decided 2026-12-10,
+/// the 5a plan's "The store is opt-in").
+const DECISION_RETENTION_DAYS: std::ops::RangeInclusive<u32> = 0..=90;
+const DEFAULT_DECISION_RETENTION_DAYS: u32 = 0;
 
 /// Postgres: the control plane and the ledger.
 #[derive(Debug, Clone)]
@@ -73,6 +80,11 @@ pub struct DatabaseConfig {
     pub outage_buffer_entries: usize,
     /// Applied at startup while the database has no orgs.
     pub seed_file: Option<PathBuf>,
+    /// `[database] decision_retention_days`: how many days each request's
+    /// decision records are kept for `GET /admin/v1/requests/{id}`. 0, the
+    /// default, stores no new records and deletes none
+    /// (`store::decisions`); see [`DecisionStorage`].
+    pub decision_retention_days: u32,
     /// `[database] allow_insecure_tls`: the URL may reach a non-local
     /// server without `sslmode=verify-full`.
     pub allow_insecure_tls: bool,
@@ -90,6 +102,54 @@ impl DatabaseConfig {
     }
 }
 
+/// Whether a durable gateway stores each request's decision records for
+/// `GET /admin/v1/requests/{id}`: the one rule `main` builds the store by
+/// and `garmr check` and the startup banner report.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DecisionStorage {
+    /// Stored, and kept this many days.
+    On { days: u32 },
+    /// `decision_retention_days = 0`, the default.
+    Off,
+    /// A retention is set, but there is no `[admin]` to read the records.
+    NoAdmin,
+}
+
+impl DecisionStorage {
+    /// The rule: stored only with the admin API on and a retention above 0.
+    #[must_use]
+    pub fn of(database: &DatabaseConfig, admin: bool) -> Self {
+        match (database.decision_retention_days, admin) {
+            (0, _) => Self::Off,
+            (_, false) => Self::NoAdmin,
+            (days, true) => Self::On { days },
+        }
+    }
+
+    #[must_use]
+    pub fn is_on(self) -> bool {
+        matches!(self, Self::On { .. })
+    }
+
+    /// One line for `garmr check` and the banner.
+    #[must_use]
+    pub fn describe(self) -> String {
+        match self {
+            Self::On { days } => format!(
+                "decision storage on: each request's decisions kept {days} days for \
+                 GET /admin/v1/requests/{{id}}"
+            ),
+            Self::Off => "decision storage off (decision_retention_days = 0, the default): \
+                          GET /admin/v1/requests/{id} finds no records; set it above 0 to \
+                          turn storage on"
+                .to_owned(),
+            Self::NoAdmin => "decision storage off: decision_retention_days is set but there \
+                              is no [admin] to read the records"
+                .to_owned(),
+        }
+    }
+}
+
 #[derive(Deserialize, Default)]
 #[serde(deny_unknown_fields)]
 pub(super) struct FileDatabase {
@@ -103,6 +163,7 @@ pub(super) struct FileDatabase {
     settle_queue_entries: Option<usize>,
     outage_buffer_entries: Option<usize>,
     seed_file: Option<PathBuf>,
+    decision_retention_days: Option<u32>,
     allow_insecure_tls: Option<bool>,
 }
 
@@ -177,6 +238,12 @@ pub(super) fn validate_database(
             OUTAGE_BUFFER_ENTRIES,
         )?,
         seed_file: raw.seed_file,
+        decision_retention_days: in_range(
+            "database.decision_retention_days",
+            raw.decision_retention_days
+                .unwrap_or(DEFAULT_DECISION_RETENTION_DAYS),
+            DECISION_RETENTION_DAYS,
+        )?,
         allow_insecure_tls,
         cleartext_remote,
     })

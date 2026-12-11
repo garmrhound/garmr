@@ -335,10 +335,14 @@ fn counted(
     gate: Arc<dyn BudgetGate>,
     metrics: &Arc<Metrics>,
 ) -> Router {
-    let sink = Arc::new(MetricsSink::new(
-        Arc::new(RecordingSink::default()),
-        Arc::clone(metrics),
-        Arc::new(ModelLabels::from_providers(providers)),
+    let sink = Arc::new(garmr::record::outbox::Outbox::gateway(
+        Some(Arc::new(MetricsSink::new(
+            Arc::clone(metrics),
+            Arc::new(ModelLabels::from_providers(providers)),
+        ))),
+        Arc::new(garmr::record::outbox::Forward(Arc::new(
+            RecordingSink::default(),
+        ))),
     ));
     let state = AppState::from_providers(Arc::new(alice_store()), Arc::clone(providers), gate)
         .with_usage_sink(sink)

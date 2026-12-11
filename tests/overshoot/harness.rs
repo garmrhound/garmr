@@ -224,6 +224,22 @@ impl BudgetGate for TimedGate {
     ) -> BoxFuture<'a, Result<BudgetView, AdmitError>> {
         self.inner.remaining(identity, at)
     }
+
+    fn preview<'a>(
+        &'a self,
+        request: AdmitRequest<'a>,
+        database_reads: &'a tokio::sync::Semaphore,
+    ) -> BoxFuture<'a, Result<garmr::budget::Preview, AdmitError>> {
+        self.inner.preview(request, database_reads)
+    }
+
+    fn remaining_in_memory(
+        &self,
+        identity: &Identity,
+        at: time::UtcDateTime,
+    ) -> Option<Result<garmr::budget::MemoryRead, AdmitError>> {
+        self.inner.remaining_in_memory(identity, at)
+    }
 }
 
 /// The gateway as `main` builds it, minus the listeners and the refresher.
@@ -433,6 +449,8 @@ pub struct Reply {
     /// `error.garmr.request_id` from an error body: the ledger's ID for the
     /// attempt.
     pub request_id: Option<String>,
+    /// `error.garmr.reason` from an error body: which refusal or 503 it was.
+    pub reason: Option<String>,
     /// `x-should-retry`, if sent.
     pub should_retry: Option<String>,
     /// `retry-after`, if sent and a whole number of seconds.
@@ -534,6 +552,7 @@ pub async fn send_one(app: &Router, key: &str) -> Reply {
         status,
         error_type: text("/type"),
         request_id: text("/garmr/request_id"),
+        reason: text("/garmr/reason"),
         should_retry,
         retry_after,
         took: started.elapsed(),

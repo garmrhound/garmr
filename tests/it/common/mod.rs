@@ -63,10 +63,14 @@ pub fn gateway_with_metrics(
     metrics: Arc<garmr::metrics::Metrics>,
 ) -> Router {
     let catalog = garmr::pricing::Catalog::built_in().expect("catalog");
-    let sink = Arc::new(garmr::metrics::MetricsSink::new(
-        Arc::new(RecordingSink::default()),
-        Arc::clone(&metrics),
-        Arc::new(garmr::metrics::ModelLabels::from_catalog(&catalog)),
+    let sink = Arc::new(garmr::record::outbox::Outbox::gateway(
+        Some(Arc::new(garmr::metrics::MetricsSink::new(
+            Arc::clone(&metrics),
+            Arc::new(garmr::metrics::ModelLabels::from_catalog(&catalog)),
+        ))),
+        Arc::new(garmr::record::outbox::Forward(Arc::new(
+            RecordingSink::default(),
+        ))),
     ));
     build_app(
         state_with(base_url, "", budget)
@@ -233,6 +237,34 @@ pub async fn closing_upstream() -> String {
     format!("http://{addr}")
 }
 
+/// An upstream address nothing listens on, for as long as it is held.
+///
+/// The port is bound (without `SO_REUSEADDR`) but never listened on, so a
+/// connection to it is refused, and no other test's server can be given
+/// the port while this value lives. Binding a listener and dropping it
+/// instead frees the port, which a parallel test's server can take: the
+/// "unreachable" upstream then answers (#71's review, LOW 4).
+pub struct RefusingUpstream {
+    _socket: tokio::net::TcpSocket,
+    url: String,
+}
+
+impl RefusingUpstream {
+    pub fn bind() -> Self {
+        let socket = tokio::net::TcpSocket::new_v4().unwrap();
+        socket.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+        let url = format!("http://{}", socket.local_addr().unwrap());
+        Self {
+            _socket: socket,
+            url,
+        }
+    }
+
+    pub fn url(&self) -> &str {
+        &self.url
+    }
+}
+
 /// Reads one HTTP/1.1 request (headers plus `content-length` body).
 async fn read_request(socket: &mut TcpStream) {
     let mut buffer = Vec::new();
@@ -253,5 +285,28 @@ async fn read_request(socket: &mut TcpStream) {
         if read == 0 {
             return;
         }
+    }
+}
+
+#[cfg(test)]
+mod refusing_upstream_tests {
+    use super::RefusingUpstream;
+
+    #[tokio::test]
+    async fn a_refusing_upstream_refuses_connections_and_keeps_its_port() {
+        // Arrange
+        let refusing = RefusingUpstream::bind();
+        let addr = refusing.url().trim_start_matches("http://").to_owned();
+
+        // Act
+        let connect = tokio::net::TcpStream::connect(&addr).await;
+        let rebind = std::net::TcpListener::bind(&addr);
+
+        // Assert
+        assert_eq!(
+            connect.unwrap_err().kind(),
+            std::io::ErrorKind::ConnectionRefused
+        );
+        assert!(rebind.is_err(), "no other server can take the port");
     }
 }

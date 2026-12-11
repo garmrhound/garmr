@@ -45,16 +45,17 @@ use wiremock::{
 use crate::common::coverage;
 
 /// A pinned dev key, in `garmr keygen`'s shape.
-const DEV_KEY: &str = "sk-garmr-1111111111111111111111111111111111111111111111111111111111111111";
+pub(crate) const DEV_KEY: &str =
+    "sk-garmr-1111111111111111111111111111111111111111111111111111111111111111";
 const WRONG_KEY: &str = "sk-garmr-2222222222222222222222222222222222222222222222222222222222222222";
-const ANTHROPIC_KEY: &str = "sk-ant-real-operator-key";
-const OPENAI_KEY: &str = "sk-openai-real-operator-key";
+pub(crate) const ANTHROPIC_KEY: &str = "sk-ant-real-operator-key";
+pub(crate) const OPENAI_KEY: &str = "sk-openai-real-operator-key";
 const OPENAI_KEY_ENV: &str = "OPENAI_API_KEY";
 const BUDGET: &str = "/garmr/v1/budget";
 
 /// Anthropic and OpenAI at the two fakes, from a config file run without a
 /// database (`GARMR_ALLOW_EPHEMERAL=1`).
-fn providers(anthropic: &str, openai: &str) -> Arc<Providers> {
+pub(crate) fn providers(anthropic: &str, openai: &str) -> Arc<Providers> {
     let source = format!(
         r#"
 [upstream]
@@ -86,12 +87,14 @@ fn gateway(providers: Arc<Providers>, snapshot: ControlSnapshot) -> Router {
     let cache = Arc::new(ControlCache::new(snapshot));
     let (gate, sink) = memory_store(Arc::clone(&cache), 10);
     build_app(
-        AppState::from_providers(cache, providers, Arc::new(gate)).with_usage_sink(Arc::new(sink)),
+        AppState::from_providers(cache, providers, Arc::new(gate)).with_usage_sink(Arc::new(
+            garmr::record::outbox::Outbox::gateway(None, Arc::new(sink)),
+        )),
     )
 }
 
 /// The dev identity with `vars` as its environment.
-fn dev_gateway(providers: Arc<Providers>, vars: &[(&str, &str)]) -> Router {
+pub(crate) fn dev_gateway(providers: Arc<Providers>, vars: &[(&str, &str)]) -> Router {
     let lookup = |name: &str| {
         vars.iter()
             .find(|(var, _)| *var == name)
@@ -166,14 +169,14 @@ fn chat(key: &str) -> Request<Body> {
         .unwrap()
 }
 
-fn budget(key: &str) -> Request<Body> {
+pub(crate) fn budget(key: &str) -> Request<Body> {
     Request::get(BUDGET)
         .header(header::AUTHORIZATION, format!("Bearer {key}"))
         .body(Body::empty())
         .unwrap()
 }
 
-async fn send(app: &Router, request: Request<Body>) -> (StatusCode, Value) {
+pub(crate) async fn send(app: &Router, request: Request<Body>) -> (StatusCode, Value) {
     let response = app.clone().oneshot(request).await.unwrap();
     let status = response.status();
     let bytes = response.into_body().collect().await.unwrap().to_bytes();

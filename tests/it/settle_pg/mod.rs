@@ -7,6 +7,8 @@
 use crate::control::fixtures;
 
 mod claims;
+mod decision_expiry;
+mod decisions;
 mod detail;
 mod failpoints;
 mod far_zone;
@@ -119,6 +121,7 @@ fn completed(
         identity: Arc::clone(who),
         provider: Some("anthropic".into()),
         model: Some(MODEL.into()),
+        alias: None,
         response_model: Some(MODEL.into()),
         status: Some(StatusCode::OK),
         upstream_status: Some(StatusCode::OK),
@@ -130,6 +133,7 @@ fn completed(
         latency: Duration::from_millis(5),
         admission: Some(admission),
         upstream_request_id: Some("req_011CUpstream".into()),
+        decisions: Vec::new(),
     }
 }
 
@@ -542,7 +546,10 @@ async fn a_request_through_the_gateway_reserves_then_settles(pool: PgPool) {
     let upstream = Upstream::new(config.upstream.as_ref().unwrap()).expect("upstream");
     let state = AppState::new(cache, upstream, Arc::new(gate))
         .expect("state")
-        .with_usage_sink(Arc::new(sink));
+        .with_usage_sink(Arc::new(garmr::record::outbox::Outbox::gateway(
+            None,
+            Arc::new(sink),
+        )));
     let app = build_app(state);
     let request = Request::post("/v1/messages")
         .header("x-api-key", ALICE_KEY)

@@ -587,6 +587,10 @@ fn errors_have_static_client_safe_text() {
         RewriteError::NotParsedBody.to_string(),
         "the request body changed after it was read"
     );
+    assert_eq!(
+        RewriteError::ReservedKey.to_string(),
+        "the request body holds a reserved JSON key"
+    );
 }
 
 // ---- From a provider ----
@@ -765,4 +769,228 @@ fn the_maximum_sent_is_the_limit_the_estimate_clamps_to() {
             }
         }
     }
+}
+
+#[test]
+fn the_serde_json_deep_input_advisory_never_reaches_the_rewrite() {
+    // Arrange: RUSTSEC-2026-0650 overflows the stack parsing a
+    // `serde_json::Value`, and RUSTSEC-2026-0649 concerns a `RawValue` read
+    // from a map. The rewrite reads raw values from text only. Each body the
+    // facts accept with 100,000 levels of objects, rewritten both ways.
+    let levels = |n: usize| format!("{}0{}", r#"{"a":"#.repeat(n), "}".repeat(n));
+    let deep = levels(100_000);
+    // The whole body's one value, and every other body's nested one.
+    let nested = levels(99_999);
+    let bodies = [
+        deep.clone(),
+        format!(r#"{{"model":"m","x":{deep},"stream":true}}"#),
+        format!(r#"{{"model":"m","messages":[{{"role":"user","content":{deep}}}],"stream":true}}"#),
+    ];
+
+    for body in &bodies {
+        for target in [INJECT, CAPPED] {
+            // Act
+            let out = rewrite(body, target);
+
+            // Assert: the nested value goes through byte for byte.
+            assert!(out.contains(&nested), "{}", &out[..out.len().min(200)]);
+        }
+    }
+}
+
+// ---- An alias's target model (5a slice 5) ----
+
+#[test]
+fn an_alias_target_replaces_the_model_in_place_and_nothing_else() {
+    // Arrange: the client asked for the alias `chat`; the target is
+    // `llama3.1:latest`. No other change is due (hosted, not streamed).
+    let body = r#"{"model":"chat","messages":[{"role":"user","content":"chat"}],"x":1}"#;
+    let to = plan(body, INJECT).with_model("llama3.1:latest");
+
+    // Act
+    let out = to.apply_now(&Bytes::from_static(body.as_bytes())).unwrap();
+    let out = String::from_utf8(out.to_vec()).unwrap();
+
+    // Assert: the model is the target's, in its place; the messages (which
+    // also say "chat") and the other keys go as sent.
+    assert!(!to.is_noop());
+    assert_eq!(
+        entries(&out),
+        [
+            ("model".to_owned(), r#""llama3.1:latest""#.to_owned()),
+            (
+                "messages".to_owned(),
+                r#"[{"role":"user","content":"chat"}]"#.to_owned()
+            ),
+            ("x".to_owned(), "1".to_owned()),
+        ]
+    );
+}
+
+#[test]
+fn an_alias_target_comes_with_the_usual_stream_and_cap_changes() {
+    // Arrange
+    let to = plan(STREAMED, CAPPED).with_model("target");
+
+    // Act
+    let out = to
+        .apply_now(&Bytes::from_static(STREAMED.as_bytes()))
+        .unwrap();
+    let out = String::from_utf8(out.to_vec()).unwrap();
+
+    // Assert
+    assert_eq!(value_of(&out, "model").as_deref(), Some(r#""target""#));
+    assert_eq!(
+        value_of(&out, "stream_options").as_deref(),
+        Some(r#"{"include_usage":true}"#)
+    );
+    assert_eq!(value_of(&out, "max_tokens"), Some(MAX_OUTPUT.to_string()));
+}
+
+#[test]
+fn an_alias_target_is_escaped_as_a_json_string() {
+    // Arrange: a listed name can't hold a quote, but the writer never
+    // trusts that.
+    let body = r#"{"model":"chat"}"#;
+    let to = plan(body, INJECT).with_model(r#"a"b"#);
+
+    // Act
+    let out = to.apply_now(&Bytes::from_static(body.as_bytes())).unwrap();
+
+    // Assert
+    assert_eq!(&out[..], br#"{"model":"a\"b"}"#);
+}
+
+#[test]
+fn a_body_whose_model_is_repeated_or_misspelt_is_not_retargeted() {
+    // Arrange: bodies the facts would have refused, as if the two drifted.
+    for body in [
+        r#"{"model":"chat","model":"other"}"#,
+        r#"{"model":"chat","MODEL":"other"}"#,
+    ] {
+        let to = plan(r#"{"model":"chat"}"#, INJECT).with_model("target");
+
+        // Act
+        let out = to.apply_now(&Bytes::copy_from_slice(body.as_bytes()));
+
+        // Assert
+        assert_eq!(out, Err(RewriteError::NotParsedBody), "{body}");
+    }
+}
+
+/// The bodies the facts accept with serde_json's reserved key as an
+/// object's first key, in each place a client controls, as sent and with
+/// the key escaped: since serde_json 1.0.157 (RUSTSEC-2026-0649) no raw
+/// value may hold one.
+fn reserved_key_bodies() -> Vec<(&'static str, String)> {
+    let key = crate::provider::json::RESERVED_RAW_VALUE_KEY;
+    let escaped = r"\u0024serde_json::private::RawValue";
+    let mut bodies = Vec::new();
+    for spelled in [key, escaped] {
+        let reserved = format!(r#"{{"{spelled}":"x"}}"#);
+        bodies.extend([
+            (
+                "an unknown field",
+                format!(r#"{{"model":"m","stream":true,"x":{reserved}}}"#),
+            ),
+            (
+                "an unknown field, nested",
+                format!(r#"{{"model":"m","stream":true,"x":[{{"a":{reserved}}}]}}"#),
+            ),
+            (
+                "a tool's parameters",
+                format!(
+                    r#"{{"model":"m","stream":true,"tools":[{{"type":"function","function":{{"name":"f","parameters":{reserved}}}}}]}}"#
+                ),
+            ),
+            (
+                "a content part's extra field",
+                format!(
+                    r#"{{"model":"m","stream":true,"messages":[{{"role":"user","content":[{{"type":"text","text":"hi","x":{reserved}}}]}}]}}"#
+                ),
+            ),
+            (
+                "stream_options",
+                format!(r#"{{"model":"m","stream":true,"stream_options":{reserved}}}"#),
+            ),
+        ]);
+    }
+    // RUSTSEC-2026-0650's shape: the key chained through strings.
+    let chain = crate::provider::json::reserved_key_chain(12);
+    bodies.push((
+        "the deep input advisory's shape",
+        format!(r#"{{"model":"m","stream":true,"x":{chain}}}"#),
+    ));
+    // RUSTSEC-2026-0649's shape: the key over a string that isn't JSON.
+    bodies.push((
+        "the advisory's payload",
+        format!(r#"{{"model":"m","stream":true,"x":{{"{key}":"not json"}}}}"#),
+    ));
+    bodies
+}
+
+#[test]
+fn a_body_holding_serde_jsons_reserved_key_is_the_clients_error() {
+    for (at, body) in reserved_key_bodies() {
+        for target in [INJECT, CAPPED] {
+            // Arrange: the facts accept it (they skip values unread).
+            let rewrite = plan(&body, target);
+
+            // Act
+            let result = rewrite.apply_now(&Bytes::copy_from_slice(body.as_bytes()));
+
+            // Assert: a 400 to come, not a drift (a 500).
+            assert_eq!(
+                result.err(),
+                Some(RewriteError::ReservedKey),
+                "{at}: {body}"
+            );
+        }
+    }
+}
+
+#[test]
+fn an_alias_target_for_a_body_with_no_model_is_refused_not_sent_without_one() {
+    // Arrange: an alias always arrives with a model; a body without one
+    // means the facts and the rewrite drifted apart, so it fails closed.
+    let to = plan(r#"{"model":"chat"}"#, INJECT).with_model("target");
+
+    // Act
+    let out = to.apply_now(&Bytes::from_static(br#"{"messages":[]}"#));
+
+    // Assert
+    assert_eq!(out, Err(RewriteError::NotParsedBody));
+}
+
+#[test]
+fn the_reserved_key_anywhere_but_first_is_rewritten() {
+    // Arrange
+    let key = crate::provider::json::RESERVED_RAW_VALUE_KEY;
+    let body =
+        format!(r#"{{"model":"m","stream":true,"x":{{"a":1,"{key}":"x"}},"y":"{key}","{key}":1}}"#);
+
+    // Act
+    let out = rewrite(&body, CAPPED);
+
+    // Assert: forwarded as sent, plus the rewrite's two fields.
+    assert!(
+        out.contains(&format!(r#""x":{{"a":1,"{key}":"x"}}"#)),
+        "{out}"
+    );
+    assert!(out.contains(r#""include_usage":true"#), "{out}");
+}
+
+#[test]
+fn an_alias_only_rewrite_still_refuses_serde_jsons_reserved_key() {
+    // Arrange: hosted and not streamed, so the target model is the only
+    // change; the reserved key sits in an unknown field.
+    let key = crate::provider::json::RESERVED_RAW_VALUE_KEY;
+    let body = format!(r#"{{"model":"chat","x":{{"{key}":"x"}}}}"#);
+    let to = plan(&body, INJECT).with_model("target");
+
+    // Act
+    let out = to.apply_now(&Bytes::copy_from_slice(body.as_bytes()));
+
+    // Assert: the client's 400, as for any other rewrite.
+    assert_eq!(out.err(), Some(RewriteError::ReservedKey));
 }

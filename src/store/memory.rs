@@ -9,8 +9,9 @@
 //! refuses only a budget already used up. There is no store to lose, so
 //! `on_store_unavailable` never applies.
 //!
-//! [`MemorySink`] is ephemeral mode's `UsageSink`: it logs each record, as
-//! every sink does, and settles it into the same counters by
+//! [`MemorySink`] is the completed event's money consumer in ephemeral mode
+//! (`record::outbox`; the outbox's log consumer writes the usage line): it
+//! settles each request into the same counters by
 //! `final − held` (strict) or `final` (loose), as the ledger writer moves
 //! Postgres's. One instance owns the counters, so they are exact.
 
@@ -21,20 +22,27 @@ use std::{
 
 use futures_util::future::BoxFuture;
 use time::UtcDateTime;
+use tokio::sync::Semaphore;
 
 use super::{
     check::{Charge, Judged},
-    gate::{Planned, check_for, plan, refusal_reason},
+    gate::{Planned, check_for, plan, preview_of, refusal_reason},
     ledger::Pending,
     spend::SpendCounters,
 };
 use crate::{
-    budget::{Admission, AdmitError, AdmitRequest, BudgetGate, BudgetView, settle::budget_spend},
+    budget::{
+        Admission, AdmitError, AdmitRequest, BudgetGate, BudgetView, MemoryRead, Preview,
+        settle::budget_spend,
+    },
     control::ControlCache,
     identity::Identity,
     metrics::{Metrics, Refusal},
     policy::Enforcement,
-    record::{LogUsageSink, UsageRecord, UsageSink},
+    record::{
+        UsageRecord, UsageSink,
+        outbox::{Completed, Consumer},
+    },
 };
 
 /// The counters a [`MemoryBudgetGate`] and its [`MemorySink`] share.
@@ -146,29 +154,69 @@ impl BudgetGate for MemoryBudgetGate {
     ) -> BoxFuture<'a, Result<BudgetView, AdmitError>> {
         Box::pin(std::future::ready(self.read_remaining(identity, at)))
     }
+
+    /// Judged by the same counters admission holds against, holding
+    /// nothing. Memory is the record: no database permit is taken.
+    fn preview<'a>(
+        &'a self,
+        request: AdmitRequest<'a>,
+        _database_reads: &'a Semaphore,
+    ) -> BoxFuture<'a, Result<Preview, AdmitError>> {
+        let previewed =
+            plan(&self.cache, self.default_tool_uses, &request, |_| {}).map(|planned| {
+                let spent = lock(&self.spend).spent(&planned.check.counters);
+                preview_of(planned, &spent)
+            });
+        Box::pin(std::future::ready(previewed))
+    }
+
+    /// Memory is the record in ephemeral mode: always answered here, as of
+    /// `at`, and never under the database's concurrency limit.
+    fn remaining_in_memory(
+        &self,
+        identity: &Identity,
+        at: UtcDateTime,
+    ) -> Option<Result<MemoryRead, AdmitError>> {
+        Some(
+            self.read_remaining(identity, at)
+                .map(|view| MemoryRead { view, as_of: at }),
+        )
+    }
 }
 
-/// Ephemeral mode's usage sink: logs every record, then settles its
-/// request into the memory counters. Never blocks or panics: it runs in
+/// Ephemeral mode's money consumer: settles each request into the memory
+/// counters. Never blocks or panics: it runs in
 /// `Drop` and stream polls.
 pub struct MemorySink {
     spend: Shared,
 }
 
+/// The completed event's money consumer in ephemeral mode.
+impl Consumer for MemorySink {
+    fn name(&self) -> &'static str {
+        "memory"
+    }
+
+    fn consume(&self, event: &Completed) {
+        self.settle(event.record());
+    }
+}
+
+/// The money consumer alone, with no log line or metrics: for tests that
+/// settle records directly. `main` wires it through the outbox.
 impl UsageSink for MemorySink {
     fn record(&self, record: UsageRecord) {
-        if catch_unwind(AssertUnwindSafe(|| LogUsageSink.record(record.clone()))).is_err() {
-            tracing::error!(
-                request_id = record.request_id.as_str(),
-                "logging a usage record panicked"
-            );
-        }
-        let request_id = record.request_id.clone();
+        self.settle(&record);
+    }
+}
+
+impl MemorySink {
+    fn settle(&self, record: &UsageRecord) {
         let settled = catch_unwind(AssertUnwindSafe(|| {
             let admission = record.admission.clone()?;
-            let settlement = budget_spend(&record)?;
+            let settlement = budget_spend(record)?;
             let pending = Pending {
-                record,
+                record: record.clone(),
                 admission,
                 settlement,
             };
@@ -178,7 +226,7 @@ impl UsageSink for MemorySink {
         }));
         if settled.is_err() {
             tracing::error!(
-                request_id = request_id.as_str(),
+                request_id = record.request_id.as_str(),
                 "settling a request panicked; its strict hold stays at the estimate"
             );
         }
