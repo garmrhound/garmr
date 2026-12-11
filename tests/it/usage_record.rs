@@ -12,7 +12,7 @@ use axum::{
     body::Body,
     http::{Request, StatusCode, header},
 };
-use common::{ALICE_KEY, closing_upstream, gateway_with_sink, silent_upstream};
+use common::{ALICE_KEY, RefusingUpstream, closing_upstream, gateway_with_sink, silent_upstream};
 use garmr::{
     record::{
         BodyEnd, LogUsageSink, UsageRecord, UsageSink,
@@ -47,14 +47,6 @@ async fn ok_upstream() -> MockServer {
         .mount(&upstream)
         .await;
     upstream
-}
-
-/// An address that refuses connections.
-fn closed_port_url() -> String {
-    let closed = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    let url = format!("http://{}", closed.local_addr().unwrap());
-    drop(closed);
-    url
 }
 
 #[tokio::test]
@@ -129,7 +121,8 @@ async fn overlong_model_name_is_cut_in_the_record() {
 
 #[tokio::test]
 async fn unreachable_upstream_is_recorded_as_502_without_usage() {
-    let (app, sink) = gateway_with_sink(&closed_port_url(), "");
+    let refusing = RefusingUpstream::bind();
+    let (app, sink) = gateway_with_sink(refusing.url(), "");
 
     let response = app.oneshot(messages_request("m")).await.unwrap();
 

@@ -1143,6 +1143,7 @@ mod tests {
                 identity: Arc::new(alice()),
                 provider: Some("anthropic".into()),
                 model: Some("claude-sonnet-5-5".into()),
+                alias: None,
                 response_model: Some("claude-sonnet-5-5".into()),
                 status: Some(StatusCode::OK),
                 upstream_status: Some(StatusCode::OK),
@@ -1154,6 +1155,7 @@ mod tests {
                 latency: Duration::from_millis(5),
                 admission: Some(admission.clone()),
                 upstream_request_id: None,
+                decisions: Vec::new(),
             },
             admission,
             settlement: Settlement {

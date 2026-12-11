@@ -29,7 +29,7 @@ use crate::{
         headers::{Cost, cost_headers},
         settle::budget_spend,
     },
-    error::{ErrorShape, GatewayError},
+    error::{ErrorShape, GatewayError, ReasonCode},
     identity::Identity,
     request_id::RequestId,
     usage::{StreamOutcome, Usage},
@@ -38,6 +38,29 @@ use crate::{
 pub mod outbox;
 
 use outbox::{Completed, Consumer, RequestKind};
+
+/// One phase's decision as the record carries it (5a slice 5): owned, so
+/// it outlives the request for `GET /admin/v1/requests/{id}`. Never request
+/// or response text: the phase and outcome are fixed names, the provider
+/// and alias are the operator's configured names, the reason a
+/// [`ReasonCode`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DecisionRow {
+    /// The phase's name (`proxy::context::Phase::as_str`).
+    pub phase: &'static str,
+    /// What it decided (`proxy::context::Outcome::as_str`).
+    pub outcome: &'static str,
+    /// The provider's slug, once the request had one.
+    pub provider: Option<String>,
+    /// Why the request ended here, or why a send failed.
+    pub reason: Option<ReasonCode>,
+    /// The provider's status, once it answered.
+    pub status: Option<u16>,
+    /// The `[aliases]` name the request used, on the route's row.
+    pub alias: Option<String>,
+    /// When the phase decided.
+    pub at: time::UtcDateTime,
+}
 
 /// How a response body ended.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -102,8 +125,12 @@ pub struct UsageRecord {
     /// The slug of the provider the request was routed to; `None` if it
     /// never got that far (an unreadable body, an unrouted model).
     pub provider: Option<String>,
-    /// Model named in the request body (client-supplied, at most 128 bytes).
+    /// Model named in the request body (client-supplied, at most 128 bytes),
+    /// or, when that name was an `[aliases]` entry, the target's model.
     pub model: Option<String>,
+    /// The `[aliases]` name the request sent, as the operator configured
+    /// it; `None` when the name sent was no alias.
+    pub alias: Option<String>,
     /// Model Anthropic reports in its response; the one that is priced.
     pub response_model: Option<String>,
     /// Status sent to the client; `None` if it left before any response.
@@ -128,6 +155,8 @@ pub struct UsageRecord {
     /// `invalid` if the header was malformed, `None` if Anthropic never
     /// answered.
     pub upstream_request_id: Option<String>,
+    /// Each phase's decision, in the order the phases ran.
+    pub decisions: Vec<DecisionRow>,
 }
 
 /// Where usage records go: a log line today, budget accounting in M2.
@@ -161,6 +190,7 @@ macro_rules! log_usage_record {
             key_label = record.identity.key_label.as_str(),
             provider = record.provider.as_deref(),
             model = record.model.as_deref(),
+            alias = record.alias.as_deref(),
             response_model = record.response_model.as_deref(),
             status = record.status.map(|status| status.as_u16()),
             upstream_status = record.upstream_status.map(|status| status.as_u16()),
@@ -230,6 +260,7 @@ struct Draft {
     identity: Arc<Identity>,
     provider: Option<String>,
     model: Option<String>,
+    alias: Option<String>,
     /// How [`UsageRecorder::fail`] renders its error.
     shape: ErrorShape,
     start: Instant,
@@ -237,6 +268,7 @@ struct Draft {
     sent_upstream: bool,
     admission: Option<Admission>,
     upstream_request_id: Option<String>,
+    decisions: Vec<DecisionRow>,
 }
 
 impl UsageRecorder {
@@ -249,12 +281,21 @@ impl UsageRecorder {
                 identity,
                 provider: None,
                 model: None,
+                alias: None,
                 shape: ErrorShape::Anthropic,
                 start: Instant::now(),
                 sent_upstream: false,
                 admission: None,
                 upstream_request_id: None,
+                decisions: Vec::new(),
             }),
+        }
+    }
+
+    /// Adds one phase's decision to the record, after the ones before it.
+    pub fn decided(&mut self, row: DecisionRow) {
+        if let Some(draft) = self.draft.as_mut() {
+            draft.decisions.push(row);
         }
     }
 
@@ -280,6 +321,15 @@ impl UsageRecorder {
     pub fn with_model(mut self, model: Option<String>) -> Self {
         if let Some(draft) = self.draft.as_mut() {
             draft.model = model;
+        }
+        self
+    }
+
+    /// The `[aliases]` name the request sent.
+    #[must_use]
+    pub fn with_alias(mut self, alias: &str) -> Self {
+        if let Some(draft) = self.draft.as_mut() {
+            draft.alias = Some(alias.to_owned());
         }
         self
     }
@@ -460,6 +510,7 @@ impl Draft {
             identity: self.identity,
             provider: self.provider,
             model: self.model,
+            alias: self.alias,
             status,
             upstream_status,
             stream: body.as_ref().is_some_and(|body| body.stream),
@@ -471,6 +522,7 @@ impl Draft {
             latency: self.start.elapsed(),
             admission: self.admission,
             upstream_request_id: self.upstream_request_id,
+            decisions: self.decisions,
         };
         (self.sink, record)
     }
@@ -656,6 +708,7 @@ mod tests {
             identity: alice(),
             provider: Some("anthropic".to_string()),
             model: Some("claude-sonnet-5-5".to_string()),
+            alias: None,
             response_model: Some("claude-sonnet-5-5-20261001".to_string()),
             status: Some(StatusCode::OK),
             upstream_status: Some(StatusCode::OK),
@@ -681,7 +734,26 @@ mod tests {
             latency: Duration::from_millis(1234),
             admission: None,
             upstream_request_id: Some("req_011CUpstream".to_string()),
+            decisions: Vec::new(),
         }
+    }
+
+    #[test]
+    fn the_log_line_names_the_alias_sent_and_leaves_it_out_otherwise() {
+        // Arrange
+        let aliased = UsageRecord {
+            alias: Some("chat".to_string()),
+            ..complete_record()
+        };
+
+        // Act
+        let (with_alias, _) = log_as_json(aliased);
+        let (without, _) = log_as_json(complete_record());
+
+        // Assert
+        assert_eq!(with_alias["fields"]["alias"], "chat");
+        assert_eq!(with_alias["fields"]["model"], "claude-sonnet-5-5");
+        assert!(without["fields"].get("alias").is_none());
     }
 
     #[test]

@@ -24,6 +24,9 @@
 #   BENCH_TWO_ZONE    1: durable runs set [database] two_zone_strict, so
 #                     strict admits from memory within its claims; the
 #                     label gains /two-zone                     [0]
+#   BENCH_DECISION_DAYS durable runs set [database] decision_retention_days,
+#                     so each request's decisions are stored (off, 0, by
+#                     default); empty leaves the default            []
 #   BENCH_OUT         where the JSON lines go [target/bench/results-<time>.jsonl]
 #                     (each run's gateway log is kept beside it)
 #   BENCH_BUILD_FLAGS extra flags for the release build, such as
@@ -51,6 +54,9 @@ ROUNDS="${BENCH_ROUNDS:-3}"
 DELAY_MS="${BENCH_DELAY_MS:-0}"
 TWO_ZONE="${BENCH_TWO_ZONE:-0}"
 case "$TWO_ZONE" in 0 | 1) ;; *) echo "FAIL: BENCH_TWO_ZONE is 0 or 1" >&2; exit 1 ;; esac
+DECISION_DAYS="${BENCH_DECISION_DAYS:-}"
+[[ -z "$DECISION_DAYS" || "$DECISION_DAYS" =~ ^[0-9]{1,2}$ ]] \
+  || { echo "FAIL: BENCH_DECISION_DAYS is empty or a whole number from 0 to 90" >&2; exit 1; }
 mkdir -p target/bench
 OUT="${BENCH_OUT:-target/bench/results-$(date +%Y%m%dT%H%M%S).jsonl}"
 : >"$OUT"
@@ -137,7 +143,12 @@ load_averages() {
 
 echo "== building garmr (release)"
 # shellcheck disable=SC2086 # BENCH_BUILD_FLAGS is a list of flags
-cargo build --release --locked ${BENCH_BUILD_FLAGS:-} --bin garmr >/dev/null 2>&1 || fail "cargo build --release failed"
+# The checkout's own commit, passed in so `garmr version` names what was
+# measured: build.rs's git fallback can keep a stale stamp when a packed
+# branch ref moves. A GARMR_GIT_COMMIT already set wins.
+GARMR_GIT_COMMIT="${GARMR_GIT_COMMIT:-$(git rev-parse HEAD 2>/dev/null || true)}" \
+  cargo build --release --locked ${BENCH_BUILD_FLAGS:-} --bin garmr >/dev/null 2>&1 \
+  || fail "cargo build --release failed"
 garmr="$root/target/release/garmr"
 
 echo "== starting the stub upstream"
@@ -236,10 +247,17 @@ base_url = "$stub/v1"
 catalog = "openai"
 EOF
   # Durable mode reads the seed from the config, ephemeral from GARMR_SEED_FILE.
+  # Durable mode also serves the admin API, as a production gateway with
+  # [admin] does. Decision storage is off by default (decision_retention_days
+  # 0); BENCH_DECISION_DAYS above 0 turns it on, to measure what it costs.
   if [[ "$2" == durable ]]; then
+    printf '\n[admin]\nlisten_addr = "127.0.0.1:%s"\n' "$(free_port)" >>"$work/garmr.toml"
     printf '\n[database]\nseed_file = "%s"\n' "$work/seed.toml" >>"$work/garmr.toml"
     if [[ "$TWO_ZONE" == 1 ]]; then
       printf 'two_zone_strict = true\n' >>"$work/garmr.toml"
+    fi
+    if [[ -n "$DECISION_DAYS" ]]; then
+      printf 'decision_retention_days = %s\n' "$DECISION_DAYS" >>"$work/garmr.toml"
     fi
   fi
 }
@@ -253,7 +271,9 @@ start_gateway() { # $1 = mode, $2 = strategy; sets gateway_pid and gateway_port
     database="garmr_bench_${2}_$$"
     psql_admin -c "CREATE DATABASE $database" >/dev/null \
       || fail "cannot create database $database (is Postgres up, may the user create databases?)"
-    store=("DATABASE_URL=$(database_url "$database")")
+    # A throwaway token for this run's admin API, never printed.
+    store=("DATABASE_URL=$(database_url "$database")"
+      "GARMR_ADMIN_TOKEN=$(python3 -c 'import secrets; print(secrets.token_hex(32))')")
   else
     # No DATABASE_URL: the seed's keys, budgets and policy, held in memory.
     store=(GARMR_ALLOW_EPHEMERAL=1 "GARMR_SEED_FILE=$work/seed.toml")
@@ -291,6 +311,14 @@ for mode in $MODES; do
         "SELECT count(*) FILTER (WHERE 'far_zone' = ANY(flags)) || ' of ' || count(*)
            FROM ledger_entries WHERE kind = 'reserve'")"
       echo "far zone: $far reserves admitted from memory"
+    fi
+    if [[ "$mode" == durable ]]; then
+      # Decision rows stored (slice 5): a commit without the table says so.
+      stored="$(DATABASE_URL="$(database_url "$database")" psql_admin -tAc \
+        "SELECT CASE WHEN to_regclass('request_decisions') IS NULL THEN 'no decision store'
+                ELSE (SELECT count(*) FROM request_decisions) || ' decision records stored' END" \
+        2>/dev/null || echo "decision records not read")"
+      echo "decisions: $stored"
     fi
     # Garmr's log holds no keys or prompts; kept for a run that failed.
     cp "$work/gateway.log" "${OUT%.jsonl}.$mode-$strategy.gateway.log"
