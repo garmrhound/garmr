@@ -786,6 +786,7 @@ max_output_tokens = 4096
 astr = ["openai:gpt-6-astra"]
 slowchat = ["slow:qwen3-slow", "openai:gpt-6-astra"]
 deadchat = ["dead:qwen3-dead", "openai:gpt-6-astra"]
+triple = ["dead:qwen3-dead", "vllm:qwen3", "openai:gpt-6-astra"]
 "#
         )
     }
@@ -908,6 +909,38 @@ deadchat = ["dead:qwen3-dead", "openai:gpt-6-astra"]
         assert_eq!(status, StatusCode::OK);
         assert_eq!(cost, openai_alone().await);
         assert_eq!(spent, cost);
+    }
+
+    #[tokio::test]
+    async fn an_alias_falls_back_twice_and_settles_at_the_third_target_s_book() {
+        // Arrange: `triple`: nothing listens at `dead`, vLLM answers 503
+        // once, OpenAI answers once (the mocks fail the test on a second
+        // call to either).
+        let vllm = failing_once(503).await;
+        let openai = openai_once().await;
+        let slow = untouched().await;
+        let metrics = Arc::new(garmr::metrics::Metrics::new(false));
+        let app = crate::ephemeral::dev_gateway_counted(
+            providers_with(&openai.uri(), &vllm.uri(), &extra(&slow.uri())),
+            &[("GARMR_DEV_KEY", DEV_KEY), ("GARMR_DEV_DAILY_USD", "5")],
+            Arc::clone(&metrics),
+        );
+
+        // Act
+        let (status, cost, spent) = run(&app, "triple").await;
+
+        // Assert: OpenAI's answer, priced exactly as the pinned `astr` is
+        // and only that counted; each failed attempt counted once, by the
+        // provider that failed.
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(cost, openai_alone().await);
+        assert_eq!(spent, cost);
+        let (_, sent) = only_request(&openai).await;
+        let sent: Value = serde_json::from_slice(&sent).unwrap();
+        assert_eq!(sent["model"], "gpt-6-astra");
+        assert_eq!(fallbacks(&metrics, "dead", "upstream_unavailable"), Some(1));
+        assert_eq!(fallbacks(&metrics, "vllm", "upstream_error"), Some(1));
+        assert_eq!(fallbacks(&metrics, "openai", "upstream_error"), None);
     }
 
     #[tokio::test]

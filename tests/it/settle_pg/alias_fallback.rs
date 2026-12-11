@@ -32,6 +32,10 @@ const FIRST_MODEL: &str = "big";
 /// Its second: cheap. The request falls back to it.
 const SECOND: &str = "ollama";
 const SECOND_MODEL: &str = "small";
+/// A third target, priced between the two: an alias of all three falls
+/// back twice and is answered here.
+const THIRD: &str = "tgi";
+const THIRD_MODEL: &str = "mid";
 
 fn price(input: &str, output: &str) -> ConfiguredPrice {
     ConfiguredPrice {
@@ -58,6 +62,7 @@ async fn gate(pool: &PgPool) -> PgBudgetGate {
         super::catalog(),
         configured(FIRST, FIRST_MODEL, "5", "15"),
         configured(SECOND, SECOND_MODEL, "1", "2"),
+        configured(THIRD, THIRD_MODEL, "2", "4"),
     ]);
     let snapshot = PgStore::from_pool(pool.clone())
         .load_snapshot(catalogs)
@@ -267,6 +272,79 @@ async fn a_loose_alias_that_fell_back_writes_reserve_and_settle_under_the_answer
         vec![
             ("reserve".into(), SECOND.into(), 0),
             ("settle".into(), SECOND.into(), cost),
+        ]
+    );
+    assert_eq!(spent_on(&pool, &who, now).await, Some((cost, 52)));
+}
+
+#[sqlx::test]
+async fn an_alias_that_fell_back_twice_settles_under_the_third_target_at_its_book(pool: PgPool) {
+    // Arrange: `[vllm:big, ollama:small, tgi:mid]`, held at the dearest
+    // (the first); the first two failed, so the ticket moves to the third
+    // (alternate 1), as `UsageRecorder::fall_back` moves it. The schema no
+    // longer checks a settle's provider against its reserve's (migration
+    // 0008), so this pins that the writer names the one that answered and
+    // prices by its book, not the second's (3c-ii-a's review MEDIUM).
+    let mut conn = conn(&pool).await;
+    tenant(&mut conn, "acme", ALICE_KEY).await;
+    let gate = gate(&pool).await;
+    let who = identity(&pool, ALICE_KEY).await;
+    let id = RequestId::generate();
+    let now = UtcDateTime::now();
+    let (first, body_len) = facts(FIRST_MODEL);
+    let alternates = [
+        Alternate {
+            provider: SECOND.to_owned(),
+            facts: facts(SECOND_MODEL).0,
+        },
+        Alternate {
+            provider: THIRD.to_owned(),
+            facts: facts(THIRD_MODEL).0,
+        },
+    ];
+    let ticket = gate
+        .admit(AdmitRequest {
+            forwarded: false,
+            alternates: &alternates,
+            request_id: &id,
+            identity: &who,
+            provider: FIRST,
+            facts: &first,
+            body_len,
+            started_at: now,
+        })
+        .await
+        .expect("admitted");
+    let held = ticket.held.get();
+    let used = chat_usage(40, 12);
+    let third = ticket.fall_back(1).expect("the third target is priced");
+    let cost = match third.prices.price(Some(THIRD_MODEL), &used, now) {
+        Priced::Cost { amount, .. } => amount.get(),
+        Priced::Unpriced(why) => panic!("unpriced: {why:?}"),
+    };
+    assert_ne!(cost, at_second(&ticket, &used), "the two books differ");
+    assert!(held > cost);
+    let record = UsageRecord {
+        provider: Some(THIRD.into()),
+        model: Some(THIRD_MODEL.into()),
+        alias: Some("chat".into()),
+        response_model: Some(THIRD_MODEL.into()),
+        ..completed(&who, &id, third, used)
+    };
+    let (sink, writer) = ledger(PgStore::from_pool(pool.clone()), 16, fresh_outage());
+
+    // Act
+    sink.record(record);
+    drop(sink);
+    writer.finish(Duration::from_secs(5)).await;
+
+    // Assert: still one reserve and one settle; the settle is the third
+    // target's, at its own book, and the rest of the hold is released.
+    assert_eq!(
+        rows(&pool, &id).await,
+        vec![
+            ("reserve".into(), FIRST.into(), held),
+            ("settle".into(), THIRD.into(), cost),
         ]
     );
     assert_eq!(spent_on(&pool, &who, now).await, Some((cost, 52)));
