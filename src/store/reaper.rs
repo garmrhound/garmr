@@ -587,7 +587,8 @@ async fn reap_window(
     .execute(&mut *tx)
     .await?;
     // A settle copies its reserve's identity, start, provider and strategy
-    // (the `ledger_entries_settle_matches_reserve` trigger checks them), its
+    // (the `ledger_entries_settle_matches_reserve` trigger checks all but
+    // the provider, which since migration 0008 may differ), its
     // flags (say `during_outage`), and its amount and tokens: the estimate,
     // so `final − held` is 0 and no counter needs to move.
     let reaped = sqlx::query_as::<_, Reaped>(

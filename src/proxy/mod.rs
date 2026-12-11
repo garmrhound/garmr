@@ -55,6 +55,7 @@ use crate::{
     },
     error::{ErrorShape, GatewayError, REASON_HEADER, ReasonCode, reason_header},
     identity::Identity,
+    logging::LogThrottle,
     metering::{Meter, MeteredBody, ReadBody},
     metrics::Metrics,
     provider::{Provider, WireFormat, anthropic, openai},
@@ -197,6 +198,7 @@ impl<'a> Exchange<'a> {
                 // Only a request that never reached the provider: one
                 // that may have been delivered may have been generated.
                 if may_fall_back && !usage_uncertain {
+                    self.fell_back(error.reason(), None);
                     Decision::passed(Phase::Send, Outcome::FellBack, slug)
                         .because(error.reason())
                         .write(&mut recorder);
@@ -213,11 +215,7 @@ impl<'a> Exchange<'a> {
             recorder.with_upstream_request_id(upstream_request_id(format, response.headers()));
         let status = response.status();
         if may_fall_back && let Some(reason) = falls_back(status) {
-            tracing::warn!(
-                %status,
-                provider = self.provider.slug(),
-                "alias target failed before the first byte; trying the next"
-            );
+            self.fell_back(reason, Some(status));
             // Dropped unread: the connection closes, nothing is buffered.
             drop(response);
             Decision::passed(Phase::Send, Outcome::FellBack, slug)
@@ -239,6 +237,33 @@ impl<'a> Exchange<'a> {
             .write(&mut recorder);
         // After the upstream allowlist, so only Garmr sets these.
         Ok(with_view(self.relay(response, recorder).await, view))
+    }
+
+    /// An alias attempt at this provider failed before the first byte
+    /// for `reason` (with the provider's `status`, if it answered) and the
+    /// next target will be tried: logged with the request ID, so one
+    /// request's attempts can be found, and counted in
+    /// `garmr_alias_fallbacks_total`, so a provider failing behind an
+    /// alias shows in the metrics although every request succeeds.
+    ///
+    /// The warning is throttled to one a second across the gateway (with
+    /// the number left out since), since a target that is down fails every
+    /// request behind its alias; the counter carries the volume.
+    fn fell_back(&self, reason: ReasonCode, status: Option<StatusCode>) {
+        static FALLBACK_LOG: LogThrottle = LogThrottle::new();
+        if let Some(suppressed) = FALLBACK_LOG.allow() {
+            tracing::warn!(
+                request_id = self.request_id.as_str(),
+                provider = self.provider.slug(),
+                reason = reason.as_str(),
+                status = status.map(|status| status.as_u16()),
+                suppressed,
+                "alias target failed before the first byte; trying the next"
+            );
+        }
+        self.state
+            .metrics
+            .alias_fell_back(self.provider.slug(), reason);
     }
 
     /// The request to the provider's fixed endpoint.

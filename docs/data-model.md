@@ -194,7 +194,7 @@ These hold whoever writes: the gateway, the admin API, the seed or someone in `p
 | A revoked key or admin key stays revoked | `keys_stay_revoked`, `admin_keys_stay_revoked` | `GR001` |
 | A spend counter keeps its subject and period | `spend_counters_keep_identity` (`UPDATE OF`, so the hot path never fires it) | `GR001` |
 | No cross-org or cross-team links | Composite foreign keys | 23503 |
-| A settle matches its reserve (same org, team, membership, key, start time, provider and strategy) | `ledger_entries_settle_matches_reserve` trigger | 23503 |
+| A settle matches its reserve (same org, team, membership, key, start time and strategy; the provider may differ since migration 0008, as an alias that fell back is settled by the provider that answered) | `ledger_entries_settle_matches_reserve` trigger | 23503 |
 | A provider is a lowercase slug | `price_overrides_provider_format`, `ledger_entries_provider_format` | 23514 |
 | An override version starts once per provider and model | `price_overrides_one_version_per_provider_start` | 23505 |
 | A strategy is `strict` or `loose`; the provider's request ID is short and plain; usage details are one small object; both only on a settle | `policies_enforcement_known`, `ledger_entries_enforcement_known`, `ledger_entries_upstream_request_id_format`, `ledger_entries_usage_detail_shape`, `ledger_entries_settle_only_fields` | 23514 |

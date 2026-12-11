@@ -6,6 +6,7 @@
 
 use crate::control::fixtures;
 
+mod alias_fallback;
 mod claims;
 mod decision_expiry;
 mod decisions;

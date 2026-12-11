@@ -1075,4 +1075,88 @@ deadchat = ["dead:qwen3-dead", "openai:gpt-6-astra"]
         let records = sink.reports();
         assert_eq!(records[0].provider.as_deref(), Some("vllm"));
     }
+
+    /// `garmr_alias_fallbacks_total`'s line for `provider` and `reason`.
+    fn fallbacks(metrics: &garmr::metrics::Metrics, provider: &str, reason: &str) -> Option<u64> {
+        let text = garmr::metrics::render(metrics, &garmr::metrics::Gauges::default());
+        let prefix =
+            format!("garmr_alias_fallbacks_total{{provider=\"{provider}\",reason=\"{reason}\"}} ");
+        text.lines()
+            .find_map(|line| line.strip_prefix(&prefix))
+            .map(|value| value.parse().expect("a count"))
+    }
+
+    #[tokio::test]
+    async fn each_fallback_is_counted_by_the_provider_that_failed_and_why() {
+        // Arrange: vLLM answers 503 then 401; `dead` refuses connections;
+        // OpenAI answers the three requests.
+        let vllm = MockServer::start().await;
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(503))
+            .up_to_n_times(1)
+            .mount(&vllm)
+            .await;
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(401))
+            .mount(&vllm)
+            .await;
+        let openai = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/v1/chat/completions"))
+            .respond_with(completion("gpt-6-astra"))
+            .expect(3)
+            .mount(&openai)
+            .await;
+        let slow = untouched().await;
+        let metrics = Arc::new(garmr::metrics::Metrics::new(false));
+        let app = crate::ephemeral::dev_gateway_counted(
+            providers_with(&openai.uri(), &vllm.uri(), &extra(&slow.uri())),
+            &[("GARMR_DEV_KEY", DEV_KEY), ("GARMR_DEV_DAILY_USD", "5")],
+            Arc::clone(&metrics),
+        );
+
+        // Act
+        for model in ["chat", "chat", "deadchat"] {
+            let response = app.clone().oneshot(post(model)).await.unwrap();
+            assert_eq!(response.status(), StatusCode::OK, "{model}");
+            let _ = text(response).await;
+        }
+
+        // Assert: one per failed attempt, by the provider that failed and
+        // the reason its send decision gives; OpenAI, which answered, has
+        // none.
+        assert_eq!(fallbacks(&metrics, "vllm", "upstream_error"), Some(1));
+        assert_eq!(fallbacks(&metrics, "vllm", "upstream_unavailable"), Some(1));
+        assert_eq!(fallbacks(&metrics, "dead", "upstream_unavailable"), Some(1));
+        assert_eq!(fallbacks(&metrics, "openai", "upstream_error"), None);
+    }
+
+    #[tokio::test]
+    async fn a_request_that_never_falls_back_counts_no_fallback() {
+        // Arrange: a pinned alias whose provider fails, and a two-target
+        // alias whose first answers.
+        let vllm = failing_once(503).await;
+        let openai = openai_once().await;
+        let slow = untouched().await;
+        let metrics = Arc::new(garmr::metrics::Metrics::new(false));
+        let app = crate::ephemeral::dev_gateway_counted(
+            providers_with(&openai.uri(), &vllm.uri(), &extra(&slow.uri())),
+            &[("GARMR_DEV_KEY", DEV_KEY), ("GARMR_DEV_DAILY_USD", "5")],
+            Arc::clone(&metrics),
+        );
+
+        // Act
+        for model in ["local", "hosted"] {
+            let response = app.clone().oneshot(post(model)).await.unwrap();
+            let _ = text(response).await;
+        }
+
+        // Assert: the family is written with no series.
+        let text = garmr::metrics::render(&metrics, &garmr::metrics::Gauges::default());
+        assert!(
+            text.contains("# TYPE garmr_alias_fallbacks_total counter"),
+            "{text}"
+        );
+        assert!(!text.contains("garmr_alias_fallbacks_total{"), "{text}");
+    }
 }
