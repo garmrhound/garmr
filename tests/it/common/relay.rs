@@ -1,7 +1,8 @@
 //! A TCP relay that can be unplugged, to make a server look down, or upset
 //! a transaction's `COMMIT` (its answer late or lost, or the `COMMIT`
 //! itself late or never delivered), to make a commit's outcome unknown to
-//! the client.
+//! the client, or silence the connections already open (a network path
+//! that died with no reset) while new ones still pass.
 
 use std::{
     net::SocketAddr,
@@ -140,6 +141,9 @@ pub struct Relay {
     plugged: Arc<AtomicBool>,
     faults: Arc<Mutex<Faults>>,
     connections: Arc<Mutex<Vec<JoinHandle<()>>>>,
+    /// One flag per connection: once set, it forwards nothing more either
+    /// way and never closes.
+    silenced: Arc<Mutex<Vec<Arc<AtomicBool>>>>,
     accept: JoinHandle<()>,
 }
 
@@ -154,19 +158,23 @@ impl Relay {
             stalled_until: None,
         }));
         let connections = Arc::new(Mutex::new(Vec::new()));
+        let silenced = Arc::new(Mutex::new(Vec::new()));
         let accept = tokio::spawn({
             let plugged = Arc::clone(&plugged);
             let faults = Arc::clone(&faults);
             let connections = Arc::clone(&connections);
+            let silenced = Arc::clone(&silenced);
             async move {
                 while let Ok((client, _)) = listener.accept().await {
                     if !plugged.load(Ordering::SeqCst) {
                         continue; // dropped: the client sees the connection close
                     }
                     let faults = Arc::clone(&faults);
+                    let silent = Arc::new(AtomicBool::new(false));
+                    silenced.lock().unwrap().push(Arc::clone(&silent));
                     let forward = tokio::spawn(async move {
                         if let Ok(server) = TcpStream::connect(target).await {
-                            forward(client, server, faults).await;
+                            forward(client, server, faults, silent).await;
                         }
                     });
                     connections.lock().unwrap().push(forward);
@@ -178,7 +186,17 @@ impl Relay {
             plugged,
             faults,
             connections,
+            silenced,
             accept,
+        }
+    }
+
+    /// Every connection open now forwards nothing more, either way, and
+    /// stays open: to the client its server went silent, with no reset, as
+    /// when a NAT or load balancer drops the path. New connections pass.
+    pub fn silence_open(&self) {
+        for silent in self.silenced.lock().unwrap().drain(..) {
+            silent.store(true, Ordering::SeqCst);
         }
     }
 
@@ -218,7 +236,14 @@ struct Cut;
 
 /// Relays both ways until either side closes, or a fault cuts both.
 /// Aborting the task drops both sockets.
-async fn forward(client: TcpStream, server: TcpStream, faults: Arc<Mutex<Faults>>) {
+/// Once `silent` is set, whatever arrives either way is dropped and both
+/// sockets are kept open for good.
+async fn forward(
+    client: TcpStream,
+    server: TcpStream,
+    faults: Arc<Mutex<Faults>>,
+    silent: Arc<AtomicBool>,
+) {
     let (mut client_read, mut client_write) = client.into_split();
     let (mut server_read, mut server_write) = server.into_split();
     let to_server = async {
@@ -232,6 +257,9 @@ async fn forward(client: TcpStream, server: TcpStream, faults: Arc<Mutex<Faults>
             }
             if swallowing.is_some() {
                 continue;
+            }
+            if silent.load(Ordering::SeqCst) {
+                std::future::pending::<()>().await;
             }
             let chunk = &buf[..n];
             let sending = faults.lock().unwrap().sending(chunk);
@@ -259,6 +287,9 @@ async fn forward(client: TcpStream, server: TcpStream, faults: Arc<Mutex<Faults>
         while let Ok(n) = server_read.read(&mut buf).await {
             if n == 0 {
                 break;
+            }
+            if silent.load(Ordering::SeqCst) {
+                std::future::pending::<()>().await;
             }
             let chunk = &buf[..n];
             let Some(not_before) = faults.lock().unwrap().answer(chunk) else {

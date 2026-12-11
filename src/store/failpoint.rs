@@ -1,5 +1,6 @@
 //! Failure injection for the settlement guarantee's tests: a plan that
-//! fails chosen await points of one gate or one writer, each once.
+//! fails chosen await points of one gate or one writer, each planned entry
+//! once (`once`), or one after another (`in_order`).
 //!
 //! Compiled only with the `failpoints` feature, which the crate's own
 //! dev-dependency turns on for tests; a release build has [`Failpoints`] as
@@ -17,6 +18,9 @@ pub enum Failpoint {
     AdmitBegin,
     /// Locking the request's spend counters.
     AdmitLock,
+    /// Reading the live budget claims on the locked counters (and deleting
+    /// dead ones).
+    AdmitClaims,
     /// Holding the charge and writing the `reserve` entry.
     AdmitReserve,
     /// The `COMMIT`, never sent: the connection dies first, so Postgres
@@ -29,7 +33,8 @@ pub enum Failpoint {
     AdmitLookup,
     /// One settlement's `BEGIN` (`ledger::write`).
     SettleBegin,
-    /// A loose ticket's zero `reserve`, written with its settle.
+    /// A `reserve` written with its settle: a loose ticket's zero one, or
+    /// a far-zone one (the name predates the far zone).
     SettleLooseReserve,
     /// The `settle` entry.
     SettleInsert,
@@ -51,14 +56,27 @@ pub enum Failpoint {
     BatchCommitUnsent,
     /// A batch's `COMMIT`, sent and applied, its answer lost.
     BatchCommitAnswerLost,
+    /// Replaying a hold buffered during an outage: its `BEGIN`
+    /// (`gate::write_hold`).
+    ReplayHoldBegin,
+    /// The replayed hold's counter locks.
+    ReplayHoldLock,
+    /// The replayed hold's counter move and `reserve` entry.
+    ReplayHoldReserve,
+    /// The replayed hold's `COMMIT`, never sent.
+    ReplayHoldCommitUnsent,
+    /// The replayed hold's `COMMIT`, sent and applied, its answer lost.
+    ReplayHoldCommitAnswerLost,
 }
 
+#[cfg(feature = "failpoints")]
 impl Failpoint {
     /// Every admission point, in the order a reservation reaches them.
-    pub const ADMIT: [Failpoint; 7] = [
+    pub const ADMIT: [Failpoint; 8] = [
         Failpoint::AdmitConnect,
         Failpoint::AdmitBegin,
         Failpoint::AdmitLock,
+        Failpoint::AdmitClaims,
         Failpoint::AdmitReserve,
         Failpoint::AdmitCommitUnsent,
         Failpoint::AdmitCommitAnswerLost,
@@ -84,6 +102,15 @@ impl Failpoint {
         Failpoint::BatchCommitUnsent,
         Failpoint::BatchCommitAnswerLost,
     ];
+
+    /// Every point of a buffered hold's replay, in order.
+    pub const REPLAY_HOLD: [Failpoint; 5] = [
+        Failpoint::ReplayHoldBegin,
+        Failpoint::ReplayHoldLock,
+        Failpoint::ReplayHoldReserve,
+        Failpoint::ReplayHoldCommitUnsent,
+        Failpoint::ReplayHoldCommitAnswerLost,
+    ];
 }
 
 #[cfg(feature = "failpoints")]
@@ -95,14 +122,17 @@ mod armed {
 
     use super::Failpoint;
 
-    /// The points one instance fails, each once.
+    /// The points one instance fails, each planned entry once.
     #[derive(Clone, Debug, Default)]
     pub struct Failpoints {
         plan: Arc<Vec<(Failpoint, AtomicBool)>>,
+        /// Whether an entry fails only once every entry before it has.
+        in_order: bool,
     }
 
     impl Failpoints {
-        /// Fails each of `points` the first time it is reached.
+        /// Fails each of `points` the first time it is reached. A point
+        /// listed twice still fails once: plan repeats with [`Self::in_order`].
         #[must_use]
         pub fn once(points: &[Failpoint]) -> Self {
             Self {
@@ -112,16 +142,37 @@ mod armed {
                         .map(|point| (*point, AtomicBool::new(false)))
                         .collect(),
                 ),
+                in_order: false,
+            }
+        }
+
+        /// Fails `points` one after another: an entry fails only once
+        /// every entry before it has, so a point may be planned twice and
+        /// a later point can fail a retry of what an earlier one failed.
+        #[must_use]
+        pub fn in_order(points: &[Failpoint]) -> Self {
+            Self {
+                in_order: true,
+                ..Self::once(points)
             }
         }
 
         /// A connection reset at `point` if the plan fails it and hasn't yet.
         pub(in crate::store) fn hit(&self, point: Failpoint) -> Result<(), sqlx::Error> {
-            let armed = self
-                .plan
-                .iter()
-                .find(|(planned, _)| *planned == point)
-                .is_some_and(|(_, fired)| !fired.swap(true, Ordering::SeqCst));
+            let armed = if self.in_order {
+                // Only the first entry not yet fired is armed.
+                self.plan
+                    .iter()
+                    .find(|(_, fired)| !fired.load(Ordering::SeqCst))
+                    .is_some_and(|(planned, fired)| {
+                        *planned == point && !fired.swap(true, Ordering::SeqCst)
+                    })
+            } else {
+                self.plan
+                    .iter()
+                    .find(|(planned, _)| *planned == point)
+                    .is_some_and(|(_, fired)| !fired.swap(true, Ordering::SeqCst))
+            };
             if armed {
                 return Err(sqlx::Error::Io(std::io::Error::new(
                     std::io::ErrorKind::ConnectionReset,
@@ -179,6 +230,32 @@ mod tests {
         assert!(matches!(first, Err(sqlx::Error::Io(_))));
         assert!(second.is_ok());
         assert!(other.is_ok());
+        assert!(points.all_fired());
+    }
+
+    #[test]
+    fn points_in_order_fail_one_after_another_and_may_repeat() {
+        // Arrange
+        let points = Failpoints::in_order(&[
+            Failpoint::SettleCommitAnswerLost,
+            Failpoint::SettleInsert,
+            Failpoint::SettleInsert,
+        ]);
+
+        // Act: the insert is not yet armed, then the commit fails, then
+        // the insert twice, then nothing.
+        let early_insert = points.hit(Failpoint::SettleInsert);
+        let commit = points.hit(Failpoint::SettleCommitAnswerLost);
+        let first_retry = points.hit(Failpoint::SettleInsert);
+        let second_retry = points.hit(Failpoint::SettleInsert);
+        let third_retry = points.hit(Failpoint::SettleInsert);
+
+        // Assert
+        assert!(early_insert.is_ok());
+        assert!(commit.is_err());
+        assert!(first_retry.is_err());
+        assert!(second_retry.is_err());
+        assert!(third_retry.is_ok());
         assert!(points.all_fired());
     }
 

@@ -7,8 +7,10 @@
 //!   subjects × three periods) in primary-key order, refuses if the estimate
 //!   doesn't fit a limit, adds it to all nine, and writes the `reserve`
 //!   ledger entry;
-//! - **loose**: one read of the nine counters; refused only if a budget is
-//!   already used up. Nothing is written until the response settles.
+//! - **loose**: refused only if a budget is already used up, judged by the
+//!   in-memory counters while the spend resync is fresh ([`super::resync`]),
+//!   else by one read of the nine counters. Nothing is written until the
+//!   response settles.
 //!
 //! **Policies.** The org cap is checked under the org's own policies; the
 //! team and developer budgets, and the request's strategy, under the
@@ -44,22 +46,25 @@ use sqlx::{
     AssertSqlSafe, Connection, PgConnection, PgPool, Postgres, Transaction, pool::PoolConnection,
 };
 use time::{UtcDateTime, UtcOffset};
+use tokio::sync::Semaphore;
 
 use super::{
     Fault, PgStore, begin_with_timeouts,
     check::{Charge, Check, Judged, exhausted},
+    claims::Held,
     counters::{Counters, Spent, SpentBy},
     failpoint::{Failpoint, Failpoints},
-    fault,
-    outage::{Counted, Health, Outage, OutageHold},
+    fault, ledger,
+    outage::{Counted, Health, HoldTicket, Outage, OutageHold},
     timing::GateTiming,
+    two_zone::TwoZone,
 };
 use crate::{
     budget::{
-        Admission, AdmitError, AdmitRequest, BudgetGate, BudgetScope, BudgetView, rules::OrgRules,
-        settle::DURING_OUTAGE_FLAG,
+        Admission, AdmitError, AdmitRequest, BudgetGate, BudgetScope, BudgetView, MemoryRead,
+        Preview, rules::OrgRules, settle::DURING_OUTAGE_FLAG,
     },
-    control::ControlCache,
+    control::{AlreadySet, ControlCache},
     identity::Identity,
     metrics::Refusal,
     period::PeriodStarts,
@@ -97,6 +102,8 @@ pub struct PgBudgetGate {
     /// Test-only failure injection; empty, and always passing, in a
     /// release build.
     failpoints: Failpoints,
+    /// Strict's far zone, if this gateway has one ([`TwoZone`]).
+    two_zone: Option<Arc<TwoZone>>,
 }
 
 impl PgBudgetGate {
@@ -141,6 +148,80 @@ impl PgBudgetGate {
             outage,
             timing,
             failpoints: Failpoints::default(),
+            two_zone: None,
+        }
+    }
+
+    /// This gate, admitting strict requests far from their caps from memory
+    /// within this gateway's budget claims ([`TwoZone`]); its settlements
+    /// release their holds there. The resync task keeps the claims.
+    ///
+    /// # Errors
+    ///
+    /// The gate's outage state already has a far zone: its settlements
+    /// would release holds in the other one.
+    pub fn with_two_zone(mut self, two_zone: Arc<TwoZone>) -> Result<Self, AlreadySet> {
+        self.outage.attach_far_zone(Arc::clone(two_zone.zone()))?;
+        self.two_zone = Some(two_zone);
+        Ok(self)
+    }
+
+    /// Strict's far zone: `admission`, admitted from memory, if the store is
+    /// up and the request fits this gateway's claim on every budget.
+    fn far_admit(
+        &self,
+        request: &AdmitRequest<'_>,
+        admission: &Admission,
+        charge: Charge,
+        check: &Check,
+    ) -> Option<Admission> {
+        let two_zone = self.two_zone.as_ref()?;
+        let amount = Held {
+            micros: charge.micros.get(),
+            tokens: charge.tokens_stored(),
+        };
+        if !two_zone.admit(
+            request.request_id.as_str(),
+            request.identity,
+            &check.limits,
+            request.started_at,
+            amount,
+        ) {
+            return None;
+        }
+        // The headers' rule (docs/usage-accounting.md): spend and holds,
+        // never claims. The resync's copy lacks this gateway's unsettled
+        // far-zone holds, this request's included, so they are added and
+        // nothing is charged again.
+        let spent = self.with_own_holds(
+            request.identity,
+            check,
+            request.started_at,
+            self.outage.spent(&check.counters),
+        );
+        let view = check.view(Enforcement::Strict, Charge::NOTHING, &spent);
+        Some(Admission {
+            far_zone: true,
+            view,
+            ..admission.clone()
+        })
+    }
+
+    /// `spent` with this gateway's unsettled far-zone holds on `check`'s
+    /// budgets added: neither Postgres nor the resync's copy counts them
+    /// until their settlements commit, while a far-zone admission's headers
+    /// do. The budget reads and the preview judge by it, so they show what
+    /// the real headers would. Unchanged without a far zone.
+    fn with_own_holds(
+        &self,
+        identity: &Identity,
+        check: &Check,
+        at: UtcDateTime,
+        spent: SpentBy,
+    ) -> SpentBy {
+        match &self.two_zone {
+            Some(two_zone) => spent.with_held(two_zone.own_holds(identity, &check.limits, at)),
+            None => spent,
         }
     }
 
@@ -167,12 +248,21 @@ impl PgBudgetGate {
         // Recovering: Postgres answers but lacks the buffered spend, so the
         // in-memory counters judge; the request is written to Postgres.
         let judge_in_memory = health == Health::Recovering;
+        if admission.enforcement == Enforcement::Strict
+            && health == Health::Up
+            && let Some(far) = self.far_admit(&request, &admission, charge, &check)
+        {
+            return Ok(far);
+        }
         let attempt = match admission.enforcement {
             Enforcement::Strict => {
                 self.reserve(&request, &admission, charge, &check, judge_in_memory)
                     .await
             }
-            Enforcement::Loose if judge_in_memory => check
+            // Loose judges by memory while recovering (memory has the
+            // buffered spend) and while the resync is fresh (memory has
+            // every gateway's spend, milestone 5a): no Postgres on its path.
+            Enforcement::Loose if judge_in_memory || self.outage.resync_fresh() => check
                 .assess(
                     Enforcement::Loose,
                     Charge::NOTHING,
@@ -328,7 +418,7 @@ impl PgBudgetGate {
         // commit is known to have failed (the outage path, if taken, counts
         // it again).
         let (micros, tokens) = (charge.micros.get(), charge.tokens_stored());
-        self.outage.counted(&check.counters, micros, tokens);
+        let hold = self.outage.count_hold(&check.counters, micros, tokens);
         let wait = self.timing.commit_wait_for(self.timeout);
         let answer = if let Err(injected) = self.failpoints.hit(Failpoint::AdmitCommitUnsent) {
             // The connection dies before the `COMMIT` leaves: never sent,
@@ -341,9 +431,12 @@ impl PgBudgetGate {
             })
         };
         let unanswered = match answer {
-            Ok(Ok(())) => return Ok(judged),
+            Ok(Ok(())) => {
+                self.outage.hold_committed(hold);
+                return Ok(judged);
+            }
             Ok(Err(error)) if rolled_back(&error) => {
-                self.outage.counted(&check.counters, -micros, -tokens);
+                self.outage.hold_rolled_back(hold, &check.counters);
                 return Err(Failure::from(error));
             }
             Ok(Err(error)) => Failure::from(error),
@@ -353,32 +446,43 @@ impl PgBudgetGate {
         // with; ask Postgres on another.
         conn.close_on_drop();
         drop(conn);
-        self.resolve(&xact, unanswered, &check.counters, charge)
-            .await
-            .map(|()| judged)
+        self.resolve(
+            &xact,
+            unanswered,
+            &check.counters,
+            hold,
+            request.request_id.as_str(),
+        )
+        .await
+        .map(|()| judged)
     }
 
     /// Settles a reservation whose `COMMIT` (in transaction `xact`) got no
     /// answer, failing with `unanswered`: `Ok` if it committed after all.
     /// If it rolled back, its hold leaves memory; if nobody can say, it
     /// stays counted there, as Postgres may hold it (over-count, never
-    /// under). A hold that did commit with no request to settle it is
-    /// released by a planned cleanup job.
+    /// under), until request `request_id`'s hold is replayed or settled, or
+    /// its periods end. A hold that did commit with no request to settle it
+    /// is settled by the reaper.
     async fn resolve(
         &self,
         xact: &str,
         unanswered: Failure,
         counters: &Counters,
-        charge: Charge,
+        hold: HoldTicket,
+        request_id: &str,
     ) -> Result<(), Failure> {
         match self.commit_outcome(xact).await {
-            Outcome::Committed => Ok(()),
+            Outcome::Committed => {
+                self.outage.hold_committed(hold);
+                Ok(())
+            }
             Outcome::RolledBack => {
-                let (micros, tokens) = (charge.micros.get(), charge.tokens_stored());
-                self.outage.counted(counters, -micros, -tokens);
+                self.outage.hold_rolled_back(hold, counters);
                 Err(unanswered)
             }
             Outcome::Unknown => {
+                self.outage.hold_unanswered(hold, request_id, xact);
                 tracing::warn!(
                     "a budget reservation's commit got no answer and its outcome is unknown; \
                      its hold stays counted"
@@ -454,10 +558,33 @@ impl PgBudgetGate {
 }
 
 impl PgBudgetGate {
-    /// What `identity` has left of its own and team budgets at `at`: from
-    /// Postgres while the store is up, from memory while it is recovering
-    /// or down, as admission judges. Holds and writes nothing. Never the
-    /// org's (see [`BudgetView`]).
+    /// The budget read from memory ([`Outage::memory_as_of`]): while the
+    /// store is up and the resync's copy is fresh, the same spend loose
+    /// admission judges by (milestone 5a slice 4); while it is down or
+    /// recovering, the outage counters, as admission judges. `None` (up, the
+    /// copy stale) sends it to [`Self::read_remaining`].
+    fn read_remaining_in_memory(
+        &self,
+        identity: &Identity,
+        at: UtcDateTime,
+    ) -> Option<Result<MemoryRead, AdmitError>> {
+        let as_of = self.outage.memory_as_of()?;
+        let Some(rules) = self.cache.snapshot().rules(identity.org_id).cloned() else {
+            tracing::error!("the key's org is missing from the control snapshot");
+            return Some(Err(AdmitError::StoreUnavailable));
+        };
+        let check = check_for(&rules, identity, at);
+        let spent = self.with_own_holds(identity, &check, at, self.outage.spent(&check.counters));
+        Some(Ok(MemoryRead {
+            view: check.view(Enforcement::Loose, Charge::NOTHING, &spent),
+            as_of,
+        }))
+    }
+
+    /// What `identity` has left of its own and team budgets at `at`, from
+    /// Postgres, as admission judges (from memory if the store went down
+    /// since [`Self::read_remaining_in_memory`] looked). Holds and writes
+    /// nothing. Never the org's (see [`BudgetView`]).
     async fn read_remaining(
         &self,
         identity: &Identity,
@@ -478,6 +605,7 @@ impl PgBudgetGate {
         }
         if self.outage.health() != Health::Up {
             let spent = self.outage.spent(&check.counters);
+            let spent = self.with_own_holds(identity, &check, at, spent);
             return Ok(check.view(Enforcement::Loose, Charge::NOTHING, &spent));
         }
         let spent = match self.read_spent(&check).await {
@@ -493,7 +621,70 @@ impl PgBudgetGate {
             Err(Failure::Busy(why)) => return Err(unavailable(&why)),
             Err(failure) => return Err(read_failed(failure)),
         };
+        let spent = self.with_own_holds(identity, &check, at, spent);
         Ok(check.view(Enforcement::Loose, Charge::NOTHING, &spent))
+    }
+
+    /// What [`Self::decide`] would decide now, holding, writing and
+    /// counting nothing ([`BudgetGate::preview`]): judged by the spend
+    /// loose admission reads (the resync's copy while it is fresh, memory
+    /// while the store is down or recovering, else one unlocked read of
+    /// Postgres under a permit from `database_reads`), plus this gateway's
+    /// unsettled far-zone holds, as the headers count them. A strict
+    /// request is judged by that same spend, not the locked counters, the
+    /// other gateways' live claims or the far zone its admission would use:
+    /// the answer is advisory.
+    async fn preview_request(
+        &self,
+        request: AdmitRequest<'_>,
+        database_reads: &Semaphore,
+    ) -> Result<Preview, AdmitError> {
+        // Nothing is refused, so nothing is counted as a refusal.
+        let planned = plan(&self.cache, self.default_tool_uses, &request, |_| {})?;
+        let spent = match self.outage.health() {
+            Health::Down => return self.preview_during_outage(&request, planned),
+            Health::Up if !self.outage.resync_fresh() && !planned.check.limits.is_empty() => {
+                let Ok(_permit) = database_reads.try_acquire() else {
+                    return Err(AdmitError::StoreUnavailable);
+                };
+                match self.read_spent(&planned.check).await {
+                    Ok(spent) => spent,
+                    // As admission does: a lost connection marks the store
+                    // down, and memory answers from then on.
+                    Err(Failure::Down(why)) => {
+                        self.outage.mark_down(&why);
+                        return self.preview_during_outage(&request, planned);
+                    }
+                    // Busy: a 503, but no probe, as for the budget read.
+                    Err(failure) => return Err(read_failed(failure)),
+                }
+            }
+            Health::Up | Health::Recovering => self.outage.spent(&planned.check.counters),
+        };
+        let spent =
+            self.with_own_holds(request.identity, &planned.check, request.started_at, spent);
+        Ok(preview_of(planned, &spent))
+    }
+
+    /// The store is down: `block` would refuse with a 503, `allow` would
+    /// judge by memory, flagged `during_outage`.
+    fn preview_during_outage(
+        &self,
+        request: &AdmitRequest<'_>,
+        planned: Planned,
+    ) -> Result<Preview, AdmitError> {
+        if planned.on_outage == StoreUnavailable::Block {
+            return Err(AdmitError::StoreUnavailable);
+        }
+        let spent = self.with_own_holds(
+            request.identity,
+            &planned.check,
+            request.started_at,
+            self.outage.spent(&planned.check.counters),
+        );
+        let mut preview = preview_of(planned, &spent);
+        preview.admission.during_outage = true;
+        Ok(preview)
     }
 
     /// One unlocked read of the nine counters, under the gate's timeouts.
@@ -576,6 +767,7 @@ pub(super) fn plan(
             prices: Arc::clone(prices),
             over_limit: false,
             during_outage: false,
+            far_zone: false,
             view: BudgetView::default(),
         },
         charge,
@@ -630,6 +822,26 @@ fn read_failed(failure: Failure) -> AdmitError {
     }
 }
 
+/// A planned request judged against `spent`, holding nothing: what
+/// admission would answer ([`BudgetGate::preview`]). Shared by every gate
+/// that judges with [`Check`].
+pub(super) fn preview_of(planned: Planned, spent: &SpentBy) -> Preview {
+    let Planned {
+        check,
+        admission,
+        charge,
+        on_outage: _,
+    } = planned;
+    match check.assess(admission.enforcement, charge, spent) {
+        Ok(Judged { over_limit, view }) => Preview::admitted(Admission {
+            over_limit,
+            view,
+            ..admission
+        }),
+        Err(error) => Preview::refused(admission, error),
+    }
+}
+
 /// What [`plan`] decided.
 pub(super) struct Planned {
     pub(super) check: Check,
@@ -672,6 +884,22 @@ impl BudgetGate for PgBudgetGate {
     ) -> BoxFuture<'a, Result<BudgetView, AdmitError>> {
         Box::pin(self.read_remaining(identity, at))
     }
+
+    fn preview<'a>(
+        &'a self,
+        request: AdmitRequest<'a>,
+        database_reads: &'a Semaphore,
+    ) -> BoxFuture<'a, Result<Preview, AdmitError>> {
+        Box::pin(self.preview_request(request, database_reads))
+    }
+
+    fn remaining_in_memory(
+        &self,
+        identity: &Identity,
+        at: UtcDateTime,
+    ) -> Option<Result<MemoryRead, AdmitError>> {
+        self.read_remaining_in_memory(identity, at)
+    }
 }
 
 /// How a prepared reservation turned out.
@@ -694,12 +922,20 @@ enum Outcome {
 /// Transaction `xact`'s outcome, asked again while it is in progress.
 async fn settled_status(conn: &mut PgConnection, xact: &str) -> Result<Outcome, sqlx::Error> {
     loop {
-        let status: Option<String> = sqlx::query_scalar("SELECT pg_xact_status($1::xid8)")
-            .bind(xact)
-            .fetch_one(&mut *conn)
-            .await?;
+        // Committed only once a new snapshot sees it: Postgres marks a
+        // commit in its log before it ends the transaction for other
+        // sessions (with synchronous replication, the standby's wait sits
+        // between the two), and a resync read in that gap would miss it.
+        let (status, visible): (Option<String>, bool) = sqlx::query_as(
+            "SELECT pg_xact_status($1::xid8),
+                    pg_visible_in_snapshot($1::xid8, pg_current_snapshot())",
+        )
+        .bind(xact)
+        .fetch_one(&mut *conn)
+        .await?;
         match status.as_deref() {
-            Some("committed") => return Ok(Outcome::Committed),
+            Some("committed") if visible => return Ok(Outcome::Committed),
+            Some("committed") => tokio::time::sleep(RESOLVE_POLL).await,
             Some("aborted") => return Ok(Outcome::RolledBack),
             Some("in progress") => tokio::time::sleep(RESOLVE_POLL).await,
             // None: too old for Postgres to remember, which a transaction
@@ -767,13 +1003,37 @@ async fn prepare_reservation(
     };
     failpoints.hit(Failpoint::AdmitLock)?;
     let locked = check.counters.lock(tx).await?;
+    // Strict's near zone: every live budget claim counts beside the
+    // counters, so what gateways may admit from memory within their claims
+    // and what is admitted here never pass a cap together (ADR 0007).
+    failpoints.hit(Failpoint::AdmitClaims)?;
+    let claims = check.counters.live_claims(tx).await?;
+    if let Some(limit) = check.unbounded_by(&claims) {
+        tracing::warn!(
+            scope = limit.scope.as_str(),
+            period = limit.period.as_str(),
+            "a live budget claim predates this budget's cap; refusing until it is renewed"
+        );
+        return Err(Failure::Broken(
+            "a live budget claim is unbounded in a capped measure".into(),
+        ));
+    }
     let spent = match in_memory {
         Some(outage) => outage.spent(&check.counters),
         None => locked,
     };
-    let judged = check
-        .assess(Enforcement::Strict, charge, &spent)
+    // Claims judge the request but never show in its headers: a claim is
+    // room a gateway may spend, not spend (docs/usage-accounting.md).
+    let over_limit = check
+        .judge(Enforcement::Strict, charge, &spent.with_claims(&claims))
         .map_err(Failure::Refused)?;
+    let mut view = check.view(Enforcement::Strict, charge, &spent);
+    // The over-limit header judges as the decision did, counting claims,
+    // but like the rest of the view never shows the org's limits.
+    view.over_limit = check
+        .view(Enforcement::Strict, charge, &spent.with_claims(&claims))
+        .over_limit;
+    let judged = Judged { over_limit, view };
     let flags: &[&str] = if judged.over_limit {
         &[OVER_LIMIT_FLAG]
     } else {
@@ -863,6 +1123,7 @@ pub(super) async fn write_hold(
     store: &PgStore,
     begin: &str,
     hold: &OutageHold,
+    failpoints: &Failpoints,
 ) -> Result<(), sqlx::Error> {
     let admission = &hold.admission;
     let mut flags = vec![DURING_OUTAGE_FLAG];
@@ -877,15 +1138,26 @@ pub(super) async fn write_hold(
         flags: &flags,
     };
     let counters = Counters::of(&hold.identity, PeriodStarts::at(admission.started_at));
+    failpoints.hit(Failpoint::ReplayHoldBegin)?;
     let mut tx = store.pool().begin_with(AssertSqlSafe(begin)).await?;
+    failpoints.hit(Failpoint::ReplayHoldLock)?;
     counters.lock(&mut tx).await?;
+    failpoints.hit(Failpoint::ReplayHoldReserve)?;
     if hold_and_reserve(&mut tx, &counters, &reserve)
         .await?
         .is_none()
     {
+        // Already written (an earlier replay's answer was lost, or the
+        // reservation's own commit applied): nothing moves twice.
         tx.rollback().await
     } else {
-        tx.commit().await
+        ledger::commit(
+            tx,
+            failpoints,
+            Failpoint::ReplayHoldCommitUnsent,
+            Failpoint::ReplayHoldCommitAnswerLost,
+        )
+        .await
     }
 }
 

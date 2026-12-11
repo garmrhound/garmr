@@ -102,9 +102,11 @@ fn parses_valid_config_with_defaults() {
     assert_eq!(database.refresh_interval, Duration::from_secs(30));
     assert!(database.migrate_on_start);
     assert_eq!(database.reserve_timeout, Duration::from_millis(250));
+    assert_eq!(database.spend_resync_interval, Duration::from_secs(1));
     assert_eq!(database.settle_queue_entries, 16_384);
     assert_eq!(database.outage_buffer_entries, 50_000);
     assert_eq!(database.seed_file, None);
+    assert!(!database.two_zone_strict);
     assert_eq!(config.budget.default_server_tool_uses, 10);
 }
 
@@ -127,6 +129,9 @@ fn database_settings_override_defaults() {
     let source = config_toml(
         "[database]\nmax_connections = 4\nconnect_timeout_secs = 2\n\
          refresh_interval_secs = 7\nmigrate_on_start = false\n\
+         spend_resync_interval_ms = 1500\n\
+         two_zone_strict = true\n\
+         decision_retention_days = 30\n\
          seed_file = \"config/seed.toml\"\n",
     );
 
@@ -137,7 +142,73 @@ fn database_settings_override_defaults() {
     assert_eq!(database.connect_timeout, Duration::from_secs(2));
     assert_eq!(database.refresh_interval, Duration::from_secs(7));
     assert!(!database.migrate_on_start);
+    assert_eq!(database.spend_resync_interval, Duration::from_millis(1500));
+    assert!(database.two_zone_strict);
+    assert_eq!(database.decision_retention_days, 30);
     assert_eq!(database.seed_file, Some(PathBuf::from("config/seed.toml")));
+}
+
+#[test]
+fn decision_storage_is_off_by_default_and_on_when_a_retention_is_set() {
+    // Arrange
+    let default = config_toml("[database]\n");
+    let off = config_toml("[database]\ndecision_retention_days = 0\n");
+
+    // Act
+    let default = Config::parse(&default, env_with_secrets).unwrap();
+    let off = Config::parse(&off, env_with_secrets).unwrap();
+
+    // Assert
+    assert_eq!(default.database().unwrap().decision_retention_days, 0);
+    assert_eq!(off.database().unwrap().decision_retention_days, 0);
+    assert_eq!(default.decision_storage(), Some(DecisionStorage::Off));
+}
+
+#[test]
+fn decisions_are_stored_only_with_admin_and_a_retention_above_zero() {
+    // Arrange
+    let seven = config_toml("[database]\ndecision_retention_days = 7\n");
+    let zero = config_toml("[database]\ndecision_retention_days = 0\n");
+    let seven = Config::parse(&seven, env_with_secrets).unwrap();
+    let zero = Config::parse(&zero, env_with_secrets).unwrap();
+    let (seven, zero) = (seven.database().unwrap(), zero.database().unwrap());
+
+    // Act
+    let on = DecisionStorage::of(seven, true);
+    let no_admin = DecisionStorage::of(seven, false);
+    let off = DecisionStorage::of(zero, true);
+
+    // Assert
+    assert_eq!(on, DecisionStorage::On { days: 7 });
+    assert!(on.is_on());
+    assert_eq!(no_admin, DecisionStorage::NoAdmin);
+    assert!(!no_admin.is_on());
+    assert_eq!(off, DecisionStorage::Off);
+    assert!(!off.is_on());
+}
+
+#[test]
+fn a_short_resync_interval_needs_two_zone_strict_off() {
+    // Arrange: the shortest interval alone, and the shortest two-zone
+    // strict takes (its heartbeat statement must fit in one interval, and
+    // the resync's statements may take 1 s).
+    let alone = config_toml("[database]\nspend_resync_interval_ms = 100\n");
+    let two_zone =
+        config_toml("[database]\ntwo_zone_strict = true\nspend_resync_interval_ms = 1000\n");
+
+    // Act
+    let alone = Config::parse(&alone, env_with_secrets).unwrap();
+    let two_zone = Config::parse(&two_zone, env_with_secrets).unwrap();
+
+    // Assert
+    assert_eq!(
+        alone.database().unwrap().spend_resync_interval,
+        Duration::from_millis(100)
+    );
+    assert_eq!(
+        two_zone.database().unwrap().spend_resync_interval,
+        Duration::from_secs(1)
+    );
 }
 
 #[test]
@@ -168,8 +239,24 @@ fn database_settings_out_of_range_are_rejected() {
             "database.reserve_timeout_ms must be from 10 to 10000",
         ),
         (
+            "spend_resync_interval_ms = 99",
+            "database.spend_resync_interval_ms must be from 100 to 60000",
+        ),
+        (
+            "spend_resync_interval_ms = 60001",
+            "database.spend_resync_interval_ms must be from 100 to 60000",
+        ),
+        (
+            "two_zone_strict = true\nspend_resync_interval_ms = 999",
+            "database.spend_resync_interval_ms must be at least 1000 with two_zone_strict",
+        ),
+        (
             "outage_buffer_entries = 1",
             "database.outage_buffer_entries must be from 2 to 200000",
+        ),
+        (
+            "decision_retention_days = 91",
+            "database.decision_retention_days must be from 0 to 90",
         ),
         ("seed_file = \"\"", "database.seed_file must not be empty"),
     ];

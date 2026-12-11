@@ -1,5 +1,5 @@
-//! [`MetricsSink`]: counts each finished request, then hands its record to
-//! the next sink (the ledger, in `main`). Spend is the same pure
+//! [`MetricsSink`]: the completed event's metrics consumer
+//! (`record::outbox`), which counts each finished request. Spend is the same pure
 //! `budget_spend` the ledger settles with, so the two never disagree.
 
 use std::sync::Arc;
@@ -7,12 +7,14 @@ use std::sync::Arc;
 use super::{Metrics, ModelLabels, Series};
 use crate::{
     budget::settle::budget_spend,
-    record::{UsageRecord, UsageSink},
+    record::{
+        UsageRecord,
+        outbox::{Completed, Consumer},
+    },
 };
 
-/// Counts requests, latency, spend and tokens, then passes each record on.
+/// Counts requests, latency, spend and tokens.
 pub struct MetricsSink {
-    inner: Arc<dyn UsageSink>,
     metrics: Arc<Metrics>,
     /// Bounds the provider and model labels: a provider that isn't
     /// configured, or a model its catalog or config doesn't list, is `other`.
@@ -21,12 +23,8 @@ pub struct MetricsSink {
 
 impl MetricsSink {
     #[must_use]
-    pub fn new(inner: Arc<dyn UsageSink>, metrics: Arc<Metrics>, labels: Arc<ModelLabels>) -> Self {
-        Self {
-            inner,
-            metrics,
-            labels,
-        }
+    pub fn new(metrics: Arc<Metrics>, labels: Arc<ModelLabels>) -> Self {
+        Self { metrics, labels }
     }
 
     fn count(&self, record: &UsageRecord) {
@@ -53,15 +51,15 @@ impl MetricsSink {
     }
 }
 
-impl UsageSink for MetricsSink {
-    fn record(&self, record: UsageRecord) {
-        // Counting must never stop the record reaching the ledger.
-        let counted =
-            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.count(&record)));
-        if counted.is_err() {
-            tracing::error!("counting a request's metrics panicked; the record is kept");
-        }
-        self.inner.record(record);
+/// A panic here is caught by the outbox, which still hands the event to
+/// the ledger.
+impl Consumer for MetricsSink {
+    fn name(&self) -> &'static str {
+        "metrics"
+    }
+
+    fn consume(&self, event: &Completed) {
+        self.count(event.record());
     }
 }
 
@@ -76,7 +74,8 @@ mod tests {
         budget::test_support::admission,
         metrics::{Gauges, render},
         record::{
-            BodyEnd,
+            BodyEnd, UsageSink,
+            outbox::{Forward, Outbox},
             test_support::{Recorder, alice},
         },
         usage::{StreamOutcome, Usage},
@@ -88,6 +87,7 @@ mod tests {
             identity: alice(),
             provider: Some("anthropic".into()),
             model: Some(response_model.into()),
+            alias: None,
             response_model: Some(response_model.into()),
             status: Some(StatusCode::OK),
             upstream_status: Some(StatusCode::OK),
@@ -103,18 +103,25 @@ mod tests {
             latency: Duration::from_millis(40),
             admission: admitted.then(admission),
             upstream_request_id: Some("req_011CUpstream".into()),
+            decisions: Vec::new(),
         }
     }
 
-    fn sink() -> (MetricsSink, Arc<Recorder>, Arc<Metrics>) {
+    /// The metrics consumer, then a recorder standing in for the ledger,
+    /// behind one outbox as `main` wires them.
+    fn sink() -> (Outbox, Arc<Recorder>, Arc<Metrics>) {
         let inner = Arc::new(Recorder::default());
         let metrics = Arc::new(Metrics::new(false));
         let labels = ModelLabels::new([
             ("anthropic", vec!["claude-sonnet-5-5"]),
             ("ollama", vec!["llama3.1:latest"]),
         ]);
-        let sink = MetricsSink::new(inner.clone(), Arc::clone(&metrics), Arc::new(labels));
-        (sink, inner, metrics)
+        let metrics_sink = MetricsSink::new(Arc::clone(&metrics), Arc::new(labels));
+        let outbox = Outbox::new(vec![
+            Arc::new(metrics_sink),
+            Arc::new(Forward(inner.clone())),
+        ]);
+        (outbox, inner, metrics)
     }
 
     fn scrape(metrics: &Metrics) -> String {

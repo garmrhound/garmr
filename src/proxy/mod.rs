@@ -2,11 +2,13 @@
 //! `POST /v1/chat/completions` ([`chat_completions`]) to the OpenAI Chat provider its
 //! model routes to, each with the operator's key for that provider.
 //!
-//! Both routes share one core (`Exchange`): the usage recorder, admission
-//! in its own task, the send, the status check, metering and the budget
-//! headers. Only the edge differs, by [`WireFormat`]: which facts are read,
-//! how the provider is chosen, the body rewrite (OpenAI Chat only), the
-//! header allowlists, the upstream request ID and the error shape.
+//! Both routes run the same fixed phases ([`kernel`]: pin, read, route,
+//! prepare, admit, rewrite, send) and share one core (`Exchange`):
+//! admission in its own task, the send, the status check, metering and the
+//! budget headers. Only the edge differs, by [`WireFormat`]: which facts
+//! are read, how the provider is chosen, the body rewrite (OpenAI Chat
+//! only), the header allowlists, the upstream request ID and the error
+//! shape.
 //!
 //! Security rules (from the review of Tasks 3–4; the upstream's own, such as
 //! never following redirects, are in [`crate::provider::Upstream`]):
@@ -21,6 +23,9 @@
 //!   the Anthropic organisation id) stay private.
 
 mod chat;
+pub mod context;
+mod estimate;
+mod kernel;
 mod large_body;
 
 use std::sync::Arc;
@@ -36,22 +41,23 @@ use futures_util::{StreamExt, TryStreamExt};
 use time::UtcDateTime;
 
 pub use self::chat::chat_completions;
+pub use self::estimate::{estimate_chat_completions, estimate_messages};
 pub use self::large_body::{LARGE_BODY_WAIT, LargeBodies, MAX_CONCURRENT_LARGE_BODIES};
+use self::{
+    context::{Decision, Outcome, Phase},
+    kernel::{Endpoint, Kernel},
+};
 use crate::{
     AppState,
     budget::{
-        AdmitFacts, AdmitRequest, BudgetGate, BudgetView, RequestFacts,
+        AdmitFacts, AdmitRequest, BudgetGate, BudgetView,
         headers::{Cost, cost_headers, refusal_headers, view_headers},
     },
     error::{ErrorShape, GatewayError, REASON_HEADER, ReasonCode, reason_header},
     identity::Identity,
     metering::{Meter, MeteredBody, ReadBody},
     metrics::Metrics,
-    provider::{
-        Provider, WireFormat,
-        anthropic::{self, headers::ANTHROPIC_BETA},
-        openai,
-    },
+    provider::{Provider, WireFormat, anthropic, openai},
     record::UsageRecorder,
     request_id::{self, RequestId},
 };
@@ -63,12 +69,12 @@ pub const MAX_REQUEST_BODY_BYTES: usize = 32 * 1024 * 1024;
 /// `POST /v1/messages`. Runs after [`crate::auth::require_identity`], so the
 /// identity and request ID are in the request extensions.
 ///
-/// Owns the request's [`UsageRecorder`]; every exit path hands it on, so
-/// exactly one usage record is written. Before sending, the body's facts are
-/// read (a bad body is a 400) and the budget gate admits the request (or
-/// refuses it with 403 or 503); nothing reaches Anthropic before both.
 /// Always the `anthropic` provider: this route never routes by model.
-/// Without one, every request is a 404, recorded with no provider.
+/// Without one, every request is a 404, recorded with no provider. The
+/// kernel's phases ([`kernel`]) do the rest: exactly one usage record is
+/// written, and nothing reaches Anthropic before the body's facts are read
+/// (a bad body is a 400) and the budget gate admits the request (or
+/// refuses it with 403 or 503).
 pub async fn messages(
     State(state): State<AppState>,
     Extension(request_id): Extension<RequestId>,
@@ -76,46 +82,9 @@ pub async fn messages(
     headers: HeaderMap,
     body: Result<Bytes, BytesRejection>,
 ) -> Response {
-    let started_at = UtcDateTime::now();
-    let Some(provider) = state.providers.anthropic() else {
-        // The usage record logs the refusal; startup warned once already.
-        tracing::debug!("no anthropic provider is configured: /v1/messages serves nothing");
-        return UsageRecorder::start(
-            Arc::clone(&state.usage_sink),
-            request_id,
-            Arc::clone(&identity),
-        )
-        .with_error_shape(ErrorShape::Anthropic)
-        .fail(GatewayError::ModelNotFound, None, false);
-    };
-    let exchange = Exchange::new(
-        &state,
-        provider,
-        (request_id, identity, started_at),
-        ErrorShape::Anthropic,
-    );
-    let recorder = exchange.recorder().with_provider(provider.slug());
-    let body = match body {
-        Ok(body) => body,
-        Err(rejection) => return recorder.fail(body_rejection(rejection), None, false),
-    };
-    let facts = match read_facts(&state.large_bodies, &body, RequestFacts::parse).await {
-        // `anthropic-beta` can raise a model's limits.
-        Ok(facts) => RequestFacts {
-            beta: headers.contains_key(ANTHROPIC_BETA),
-            ..facts
-        },
-        Err(error) => return recorder.fail(error, None, false),
-    };
-    let recorder = recorder.with_model(facts.model.clone());
-    let (recorder, view) = match exchange
-        .admit(recorder, facts.into(), body.len(), false)
+    Kernel::new(&state, Endpoint::Messages, request_id, identity)
+        .run(headers, body)
         .await
-    {
-        Ok(admitted) => admitted,
-        Err(refused) => return *refused,
-    };
-    exchange.send(recorder, &view, body, &headers).await
 }
 
 /// One authenticated request to one provider, from admission to the
@@ -148,16 +117,6 @@ impl<'a> Exchange<'a> {
             started_at,
             shape,
         }
-    }
-
-    /// The request's recorder, rendering errors in the route's shape.
-    fn recorder(&self) -> UsageRecorder {
-        UsageRecorder::start(
-            Arc::clone(&self.state.usage_sink),
-            self.request_id.clone(),
-            Arc::clone(&self.identity),
-        )
-        .with_error_shape(self.shape)
     }
 
     /// Asks the gate to admit the request to this provider (see
@@ -195,22 +154,33 @@ impl<'a> Exchange<'a> {
         body: Bytes,
         client_headers: &HeaderMap,
     ) -> Response {
-        let recorder = recorder.sent_upstream();
+        let mut recorder = recorder.sent_upstream();
+        let slug = Some(self.provider.slug());
         let response = match self.post(body, client_headers).await {
             Ok(response) => response,
             Err(error) => {
                 let (error, usage_uncertain) = upstream_send_error(error);
+                Decision::passed(Phase::Send, Outcome::Failed, slug)
+                    .because(error.reason())
+                    .write(&mut recorder);
                 return with_view(recorder.fail(error, None, usage_uncertain), view);
             }
         };
         let format = self.provider.format();
-        let recorder =
+        let mut recorder =
             recorder.with_upstream_request_id(upstream_request_id(format, response.headers()));
         let status = response.status();
         if let Err(error) = check_upstream_status(status, self.provider.slug()) {
             // The provider answered with a status it does not bill for.
+            Decision::passed(Phase::Send, Outcome::Failed, slug)
+                .because(error.reason())
+                .with_status(status.as_u16())
+                .write(&mut recorder);
             return with_view(recorder.fail(error, Some(status), false), view);
         }
+        Decision::passed(Phase::Send, Outcome::Answered, slug)
+            .with_status(status.as_u16())
+            .write(&mut recorder);
         // After the upstream allowlist, so only Garmr sets these.
         with_view(self.relay(response, recorder).await, view)
     }
@@ -429,6 +399,7 @@ impl AdmissionTask {
     ) -> Result<(UsageRecorder, BudgetView), Box<Response>> {
         let shape = self.shape;
         let request_id = self.request_id.clone();
+        let provider = self.provider.clone();
         // In the request's span, so the gate's log lines carry its ID, and
         // its request-ID scope, so a refusal's body does.
         let task = tokio::spawn(tracing::Instrument::instrument(
@@ -449,12 +420,18 @@ impl AdmissionTask {
                 self.metrics.admission_took(asked.elapsed());
                 match admitted {
                     Ok(admission) => {
+                        let mut recorder = recorder;
+                        Decision::passed(Phase::Admit, Outcome::Admitted, Some(&self.provider))
+                            .write(&mut recorder);
                         let view = admission.view.clone();
                         Ok((recorder.with_admission(admission), view))
                     }
                     // No ticket: nothing was held, so nothing is settled.
                     Err(error) => {
                         let client = error.into_gateway_error(self.started_at);
+                        let mut recorder = recorder;
+                        Decision::refused(Phase::Admit, Some(&self.provider), client.reason())
+                            .write(&mut recorder);
                         let mut refused = recorder.fail(client, None, false);
                         refused.headers_mut().extend(refusal_headers(&error));
                         Err(Box::new(refused))
@@ -466,7 +443,10 @@ impl AdmissionTask {
         task.await.unwrap_or_else(|error| {
             // The recorder was dropped in the task, writing the record.
             tracing::error!(%error, "budget admission task failed");
-            Err(Box::new(GatewayError::Internal.into_response_as(shape)))
+            let failure = GatewayError::Internal;
+            // The recorder went with the task: this one is logged only.
+            Decision::refused(Phase::Admit, Some(&provider), failure.reason()).log();
+            Err(Box::new(failure.into_response_as(shape)))
         })
     }
 }
@@ -546,6 +526,7 @@ pub(crate) mod test_support {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::budget::RequestFacts;
     use crate::model_name::{INVALID_MODEL_LABEL, MAX_MODEL_LEN};
     use crate::provider::{INLINE_PARSE_MAX_BYTES, openai::ChatFacts};
 

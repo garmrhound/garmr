@@ -9,9 +9,13 @@
 
 Garmr is an LLM gateway in one small container, written in Rust. It gives each member and team dollar and token budgets, checks every request against them before sending it, and records what each request cost. It serves Anthropic's Messages API and OpenAI's Chat Completions API (OpenAI, vLLM and Ollama). Clients change only their base URL and key.
 
+![Garmr's demo against a stub provider: a request with its cost and budget headers, one refused before it is sent, 200 requests at once against a $1.00 cap, then the budget endpoint and the metrics](assets/demo.gif)
+
+The recording is [`scripts/demo.sh`](scripts/demo.sh) as it ran on a GitHub runner, against a stub provider with no real API, recorded with [VHS](https://github.com/charmbracelet/vhs) from [`scripts/demo.tape`](scripts/demo.tape) and not edited. The script stops with an error the moment a line on screen is not what it claims, and CI runs it. Its burst is one gateway with its spend in memory, not the audit's runs on Postgres: those are in [the audit](docs/audit.md).
+
 Its aim is **dollar caps that hold when many requests arrive at once, and recorded cost that matches the provider's invoice.** What the tests show so far, against a stub provider and a fixed price table (the [gateway audit](docs/audit.md), two runs at a public commit, raw results committed):
 
-- **The hard cap held under a burst.** 200 requests at once against a $1.00 cap spent at most 0.999 times the cap as Garmr counted it, and at most 0.78 times in true cost, in every scenario of both runs. The audit's bound is 1.05 times. The soft cap doesn't bound a burst, by design: it let 3.6 to 26 times the cap through, and how much depends on how fast settlements land, so the audit reports it for both runs rather than bounding it.
+- **The hard cap held under a burst.** 200 requests at once against a $1.00 cap spent at most 0.94 times the cap as Garmr counted it, and at most 0.91 times in true cost, in every scenario of both runs. The audit's bound is 1.05 times. The soft cap doesn't bound a burst, by design: it let 3.6 to 26 times the cap through, and how much depends on how fast settlements land, so the audit reports it for both runs rather than bounding it.
 - **Settlement is exact where the provider reports usage.** In the cache-heavy, reasoning and over-estimate workloads, every request (12,000 a run) was recorded at its true cost to the micro-dollar, cached and reasoning tokens included.
 - **Missing usage is never charged low.** A stream that ends without its usage is flagged and charged at least its true cost.
 
@@ -44,9 +48,7 @@ curl -sS -D - http://127.0.0.1:8080/v1/messages \
 
 This calls Anthropic for real, for a fraction of a cent. The response headers show what the request cost (`x-garmr-cost-usd`) and what is left of today's budget (`x-garmr-budget-remaining-usd`). The remaining figure is taken before the request runs and already leaves out what was held for it, so it reads lower than the cap minus the cost ([limitations](docs/limitations.md)). Ctrl-C stops Garmr, and its keys and spend go with it.
 
-![Garmr's demo against a stub provider: a request with its cost and budget headers, one refused before it is sent, 200 requests at once against a $1.00 cap, then the budget endpoint and the metrics](assets/demo.gif)
-
-The recording is [`scripts/demo.sh`](scripts/demo.sh) as it ran on a GitHub runner, against a stub provider with no real API, recorded with [VHS](https://github.com/charmbracelet/vhs) from [`scripts/demo.tape`](scripts/demo.tape) and not edited. The script stops with an error the moment a line on screen is not what it claims, and CI runs it. Its burst is one gateway with its spend in memory, not the audit's runs on Postgres: those are in [the audit](docs/audit.md).
+The recording at the top of this page is this same flow, run by [`scripts/demo.sh`](scripts/demo.sh) against a stub provider.
 
 ### Try it without a key
 
@@ -265,10 +267,12 @@ docker run --rm -v "$PWD/garmr.toml:/work/garmr.toml:ro" \
 | `connect_timeout_secs` of the `anthropic` entry | `10` | Time allowed to connect to Anthropic (`upstream.connect_timeout_secs` in the deprecated `[upstream]` table). |
 | `read_timeout_secs` of the `anthropic` entry | `600` | The longest silence allowed from Anthropic (`upstream.read_timeout_secs` in the deprecated `[upstream]` table). This is not a total limit, so a stream that keeps sending can run as long as it needs. Both timeouts must be above 0, and the connect timeout must not exceed the read timeout. |
 | `budget.default_server_tool_uses` | `10` | Web searches or fetches assumed when estimating a request whose tool sets no `max_uses`, 0 to 1000. |
-| `database.max_connections` | `16` | Postgres pool size, 4 to 1000. The change listener uses one more connection, of its own. |
+| `database.max_connections` | `16` | Postgres pool size, 4 to 1000. The change listener, the hold reaper and the spend resync each use one more connection, of their own. |
 | `database.connect_timeout_secs` | `5` | How long to wait for a database connection, 1 to 300. |
 | `database.refresh_interval_secs` | `30` | How often keys are reloaded even without a change notice, 1 to 300. Changes normally arrive within a second through `LISTEN/NOTIFY`; this catches any notice missed while the listener reconnects, so it is the worst case for a revocation to land while Postgres is reachable. |
 | `database.reserve_timeout_ms` | `250` | How long a request's budget check may take, 10 to 10000 ms; past it, the budget store counts as unavailable and the request gets `503`. A hard-cap reservation's commit, once sent, gets at least 2 s for its answer, since giving up on it can't undo it; with no answer, Garmr asks Postgres (up to 1 s more, on another connection) whether it committed. |
+| `database.spend_resync_interval_ms` | `1000` | How often each gateway rereads every gateway's spend from Postgres into memory, 100 to 60000 ms. The soft cap (`loose`) admits from that copy while it is younger than three intervals, with no Postgres round trip, and asks Postgres per request otherwise. With several gateways, each normally sees the others' spend one interval late, and up to three intervals late while resyncs fail. |
+| `database.two_zone_strict` | `false` | The hard cap (`strict`) also admits from memory: each gateway claims a share of a budget's headroom in Postgres, under the counter's lock, and admits requests within that claim with no Postgres round trip, asking Postgres per request only near a cap or while its claims can't be trusted (a failed or late resync). Turn it on only once every gateway on the database runs this version or later: an older one admits near a cap without counting claims. `garmr check` and the startup banner say whether it is on, and `garmr check` warns while it is; `garmr_far_zone_*` shows it on `/metrics`. In testing for milestone 5a: see [running more than one instance](docs/operations.md#running-more-than-one-instance). |
 | `database.settle_queue_entries` | `16384` | Settlements (finished requests' real cost) waiting to be written, 64 to 1000000. Requests in flight count against it too: past three quarters, new requests get `503`. |
 | `database.outage_buffer_entries` | `50000` | Ledger writes buffered while Postgres is down (under `on_store_unavailable = allow`), 2 to 200000, about 1–2 KB each. When full, requests get `503` until it drains. |
 | `database.migrate_on_start` | `true` | Create or update the tables at startup. Turn off if migrations run separately, with a more privileged role. |
@@ -309,8 +313,10 @@ Each authenticated request produces exactly one JSON log line with target `usage
 | Field | Meaning |
 |---|---|
 | `request_id` | The same value as the `x-garmr-request-id` response header. |
+| `kind` | What kind of request finished: `model_call` for `/v1/messages` and `/v1/chat/completions`, the only kind today. |
 | `org`, `team`, `member`, `key_id`, `key_label` | Who made the request: the slugs of the key's org, team and member, and the key's id (a UUID) and label. |
-| `model` | The model named in the request: cut to 128 characters, and replaced by `invalid` if it contains anything but model-name characters. The client supplies it, so treat it as a label. |
+| `model` | The model named in the request: cut to 128 characters, and replaced by `invalid` if it contains anything but model-name characters. The client supplies it, so treat it as a label. When the request named a model alias, this is the alias's target model. |
+| `alias` | The model alias the request named (an `[aliases]` name, as the operator configured it). Absent when the request named no alias. |
 | `provider` | The slug of the provider that served the request. Empty if no provider was routed. |
 | `status`, `upstream_status` | What the client got, and what the provider returned (these differ when, for example, the provider rejects Garmr's key). |
 | `stream` | Whether the response was streamed (SSE). |
@@ -352,6 +358,7 @@ Garmr is before 1.0. [Limitations](docs/limitations.md) lists what it doesn't do
 | `POST /v1/messages` | gateway key | Anthropic Messages API, streaming and non-streaming. Always the `anthropic` provider. |
 | `POST /v1/chat/completions` | gateway key | OpenAI Chat Completions, streaming and non-streaming, passed through to the `openai_chat` provider that lists the requested model (exact name; under the `ollama` quirk, any name Ollama resolves to a listed model, such as `Llama3.1` for `llama3.1:latest`, which is then priced and capped as that model). A model no provider lists, a Claude model included, is `404 model_not_found` (translation is milestone 8), unless one provider sets `unlisted_models = "forward"`: then it goes there (see [limitations](docs/limitations.md)). A dated snapshot of a catalog model (`gpt-6-astra-2026-11-01`) routes and is priced as that model. Garmr changes two things in the body: `stream_options.include_usage` is forced on for streams, and a self-hosted (config-priced) provider gets `max_tokens` capped at what was reserved, in place of `max_completion_tokens`. Errors, authentication's included, are in OpenAI's shape. A provider's own error answer is passed through from a hosted (catalog-priced) provider such as OpenAI; from a self-hosted (config-priced) one such as vLLM or Ollama, only its status, `retry-after`, `x-ratelimit-*` and `x-request-id` come back, with a static `upstream_error` body, since its text may name internal hosts. |
 | `GET /v1/models` | gateway key | The models the caller can route, in the client's shape: with `anthropic-version`, Anthropic's list of the models `/v1/messages` serves; otherwise OpenAI's list of the models `/v1/chat/completions` routes by name, each `owned_by` its provider. Listed names only (a forwarding provider shows its listed models), one page, from configuration alone. See [listing models](docs/clients.md#listing-models). |
+| `POST /garmr/v1/estimate/messages`, `POST /garmr/v1/estimate/chat/completions` | gateway key | What the same body sent to `/v1/messages` or `/v1/chat/completions` would be estimated at and hold, and whether it would be admitted now. Holds, sends and records nothing; advisory. See [connecting clients](docs/clients.md#what-a-request-would-cost-before-sending-it). |
 | `GET /garmr/v1/budget` | gateway key | The caller's own and team budgets: what is left, in dollars and tokens, and the tightest of each. Never the org's. Bounded to a quarter of the database pool (four at most) per gateway. See [connecting clients](docs/clients.md#seeing-what-is-left). |
 | `GET /healthz` | none | Liveness: `200 ok`. |
 | `GET /readyz` | none | Readiness: `200 ready` once the key snapshot has loaded; `503 draining` during shutdown, on connections already open. The binary's port opens only once the snapshot has loaded; `503 starting` comes only from an embedded router not yet marked ready. |

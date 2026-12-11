@@ -207,6 +207,7 @@ fn completed(
         identity: Arc::clone(who),
         provider: Some("anthropic".into()),
         model: Some(MODEL.into()),
+        alias: None,
         response_model: Some(MODEL.into()),
         status: Some(StatusCode::OK),
         upstream_status: Some(StatusCode::OK),
@@ -218,6 +219,7 @@ fn completed(
         latency: Duration::from_millis(5),
         admission: Some(admission),
         upstream_request_id: Some("req_011CUpstream".into()),
+        decisions: Vec::new(),
     }
 }
 
@@ -531,7 +533,10 @@ async fn keys_keep_working_through_an_outage(pool: PgPool) {
     let upstream = Upstream::new(config.upstream.as_ref().unwrap()).expect("upstream");
     let state = AppState::new(cache, upstream, Arc::new(gate))
         .expect("state")
-        .with_usage_sink(Arc::new(sink));
+        .with_usage_sink(Arc::new(garmr::record::outbox::Outbox::gateway(
+            None,
+            Arc::new(sink),
+        )));
     let app = build_app(state);
     let send = async |app: axum::Router| {
         let request = Request::post("/v1/messages")
@@ -1091,4 +1096,72 @@ async fn a_refusal_by_a_full_buffer_is_counted_as_buffer_full(pool: PgPool) {
     );
     assert_eq!(refusals(&metrics, "buffer_full"), "1");
     assert_eq!(refusals(&metrics, "outage_block"), "0");
+}
+
+#[sqlx::test]
+async fn a_preview_during_an_outage_is_judged_from_memory_under_allow_and_refused_under_block(
+    pool: PgPool,
+) {
+    // Arrange: one org per outage policy; Postgres goes away.
+    let blocks_key = "sk-garmr-test-outage-preview-blocks";
+    org(
+        &pool,
+        "allows",
+        ALICE_KEY,
+        1_000_000_000,
+        Enforcement::Strict,
+        StoreUnavailable::Allow,
+    )
+    .await;
+    org(
+        &pool,
+        "blocks",
+        blocks_key,
+        1_000_000_000,
+        Enforcement::Strict,
+        StoreUnavailable::Block,
+    )
+    .await;
+    let rig = Rig::start(&pool, 64).await;
+    let allows = rig.identity(ALICE_KEY);
+    let blocks = rig.identity(blocks_key);
+    rig.relay.unplug();
+    let facts = AdmitFacts::from(RequestFacts::parse(BODY.as_bytes()).expect("facts"));
+    let preview = |who: Arc<Identity>, reads: Arc<tokio::sync::Semaphore>| {
+        let facts = facts.clone();
+        let gate = &rig.gate;
+        async move {
+            gate.preview(
+                AdmitRequest {
+                    forwarded: false,
+                    request_id: &RequestId::generate(),
+                    identity: &who,
+                    provider: garmr::provider::ANTHROPIC,
+                    facts: &facts,
+                    body_len: BODY.len(),
+                    started_at: UtcDateTime::now(),
+                },
+                &reads,
+            )
+            .await
+        }
+    };
+
+    // Act: the first finds the store gone and marks it down; the second,
+    // with no read permit, must not need one.
+    let allowed = preview(
+        Arc::clone(&allows),
+        Arc::new(tokio::sync::Semaphore::new(1)),
+    )
+    .await;
+    let blocked = preview(blocks, Arc::new(tokio::sync::Semaphore::new(0))).await;
+    let allowed_again = preview(allows, Arc::new(tokio::sync::Semaphore::new(0))).await;
+
+    // Assert
+    let allowed = allowed.expect("judged from memory");
+    assert_eq!(allowed.refused, None);
+    assert!(allowed.admission.during_outage);
+    assert_eq!(blocked.err(), Some(AdmitError::StoreUnavailable));
+    assert!(allowed_again.expect("from memory").admission.during_outage);
+    assert_eq!(rig.outage.health(), Health::Down);
 }

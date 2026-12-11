@@ -6,19 +6,24 @@
 mod backlog;
 mod batch;
 mod check;
+mod claims;
 mod counters;
+mod decisions;
 mod detail;
 mod failpoint;
+mod far_zone;
 mod gate;
 mod ledger;
 mod memory;
 mod outage;
 mod reaper;
 mod refresh;
+mod resync;
 mod rules;
 mod snapshot;
 mod spend;
 mod timing;
+mod two_zone;
 mod writer;
 
 use std::{str::FromStr, time::Duration};
@@ -29,11 +34,19 @@ use sqlx::{
     postgres::{PgConnectOptions, PgPoolOptions},
 };
 
+pub use claims::{BudgetClaims, BudgetKey, Claim, ClaimError, ClaimTotal, Held};
+pub use decisions::{
+    BATCH as DECISION_BATCH, DECISION_QUEUE_ENTRIES, DecisionExpiry, DecisionExpiryHandle,
+    DecisionSink, DecisionTiming, DecisionWriter, EXPIRY_BATCH, EXPIRY_PASS_LIMIT,
+    LINGER as DECISION_LINGER, decision_store, decision_store_with_timing,
+};
+#[cfg(feature = "failpoints")]
 pub use failpoint::{Failpoint, Failpoints};
+pub use far_zone::{ClaimOutcome, FarHold, FarZone, FarZoneStats, Renewal};
 pub use gate::PgBudgetGate;
 #[cfg(feature = "failpoints")]
 pub use ledger::ledger_with_failpoints;
-pub use ledger::{LedgerSink, ledger, ledger_with_timing};
+pub use ledger::{FAR_ZONE_FLAG, LedgerSink, ledger, ledger_with_timing};
 pub use memory::{MemoryBudgetGate, MemorySink, memory_store};
 pub use outage::{Health, MIN_OUTAGE_BUFFER, Outage, OutageStats};
 pub use reaper::{
@@ -41,7 +54,11 @@ pub use reaper::{
     ReaperTiming, ensure_index,
 };
 pub use refresh::{RefreshTiming, Refresher};
+#[cfg(feature = "failpoints")]
+pub use resync::ended_transactions;
+pub use resync::{ResyncError, ResyncHandle, STALE_AFTER, SpendResync};
 pub use timing::{GateTiming, WriterTiming};
+pub use two_zone::TwoZone;
 pub use writer::LedgerWriter;
 
 /// SQLSTATE raised when the schema refuses a change: an UPDATE, DELETE or

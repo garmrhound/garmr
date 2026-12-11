@@ -12,17 +12,19 @@ use axum::{
     response::Response,
 };
 
-use time::UtcDateTime;
-
-use super::{Exchange, LargeBodies, body_rejection, read_facts, with_view};
+use super::{
+    Endpoint, Kernel, LargeBodies,
+    context::{Decision, Phase},
+    with_view,
+};
 use crate::{
     AppState,
     budget::BudgetView,
-    error::{ErrorShape, GatewayError},
+    error::GatewayError,
     identity::Identity,
     provider::{
         Provider, Providers, Routed,
-        openai::{ChatFacts, ChatRewrite, RequestedModel, RewriteError},
+        openai::{ChatFacts, ChatRewrite, RewriteError},
     },
     record::UsageRecorder,
     request_id::RequestId,
@@ -31,14 +33,14 @@ use crate::{
 /// `POST /v1/chat/completions`. Runs after
 /// [`crate::auth::require_identity_openai`].
 ///
-/// The facts are read first (a bad body is a 400 naming its field), then
-/// the model is routed by its exact name (no provider, 404
-/// `model_not_found`), then the request is admitted, rewritten and sent.
-/// A name no provider lists reaches the provider with `unlisted_models =
-/// "forward"`, if there is one; admission decides what that costs
-/// (`budget::AdmitRequest::cost`, told it was forwarded). A dated
-/// snapshot of a catalog model routes as that model.
-/// One usage record, whatever happens, as on `/v1/messages`.
+/// The kernel's phases ([`super::kernel`]): the facts are read first (a bad
+/// body is a 400 naming its field), then the model is routed by its exact
+/// name ([`route`]; no provider, 404 `model_not_found`), then the rewrite
+/// is decided, the request admitted, rewritten and sent. A name no provider
+/// lists reaches the provider with `unlisted_models = "forward"`, if there
+/// is one; admission decides what that costs (`budget::AdmitRequest::cost`,
+/// told it was forwarded). A dated snapshot of a catalog model routes as
+/// that model. One usage record, whatever happens, as on `/v1/messages`.
 pub async fn chat_completions(
     State(state): State<AppState>,
     Extension(request_id): Extension<RequestId>,
@@ -46,89 +48,86 @@ pub async fn chat_completions(
     headers: HeaderMap,
     body: Result<Bytes, BytesRejection>,
 ) -> Response {
-    let started_at = UtcDateTime::now();
-    // Until routed, the recorder is built as `Exchange` builds it.
-    let recorder = UsageRecorder::start(
-        Arc::clone(&state.usage_sink),
-        request_id.clone(),
-        Arc::clone(&identity),
-    )
-    .with_error_shape(ErrorShape::OpenAi);
-    let body = match body {
-        Ok(body) => body,
-        Err(rejection) => return recorder.fail(body_rejection(rejection), None, false),
-    };
-    let facts = match read_facts(&state.large_bodies, &body, ChatFacts::parse).await {
-        Ok(facts) => facts,
-        Err(error) => return recorder.fail(error, None, false),
-    };
-    let recorder = recorder.with_model(facts.model().map(|model| model.label().to_owned()));
-    let Some(Routed {
-        provider,
-        forwarded,
-    }) = route(&state.providers, &facts)
-    else {
-        tracing::info!(
-            model = facts.model().map(RequestedModel::label),
-            "no OpenAI Chat provider serves the requested model"
-        );
-        return recorder.fail(GatewayError::ModelNotFound, None, false);
-    };
-    let recorder = recorder.with_provider(provider.slug());
-    // Decided before admission: a config gap holds nothing.
-    let rewrite = match ChatRewrite::for_provider(&facts, provider) {
-        Ok(rewrite) => rewrite,
-        Err(error) => return recorder.fail(rewrite_failure(error, provider), None, false),
-    };
-    let exchange = Exchange::new(
-        &state,
-        provider,
-        (request_id, identity, started_at),
-        ErrorShape::OpenAi,
-    );
-    let (recorder, view) = match exchange
-        .admit(recorder, facts.into(), body.len(), forwarded)
+    Kernel::new(&state, Endpoint::ChatCompletions, request_id, identity)
+        .run(headers, body)
         .await
-    {
-        Ok(admitted) => admitted,
-        Err(refused) => return *refused,
-    };
-    let rewriting = Rewriting {
-        large: &state.large_bodies,
-        rewrite,
-        provider,
-    };
-    let (recorder, body) = match rewriting.run(recorder, &view, &body).await {
-        Ok(rewritten) => rewritten,
-        Err(failed) => return *failed,
-    };
-    exchange.send(recorder, &view, body, &headers).await
+}
+
+/// Where a Chat Completions request goes.
+#[derive(Clone, Copy)]
+pub(super) struct ChatRoute<'p> {
+    pub(super) routed: Routed<'p>,
+    /// The `[aliases]` entry the name sent was, and the target chosen.
+    /// `None` for any other name, which goes as sent.
+    pub(super) aliased: Option<Aliased<'p>>,
+}
+
+/// An `[aliases]` name and the target a request for it goes to.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct Aliased<'p> {
+    /// The alias's name, as the operator configured it (and the client
+    /// sent it): on the decision record and the usage log line, so an
+    /// operator sees which alias each request used.
+    pub(super) name: &'p str,
+    /// The model the provider is asked for: the target's.
+    pub(super) model: &'p str,
 }
 
 /// The provider for the exact model name sent, never its label: a cut or
-/// malformed name has no exact form and routes nowhere. A listed name goes
-/// to its provider; any other goes to the provider forwarding unlisted
-/// models, or nowhere. A `default_model` alone routes nothing; it prices
-/// what its own provider forwards.
-fn route<'p>(providers: &'p Providers, facts: &ChatFacts) -> Option<Routed<'p>> {
+/// malformed name has no exact form and routes nowhere. An `[aliases]`
+/// name goes to its first target (5a slice 5, part 2; falling back to the
+/// next before the first byte is part 3). A listed name goes to its
+/// provider; any other goes to the provider forwarding unlisted models, or
+/// nowhere. A `default_model` alone routes nothing; it prices what its own
+/// provider forwards.
+pub(super) fn route<'p>(providers: &'p Providers, facts: &ChatFacts) -> Option<ChatRoute<'p>> {
     let model = facts.model()?.exact()?;
-    providers.route_chat(model)
+    if let Some((name, targets)) = providers.alias_entry(model) {
+        let first = targets.first()?;
+        return Some(ChatRoute {
+            routed: Routed {
+                provider: first.provider,
+                forwarded: false,
+            },
+            aliased: Some(Aliased {
+                name,
+                model: first.model,
+            }),
+        });
+    }
+    providers.route_chat(model).map(|routed| ChatRoute {
+        routed,
+        aliased: None,
+    })
 }
 
 /// The body rewrite for one request, run after admission.
-struct Rewriting<'a> {
+pub(super) struct Rewriting<'a> {
     large: &'a LargeBodies,
     rewrite: ChatRewrite,
     provider: &'a Provider,
 }
 
-impl Rewriting<'_> {
+impl<'a> Rewriting<'a> {
+    /// The rewrite `prepare` decided for `provider`, bounded by `large`.
+    pub(super) const fn new(
+        large: &'a LargeBodies,
+        rewrite: ChatRewrite,
+        provider: &'a Provider,
+    ) -> Self {
+        Self {
+            large,
+            rewrite,
+            provider,
+        }
+    }
+
     /// The body to send: on a blocking thread, bounded by `large`, for a
     /// large body that changes. After admission, so a failure here (a
     /// rewrite error, or no permit in time: 503) ends the request before it
     /// is sent: the record says it never reached the provider, and
     /// settlement releases its hold (`budget::settle`: `not_sent`, 0).
-    async fn run(
+    pub(super) async fn run(
         self,
         recorder: UsageRecorder,
         view: &BudgetView,
@@ -147,14 +146,28 @@ impl Rewriting<'_> {
             Ok(Err(error)) => rewrite_failure(error, self.provider),
             Err(error) => error,
         };
+        let mut recorder = recorder;
+        Decision::refused(Phase::Send, Some(self.provider.slug()), error.reason())
+            .write(&mut recorder);
         Err(Box::new(with_view(recorder.fail(error, None, false), view)))
     }
 }
 
 /// A rewrite that can't be done is Garmr's fault (a config gap, or a
-/// drift between the facts and the rewrite), never the client's: a 500
-/// with static text. Logged with the reason, never the body.
-fn rewrite_failure(error: RewriteError, provider: &Provider) -> GatewayError {
+/// drift between the facts and the rewrite): a 500 with static text,
+/// logged with the reason, never the body. The one exception is a body
+/// holding serde_json's reserved key, which only a client sends: a static
+/// 400, logged at debug. Either way the record is not sent, so the hold
+/// is released.
+pub(super) fn rewrite_failure(error: RewriteError, provider: &Provider) -> GatewayError {
+    if error == RewriteError::ReservedKey {
+        tracing::debug!(
+            provider = provider.slug(),
+            reason = error.message(),
+            "refused the request body"
+        );
+        return GatewayError::BadRequest(error.message());
+    }
     tracing::error!(
         provider = provider.slug(),
         reason = error.message(),
@@ -176,6 +189,7 @@ mod tests {
             test_support::admission,
         },
         config::{ANTHROPIC_API_KEY_ENV, Config, DATABASE_URL_ENV},
+        error::ErrorShape,
         money::Micros,
         record::test_support::{Recorder, recorder_into},
     };
@@ -226,7 +240,7 @@ max_output_tokens = 100
 
         // Act + Assert
         assert_eq!(
-            route(&providers, &listed).map(|routed| routed.provider.slug()),
+            route(&providers, &listed).map(|to| to.routed.provider.slug()),
             Some("ollama")
         );
         for unrouted in [long, claude, missing, invalid] {
@@ -255,7 +269,7 @@ max_output_tokens = 100
         let large = LargeBodies::default();
         let rewriting = || Rewriting {
             large: &large,
-            rewrite,
+            rewrite: rewrite.clone(),
             provider: ollama(&providers),
         };
         let ok = rewriting().run(recorder_into(&sink), &view, &good).await;
@@ -334,7 +348,7 @@ max_output_tokens = 100
     }
 
     #[test]
-    fn every_rewrite_error_is_an_internal_error() {
+    fn every_rewrite_error_but_the_reserved_key_is_an_internal_error() {
         // Arrange
         let providers = providers();
 
@@ -349,5 +363,23 @@ max_output_tokens = 100
             // Assert: never a 400 carrying body text.
             assert!(matches!(mapped, GatewayError::Internal), "{error:?}");
         }
+    }
+
+    #[test]
+    fn the_reserved_key_is_the_clients_error_with_static_text() {
+        // Arrange
+        let providers = providers();
+
+        // Act
+        let mapped = rewrite_failure(RewriteError::ReservedKey, ollama(&providers));
+
+        // Assert
+        assert!(
+            matches!(
+                mapped,
+                GatewayError::BadRequest("the request body holds a reserved JSON key")
+            ),
+            "{mapped:?}"
+        );
     }
 }

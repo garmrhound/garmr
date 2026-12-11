@@ -49,7 +49,7 @@ What crosses each boundary:
 
 | Boundary | Allowed through |
 |---|---|
-| Client → Garmr | Only `POST /v1/messages`, `POST /v1/chat/completions` and `GET /garmr/v1/budget` with a valid gateway key are served; the budget endpoint shows only the caller's own and team budgets. Garmr sets no header-read or body timeout and no connection cap here, and accepts cleartext HTTP/2 as well as HTTP/1.1, so a reverse proxy that terminates TLS and enforces them belongs in front (see [operations](operations.md#deployment-topology)). |
+| Client → Garmr | Only `POST /v1/messages`, `POST /v1/chat/completions`, `GET /v1/models`, `GET /garmr/v1/budget` and the two pre-flight cost reads (`POST /garmr/v1/estimate/messages`, `POST /garmr/v1/estimate/chat/completions`) with a valid gateway key are served; the budget endpoint and the cost reads show only the caller's own and team budgets. Garmr sets no header-read or body timeout and no connection cap here, and accepts cleartext HTTP/2 as well as HTTP/1.1, so a reverse proxy that terminates TLS and enforces them belongs in front (see [operations](operations.md#deployment-topology)). |
 | Garmr → Anthropic | The body unchanged. Headers from an allowlist only: `content-type`, `accept`, `anthropic-version`, `anthropic-beta`. Plus `x-api-key` set to the operator key. Redirects are never followed. |
 | Garmr → an OpenAI-compatible provider | The body unchanged, except two fields Garmr sets: `stream_options.include_usage` on streams, and, for a self-hosted provider, `max_tokens` (`max_completion_tokens` removed). Headers from an allowlist (`content-type`, `accept`), plus `Authorization: Bearer` with that provider's key, if it has one. The client's `OpenAI-Organization` and `OpenAI-Project` headers are never forwarded. Redirects are never followed. |
 | Anthropic → client | Status and body unchanged, except that 401, 403 and 3xx become 502. Headers from an allowlist only: `content-type`, `content-encoding`, `retry-after`, `request-id`, `x-should-retry`, `anthropic-ratelimit-*`. Garmr then adds its own `x-garmr-budget-*` headers, which upstream can't set and which never describe the org's budget. Garmr's own errors add `x-should-retry` and `retry-after` where they apply. |
@@ -77,7 +77,7 @@ flowchart TB
     identity["identity<br/>Identity, KeyStore"]
     control["control<br/>ControlSnapshot, ControlCache"]
     store["store<br/>PgStore, snapshot load,<br/>Refresher, Outage"]
-    proxy["proxy<br/>/v1/messages, /v1/chat/completions,<br/>shared Exchange core"]
+    proxy["proxy<br/>/v1/messages, /v1/chat/completions,<br/>/garmr/v1/estimate/…, shared Exchange core"]
     mybudget["my_budget<br/>GET /garmr/v1/budget"]
     budget["budget<br/>estimate, BudgetGate,<br/>Admission, view, headers"]
     pricing["pricing<br/>catalog, PriceBook,<br/>books per provider"]
@@ -125,12 +125,13 @@ The dotted edges are the deliberate cycles. `error` renders OpenAI's body throug
 | `alias` | Names renamed in the vocabulary freeze, read in their old spelling until Garmr 1.0: `Rename` (old, new and the refusal when a document uses both), `Spellings` (which spelling one document used) and `Deprecation` (the notice). The config, the seed file and the admin API each declare both spellings and resolve them through it, so output never uses an old name. See [deprecations](deprecations.md). |
 | `identity` | `Identity` (the key, its membership, and the org, team and developer, each by id and slug) and the `KeyStore` trait. |
 | `control` | `ControlSnapshot`: every usable key, indexed by SHA-256, with its expiry checked on each lookup. `ControlCache` holds the current snapshot, swaps in a new one whole, and is the gateway's `KeyStore`. `control::dev`: ephemeral mode's dev identity and its snapshot (the dev key, pinned or generated, and a strict daily cap). |
-| `store` | `PgStore`: pool, migrations, `load_snapshot` (keys and each org's budgets, policies and every provider's price overrides, built into a price book per provider that has a catalog), the `Refresher` that keeps the cache current, and `PgBudgetGate`, which checks the spend counters (strict: reserve in one transaction; loose: one read). In ephemeral mode, `MemoryBudgetGate` and `MemorySink` (`store/memory.rs`) admit and settle against `SpendCounters` (`store/spend.rs`), the same in-memory counters the outage path keeps, with the same plan and `check` rule as `PgBudgetGate`. |
+| `store` | `PgStore`: pool, migrations, `load_snapshot` (keys and each org's budgets, policies and every provider's price overrides, built into a price book per provider that has a catalog), the `Refresher` that keeps the cache current, and `PgBudgetGate`, which checks the spend counters (strict: reserve in one transaction; loose: the in-memory copy while the spend resync, `store/resync.rs`, keeps it fresh, else one read). In ephemeral mode, `MemoryBudgetGate` and `MemorySink` (`store/memory.rs`) admit and settle against `SpendCounters` (`store/spend.rs`), the same in-memory counters the outage path keeps, with the same plan and `check` rule as `PgBudgetGate`. |
 | `provider` | Providers as configuration: `WireFormat` (Anthropic Messages, OpenAI Chat), `Upstream` (one client per provider: fixed endpoint, key as a sensitive header, no redirects or proxy) and `Providers`, the registry in `AppState` (`anthropic()`, `get(slug)`, `route(format, model)`). Prices, overrides and spend are keyed by provider. `provider::anthropic` is the Messages edge: `facts.rs` (`RequestFacts`), `headers.rs` (the allowlists both ways and the `request-id` rule), and the usage parsers for JSON bodies (`parse.rs`, `message_summary`) and SSE streams (`sse.rs`, `SseUsageParser`), with lenient wire values in `wire.rs`. |
 | `auth` | Strict key extraction rules and the middleware, in two shapes: `require_identity` (Anthropic's errors) and `require_identity_openai` (OpenAI's, on `/v1/chat/completions`). Rejected requests get a throttled warning. |
-| `proxy` | `POST /v1/messages` (always `anthropic`, or a 404 when none is configured) and `POST /v1/chat/completions` (`proxy/chat.rs`: routed by the exact model name, 404 `model_not_found` otherwise; the body rewrite after admission, whose failure releases the hold). Both read the body's facts and then run one core, `Exchange`: admission in its own task, the send with the provider's header allowlists and key, the status mapping, metering and the budget headers. The format's rules (allowlists, request-ID header) come from `provider::anthropic` or `provider::openai`, chosen by a `match` on the provider's `WireFormat`. |
+| `proxy` | `POST /v1/messages` (always `anthropic`, or a 404 when none is configured) and `POST /v1/chat/completions` (`proxy/chat.rs`: routed by the exact model name, 404 `model_not_found` otherwise; the body rewrite after admission, whose failure releases the hold). Both run the same fixed phases (`proxy/kernel.rs`, milestone 5a: pin the endpoint's own provider, read the facts, route, prepare the rewrite, admit, rewrite, send), so the two routes differ only by their `Endpoint`. The context's contract is `proxy/context.rs`: six sections (identity, facts, route, admission, usage, outcome), each written by one module and read by the modules in later phases, checked once at startup (`validate(BUILT_IN_MODULES)`: a module reading a section nobody writes before its phase stops the gateway). The read, route, admit and send phases each write one decision record (`Decision`: phase, outcome, provider slug, reason code, upstream status; never request text) as a debug event, target `garmr::decision`, in the request's span. After routing they share one core, `Exchange`: admission in its own task, the send with the provider's header allowlists and key, the status mapping, metering and the budget headers. The format's rules (allowlists, request-ID header) come from `provider::anthropic` or `provider::openai`, chosen by a `match` on the provider's `WireFormat`. |
 | `budget` | Admission before send: `RequestFacts` (one parse of `model`, `max_tokens`, tool `max_uses`; parsed in `provider::anthropic::facts`, re-exported here), the estimate and its price, the `BudgetGate` trait and the `Admission` ticket (strict holds the estimate; loose holds nothing). `rules` works out the limits and policies in force from the snapshot. `view` is what the caller has left, own and team budgets only, and `headers` turns it into the `x-garmr-budget-*` headers. `AllowAll` admits everything (tests). |
-| `my_budget` | `GET /garmr/v1/budget`: the caller's view as JSON, from the same `BudgetGate::remaining` read, sent `Cache-Control: no-store`. At most a quarter of the database pool reads at once (four at most); more get a retryable 503. |
+| `proxy::estimate` | `POST /garmr/v1/estimate/messages` and `/chat/completions`, the pre-flight cost read: the kernel's pin, read, route and prepare phases, then `BudgetGate::preview` (the plan admission would make, judged against the spend loose admission reads; nothing held, written or recorded: the recorder's sink discards), answered as JSON with `Cache-Control: no-store`; counted only in `garmr_estimates_total`. |
+| `my_budget` | `GET /garmr/v1/budget`, stable within `v1` and advisory: the caller's view as JSON, sent `Cache-Control: no-store`. `BudgetGate::remaining_in_memory` first (the resync's fresh copy, or ephemeral memory), with `as_of` when that spend was read; otherwise `BudgetGate::remaining`, of which at most a quarter of the database pool run at once (four at most); more get a retryable 503. |
 | `metrics` | Counters and gauges Garmr keeps while it runs (`registry`), the sink that counts finished requests (`sink`, wrapping the usage sink), and the Prometheus text format (`exposition`). Bounded label sets. Served only when `[metrics]` is configured. |
 | `metrics_api` | The metrics listener: `GET /metrics`, optional bearer token, memory only. |
 | `metering` | Picks a meter from the upstream response and wraps the body so every chunk is metered on its way out. A JSON body is read whole first (`MeteredBody::read_whole`, up to 8 MiB), so its response can carry its settled cost. |
@@ -160,6 +161,10 @@ flowchart TB
     openaiauth["auth::require_identity_openai<br/>same rules, OpenAI's error shape"] --> openailimit["DefaultBodyLimit<br/>32 MiB"]
     openailimit --> chathandler["proxy::chat_completions<br/>owns the UsageRecorder"]
     route -- "GET /garmr/v1/budget" --> budgetauth
+    route -- "POST /garmr/v1/estimate/messages" --> estauth["auth::require_identity"]
+    estauth --> estmsg["proxy::estimate_messages<br/>kernel phases to admission, then preview:<br/>holds, sends and records nothing"]
+    route -- "POST /garmr/v1/estimate/chat/completions" --> estopenai["auth::require_identity_openai"]
+    estopenai --> estchat["proxy::estimate_chat_completions<br/>as above, OpenAI's error shape"]
     route -- "other" --> notfound["404 / 405"]
     authmw["auth::require_identity<br/>(route layer on /v1 and /garmr/v1)<br/>401 / 400 / 503 on failure"]
     authmw --> limit["DefaultBodyLimit<br/>32 MiB"]
@@ -251,6 +256,18 @@ classDiagram
         +record(UsageRecord)
     }
     class LogUsageSink
+    class Outbox {
+        -Vec~Arc~dyn Consumer~~ consumers
+        +deliver(Completed)
+    }
+    class Consumer {
+        <<trait>>
+        +consume(Completed)
+    }
+    class Completed {
+        +kind() RequestKind
+        +record() UsageRecord
+    }
     class Upstream {
         -WireFormat format
         -Client client
@@ -275,7 +292,7 @@ classDiagram
         -Option~PendingReport~ pending
     }
     class UsageRecord {
-        +request_id, identity, model, response_model
+        +request_id, identity, model, alias, response_model
         +status, upstream_status
         +stream, usage, outcome, body_end
         +usage_uncertain, latency
@@ -287,7 +304,11 @@ classDiagram
     Provider --> Upstream
     AppState --> UsageSink
     KeyStore <|.. ControlCache
-    UsageSink <|.. LogUsageSink
+    UsageSink <|.. Outbox
+    Outbox --> Consumer : delivers in order
+    Consumer <|.. LogUsageSink
+    Consumer --> Completed : receives
+    Completed --> UsageRecord
     ControlCache --> ControlSnapshot
     ControlSnapshot --> Identity
     Refresher --> ControlCache : replaces snapshot
@@ -361,7 +382,8 @@ flowchart LR
     end
     PG[("Postgres<br/>control plane + ledger")]
     KeyStoreTrait{{"KeyStore trait"}} --> Cache
-    SinkTrait{{"UsageSink trait"}} --> Ledger
+    SinkTrait{{"UsageSink trait"}} --> Outbox["Outbox<br/>one completed event per request"]
+    Outbox --> Ledger
     Recorder["UsageRecorder<br/>(proxy handler)"] --> Reserve
     Ledger --> Catalog
     Cache --> PG
@@ -374,6 +396,6 @@ flowchart LR
     AdminAPI --> Cache
 ```
 
-**Ephemeral mode** (no `DATABASE_URL`, milestone 4b) swaps the three Postgres implementations for memory, behind the same traits: the `ControlCache` holds the dev identity's snapshot (`control::dev`) or a seed loaded into memory (`Seed::snapshot`), `MemoryBudgetGate` replaces `PgBudgetGate`, and `MemorySink` (logs, then settles into the same counters) replaces `LedgerSink`. There is no `Refresher`, writer, outage state or admin API. See [operations](operations.md#ephemeral-mode).
+**Ephemeral mode** (no `DATABASE_URL`, milestone 4b) swaps the three Postgres implementations for memory, behind the same traits: the `ControlCache` holds the dev identity's snapshot (`control::dev`) or a seed loaded into memory (`Seed::snapshot`), `MemoryBudgetGate` replaces `PgBudgetGate`, and `MemorySink` (settles into the same counters) replaces `LedgerSink` as the outbox's money consumer. There is no `Refresher`, writer, outage state or admin API. See [operations](operations.md#ephemeral-mode).
 
 The proxy, metering and parser stay as they are. The admin API reads policies in effect from the same snapshot the gateway enforces. Milestone 2a adds implementations behind the existing traits, a reservation step in the handler before the request is sent, and the admin API on its own listener. The decisions behind this are in [`adr/`](adr/README.md).

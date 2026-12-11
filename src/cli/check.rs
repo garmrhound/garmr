@@ -21,7 +21,8 @@ use crate::{
     alias::Deprecation,
     config::{
         CONFIG_PATH_ENV, Config, ConfigError, ConfigLocation, DATABASE_URL_ENV,
-        DEPRECATED_CONFIG_PATH_ENV, DatabaseConfig, StoreConfig, probe_default_file,
+        DEPRECATED_CONFIG_PATH_ENV, DatabaseConfig, DecisionStorage, StoreConfig,
+        probe_default_file,
     },
     control::dev::{self, EphemeralSource},
     provider::{Provider, Providers, WireFormat},
@@ -87,6 +88,7 @@ pub fn check(
     let loaded =
         Config::load_from(location.file.as_deref(), &env).context("invalid configuration")?;
     let providers = Providers::from_config(loaded.upstream.as_ref(), &loaded.providers)
+        .and_then(|providers| providers.with_aliases(&loaded.aliases))
         .context("cannot set up the providers")?;
     let StoreSummary {
         mode: store,
@@ -117,6 +119,16 @@ pub fn check(
              unprotected; use sslmode=verify-full"
         ));
     }
+    if loaded
+        .database()
+        .is_some_and(|database| database.two_zone_strict)
+    {
+        warnings.push(
+            "two_zone_strict is on: every gateway on this database must run this version or \
+             later, since an older one admits near a cap without counting budget claims"
+                .to_owned(),
+        );
+    }
     Ok(CheckReport {
         config_file: location.file,
         store,
@@ -146,17 +158,25 @@ fn store_and_keys(
     env: &impl Fn(&str) -> Option<String>,
 ) -> anyhow::Result<StoreSummary> {
     match &config.store {
-        StoreConfig::Durable(database) => durable_store(database, env),
+        StoreConfig::Durable(database) => durable_store(database, config.admin.is_some(), env),
         StoreConfig::Ephemeral => ephemeral_store(providers, env),
     }
 }
 
 fn durable_store(
     database: &DatabaseConfig,
+    admin: bool,
     env: &impl Fn(&str) -> Option<String>,
 ) -> anyhow::Result<StoreSummary> {
     dev::refuse_in_durable_mode(env).context("invalid configuration")?;
-    let mode = format!("durable: Postgres from {DATABASE_URL_ENV} (not contacted)");
+    let mut mode = format!("durable: Postgres from {DATABASE_URL_ENV} (not contacted)");
+    mode.push_str(if database.two_zone_strict {
+        "; two_zone_strict on: the hard cap admits from memory within budget claims far from a cap"
+    } else {
+        "; two_zone_strict off: the hard cap reserves every request in Postgres"
+    });
+    mode.push_str("; ");
+    mode.push_str(&DecisionStorage::of(database, admin).describe());
     let Some(path) = &database.seed_file else {
         return Ok(StoreSummary {
             mode,
@@ -232,9 +252,11 @@ fn provider_row(provider: &Provider) -> ProviderRow {
     }
 }
 
-/// Every listed model, by endpoint then name, then the forwarding row.
-/// Listed names only, as `GET /v1/models` shows them: dated snapshots and
-/// Ollama spellings that also route are left out.
+/// Every listed model and alias, by endpoint then name, then the
+/// forwarding row. An alias's row names its first target's provider and
+/// every target in the order tried. Listed names only, as `GET /v1/models`
+/// shows them: dated snapshots and Ollama spellings that also route are
+/// left out.
 fn routes(providers: &Providers) -> Vec<RouteRow> {
     let mut rows: Vec<RouteRow> = providers
         .iter()
@@ -248,6 +270,20 @@ fn routes(providers: &Providers) -> Vec<RouteRow> {
             })
         })
         .collect();
+    rows.extend(providers.alias_names().filter_map(|name| {
+        let targets = providers.alias(name)?;
+        let first = targets.first()?;
+        let order: Vec<String> = targets
+            .iter()
+            .map(|target| format!("{}:{}", target.provider.slug(), target.model))
+            .collect();
+        Some(RouteRow {
+            endpoint: endpoint(first.provider.format()),
+            model: name.to_owned(),
+            provider: first.provider.slug().to_owned(),
+            prices: format!("alias: {}", order.join(", then ")),
+        })
+    }));
     rows.sort_by(|a, b| (a.endpoint, &a.model).cmp(&(b.endpoint, &b.model)));
     rows.dedup();
     rows.extend(providers.forward().map(|provider| RouteRow {

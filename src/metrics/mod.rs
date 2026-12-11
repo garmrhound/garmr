@@ -10,7 +10,10 @@ mod sink;
 
 pub use exposition::{CONTENT_TYPE, Exposition};
 pub use labels::{ModelLabels, UNROUTED};
-pub use registry::{Event, MAX_SERIES, Metrics, OTHER, ReaperFailure, Refusal, Series};
+pub use registry::{
+    DecisionDrop, EstimateOutcome, Event, MAX_SERIES, Metrics, OTHER, ReaperFailure, Refusal,
+    Series,
+};
 pub use sink::MetricsSink;
 
 use exposition::{Kind, Value};
@@ -36,6 +39,30 @@ pub struct Gauges {
     pub settle_in_flight: u64,
     pub settle_high_water: u64,
     pub snapshot_age_seconds: f64,
+    /// Seconds since the spend resync last replaced the in-memory
+    /// counters; `None` before the first, or with no resync (ephemeral).
+    pub spend_resync_age_seconds: Option<f64>,
+    /// Strict's far zone; `None` unless `[database] two_zone_strict` is on.
+    pub far_zone: Option<FarZoneGauges>,
+}
+
+/// Strict's far zone, as a scrape reads it (5a slice 3).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct FarZoneGauges {
+    /// Whether it may admit (unfenced).
+    pub open: bool,
+    /// Budgets with a usable claim.
+    pub claims: u64,
+    /// Admitted from memory, settlement not yet in Postgres.
+    pub unsettled_requests: u64,
+    /// Admitted from memory, ever (a counter).
+    pub admitted_total: u64,
+    /// Claim writes that failed, ever (a counter).
+    pub claim_failures_total: u64,
+    /// Budgets whose claim is being written, renewed or released now.
+    pub renewals_in_flight: u64,
+    /// Claim deletes that failed or ran out of time, ever (a counter).
+    pub release_failures_total: u64,
 }
 
 /// The whole scrape: every counter, then the live gauges.
@@ -109,6 +136,67 @@ pub fn render(metrics: &Metrics, gauges: &Gauges) -> String {
             gauge(&mut out, name, help, Value::Int(value));
         }
     }
+    if let Some(age) = gauges.spend_resync_age_seconds {
+        gauge(
+            &mut out,
+            "garmr_spend_resync_age_seconds",
+            "Seconds since this gateway last reread every gateway's spend from Postgres; \
+             the soft cap asks Postgres per request once it passes three resync intervals.",
+            Value::Float(age),
+        );
+    }
+    if let Some(far) = gauges.far_zone {
+        let far_gauges = [
+            (
+                "garmr_far_zone_open",
+                "1 while the hard cap may admit from memory within this gateway's budget claims; \
+                 0 while fenced (the first two resync intervals, a failed or late resync, or a gateway \
+                 that counts no claims).",
+                u64::from(far.open),
+            ),
+            (
+                "garmr_far_zone_claims",
+                "Budgets this gateway holds a usable claim on.",
+                far.claims,
+            ),
+            (
+                "garmr_far_zone_unsettled_requests",
+                "Requests admitted from memory whose settlement isn't in Postgres yet.",
+                far.unsettled_requests,
+            ),
+            (
+                "garmr_far_zone_renewals_in_flight",
+                "Budgets whose claim is being written, renewed or released now (the resync works on \
+                 one at a time, so mostly 0); each takes the Postgres path until it answers.",
+                far.renewals_in_flight,
+            ),
+        ];
+        for (name, help, value) in far_gauges {
+            gauge(&mut out, name, help, Value::Int(value));
+        }
+        let counters = [
+            (
+                "garmr_far_zone_admissions_total",
+                "Hard-cap requests admitted from memory within a budget claim.",
+                far.admitted_total,
+            ),
+            (
+                "garmr_budget_claim_failures_total",
+                "Budget claims whose write failed; that budget takes the Postgres path until \
+                 a later claim commits.",
+                far.claim_failures_total,
+            ),
+            (
+                "garmr_budget_claim_release_failures_total",
+                "Budget claim deletes that failed or ran out of time; the row stays, and other \
+                 gateways keep counting its room, until a later release deletes it.",
+                far.release_failures_total,
+            ),
+        ];
+        for (name, help, value) in counters {
+            out.family(name, Kind::Counter, help, [(vec![], Value::Int(value))]);
+        }
+    }
     gauge(
         &mut out,
         "garmr_snapshot_age_seconds",
@@ -138,6 +226,8 @@ mod tests {
             settle_in_flight: 2,
             settle_high_water: 12_288,
             snapshot_age_seconds: 4.0,
+            spend_resync_age_seconds: Some(0.5),
+            far_zone: None,
         };
 
         // Act
@@ -155,6 +245,7 @@ mod tests {
             "garmr_settle_in_flight 2\n",
             "garmr_settle_high_water 12288\n",
             "garmr_snapshot_age_seconds 4\n",
+            "garmr_spend_resync_age_seconds 0.5\n",
             "garmr_store_mode{mode=\"durable\"} 1\n",
             "# TYPE garmr_requests_total counter\n",
         ] {
@@ -171,6 +262,51 @@ mod tests {
         // Assert
         assert!(!text.contains("garmr_store_health"));
         assert!(!text.contains("garmr_store_mode"));
+        assert!(!text.contains("garmr_spend_resync_age_seconds"));
+        assert!(!text.contains("garmr_far_zone"));
         assert!(text.contains("garmr_snapshot_age_seconds 0\n"));
+    }
+
+    #[test]
+    fn the_far_zone_is_shown_only_when_two_zone_strict_is_on() {
+        // Arrange
+        let gauges = Gauges {
+            far_zone: Some(FarZoneGauges {
+                open: true,
+                claims: 3,
+                unsettled_requests: 4,
+                admitted_total: 25,
+                claim_failures_total: 2,
+                renewals_in_flight: 5,
+                release_failures_total: 6,
+            }),
+            ..Gauges::default()
+        };
+
+        // Act
+        let on = render(&Metrics::new(false), &gauges);
+        let off = render(&Metrics::new(false), &Gauges::default());
+
+        // Assert
+        for line in [
+            "garmr_far_zone_open 1\n",
+            "garmr_far_zone_claims 3\n",
+            "garmr_far_zone_unsettled_requests 4\n",
+            "# TYPE garmr_far_zone_admissions_total counter\n",
+            "garmr_far_zone_admissions_total 25\n",
+            "# TYPE garmr_budget_claim_failures_total counter\n",
+            "garmr_budget_claim_failures_total 2\n",
+            "garmr_far_zone_renewals_in_flight 5\n",
+            "# TYPE garmr_budget_claim_release_failures_total counter\n",
+            "garmr_budget_claim_release_failures_total 6\n",
+        ] {
+            assert!(on.contains(line), "missing {line:?} in\n{on}");
+        }
+        assert!(!off.contains("garmr_far_zone"), "{off}");
+        assert!(!off.contains("garmr_budget_claim_failures_total"), "{off}");
+        assert!(
+            !off.contains("garmr_budget_claim_release_failures_total"),
+            "{off}"
+        );
     }
 }

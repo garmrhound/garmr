@@ -1,0 +1,24 @@
+== building garmr (release)
+== starting the stub upstream
+== durable, loose
+decisions: 0 decision records stored
+== durable, strict
+decisions: 0 decision records stored
+== ephemeral, loose
+== ephemeral, strict
+== machine
+cpu:  Intel(R) Xeon(R) Processor @ 2.30GHz, 2 cores, Linux 6.18.44-fc-v1478
+garmr: 0.1.0, commit b343976fc4c2
+load averages before: 1.00, 1.37, 1.00
+load averages after:  1.50, 1.45, 1.04
+== results (/home/claude/bench/out-final/head-04.jsonl)
+| run | format | stub p50 / p99 | gateway p50 / p99 | overhead p50 / p99 | failed | target p99 | met |
+|---|---|---|---|---|---|---|---|
+| durable/loose | messages | 0.59 / 2.47 | 1.45 / 4.82 | 0.86 / 2.35 | 0 | < 10 | yes |
+| durable/loose | chat | 0.54 / 2.26 | 1.36 / 5.07 | 0.81 / 2.81 | 0 | < 10 | yes |
+| durable/strict | messages | 0.61 / 2.06 | 7.70 / 16.10 | 7.09 / 14.04 | 0 | < 50 | yes |
+| durable/strict | chat | 0.67 / 2.25 | 7.68 / 16.52 | 7.02 / 14.27 | 0 | < 50 | yes |
+| ephemeral/loose | messages | 0.61 / 1.93 | 0.99 / 2.55 | 0.38 / 0.62 | 0 | < 10 | yes |
+| ephemeral/loose | chat | 0.55 / 1.67 | 0.90 / 2.34 | 0.34 / 0.67 | 0 | < 10 | yes |
+| ephemeral/strict | messages | 0.54 / 1.66 | 0.85 / 3.22 | 0.31 / 1.56 | 0 | < 50 | yes |
+| ephemeral/strict | chat | 0.60 / 2.15 | 0.93 / 2.84 | 0.33 / 0.68 | 0 | < 50 | yes |

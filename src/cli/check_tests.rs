@@ -697,3 +697,122 @@ fn the_key_alone_and_an_anthropic_entry_warn_of_nothing_deprecated() {
         );
     }
 }
+
+#[test]
+fn the_store_line_says_whether_two_zone_strict_is_on_and_on_warns_about_older_gateways() {
+    // Arrange
+    let on = file("[database]\ntwo_zone_strict = true\n");
+    let off = file("");
+    let env_of = || env(&[(DATABASE_URL_ENV, DATABASE_URL)]);
+
+    // Act
+    let report_on = check(Some(&on), env_of(), no_default_file).unwrap();
+    let report_off = check(Some(&off), env_of(), no_default_file).unwrap();
+
+    // Assert
+    assert!(
+        report_on.store.contains("two_zone_strict on"),
+        "{}",
+        report_on.store
+    );
+    let warned = |report: &CheckReport| {
+        report
+            .warnings
+            .iter()
+            .any(|warning| warning.contains("two_zone_strict"))
+    };
+    assert!(warned(&report_on), "{:?}", report_on.warnings);
+    assert!(
+        report_off.store.contains("two_zone_strict off"),
+        "{}",
+        report_off.store
+    );
+    assert!(!warned(&report_off), "{:?}", report_off.warnings);
+}
+
+#[test]
+fn the_store_line_says_whether_decision_storage_is_on() {
+    // Arrange: the default, a retention with [admin], and one without it.
+    let token = "t".repeat(32);
+    let default = file("");
+    let on = file(
+        "[admin]\nlisten_addr = \"127.0.0.1:8081\"\n[database]\ndecision_retention_days = 7\n",
+    );
+    let no_admin = file("[database]\ndecision_retention_days = 7\n");
+    let env_of = || {
+        env(&[
+            (DATABASE_URL_ENV, DATABASE_URL),
+            (crate::config::ADMIN_TOKEN_ENV, token.as_str()),
+        ])
+    };
+
+    // Act
+    let default = check(Some(&default), env_of(), no_default_file).unwrap();
+    let on = check(Some(&on), env_of(), no_default_file).unwrap();
+    let no_admin = check(Some(&no_admin), env_of(), no_default_file).unwrap();
+
+    // Assert
+    assert!(
+        default
+            .store
+            .contains("decision storage off (decision_retention_days = 0, the default)"),
+        "{}",
+        default.store
+    );
+    assert!(
+        on.store
+            .contains("decision storage on: each request's decisions kept 7 days"),
+        "{}",
+        on.store
+    );
+    assert!(
+        no_admin.store.contains(
+            "decision storage off: decision_retention_days is set but there is no [admin]"
+        ),
+        "{}",
+        no_admin.store
+    );
+}
+
+#[test]
+fn an_alias_whose_target_its_provider_does_not_list_fails_the_check() {
+    // Arrange: `ollama` lists `llama3.1:latest`, not `gpt-6-luna`.
+    let path = file(&format!(
+        "{TWO_PROVIDERS}\n[aliases]\nchat = [\"ollama:gpt-6-luna\"]\n"
+    ));
+
+    // Act
+    let error = check(Some(&path), env(&secrets()), no_default_file).unwrap_err();
+
+    // Assert
+    assert_eq!(
+        format!("{error:#}"),
+        "cannot set up the providers: [aliases] chat: a target's model is not one its provider \
+         lists"
+    );
+}
+
+#[test]
+fn a_valid_alias_passes_the_check() {
+    // Arrange
+    let path = file(&format!(
+        "{TWO_PROVIDERS}\n[aliases]\nlocal = [\"ollama:llama3.1:latest\", \"ollama:qwen3:8b\"]\n"
+    ));
+
+    // Act
+    let report = check(Some(&path), env(&secrets()), no_default_file);
+
+    // Assert: the alias has a row naming its targets in order.
+    let report = report.expect("valid");
+    let row = report
+        .routes
+        .iter()
+        .find(|row| row.model == "local")
+        .expect("the alias's row");
+    assert_eq!(row.endpoint, "/v1/chat/completions");
+    assert_eq!(row.provider, "ollama");
+    assert_eq!(
+        row.prices,
+        "alias: ollama:llama3.1:latest, then ollama:qwen3:8b"
+    );
+}

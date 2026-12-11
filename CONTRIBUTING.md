@@ -62,6 +62,7 @@ Every pull request must pass these. The database tests need the local Postgres f
 docker compose up -d --wait postgres          # needed by the database tests
 cargo fmt --check
 cargo clippy --all-targets -- -D warnings
+cargo clippy --lib --bins -- -D warnings      # the release build, without the test-only feature
 cargo nextest run                             # the fast full run; `cargo test` runs the same tests, only slower
 cargo llvm-cov nextest --ignore-filename-regex 'src/main\.rs' --fail-under-lines 80
 cargo deny check
@@ -76,7 +77,7 @@ scripts/readme-stub.sh                        # then the README's "Try it withou
 - A draft pull request runs no Rust checks. Marking it ready for review starts the full run.
 - `DATABASE_URL` comes from `.cargo/config.toml` for local runs, or from the environment.
 - If you changed a diagram in `docs/`, run `scripts/check-diagrams.sh`. It needs Node, and the first run downloads Chromium. In a sequence diagram, a `;` in message text ends the statement, so use `,`.
-- Changed `scripts/check-dco.sh`? Run `scripts/check-dco-test.sh`. Changed `scripts/ci-changes.sh`, which decides which CI jobs run? Run `scripts/ci-changes-test.sh`. Changed the README check in `scripts/first-run.sh`? Run `scripts/first-run-test.sh`. Changed the one in `scripts/readme-stub.sh`? Run `scripts/readme-stub-test.sh`.
+- Changed `scripts/check-dco.sh`? Run `scripts/check-dco-test.sh`. Changed `scripts/ci-changes.sh`, which decides which CI jobs run? Run `scripts/ci-changes-test.sh`. Changed the README check in `scripts/first-run.sh`? Run `scripts/first-run-test.sh`. Changed the one in `scripts/readme-stub.sh`? Run `scripts/readme-stub-test.sh`. Changed `scripts/bench/pairs.sh` or `scripts/bench/compare.py`? Run `scripts/bench/compare-test.sh`.
 
 Other commands you may want:
 
@@ -89,7 +90,7 @@ docker build -t garmr .                       # the container image
 
 Two scripts measure Garmr against `scripts/stub-upstream.py`, with no real API and no cost. They are not part of the test suite or CI, and you don't need to run them to contribute. They can help when you change the request path, metering, pricing or settlement; if you run one, you can say what it showed in the pull request.
 
-- `scripts/bench/run.sh` measures the latency Garmr adds ([benchmarks](docs/benchmarks.md)).
+- `scripts/bench/run.sh` measures the latency Garmr adds ([benchmarks](docs/benchmarks.md)). `scripts/bench/pairs.sh` and `scripts/bench/compare.py` compare two commits with it.
 - `AUDIT_DOC= scripts/audit/run.sh` measures overshoot at a cap and cost accuracy ([gateway audit](docs/audit.md)). It needs Python 3.11 or later. Without `AUDIT_DOC=` it rewrites `docs/audit.md` with your machine's results: the maintainer commits regenerated results, so leave that file out of your pull request. It exits 2 if an acceptance criterion is not met; the published results meet every one (see the audit's [findings](docs/audit.md#findings)).
 
 Both need the compose Postgres, `python3`, `psql` and `cargo`.

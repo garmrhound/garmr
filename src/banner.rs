@@ -10,7 +10,10 @@
 use std::{fmt::Write as _, net::SocketAddr};
 
 use crate::{
-    config::DATABASE_URL_ENV, control::dev::DEV_KEY_ENV, provider::Providers, store_mode::StoreMode,
+    config::{DATABASE_URL_ENV, DecisionStorage},
+    control::dev::DEV_KEY_ENV,
+    provider::Providers,
+    store_mode::StoreMode,
 };
 
 /// Where the gateway's keys came from.
@@ -43,6 +46,13 @@ pub struct Banner {
     pub keys: KeySource,
     pub admin_addr: Option<SocketAddr>,
     pub metrics_addr: Option<SocketAddr>,
+    /// Durable mode: whether `[database] two_zone_strict` is on. `None` in
+    /// ephemeral mode, where there is no Postgres path to compare with.
+    pub two_zone_strict: Option<bool>,
+    /// Durable mode: whether each request's decision records are stored
+    /// for `GET /admin/v1/requests/{id}`. `None` in ephemeral mode, which
+    /// has no admin API.
+    pub decisions: Option<DecisionStorage>,
 }
 
 impl Banner {
@@ -69,6 +79,12 @@ impl Banner {
             let _ = writeln!(out, "  {label:<10} {value}");
         };
         line("store", &self.store_line());
+        if let Some(on) = self.two_zone_strict {
+            line("hard cap", hard_cap_line(on));
+        }
+        if let Some(decisions) = self.decisions {
+            line("decisions", &decisions.describe());
+        }
         line("providers", &self.providers_line());
         line(self.keys_label(), &self.keys_line());
         if let Some(admin) = self.admin_addr {
@@ -124,6 +140,16 @@ impl Banner {
     }
 }
 
+/// The banner's `hard cap` line: whether strict's far zone is on.
+fn hard_cap_line(two_zone_strict: bool) -> &'static str {
+    if two_zone_strict {
+        "two_zone_strict on: requests far from a cap are admitted from memory within budget \
+         claims (every gateway on this database must run this version or later)"
+    } else {
+        "two_zone_strict off: every request is reserved in Postgres"
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -146,6 +172,8 @@ mod tests {
             keys,
             admin_addr: None,
             metrics_addr: None,
+            two_zone_strict: None,
+            decisions: None,
         }
     }
 
@@ -218,6 +246,78 @@ mod tests {
             text.contains("metrics    http://[::1]:9464/metrics"),
             "{text}"
         );
+    }
+
+    #[test]
+    fn a_durable_banner_says_whether_two_zone_strict_is_on() {
+        // Arrange
+        let mut off = banner(StoreMode::Durable, KeySource::Database { keys: 1 });
+        off.two_zone_strict = Some(false);
+        let mut on = off.clone();
+        on.two_zone_strict = Some(true);
+
+        // Act
+        let text_off = off.render();
+        let text_on = on.render();
+
+        // Assert
+        assert!(
+            text_off
+                .contains("hard cap   two_zone_strict off: every request is reserved in Postgres"),
+            "{text_off}"
+        );
+        assert!(
+            text_on.contains("hard cap   two_zone_strict on: requests far from a cap"),
+            "{text_on}"
+        );
+        assert!(
+            text_on.contains("must run this version or later"),
+            "{text_on}"
+        );
+    }
+
+    #[test]
+    fn a_durable_banner_says_whether_decision_storage_is_on() {
+        // Arrange
+        let mut off = banner(StoreMode::Durable, KeySource::Database { keys: 1 });
+        off.decisions = Some(DecisionStorage::Off);
+        let mut on = off.clone();
+        on.decisions = Some(DecisionStorage::On { days: 7 });
+        let mut no_admin = off.clone();
+        no_admin.decisions = Some(DecisionStorage::NoAdmin);
+
+        // Act
+        let text_off = off.render();
+        let text_on = on.render();
+        let text_no_admin = no_admin.render();
+
+        // Assert
+        assert!(
+            text_off.contains(
+                "decisions  decision storage off (decision_retention_days = 0, the default)"
+            ),
+            "{text_off}"
+        );
+        assert!(
+            text_on
+                .contains("decisions  decision storage on: each request's decisions kept 7 days"),
+            "{text_on}"
+        );
+        assert!(
+            text_no_admin.contains("decision storage off: decision_retention_days is set"),
+            "{text_no_admin}"
+        );
+    }
+
+    #[test]
+    fn an_ephemeral_banner_has_no_hard_cap_or_decisions_line() {
+        // Act
+        let text = banner(StoreMode::Ephemeral, KeySource::DevGenerated).render();
+
+        // Assert
+        assert!(!text.contains("hard cap"), "{text}");
+        assert!(!text.contains("two_zone_strict"), "{text}");
+        assert!(!text.contains("decision"), "{text}");
     }
 
     #[test]

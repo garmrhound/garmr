@@ -6,10 +6,18 @@
 
 use crate::control::fixtures;
 
+mod claims;
+mod decision_expiry;
+mod decisions;
 mod detail;
 mod failpoints;
+mod far_zone;
+mod near_zone;
 mod reaper;
+mod resync;
 mod settle_failpoints;
+mod three_gateways;
+mod two_zone;
 mod unpriced;
 
 use std::{sync::Arc, time::Duration};
@@ -113,6 +121,7 @@ fn completed(
         identity: Arc::clone(who),
         provider: Some("anthropic".into()),
         model: Some(MODEL.into()),
+        alias: None,
         response_model: Some(MODEL.into()),
         status: Some(StatusCode::OK),
         upstream_status: Some(StatusCode::OK),
@@ -124,6 +133,7 @@ fn completed(
         latency: Duration::from_millis(5),
         admission: Some(admission),
         upstream_request_id: Some("req_011CUpstream".into()),
+        decisions: Vec::new(),
     }
 }
 
@@ -197,6 +207,33 @@ async fn budget(pool: &PgPool, org: Uuid, micros: i64) {
     admin::create_budget(&mut conn, &ctx(), new)
         .await
         .expect("budget");
+}
+
+/// A daily dollar cap on `team`, the budgets the `x-garmr-budget-*`
+/// headers show (never the org's).
+async fn team_budget(pool: &PgPool, org: Uuid, team: Uuid, micros: i64) {
+    let mut conn = conn(pool).await;
+    let limit = BudgetLimit::new(Some(Micros::new(micros)), None).expect("limit");
+    let new = NewBudget {
+        org_id: org,
+        target: BudgetTarget::Team(team),
+        period: Period::Daily,
+        limit,
+        effective_from: already_in_force(),
+    };
+    admin::create_budget(&mut conn, &ctx(), new)
+        .await
+        .expect("team budget");
+}
+
+/// What the response headers would show left of the tightest dollar budget.
+fn headers_left(admission: &Admission) -> i64 {
+    admission
+        .view
+        .tightest_usd()
+        .expect("a dollar budget is shown")
+        .remaining
+        .get()
 }
 
 async fn loose(pool: &PgPool, org: Uuid) {
@@ -509,7 +546,10 @@ async fn a_request_through_the_gateway_reserves_then_settles(pool: PgPool) {
     let upstream = Upstream::new(config.upstream.as_ref().unwrap()).expect("upstream");
     let state = AppState::new(cache, upstream, Arc::new(gate))
         .expect("state")
-        .with_usage_sink(Arc::new(sink));
+        .with_usage_sink(Arc::new(garmr::record::outbox::Outbox::gateway(
+            None,
+            Arc::new(sink),
+        )));
     let app = build_app(state);
     let request = Request::post("/v1/messages")
         .header("x-api-key", ALICE_KEY)

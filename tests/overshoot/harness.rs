@@ -26,7 +26,9 @@ use garmr::{
     metrics::{Gauges, Metrics, render},
     pricing::Catalog,
     provider::Upstream,
-    store::{LedgerWriter, Outage, PgBudgetGate, PgStore, ledger},
+    store::{
+        LedgerWriter, Outage, PgBudgetGate, PgStore, ResyncHandle, SpendResync, TwoZone, ledger,
+    },
 };
 use http_body_util::BodyExt;
 use sqlx::{
@@ -186,6 +188,10 @@ impl Timings {
     pub fn all(&self) -> Vec<Duration> {
         self.0.lock().expect("timings").clone()
     }
+
+    fn clear(&self) {
+        self.0.lock().expect("timings").clear();
+    }
 }
 
 /// The Postgres gate, timed.
@@ -218,6 +224,22 @@ impl BudgetGate for TimedGate {
     ) -> BoxFuture<'a, Result<BudgetView, AdmitError>> {
         self.inner.remaining(identity, at)
     }
+
+    fn preview<'a>(
+        &'a self,
+        request: AdmitRequest<'a>,
+        database_reads: &'a tokio::sync::Semaphore,
+    ) -> BoxFuture<'a, Result<garmr::budget::Preview, AdmitError>> {
+        self.inner.preview(request, database_reads)
+    }
+
+    fn remaining_in_memory(
+        &self,
+        identity: &Identity,
+        at: time::UtcDateTime,
+    ) -> Option<Result<garmr::budget::MemoryRead, AdmitError>> {
+        self.inner.remaining_in_memory(identity, at)
+    }
 }
 
 /// The gateway as `main` builds it, minus the listeners and the refresher.
@@ -228,7 +250,14 @@ pub struct Gateway {
     /// What the gate, sink and writer counted: store losses, lost
     /// settlements.
     metrics: Arc<Metrics>,
+    /// Strict's far zone and the resync that keeps it, with
+    /// `[database] two_zone_strict`.
+    two_zone: Option<(Arc<TwoZone>, ResyncHandle)>,
 }
+
+/// How long [`Gateway::open_far_zone`] waits for the first admission from
+/// memory: two resync intervals, then a claim, at the 1 s default.
+const FAR_ZONE_OPENS_WITHIN: Duration = Duration::from_secs(15);
 
 /// What the gateway's shutdown found.
 pub struct Finished {
@@ -262,14 +291,33 @@ impl Gateway {
         let metrics = Arc::new(Metrics::new(false));
         outage.attach_metrics(Arc::clone(&metrics));
         let admits = Arc::new(Timings::default());
+        let database = config.database().expect("durable");
+        let inner = PgBudgetGate::new(
+            store.clone(),
+            Arc::clone(&cache),
+            DEFAULT_SERVER_TOOL_USES,
+            database.reserve_timeout,
+            Arc::clone(&outage),
+        );
+        // As `main` does: the resync keeps the far zone's claims.
+        let (inner, two_zone) = if database.two_zone_strict {
+            let two_zone = TwoZone::new(database.spend_resync_interval);
+            let resync =
+                SpendResync::new(&store, Arc::clone(&outage), database.spend_resync_interval)
+                    .with_two_zone(Arc::clone(&two_zone), Arc::clone(&cache))
+                    .expect("one reload hook")
+                    .spawn();
+            (
+                inner
+                    .with_two_zone(Arc::clone(&two_zone))
+                    .expect("one far zone"),
+                Some((two_zone, resync)),
+            )
+        } else {
+            (inner, None)
+        };
         let gate = TimedGate {
-            inner: PgBudgetGate::new(
-                store.clone(),
-                Arc::clone(&cache),
-                DEFAULT_SERVER_TOOL_USES,
-                config.database().expect("durable").reserve_timeout,
-                Arc::clone(&outage),
-            ),
+            inner,
             timings: Arc::clone(&admits),
         };
         let (sink, writer) = ledger(
@@ -286,7 +334,32 @@ impl Gateway {
             admits,
             writer,
             metrics,
+            two_zone,
         }
+    }
+
+    /// Hard-cap requests admitted from memory so far (0 without a far zone).
+    pub fn far_zone_admissions(&self) -> u64 {
+        self.two_zone
+            .as_ref()
+            .map_or(0, |(two_zone, _)| two_zone.stats().admitted_total)
+    }
+
+    /// With a far zone, sends one request at a time on `keys` until one is
+    /// admitted from memory, so a measurement starts with the far zone open
+    /// rather than in a new gateway's first intervals; then forgets those
+    /// requests' admission times. Without one, does nothing.
+    pub async fn open_far_zone(&self, keys: &[String]) {
+        if self.two_zone.is_none() {
+            return;
+        }
+        let deadline = Instant::now() + FAR_ZONE_OPENS_WITHIN;
+        while self.far_zone_admissions() == 0 {
+            assert!(Instant::now() < deadline, "the far zone never opened");
+            self.send(keys, 1, 1, Client::Once).await;
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        self.admits.clear();
     }
 
     /// Sends `total` requests, at most `concurrency` at a time, using the
@@ -376,6 +449,8 @@ pub struct Reply {
     /// `error.garmr.request_id` from an error body: the ledger's ID for the
     /// attempt.
     pub request_id: Option<String>,
+    /// `error.garmr.reason` from an error body: which refusal or 503 it was.
+    pub reason: Option<String>,
     /// `x-should-retry`, if sent.
     pub should_retry: Option<String>,
     /// `retry-after`, if sent and a whole number of seconds.
@@ -477,6 +552,7 @@ pub async fn send_one(app: &Router, key: &str) -> Reply {
         status,
         error_type: text("/type"),
         request_id: text("/garmr/request_id"),
+        reason: text("/garmr/reason"),
         should_retry,
         retry_after,
         took: started.elapsed(),
