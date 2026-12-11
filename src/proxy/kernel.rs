@@ -294,7 +294,7 @@ impl<'a> Kernel<'a> {
                 .await;
             let mut attempt = match tried {
                 Ok(response) => return Ok(response),
-                Err(attempt) => attempt,
+                Err(attempt) => *attempt,
             };
             let Some((index, target)) = later.next() else {
                 // `try_send` falls back only when a next target exists.

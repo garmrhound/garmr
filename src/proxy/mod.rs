@@ -180,7 +180,8 @@ impl<'a> Exchange<'a> {
     /// be tried after ([`falls_back`]), nothing goes to the client: the
     /// failed answer is dropped unread, the send's decision record says
     /// `fell_back` and why, and the recorder comes back for the next
-    /// target. The attempt costs nothing: nothing was generated.
+    /// target. The attempt costs nothing: nothing was generated. The
+    /// recorder comes back boxed: it is large, and only a fallback moves it.
     async fn try_send(
         &self,
         recorder: UsageRecorder,
@@ -188,7 +189,7 @@ impl<'a> Exchange<'a> {
         body: Bytes,
         client_headers: &HeaderMap,
         may_fall_back: bool,
-    ) -> Result<Response, UsageRecorder> {
+    ) -> Result<Response, Box<UsageRecorder>> {
         let mut recorder = recorder.sent_upstream();
         let slug = Some(self.provider.slug());
         let response = match self.post(body, client_headers).await {
@@ -202,7 +203,7 @@ impl<'a> Exchange<'a> {
                     Decision::passed(Phase::Send, Outcome::FellBack, slug)
                         .because(error.reason())
                         .write(&mut recorder);
-                    return Err(recorder);
+                    return Err(Box::new(recorder));
                 }
                 Decision::passed(Phase::Send, Outcome::Failed, slug)
                     .because(error.reason())
@@ -222,7 +223,7 @@ impl<'a> Exchange<'a> {
                 .because(reason)
                 .with_status(status.as_u16())
                 .write(&mut recorder);
-            return Err(recorder);
+            return Err(Box::new(recorder));
         }
         if let Err(error) = check_upstream_status(status, self.provider.slug()) {
             // The provider answered with a status it does not bill for.
