@@ -28,7 +28,7 @@ fn far_claim() -> Claim {
 }
 
 /// `who`'s daily member budget, the one the far zone holds under here.
-fn member_key(who: &Identity, at: UtcDateTime) -> BudgetKey {
+pub(super) fn member_key(who: &Identity, at: UtcDateTime) -> BudgetKey {
     BudgetKey {
         scope: BudgetScope::Developer,
         subject: who.membership_id,
@@ -38,7 +38,7 @@ fn member_key(who: &Identity, at: UtcDateTime) -> BudgetKey {
 }
 
 /// An open far zone with a claim on `key`.
-fn claimed_zone(key: BudgetKey) -> Arc<FarZone> {
+pub(super) fn claimed_zone(key: BudgetKey) -> Arc<FarZone> {
     let zone = Arc::new(FarZone::new());
     zone.unfence();
     let renewal = zone
@@ -50,7 +50,12 @@ fn claimed_zone(key: BudgetKey) -> Arc<FarZone> {
 
 /// `admission`, as if admitted from memory under `zone`'s claim on `key`
 /// for request `id`.
-fn far(zone: &FarZone, key: BudgetKey, id: &RequestId, admission: &Admission) -> Admission {
+pub(super) fn far(
+    zone: &FarZone,
+    key: BudgetKey,
+    id: &RequestId,
+    admission: &Admission,
+) -> Admission {
     let amount = Held {
         micros: admission.held.get(),
         tokens: i64::try_from(admission.held_tokens).expect("tokens"),
@@ -73,7 +78,7 @@ async fn ticket(pool: &PgPool, who: &Identity, at: UtcDateTime) -> (Admission, i
     (admission, held)
 }
 
-async fn reserve_of(pool: &PgPool, id: &RequestId) -> (i64, i64, String, Vec<String>) {
+pub(super) async fn reserve_of(pool: &PgPool, id: &RequestId) -> (i64, i64, String, Vec<String>) {
     sqlx::query_as(
         "SELECT amount_micros, tokens, enforcement, flags FROM ledger_entries
          WHERE request_id = $1 AND kind = 'reserve'",

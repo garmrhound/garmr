@@ -81,6 +81,7 @@ fn type_and_code(error: &GatewayError) -> (&'static str, Option<&'static str>) {
         }
         GatewayError::UpstreamUnavailable
         | GatewayError::UpstreamTimeout
+        | GatewayError::AliasUnavailable
         | GatewayError::AuthUnavailable
         | GatewayError::BudgetUnavailable
         | GatewayError::Busy

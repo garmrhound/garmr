@@ -55,6 +55,11 @@ pub enum GatewayError {
     UpstreamUnavailable,
     #[error("upstream provider timed out")]
     UpstreamTimeout,
+    /// A model alias's last target failed before the first byte (ADR
+    /// 0006): a pinned alias's one provider, or every target of one with
+    /// several. A retryable 503, never another provider's answer.
+    #[error("no provider behind this model alias is available; retry shortly")]
+    AliasUnavailable,
     #[error("authentication service is temporarily unavailable")]
     AuthUnavailable,
     /// A budget refused the request. The message is one of a fixed set
@@ -130,9 +135,10 @@ impl GatewayError {
             Self::PayloadTooLarge => StatusCode::PAYLOAD_TOO_LARGE,
             Self::UpstreamUnavailable => StatusCode::BAD_GATEWAY,
             Self::UpstreamTimeout => StatusCode::GATEWAY_TIMEOUT,
-            Self::AuthUnavailable | Self::BudgetUnavailable | Self::Busy => {
-                StatusCode::SERVICE_UNAVAILABLE
-            }
+            Self::AuthUnavailable
+            | Self::BudgetUnavailable
+            | Self::Busy
+            | Self::AliasUnavailable => StatusCode::SERVICE_UNAVAILABLE,
             Self::BudgetExhausted { .. } | Self::ModelNotPriced | Self::ProviderNotPriced => {
                 StatusCode::FORBIDDEN
             }
@@ -149,9 +155,10 @@ impl GatewayError {
             | Self::ModelNotPriced
             | Self::ProviderNotPriced
             | Self::Unpriceable => &[(SHOULD_RETRY, "false")],
-            Self::AuthUnavailable | Self::BudgetUnavailable | Self::Busy => {
-                &[(SHOULD_RETRY, "true"), (RETRY_AFTER, RETRY_AFTER_SECS)]
-            }
+            Self::AuthUnavailable
+            | Self::BudgetUnavailable
+            | Self::Busy
+            | Self::AliasUnavailable => &[(SHOULD_RETRY, "true"), (RETRY_AFTER, RETRY_AFTER_SECS)],
             Self::MissingKey
             | Self::NotFound
             | Self::InvalidKey
@@ -178,6 +185,7 @@ impl GatewayError {
             Self::PayloadTooLarge => ReasonCode::RequestTooLarge,
             Self::UpstreamUnavailable => ReasonCode::UpstreamUnavailable,
             Self::UpstreamTimeout => ReasonCode::UpstreamTimeout,
+            Self::AliasUnavailable => ReasonCode::AliasUnavailable,
             Self::AuthUnavailable => ReasonCode::AuthUnavailable,
             Self::BudgetExhausted { .. } => ReasonCode::BudgetExhausted,
             Self::BudgetUnavailable => ReasonCode::BudgetUnavailable,
@@ -215,6 +223,7 @@ impl GatewayError {
             Self::PayloadTooLarge => "request_too_large",
             Self::UpstreamUnavailable
             | Self::UpstreamTimeout
+            | Self::AliasUnavailable
             | Self::AuthUnavailable
             | Self::BudgetUnavailable
             | Self::Busy
@@ -380,6 +389,7 @@ mod tests {
             GatewayError::PayloadTooLarge,
             GatewayError::UpstreamUnavailable,
             GatewayError::UpstreamTimeout,
+            GatewayError::AliasUnavailable,
             GatewayError::AuthUnavailable,
             exhausted("x"),
             GatewayError::BudgetUnavailable,
@@ -547,6 +557,7 @@ mod tests {
             GatewayError::BudgetUnavailable,
             GatewayError::AuthUnavailable,
             GatewayError::Busy,
+            GatewayError::AliasUnavailable,
         ] {
             // Act
             let response = error.into_response();
