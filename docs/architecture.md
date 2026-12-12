@@ -10,7 +10,7 @@ flowchart LR
         direction LR
         S1["1. Identify<br/>the gateway key"]
         S2["2. Route<br/>model or alias to a provider"]
-        S3["3. Admit<br/>hold the worst-case cost<br/>against budgets"]
+        S3["3. Admit<br/>hold the estimated cost<br/>against budgets"]
         S4["4. Send and meter<br/>tokens as they stream"]
         S5["5. Settle<br/>the exact cost"]
         S1 --> S2 --> S3 --> S4 --> S5
@@ -29,7 +29,7 @@ flowchart LR
     Garmr -.-> Metrics
 ```
 
-Apps call Garmr with a gateway key instead of a provider key. For each request Garmr identifies the key, routes the model (or an alias) to a provider, and, under the default `strict` enforcement, admits the request only if its worst-case cost fits every budget it falls under. It then sends the request with the operator's provider key, counts the tokens as the answer streams back, and settles the exact cost into the ledger. Postgres holds the keys, budgets and ledger; the admin API changes and reads them, and metrics are served from memory.
+Apps call Garmr with a gateway key instead of a provider key. For each request Garmr identifies the key, routes the model (or an alias) to a provider, and, under the default `strict` enforcement, admits the request only if its estimated cost (output at its cap, at the dearest rates) fits every budget it falls under. It then sends the request with the operator's provider key, counts the tokens as the answer streams back, and settles the exact cost into the ledger. Postgres holds the keys, budgets and ledger; the admin API changes and reads them, and metrics are served from memory.
 
 ## Components on the request path
 
@@ -69,7 +69,7 @@ flowchart LR
 ```
 
 - Authentication never reads Postgres: keys are checked against the in-memory snapshot, which is reloaded whenever the admin API changes something and on a timer.
-- Admission under `strict` holds the worst-case cost in Postgres in one transaction, so concurrent requests can't overspend; under `loose` it holds nothing and refuses only a budget already used up, judged from the in-memory copy while it is fresh. The far zone, which lets strict admit from memory within a claimed share of a budget, is off by default.
+- Admission under `strict` holds the estimated cost (output at its cap, at the dearest rates) in Postgres in one transaction, so concurrent requests are counted against each other before any is sent; the estimate sizes input at bytes ÷ 3, so dense input can pass it (see [limitations](limitations.md)), and the [audit](audit.md) measures how close a burst comes to the cap. Under `loose` it holds nothing and refuses only a budget already used up, judged from the in-memory copy while it is fresh, or while the store is down or recovering. The far zone, which lets strict admit from memory within a claimed share of a budget, is off by default.
 - Settlement moves the counters by the final cost minus what was held. The ledger writer batches settlements and buffers them through a database outage; a reaper closes any hold still open after 72 hours.
 - Ephemeral mode swaps Postgres for memory: the same admission rule and settlement, nothing kept across a restart, and no admin API.
 - Beside the main path: the model list, the caller's budget read and the pre-flight cost estimate, which runs the steps up to admission, judges admission without holding anything, and sends nothing.
