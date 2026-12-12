@@ -7,7 +7,7 @@ use std::{
 
 use anyhow::Context;
 use garmr::{
-    AppState,
+    AppState, accept,
     admin::seed::{Seed, SeedOutcome},
     admin_api::{AdminState, build_admin_app},
     alias::warn_deprecated,
@@ -716,37 +716,27 @@ async fn serve_until_stopped(
     let stopped = |mut stopping: watch::Receiver<bool>| async move {
         let _ = stopping.wait_for(|stop| *stop).await;
     };
-    let with_peers = |app: axum::Router| app.into_make_service_with_connect_info::<SocketAddr>();
-    let gateway = axum::serve(listener, with_peers(gateway))
-        .with_graceful_shutdown(stopped(stopping.clone()))
-        .into_future();
-    let admin = admin.map(|(listener, app)| {
-        axum::serve(listener, with_peers(app))
-            .with_graceful_shutdown(stopped(stopping.clone()))
-            .into_future()
-    });
-    let metrics = metrics.map(|(listener, app)| {
-        axum::serve(listener, with_peers(app))
-            .with_graceful_shutdown(stopped(stopping))
-            .into_future()
-    });
-    // If either server fails, the other is dropped with it and the error
-    // ends the process; otherwise both run until the signal.
+    let served = |listener: TcpListener, app: axum::Router, stopping: watch::Receiver<bool>| {
+        accept::serve(listener, app, accept::Limits::default(), stopped(stopping))
+    };
+    let gateway = served(listener, gateway, stopping.clone());
+    let admin = admin.map(|(listener, app)| served(listener, app, stopping.clone()));
+    let metrics = metrics.map(|(listener, app)| served(listener, app, stopping));
+    // The accept loops never fail (an accept error is logged and retried);
+    // each returns once the signal has drained its connections.
     let mut servers = Box::pin(async move {
         let admin = async {
-            match admin {
-                Some(admin) => admin.await.context("admin server error"),
-                None => Ok(()),
+            if let Some(admin) = admin {
+                admin.await;
             }
         };
         let metrics = async {
-            match metrics {
-                Some(metrics) => metrics.await.context("metrics server error"),
-                None => Ok(()),
+            if let Some(metrics) = metrics {
+                metrics.await;
             }
         };
-        let gateway = async { gateway.await.context("server error") };
-        tokio::try_join!(gateway, admin, metrics).map(|_| ())
+        tokio::join!(gateway, admin, metrics);
+        anyhow::Ok(())
     });
 
     tokio::select! {

@@ -1,0 +1,29 @@
+# Plan: Garmr's own accept loop (milestone 7's listener part, pulled forward into stream A)
+
+Decided: PRD, Order of work, ruling 1 (PR #76, 2026-12-12), and the 13 December catch-up (start now, beside #79, which merges first). Directive d20261211-2135 has the acceptance; d20261213-0820 adds the bench's second baseline. Target on `main`: Wednesday 23 December. Not a January gate item: if it is not on `main` by Wednesday 6 January, the Show HN goes ahead with the README's warning as written.
+
+## Acceptance
+
+- A hyper-util accept loop of Garmr's own for all three listeners (gateway, admin, metrics; single-port mode is the gateway's), replacing `axum::serve`.
+- A header-read timeout. HTTP/1 only: cleartext HTTP/2 (prior knowledge) refused. A connection cap per listener. A whole-body deadline on the gateway's routes.
+- Graceful shutdown unchanged: 9 s from the signal, the drain at most 6 s.
+- `[server]` keys with safe defaults, refused when out of range.
+- Tests (raw TCP clients): headers that never finish, a trickled body, the cap, h2c, shutdown.
+- The README's "Not there yet", `SECURITY.md`, `docs/operations.md` and `tests/it/deployment_docs.rs` change in the same pull request.
+- A sixteen-pair bench (`scripts/bench/pairs.sh`) against the 2026-12-08 bar, every cell reported against `main` and against 535c6fe. Any cell that misses goes to Product with the numbers before merge; durable/loose chat over 5% and 0.25 ms against 535c6fe a second time needs its cause found before 5c's first pull request.
+
+## Parts (one pull request, `m05a-accept-loop`; each part a commit that builds and passes on its own)
+
+1. **The loop** (`src/accept.rs`, `main.rs`). hyper's HTTP/1 server with a `TokioTimer`; `header_read_timeout` (10 s, which also closes a keep-alive connection idle that long); a per-listener semaphore taken before `accept` (512), so past the cap a connection waits in the backlog; `ConnectInfo<SocketAddr>` as before; graceful shutdown through `GracefulShutdown`, and at the drain limit the connections still open are aborted, so their records are written before the settlement flush (closes the 4b plan's MEDIUM follow-up from the shutdown bound's review). Constants for now.
+2. **The body deadline and the keys.** A whole-body deadline on the gateway's routes (a 408 in the route's error shape, its own `ReasonCode`); `[server] header_read_timeout_ms`, `max_connections`, `body_deadline_ms` with the defaults above, refused out of range, shown by `garmr check`; the admin and metrics listeners use the same keys.
+3. **The documents.** README "Not there yet", `SECURITY.md`, `docs/operations.md`, `docs/limitations.md`, `tests/it/deployment_docs.rs` (it now holds the pages to the new behaviour), the architecture diagrams that show `axum::serve`, CLAUDE.md's module map.
+4. **The bench**, raw files committed, then the pull request.
+
+## Progress
+
+- **Part 1 done** (2026-12-13, Dan): `src/accept.rs` with 12 unit tests (an HTTP/1 request, the peer's address, headers that never finish, headers trickled a byte at a time, an idle keep-alive connection, h2c refused, the cap, shutdown with a request in hand, an idle connection at shutdown, the drain limit's abort, accept errors, the defaults); removing the header timeout or the cap fails four of them. `main.rs` serves all three listeners through it. Full suite green locally (Postgres 16, Rust 1.97 with `--ignore-rust-version`: this sandbox can't fetch 1.98).
+- Part 2 next.
+
+## Review follow-ups
+
+None yet.
