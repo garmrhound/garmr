@@ -125,10 +125,10 @@ What crosses each boundary:
 |---|---|
 | Client → Garmr | Only `POST /v1/messages`, `POST /v1/chat/completions`, `GET /v1/models`, `GET /garmr/v1/budget` and the two pre-flight cost reads (`POST /garmr/v1/estimate/messages`, `POST /garmr/v1/estimate/chat/completions`) with a valid gateway key are served; the budget endpoint and the cost reads show only the caller's own and team budgets. Garmr sets no header-read or body timeout and no connection cap here, and accepts cleartext HTTP/2 as well as HTTP/1.1, so a reverse proxy that terminates TLS and enforces them belongs in front (see [operations](operations.md#deployment-topology)). |
 | Garmr → Anthropic | The body unchanged. Headers from an allowlist only: `content-type`, `accept`, `anthropic-version`, `anthropic-beta`. Plus `x-api-key` set to the operator key. Redirects are never followed. |
-| Garmr → an OpenAI-compatible provider | The body unchanged, except two fields Garmr sets: `stream_options.include_usage` on streams, and, for a self-hosted provider, `max_tokens` (`max_completion_tokens` removed). Headers from an allowlist (`content-type`, `accept`), plus `Authorization: Bearer` with that provider's key, if it has one. The client's `OpenAI-Organization` and `OpenAI-Project` headers are never forwarded. Redirects are never followed. |
+| Garmr → an OpenAI-compatible provider | The body unchanged, except at most three fields Garmr sets: `stream_options.include_usage` on streams (under `stream_usage = "inject"`, the default), for a self-hosted provider `max_tokens` (`max_completion_tokens` removed), and for a model alias `model` (the target's name). Headers: the client's `accept` (the only one allowlisted), `content-type: application/json` always (the client's is never forwarded), plus `Authorization: Bearer` with that provider's key, if it has one. The client's `OpenAI-Organization` and `OpenAI-Project` headers are never forwarded. Redirects are never followed. |
 | Anthropic → client | Status and body unchanged, except that 401, 403 and 3xx become 502. Headers from an allowlist only: `content-type`, `content-encoding`, `retry-after`, `request-id`, `x-should-retry`, `anthropic-ratelimit-*`. Garmr then adds its own `x-garmr-budget-*` headers, which upstream can't set and which never describe the org's budget. Garmr's own errors add `x-should-retry` and `retry-after` where they apply. |
 | Provider → client (`/v1/chat/completions`) | As above, with OpenAI's allowlist (`content-type`, `content-encoding`, `retry-after`, `x-request-id`, `x-should-retry`, up to 16 `x-ratelimit-*`). A hosted provider's error body passes through; a self-hosted one's is replaced by a static body and only its status, `retry-after`, `x-ratelimit-*` and `x-request-id` come back. Errors are in OpenAI's shape. |
-| Prometheus → metrics listener | `GET /metrics` only, on its own port (`[metrics] listen_addr`), or on the gateway's with `server.single_port`. Optional bearer token (`GARMR_METRICS_TOKEN`). Counters and gauges from memory; never Postgres. Team and model labels only, member only if enabled. |
+| Prometheus → metrics listener | `GET /metrics` only, on its own port (`[metrics] listen_addr`), or on the gateway's with `server.single_port`. Optional bearer token (`GARMR_METRICS_TOKEN`). Counters and gauges from memory; never Postgres. Labels are provider, team and model (and `status` on `garmr_requests_total`, `reason` on refusals and fallbacks), member only if enabled. |
 | Operator → admin API | Only on the admin listener, only with the admin token or an active admin key (looked up by SHA-256 in Postgres on each request). JSON bodies up to 64 KiB, unknown fields refused. Responses never include a key hash; a new key's secret only in its create response. |
 | Garmr ↔ Postgres | Reads the key snapshot (hashes, ids, slugs) and listens on `garmr_control`. Applies migrations and the seed file at startup. Never touched by a request: authentication reads memory only. |
 | Garmr → logs | One usage record per authenticated request, plus operational events. Never prompts, responses, keys or the database URL. |
@@ -289,12 +289,12 @@ classDiagram
         +with_metrics(metrics) AppState
     }
     class Providers {
-        -Provider anthropic
+        -Option~Provider~ anthropic
         -Vec~Provider~ others
         -HashMap openai_chat of index
         -Option forward of index
         +from_config(anthropic, others) Result of Providers
-        +anthropic() Provider
+        +anthropic() Option of Provider
         +get(slug) Option of Provider
         +route(format, model) Option of Provider
         +route_chat(model) Option of Routed
