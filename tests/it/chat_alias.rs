@@ -788,6 +788,7 @@ slowchat = ["slow:qwen3-slow", "openai:gpt-6-astra"]
 deadchat = ["dead:qwen3-dead", "openai:gpt-6-astra"]
 triple = ["dead:qwen3-dead", "vllm:qwen3", "openai:gpt-6-astra"]
 deadone = ["dead:qwen3-dead"]
+slowone = ["slow:qwen3-slow"]
 "#
         )
     }
@@ -945,26 +946,35 @@ deadone = ["dead:qwen3-dead"]
     }
 
     /// A listener whose accept queue is full, so a new connection to it
-    /// hangs until the client's connect timeout (Linux drops a SYN that a
-    /// full queue can't take): the listener, the connections that filled
-    /// it (kept open), and its base URL.
+    /// hangs until the client's connect timeout (stock Linux drops a SYN
+    /// that a full queue can't take; with `tcp_abort_on_overflow` set it
+    /// would be reset instead): the listener, the connections that filled
+    /// it (kept open), and its base URL. Full once two connects in a row
+    /// hang, so one slow connect on a busy runner isn't taken for it.
+    #[cfg(target_os = "linux")]
     async fn hung_listener() -> (tokio::net::TcpListener, Vec<tokio::net::TcpStream>, String) {
         let socket = tokio::net::TcpSocket::new_v4().unwrap();
         socket.bind("127.0.0.1:0".parse().unwrap()).unwrap();
         let listener = socket.listen(0).unwrap();
         let addr = listener.local_addr().unwrap();
         let mut filled = Vec::new();
+        let mut hung = 0;
         for _ in 0..64 {
             let connect = tokio::net::TcpStream::connect(addr);
             match tokio::time::timeout(std::time::Duration::from_millis(300), connect).await {
-                Ok(Ok(stream)) => filled.push(stream),
+                Ok(Ok(stream)) => {
+                    filled.push(stream);
+                    hung = 0;
+                }
                 Ok(Err(error)) => panic!("connect: {error}"),
-                Err(_) => return (listener, filled, format!("http://{addr}")),
+                Err(_) if hung == 1 => return (listener, filled, format!("http://{addr}")),
+                Err(_) => hung += 1,
             }
         }
         panic!("the accept queue never filled");
     }
 
+    #[cfg(target_os = "linux")]
     #[tokio::test]
     async fn a_target_whose_connect_times_out_falls_back() {
         // Arrange: `hung` never completes a connection (nothing was sent,
@@ -1135,7 +1145,7 @@ hungchat = ["hung:qwen3-hung", "openai:gpt-6-astra"]
 
     #[tokio::test]
     async fn a_pinned_alias_whose_provider_fails_answers_a_retryable_503() {
-        for failure in [503, 500, 429, 401, 403] {
+        for failure in [503, 500, 502, 429] {
             // Arrange: `local` is pinned to vLLM, which fails once.
             let vllm = failing_once(failure).await;
             let (openai, slow) = (untouched().await, untouched().await);
@@ -1150,6 +1160,52 @@ hungchat = ["hung:qwen3-hung", "openai:gpt-6-astra"]
             assert_eq!(retry.as_deref(), Some("true"), "{failure}");
             assert_eq!((cost, spent), (Micros::ZERO, Micros::ZERO), "{failure}");
         }
+    }
+
+    #[tokio::test]
+    async fn a_refused_operator_key_on_the_last_target_stays_the_502_with_no_retry() {
+        for (model, code) in [("local", 401), ("local", 403), ("chat", 401)] {
+            // Arrange: the last target (vLLM pinned, or OpenAI after vLLM
+            // fell back on a 503) refuses the operator's key: a
+            // misconfiguration retrying can't fix, so not the alias's 503.
+            let (vllm, openai) = if model == "local" {
+                (failing_once(code).await, untouched().await)
+            } else {
+                (failing_once(503).await, failing_once(code).await)
+            };
+            let slow = untouched().await;
+            let app = gateway(&openai.uri(), &vllm.uri(), &slow.uri());
+
+            // Act
+            let (status, reason, retry, _, cost, spent) = refused(&app, model).await;
+
+            // Assert
+            assert_eq!(status, StatusCode::BAD_GATEWAY, "{model} {code}");
+            assert_eq!(reason.as_deref(), Some("upstream_unavailable"));
+            assert_eq!(retry, None, "{model} {code}");
+            assert_eq!((cost, spent), (Micros::ZERO, Micros::ZERO));
+        }
+    }
+
+    #[tokio::test]
+    async fn a_pinned_alias_that_times_out_after_sending_is_the_504_at_the_estimate() {
+        // Arrange: `slowone` is pinned to `slow`, which takes the request
+        // and answers after its read timeout: it may have generated.
+        let slow = MockServer::start().await;
+        Mock::given(method("POST"))
+            .respond_with(completion("qwen3-slow").set_delay(std::time::Duration::from_secs(3)))
+            .mount(&slow)
+            .await;
+        let (openai, vllm) = (untouched().await, untouched().await);
+        let app = gateway(&openai.uri(), &vllm.uri(), &slow.uri());
+
+        // Act
+        let (status, cost, spent) = run(&app, "slowone").await;
+
+        // Assert: not the alias's 503 at $0.
+        assert_eq!(status, StatusCode::GATEWAY_TIMEOUT);
+        assert!(cost > Micros::ZERO);
+        assert_eq!(spent, cost);
     }
 
     #[tokio::test]

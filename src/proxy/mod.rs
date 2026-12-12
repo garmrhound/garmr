@@ -184,7 +184,8 @@ impl<'a> Exchange<'a> {
     /// failed answer is dropped unread, the send's decision record says
     /// `fell_back` and why, and the recorder comes back for the next
     /// target. On [`OnFailure::Refuse`] (an alias's last target) the same
-    /// failure is ADR 0006's retryable 503 instead ([`Self::refuse`]).
+    /// failure is ADR 0006's retryable 503 instead ([`Self::refuse`]),
+    /// except a refused operator key (401, 403), which stays the 502.
     /// Either way the attempt costs nothing: nothing was generated. The
     /// recorder comes back boxed: it is large, and only a fallback moves it.
     async fn try_send(
@@ -244,7 +245,10 @@ impl<'a> Exchange<'a> {
                         .write(&mut recorder);
                     return Err(Box::new(recorder));
                 }
-                OnFailure::Refuse => {
+                // A key the provider refused is the operator's to fix, not
+                // an outage: it stays the 502 below, with its error log,
+                // so clients aren't told to retry what can't succeed.
+                OnFailure::Refuse if !refused_key(status) => {
                     let after = retry_after_seconds(response.headers());
                     // Dropped unread, as for a fallback.
                     drop(response);
@@ -253,7 +257,7 @@ impl<'a> Exchange<'a> {
                         view,
                     ));
                 }
-                OnFailure::Answer => {}
+                OnFailure::Refuse | OnFailure::Answer => {}
             }
         }
         if let Err(error) = check_upstream_status(status, self.provider.slug()) {
@@ -279,7 +283,8 @@ impl<'a> Exchange<'a> {
     /// keeps the provider's status). The send's decision record says
     /// `failed` with the provider's reason and status, so the last failure
     /// is on the record; `retry-after` is the provider's when it gave one
-    /// in seconds, else Garmr's one second.
+    /// in seconds ([`retry_after_seconds`]), else Garmr's one second. Not
+    /// for a refused key (401, 403), which stays the 502.
     fn refuse(
         &self,
         mut recorder: UsageRecorder,
@@ -639,13 +644,29 @@ enum OnFailure {
 
 const RETRY_AFTER: HeaderName = HeaderName::from_static("retry-after");
 
-/// A provider's `retry-after` when it is a plain count of seconds (one to
-/// six digits), to pass on with an alias's 503; `None` for anything else
-/// (an HTTP date, junk), so Garmr's own one second stands.
+/// The longest `retry-after` passed on with an alias's 503, in seconds.
+const MAX_RETRY_AFTER_SECS: u32 = 3_600;
+
+/// A provider's `retry-after` when it is a plain count of seconds from 1
+/// to [`MAX_RETRY_AFTER_SECS`], to pass on with an alias's 503; `None`
+/// for anything else (an HTTP date, 0, too long, junk), so Garmr's own
+/// one second stands. Never 0: with `x-should-retry: true` that would be
+/// a hot loop.
 fn retry_after_seconds(headers: &HeaderMap) -> Option<HeaderValue> {
     let value = headers.get(RETRY_AFTER)?;
     let bytes = value.as_bytes();
-    ((1..=6).contains(&bytes.len()) && bytes.iter().all(u8::is_ascii_digit)).then(|| value.clone())
+    if bytes.is_empty() || bytes.len() > 4 || !bytes.iter().all(u8::is_ascii_digit) {
+        return None;
+    }
+    let seconds: u32 = value.to_str().ok()?.parse().ok()?;
+    (1..=MAX_RETRY_AFTER_SECS)
+        .contains(&seconds)
+        .then(|| HeaderValue::from(seconds))
+}
+
+/// The provider refused the operator's key: `401` or `403`.
+fn refused_key(status: StatusCode) -> bool {
+    status == StatusCode::UNAUTHORIZED || status == StatusCode::FORBIDDEN
 }
 
 /// Rejects upstream statuses that must not reach the client as-is.
@@ -723,6 +744,41 @@ pub(crate) mod test_support {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_a_retry_after_of_one_second_to_an_hour_is_passed_on() {
+        let cases = [
+            ("1", Some("1")),
+            ("30", Some("30")),
+            ("3600", Some("3600")),
+            ("0030", Some("30")),
+            ("0", None),
+            ("0000", None),
+            ("3601", None),
+            ("99999", None),
+            ("", None),
+            ("-1", None),
+            (" 5", None),
+            ("1.5", None),
+            ("Wed, 21 Oct 2026 07:28:00 GMT", None),
+        ];
+        for (sent, kept) in cases {
+            // Arrange
+            let mut headers = HeaderMap::new();
+            headers.insert(RETRY_AFTER, HeaderValue::from_str(sent).unwrap());
+
+            // Act
+            let passed = retry_after_seconds(&headers);
+
+            // Assert
+            assert_eq!(
+                passed.as_ref().map(|value| value.to_str().unwrap()),
+                kept,
+                "{sent:?}"
+            );
+        }
+        assert_eq!(retry_after_seconds(&HeaderMap::new()), None);
+    }
     use crate::budget::RequestFacts;
     use crate::model_name::{INVALID_MODEL_LABEL, MAX_MODEL_LEN};
     use crate::provider::{INLINE_PARSE_MAX_BYTES, openai::ChatFacts};
