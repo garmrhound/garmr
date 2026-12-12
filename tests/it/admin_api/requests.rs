@@ -15,7 +15,7 @@ use garmr::{
 };
 use http_body_util::BodyExt;
 use serde_json::json;
-use sqlx::PgPool;
+use sqlx::{PgPool, postgres::PgPoolOptions};
 use tower::ServiceExt;
 use wiremock::ResponseTemplate;
 
@@ -227,4 +227,29 @@ async fn the_lookup_needs_the_admin_token(pool: PgPool) {
     // Assert
     assert_eq!(reply.status, StatusCode::UNAUTHORIZED);
     assert!(!reply.body.to_string().contains("decisions"));
+}
+
+#[sqlx::test]
+async fn the_lookup_while_the_database_is_unreachable_is_a_retryable_503(pool: PgPool) {
+    // Arrange: a pool whose server refuses every connection (nothing listens
+    // on port 9), as when Postgres is down (#71's review LOW 5).
+    let unreachable = PgPoolOptions::new()
+        .acquire_timeout(Duration::from_secs(2))
+        .connect_lazy_with((*pool.connect_options()).clone().port(9));
+    let app = admin(&unreachable);
+
+    // Act
+    let reply = call(&app, "GET", &format!("/admin/v1/requests/{ID}"), None).await;
+    let malformed = call(&app, "GET", "/admin/v1/requests/not-a-request-id", None).await;
+
+    // Assert: a 503 the client may retry, never a 404 (which would read as
+    // "no record") and never the id or the database's own text; an id that
+    // can't be a gateway request id is still the 404, without the database.
+    assert_eq!(reply.status, StatusCode::SERVICE_UNAVAILABLE, "{reply:?}");
+    assert_eq!(reply.kind(), "unavailable", "{reply:?}");
+    assert_eq!(reply.headers["retry-after"], "1");
+    assert!(!reply.body.to_string().contains(ID), "{reply:?}");
+    assert_eq!(reply.message(), "the database is unavailable; try again");
+    assert_eq!(malformed.status, StatusCode::NOT_FOUND, "{malformed:?}");
+    assert_eq!(malformed.kind(), "not_found");
 }
