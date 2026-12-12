@@ -434,7 +434,7 @@ Errors use Anthropic's error shape (`{"type":"error","error":{"type":…,"messag
 - [Platforms](docs/platforms.md): container platform settings that break Garmr, and what to set instead.
 - [Limitations](docs/limitations.md): what Garmr doesn't do yet. Read it before deploying.
 - [Gateway audit](docs/audit.md) and [benchmarks](docs/benchmarks.md): the measurements behind the claims at the top, and how to rerun them.
-- [Internals](docs/README.md): architecture and sequence diagrams for every request path, usage accounting and the data model.
+- [Internals](docs/README.md): architecture and sequence diagrams for every request path, usage accounting and the data model. Start with [Garmr at a glance](docs/architecture.md#garmr-at-a-glance) and [the components on the request path](docs/architecture.md#components-on-the-request-path).
 
 ## Development
 
