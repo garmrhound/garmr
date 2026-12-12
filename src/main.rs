@@ -319,7 +319,11 @@ async fn run_durable(
     let readiness = Readiness::starting();
     let (gateway_app, admin_app, metrics_app) = place(
         config,
-        build_app(state.with_readiness(readiness.clone())),
+        build_app(
+            state
+                .with_readiness(readiness.clone())
+                .with_body_deadline(config.body_deadline),
+        ),
         admin_app,
         metrics_app,
     );
@@ -331,6 +335,7 @@ async fn run_durable(
         gateway_app,
         admin.zip(admin_app),
         metrics_bound.zip(metrics_app),
+        config.listener_limits,
         &readiness,
     )
     .await;
@@ -425,7 +430,11 @@ async fn run_ephemeral(config: &Config, providers: Arc<Providers>) -> anyhow::Re
     let readiness = Readiness::starting();
     let (gateway_app, _, metrics_app) = place(
         config,
-        build_app(state.with_readiness(readiness.clone())),
+        build_app(
+            state
+                .with_readiness(readiness.clone())
+                .with_body_deadline(config.body_deadline),
+        ),
         None,
         metrics_app,
     );
@@ -437,6 +446,7 @@ async fn run_ephemeral(config: &Config, providers: Arc<Providers>) -> anyhow::Re
         gateway_app,
         None,
         metrics_bound.zip(metrics_app),
+        config.listener_limits,
         &readiness,
     )
     .await
@@ -710,6 +720,7 @@ async fn serve_until_stopped(
     gateway: axum::Router,
     admin: Option<(TcpListener, axum::Router)>,
     metrics: Option<(TcpListener, axum::Router)>,
+    limits: accept::Limits,
     readiness: &Readiness,
 ) -> (ShutdownClock, anyhow::Result<()>) {
     let (stop, stopping) = watch::channel(false);
@@ -717,7 +728,7 @@ async fn serve_until_stopped(
         let _ = stopping.wait_for(|stop| *stop).await;
     };
     let served = |listener: TcpListener, app: axum::Router, stopping: watch::Receiver<bool>| {
-        accept::serve(listener, app, accept::Limits::default(), stopped(stopping))
+        accept::serve(listener, app, limits, stopped(stopping))
     };
     let gateway = served(listener, gateway, stopping.clone());
     let admin = admin.map(|(listener, app)| served(listener, app, stopping.clone()));

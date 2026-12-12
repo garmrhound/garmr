@@ -51,6 +51,10 @@ pub enum GatewayError {
     ModelNotFound,
     #[error("request body is too large")]
     PayloadTooLarge,
+    /// The whole body didn't arrive within `server.body_deadline_ms` of the
+    /// request's headers.
+    #[error("request body was not received in time")]
+    RequestTimeout,
     #[error("upstream provider is unavailable")]
     UpstreamUnavailable,
     #[error("upstream provider timed out")]
@@ -128,6 +132,7 @@ impl GatewayError {
             Self::BadRequest(_) | Self::InvalidField { .. } => StatusCode::BAD_REQUEST,
             Self::NotFound | Self::ModelNotFound => StatusCode::NOT_FOUND,
             Self::PayloadTooLarge => StatusCode::PAYLOAD_TOO_LARGE,
+            Self::RequestTimeout => StatusCode::REQUEST_TIMEOUT,
             Self::UpstreamUnavailable => StatusCode::BAD_GATEWAY,
             Self::UpstreamTimeout => StatusCode::GATEWAY_TIMEOUT,
             Self::AuthUnavailable | Self::BudgetUnavailable | Self::Busy => {
@@ -159,6 +164,7 @@ impl GatewayError {
             | Self::InvalidField { .. }
             | Self::ModelNotFound
             | Self::PayloadTooLarge
+            | Self::RequestTimeout
             | Self::UpstreamUnavailable
             | Self::UpstreamTimeout
             | Self::Internal => &[],
@@ -176,6 +182,7 @@ impl GatewayError {
             Self::InvalidField { .. } => ReasonCode::InvalidField,
             Self::ModelNotFound => ReasonCode::ModelNotFound,
             Self::PayloadTooLarge => ReasonCode::RequestTooLarge,
+            Self::RequestTimeout => ReasonCode::RequestTimeout,
             Self::UpstreamUnavailable => ReasonCode::UpstreamUnavailable,
             Self::UpstreamTimeout => ReasonCode::UpstreamTimeout,
             Self::AuthUnavailable => ReasonCode::AuthUnavailable,
@@ -207,7 +214,9 @@ impl GatewayError {
     fn error_type(&self) -> &'static str {
         match self {
             Self::MissingKey | Self::InvalidKey => "authentication_error",
-            Self::BadRequest(_) | Self::InvalidField { .. } => "invalid_request_error",
+            Self::BadRequest(_) | Self::InvalidField { .. } | Self::RequestTimeout => {
+                "invalid_request_error"
+            }
             Self::NotFound | Self::ModelNotFound => "not_found_error",
             Self::BudgetExhausted { .. } | Self::ModelNotPriced | Self::ProviderNotPriced => {
                 "permission_error"
@@ -378,6 +387,7 @@ mod tests {
             },
             GatewayError::ModelNotFound,
             GatewayError::PayloadTooLarge,
+            GatewayError::RequestTimeout,
             GatewayError::UpstreamUnavailable,
             GatewayError::UpstreamTimeout,
             GatewayError::AuthUnavailable,

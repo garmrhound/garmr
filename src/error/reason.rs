@@ -29,6 +29,8 @@ pub enum ReasonCode {
     ModelNotFound,
     /// The request body is over the gateway's limit.
     RequestTooLarge,
+    /// The request's body didn't arrive within the gateway's deadline.
+    RequestTimeout,
     /// The provider couldn't be reached or refused the operator's key.
     UpstreamUnavailable,
     /// The provider didn't answer in time.
@@ -55,7 +57,7 @@ pub enum ReasonCode {
 
 impl ReasonCode {
     /// Every code, in the order `docs/clients.md` lists them.
-    pub const ALL: [Self; 18] = [
+    pub const ALL: [Self; 19] = [
         Self::MissingApiKey,
         Self::InvalidApiKey,
         Self::UnknownRoute,
@@ -63,6 +65,7 @@ impl ReasonCode {
         Self::InvalidField,
         Self::ModelNotFound,
         Self::RequestTooLarge,
+        Self::RequestTimeout,
         Self::UpstreamUnavailable,
         Self::UpstreamTimeout,
         Self::UpstreamError,
@@ -87,6 +90,7 @@ impl ReasonCode {
             Self::InvalidField => "invalid_field",
             Self::ModelNotFound => "model_not_found",
             Self::RequestTooLarge => "request_too_large",
+            Self::RequestTimeout => "request_timeout",
             Self::UpstreamUnavailable => "upstream_unavailable",
             Self::UpstreamTimeout => "upstream_timeout",
             Self::UpstreamError => "upstream_error",
@@ -145,6 +149,7 @@ mod tests {
                 "invalid_field",
                 "model_not_found",
                 "request_too_large",
+                "request_timeout",
                 "upstream_unavailable",
                 "upstream_timeout",
                 "upstream_error",

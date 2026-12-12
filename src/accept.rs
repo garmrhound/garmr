@@ -50,6 +50,11 @@ pub const HEADER_READ_TIMEOUT: Duration = Duration::from_secs(10);
 /// the upstream and database connections.
 pub const MAX_CONNECTIONS: usize = 512;
 
+/// How long the gateway's routes may take to receive a request's whole
+/// body, from its headers (`server.body_deadline_ms`). A 32 MB body, the
+/// most the gateway reads, arrives in this time at about 4 Mbit/s.
+pub const BODY_DEADLINE: Duration = Duration::from_secs(60);
+
 /// How long the loop rests after an accept error that is not about one
 /// connection (out of file descriptors, say), as `axum::serve` did, so it
 /// doesn't spin.
