@@ -80,6 +80,7 @@ async fn admit_at(gate: &MemoryBudgetGate, at: UtcDateTime) -> Result<Admission,
         body_len: BODY.len(),
         started_at: at,
         forwarded: false,
+        alternates: &[],
     })
     .await
 }
@@ -274,6 +275,7 @@ async fn a_provider_without_a_price_book_is_refused() {
             body_len: BODY.len(),
             started_at: AT,
             forwarded: false,
+            alternates: &[],
         })
         .await;
 
@@ -335,4 +337,123 @@ async fn refusals_are_counted_with_their_reason() {
             .any(|line| line.contains("reason=\"budget_exhausted\"") && line.ends_with(" 1")),
         "{text}"
     );
+}
+
+/// An alias-style request: `BODY` to Anthropic, then the same body for
+/// `model` at `provider` as its one alternate (5a slice 5, part 3b).
+async fn admit_with_alternate(
+    gate: &MemoryBudgetGate,
+    provider: &str,
+    model: &str,
+) -> Result<Admission, AdmitError> {
+    let facts = AdmitFacts::from(RequestFacts::parse(BODY.as_bytes()).expect("facts"));
+    let other = BODY.replace("claude-haiku-5-5", model);
+    let alternates = [crate::budget::Alternate {
+        provider: provider.to_owned(),
+        facts: AdmitFacts::from(RequestFacts::parse(other.as_bytes()).expect("facts")),
+    }];
+    let (request_id, who) = (RequestId::generate(), alice());
+    gate.admit(AdmitRequest {
+        request_id: &request_id,
+        identity: &who,
+        provider: crate::provider::ANTHROPIC,
+        facts: &facts,
+        body_len: BODY.len(),
+        started_at: AT,
+        forwarded: false,
+        alternates: &alternates,
+    })
+    .await
+}
+
+#[tokio::test]
+async fn a_request_with_a_dearer_alternate_holds_the_dearer_reservation() {
+    // Arrange: the alternate asks a dearer model, the same caps.
+    let limit = Micros::new(1_000_000_000);
+    let (gate, _sink) = gate(limit, Enforcement::Strict);
+    let dearer_body = BODY.replace("claude-haiku-5-5", "claude-opus-5-5");
+    let dearer = crate::budget::estimate::cost(
+        &book(),
+        &RequestFacts::parse(dearer_body.as_bytes()).expect("facts"),
+        BODY.len(),
+        AT,
+        10,
+    )
+    .expect("priced")
+    .amount;
+    assert!(dearer > estimate(), "the test needs a dearer alternate");
+
+    // Act
+    let admission = admit_with_alternate(&gate, crate::provider::ANTHROPIC, "claude-opus-5-5")
+        .await
+        .expect("admitted");
+
+    // Assert: held at the dearer, counted at it, while the estimate (what
+    // settlement counts when the usage is unknown) is the first target's.
+    assert_eq!(admission.held, dearer);
+    assert_eq!(admission.estimated_cost, estimate());
+    assert_eq!(spent(&gate, limit).await, dearer);
+}
+
+#[tokio::test]
+async fn a_request_with_a_cheaper_alternate_holds_its_own_reservation() {
+    // Arrange
+    let limit = Micros::new(1_000_000_000);
+    let (gate, _sink) = gate(limit, Enforcement::Strict);
+
+    // Act: the alternate is the same model, so no dearer.
+    let admission = admit_with_alternate(&gate, crate::provider::ANTHROPIC, "claude-haiku-5-5")
+        .await
+        .expect("admitted");
+
+    // Assert
+    assert_eq!(admission.held, estimate());
+    assert_eq!(spent(&gate, limit).await, estimate());
+}
+
+#[tokio::test]
+async fn an_alternate_whose_provider_has_no_price_book_is_refused_holding_nothing() {
+    // Arrange
+    let limit = Micros::new(1_000_000_000);
+    let (gate, _sink) = gate(limit, Enforcement::Strict);
+
+    // Act
+    let refused = admit_with_alternate(&gate, "ollama", "llama3.1").await;
+
+    // Assert
+    assert_eq!(refused, Err(AdmitError::NoPriceBook));
+    assert_eq!(spent(&gate, limit).await, Micros::ZERO);
+}
+
+#[tokio::test]
+async fn a_dearer_alternate_that_would_pass_the_cap_is_refused() {
+    // Arrange: room for the first target's hold, not the alternate's.
+    let limit = estimate();
+    let (gate, _sink) = gate(limit, Enforcement::Strict);
+
+    // Act
+    let refused = admit_with_alternate(&gate, crate::provider::ANTHROPIC, "claude-opus-5-5").await;
+
+    // Assert
+    assert!(
+        matches!(refused, Err(AdmitError::Exhausted { .. })),
+        "{refused:?}"
+    );
+    assert_eq!(spent(&gate, limit).await, Micros::ZERO);
+}
+
+#[tokio::test]
+async fn a_loose_request_with_alternates_holds_nothing() {
+    // Arrange
+    let limit = Micros::new(1_000_000_000);
+    let (gate, _sink) = gate(limit, Enforcement::Loose);
+
+    // Act
+    let admission = admit_with_alternate(&gate, crate::provider::ANTHROPIC, "claude-opus-5-5")
+        .await
+        .expect("admitted");
+
+    // Assert
+    assert_eq!(admission.held, Micros::ZERO);
+    assert_eq!(admission.held_tokens, 0);
 }

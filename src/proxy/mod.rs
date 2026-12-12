@@ -50,11 +50,12 @@ use self::{
 use crate::{
     AppState,
     budget::{
-        AdmitFacts, AdmitRequest, BudgetGate, BudgetView,
+        AdmitFacts, AdmitRequest, Alternate, BudgetGate, BudgetView,
         headers::{Cost, cost_headers, refusal_headers, view_headers},
     },
     error::{ErrorShape, GatewayError, REASON_HEADER, ReasonCode, reason_header},
     identity::Identity,
+    logging::LogThrottle,
     metering::{Meter, MeteredBody, ReadBody},
     metrics::Metrics,
     provider::{Provider, WireFormat, anthropic, openai},
@@ -125,6 +126,7 @@ impl<'a> Exchange<'a> {
         &self,
         recorder: UsageRecorder,
         facts: AdmitFacts,
+        alternates: Vec<Alternate>,
         body_len: usize,
         forwarded: bool,
     ) -> Result<(UsageRecorder, BudgetView), Box<Response>> {
@@ -135,6 +137,7 @@ impl<'a> Exchange<'a> {
             identity: Arc::clone(&self.identity),
             provider: self.provider.slug().to_owned(),
             facts,
+            alternates,
             body_len,
             started_at: self.started_at,
             forwarded,
@@ -154,35 +157,114 @@ impl<'a> Exchange<'a> {
         body: Bytes,
         client_headers: &HeaderMap,
     ) -> Response {
+        match self
+            .try_send(recorder, view, body, client_headers, false)
+            .await
+        {
+            Ok(response) => response,
+            // Unreachable: `try_send` hands the recorder back only when it
+            // may fall back, and this call says it may not.
+            Err(recorder) => {
+                tracing::error!("a send that may not fall back handed its recorder back");
+                with_view(
+                    recorder.fail(GatewayError::UpstreamUnavailable, None, false),
+                    view,
+                )
+            }
+        }
+    }
+
+    /// [`Self::send`], except that when `may_fall_back` (an alias with a
+    /// later target its ticket can price, 5a slice 5, part 3c) and the
+    /// attempt fails before the first byte in a way the next target may
+    /// be tried after ([`falls_back`]), nothing goes to the client: the
+    /// failed answer is dropped unread, the send's decision record says
+    /// `fell_back` and why, and the recorder comes back for the next
+    /// target. The attempt costs nothing: nothing was generated. The
+    /// recorder comes back boxed: it is large, and only a fallback moves it.
+    async fn try_send(
+        &self,
+        recorder: UsageRecorder,
+        view: &BudgetView,
+        body: Bytes,
+        client_headers: &HeaderMap,
+        may_fall_back: bool,
+    ) -> Result<Response, Box<UsageRecorder>> {
         let mut recorder = recorder.sent_upstream();
         let slug = Some(self.provider.slug());
         let response = match self.post(body, client_headers).await {
             Ok(response) => response,
             Err(error) => {
                 let (error, usage_uncertain) = upstream_send_error(error);
+                // Only a request that never reached the provider: one
+                // that may have been delivered may have been generated.
+                if may_fall_back && !usage_uncertain {
+                    self.fell_back(error.reason(), None);
+                    Decision::passed(Phase::Send, Outcome::FellBack, slug)
+                        .because(error.reason())
+                        .write(&mut recorder);
+                    return Err(Box::new(recorder));
+                }
                 Decision::passed(Phase::Send, Outcome::Failed, slug)
                     .because(error.reason())
                     .write(&mut recorder);
-                return with_view(recorder.fail(error, None, usage_uncertain), view);
+                return Ok(with_view(recorder.fail(error, None, usage_uncertain), view));
             }
         };
         let format = self.provider.format();
         let mut recorder =
             recorder.with_upstream_request_id(upstream_request_id(format, response.headers()));
         let status = response.status();
+        if may_fall_back && let Some(reason) = falls_back(status) {
+            self.fell_back(reason, Some(status));
+            // Dropped unread: the connection closes, nothing is buffered.
+            drop(response);
+            Decision::passed(Phase::Send, Outcome::FellBack, slug)
+                .because(reason)
+                .with_status(status.as_u16())
+                .write(&mut recorder);
+            return Err(Box::new(recorder));
+        }
         if let Err(error) = check_upstream_status(status, self.provider.slug()) {
             // The provider answered with a status it does not bill for.
             Decision::passed(Phase::Send, Outcome::Failed, slug)
                 .because(error.reason())
                 .with_status(status.as_u16())
                 .write(&mut recorder);
-            return with_view(recorder.fail(error, Some(status), false), view);
+            return Ok(with_view(recorder.fail(error, Some(status), false), view));
         }
         Decision::passed(Phase::Send, Outcome::Answered, slug)
             .with_status(status.as_u16())
             .write(&mut recorder);
         // After the upstream allowlist, so only Garmr sets these.
-        with_view(self.relay(response, recorder).await, view)
+        Ok(with_view(self.relay(response, recorder).await, view))
+    }
+
+    /// An alias attempt at this provider failed before the first byte
+    /// for `reason` (with the provider's `status`, if it answered) and the
+    /// next target will be tried: logged with the request ID, so one
+    /// request's attempts can be found, and counted in
+    /// `garmr_alias_fallbacks_total`, so a provider failing behind an
+    /// alias shows in the metrics although every request succeeds.
+    ///
+    /// The warning is throttled to one a second across the gateway (with
+    /// the number left out since), since a target that is down fails every
+    /// request behind its alias; the counter carries the volume.
+    fn fell_back(&self, reason: ReasonCode, status: Option<StatusCode>) {
+        static FALLBACK_LOG: LogThrottle = LogThrottle::new();
+        if let Some(suppressed) = FALLBACK_LOG.allow() {
+            tracing::warn!(
+                request_id = self.request_id.as_str(),
+                provider = self.provider.slug(),
+                reason = reason.as_str(),
+                status = status.map(|status| status.as_u16()),
+                suppressed,
+                "alias target failed before the first byte; trying the next"
+            );
+        }
+        self.state
+            .metrics
+            .alias_fell_back(self.provider.slug(), reason);
     }
 
     /// The request to the provider's fixed endpoint.
@@ -379,6 +461,8 @@ struct AdmissionTask {
     /// The slug of the provider the request goes to.
     provider: String,
     facts: AdmitFacts,
+    /// An alias's later targets, held for too ([`AdmitRequest::alternates`]).
+    alternates: Vec<Alternate>,
     body_len: usize,
     started_at: UtcDateTime,
     /// Routed only because its provider forwards unlisted models.
@@ -409,6 +493,7 @@ impl AdmissionTask {
                     .gate
                     .admit(AdmitRequest {
                         forwarded: self.forwarded,
+                        alternates: &self.alternates,
                         request_id: &self.request_id,
                         identity: &self.identity,
                         provider: &self.provider,
@@ -448,6 +533,22 @@ impl AdmissionTask {
             Decision::refused(Phase::Admit, Some(&provider), failure.reason()).log();
             Err(Box::new(failure.into_response_as(shape)))
         })
+    }
+}
+
+/// Whether an alias's next target is tried after a provider answered
+/// `status` (5a slice 5, part 3c), and the reason its decision record
+/// gives: a status that means this provider can't serve the request now
+/// (429, any 5xx) or that Garmr can't use it (401, 403: the operator's
+/// key), all before generation, so the attempt costs nothing. Any other
+/// status is the provider's answer, passed on.
+fn falls_back(status: StatusCode) -> Option<ReasonCode> {
+    if status == StatusCode::UNAUTHORIZED || status == StatusCode::FORBIDDEN {
+        Some(ReasonCode::UpstreamUnavailable)
+    } else if status == StatusCode::TOO_MANY_REQUESTS || status.is_server_error() {
+        Some(ReasonCode::UpstreamError)
+    } else {
+        None
     }
 }
 
@@ -568,6 +669,28 @@ mod tests {
             Some(INVALID_MODEL_LABEL)
         );
         assert_eq!(requested_model(&serde_json::Value::Null), None);
+    }
+
+    #[test]
+    fn only_statuses_that_mean_try_elsewhere_fall_back() {
+        // Arrange
+        let falling = [401, 403, 429, 500, 502, 503, 504, 599];
+        let answering = [200, 201, 204, 301, 400, 404, 408, 409, 413, 422];
+
+        // Act
+        let fell = |code: u16| falls_back(StatusCode::from_u16(code).unwrap());
+
+        // Assert
+        for code in falling {
+            assert!(fell(code).is_some(), "{code}");
+        }
+        for code in answering {
+            assert_eq!(fell(code), None, "{code}");
+        }
+        assert_eq!(fell(401), Some(ReasonCode::UpstreamUnavailable));
+        assert_eq!(fell(403), Some(ReasonCode::UpstreamUnavailable));
+        assert_eq!(fell(429), Some(ReasonCode::UpstreamError));
+        assert_eq!(fell(503), Some(ReasonCode::UpstreamError));
     }
 
     #[tokio::test]

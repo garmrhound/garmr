@@ -56,6 +56,55 @@ pub struct AdmitRequest<'a> {
     /// `unlisted_models = "forward"` ([`crate::provider::Routed`]). Only
     /// such a request can be admitted unpriced ([`AdmitRequest::cost`]).
     pub forwarded: bool,
+    /// The other providers the request may go to, in order: an `[aliases]`
+    /// entry's targets after the first (5a slice 5, part 3b), empty for any
+    /// other request. Admission holds once, at the dearest of `provider`'s
+    /// reservation and each of these, so whichever answers the hold covers
+    /// it, and refuses if any of them can't be priced.
+    pub alternates: &'a [Alternate],
+}
+
+/// Another provider an alias's request may go to if the one before it
+/// fails before the first byte, and the request as that provider would get
+/// it (its facts aimed at the target's model).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Alternate {
+    /// The provider's slug: the request is priced from its book.
+    pub provider: String,
+    pub facts: AdmitFacts,
+}
+
+/// The dearest of a request's reservations, one per provider it may go to:
+/// what a strict hold takes, so it covers whichever provider answers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Dearest {
+    pub micros: Micros,
+    /// The estimate's input and output tokens, for token budgets.
+    pub tokens: u64,
+}
+
+impl Dearest {
+    /// The reservation of one costed target.
+    #[must_use]
+    pub fn of(costed: &estimate::Costed) -> Self {
+        Self {
+            micros: costed.amount,
+            tokens: costed
+                .estimate
+                .input_tokens
+                .saturating_add(costed.estimate.output_tokens),
+        }
+    }
+
+    /// The larger of each: dollars and tokens are held apart, so each is
+    /// the most any one target could take (never less than either alone).
+    #[must_use]
+    pub fn max(self, other: Self) -> Self {
+        Self {
+            micros: self.micros.max(other.micros),
+            tokens: self.tokens.max(other.tokens),
+        }
+    }
 }
 
 impl AdmitRequest<'_> {
@@ -88,6 +137,43 @@ impl AdmitRequest<'_> {
             unpriced: self.forwarded && !costed.model_listed,
             ..costed
         })
+    }
+
+    /// Each alternate sized and priced with its own provider's book,
+    /// found by `book` (`None`: that provider has none), in order.
+    /// An alternate is never forwarded: an alias's targets are models
+    /// their providers list.
+    ///
+    /// # Errors
+    /// [`AdmitError::NoPriceBook`] for an alternate whose provider has no
+    /// book, [`AdmitError::Unpriceable`] for one its book can't price.
+    pub fn cost_alternates<'b>(
+        &self,
+        book: impl Fn(&str) -> Option<&'b PriceBook>,
+        default_tool_uses: u64,
+    ) -> Result<Vec<estimate::Costed>, AdmitError> {
+        self.alternates
+            .iter()
+            .map(|alternate| {
+                let Some(prices) = book(&alternate.provider) else {
+                    tracing::warn!(
+                        provider = alternate.provider,
+                        "no price book for an alias target's provider"
+                    );
+                    return Err(AdmitError::NoPriceBook);
+                };
+                alternate
+                    .facts
+                    .cost(prices, self.body_len, self.started_at, default_tool_uses)
+                    .map_err(|unpriced| {
+                        tracing::warn!(
+                            reason = unpriced.as_str(),
+                            "cannot price an alias target's estimate"
+                        );
+                        AdmitError::Unpriceable
+                    })
+            })
+            .collect()
     }
 }
 
@@ -191,6 +277,60 @@ pub struct Admission {
     /// so settling never takes a lock or sees a later price change. Its
     /// catalog names the provider.
     pub prices: Arc<PriceBook>,
+    /// An alias's later targets, in order (5a slice 5, part 3c): what the
+    /// request settles by if the target before one fails before the first
+    /// byte and it answers instead ([`Admission::fall_back`]). Empty for
+    /// any other request. The hold (`held`) already covers the dearest.
+    pub fallbacks: Vec<Fallback>,
+}
+
+/// What an alias's later target would settle by, captured at admission
+/// with the rest of the ticket, so a fallback never sees a later price
+/// change.
+#[derive(Clone)]
+pub struct Fallback {
+    /// The request as that target gets it, sized and priced by its book.
+    pub estimate: Estimate,
+    pub estimated_cost: Micros,
+    pub model_listed: bool,
+    /// That target's provider's prices. Its catalog names the provider.
+    pub prices: Arc<PriceBook>,
+}
+
+impl Fallback {
+    /// A later target's reservation, priced with its provider's `prices`.
+    /// Never unpriced: an alias's targets are models their providers list.
+    #[must_use]
+    pub fn of(costed: &estimate::Costed, prices: Arc<PriceBook>) -> Self {
+        Self {
+            estimate: costed.estimate,
+            estimated_cost: costed.estimated_cost(),
+            model_listed: costed.model_listed,
+            prices,
+        }
+    }
+}
+
+impl PartialEq for Fallback {
+    fn eq(&self, other: &Self) -> bool {
+        self.estimate == other.estimate
+            && self.estimated_cost == other.estimated_cost
+            && self.model_listed == other.model_listed
+            && Arc::ptr_eq(&self.prices, &other.prices)
+    }
+}
+
+impl Eq for Fallback {}
+
+impl std::fmt::Debug for Fallback {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Fallback")
+            .field("provider", &self.prices.catalog().provider())
+            .field("estimate", &self.estimate)
+            .field("estimated_cost", &self.estimated_cost)
+            .field("model_listed", &self.model_listed)
+            .finish_non_exhaustive()
+    }
 }
 
 impl Admission {
@@ -198,6 +338,25 @@ impl Admission {
     #[must_use]
     pub fn provider(&self) -> &str {
         self.prices.catalog().provider()
+    }
+
+    /// The ticket of a request whose alias target `index` (0 is the
+    /// target after the first) answers instead: settled by that target's
+    /// estimate and book, with the same hold, so `final − held` releases
+    /// the rest. `None` when the ticket has no such target (a gate that
+    /// priced no alternates): the request then must not fall back, since
+    /// nothing would price the answer.
+    #[must_use]
+    pub fn fall_back(&self, index: usize) -> Option<Self> {
+        let target = self.fallbacks.get(index)?;
+        Some(Self {
+            estimate: target.estimate,
+            estimated_cost: target.estimated_cost,
+            model_listed: target.model_listed,
+            unpriced: false,
+            prices: Arc::clone(&target.prices),
+            ..self.clone()
+        })
     }
 }
 
@@ -216,6 +375,7 @@ impl std::fmt::Debug for Admission {
             .field("over_limit", &self.over_limit)
             .field("during_outage", &self.during_outage)
             .field("view", &self.view)
+            .field("fallbacks", &self.fallbacks)
             .finish_non_exhaustive()
     }
 }
@@ -235,6 +395,7 @@ impl PartialEq for Admission {
             && self.during_outage == other.during_outage
             && self.view == other.view
             && Arc::ptr_eq(&self.prices, &other.prices)
+            && self.fallbacks == other.fallbacks
     }
 }
 
@@ -473,6 +634,17 @@ impl BudgetGate for AllowAll {
             );
             return Box::pin(std::future::ready(Err(AdmitError::NoPriceBook)));
         }
+        // One book: an alias target at another provider can't be priced.
+        let book = |provider: &str| {
+            (provider == self.prices.catalog().provider()).then_some(&*self.prices)
+        };
+        let fallbacks = match request.cost_alternates(book, self.default_tool_uses) {
+            Ok(costed) => costed
+                .iter()
+                .map(|costed| Fallback::of(costed, Arc::clone(&self.prices)))
+                .collect(),
+            Err(error) => return Box::pin(std::future::ready(Err(error))),
+        };
         let admitted = request
             .cost(&self.prices, self.default_tool_uses)
             .map(|costed| Admission {
@@ -489,6 +661,7 @@ impl BudgetGate for AllowAll {
                 far_zone: false,
                 view: BudgetView::default(),
                 prices: Arc::clone(&self.prices),
+                fallbacks,
             })
             .map_err(|unpriced| {
                 tracing::warn!(
@@ -561,6 +734,7 @@ pub(crate) mod test_support {
                 Arc::new(Catalog::built_in().expect("catalog")),
                 Vec::new(),
             )),
+            fallbacks: Vec::new(),
         }
     }
 }
@@ -577,6 +751,49 @@ mod tests {
             Arc::new(Catalog::built_in().expect("catalog")),
             Vec::new(),
         ))
+    }
+
+    #[test]
+    fn a_ticket_falls_back_to_a_later_target_s_book_keeping_its_hold() {
+        // Arrange: a strict ticket for Anthropic, with OpenAI as the one
+        // later target.
+        let openai = Arc::new(PriceBook::new(
+            Arc::new(Catalog::built_in_named("openai").expect("catalog")),
+            Vec::new(),
+        ));
+        let later = Fallback {
+            estimate: Estimate {
+                input_tokens: 7,
+                output_tokens: 3,
+                web_searches: 0,
+                web_fetches: 0,
+            },
+            estimated_cost: Micros::new(1_234),
+            model_listed: true,
+            prices: Arc::clone(&openai),
+        };
+        let ticket = Admission {
+            unpriced: true,
+            fallbacks: vec![later.clone()],
+            ..test_support::admission()
+        };
+
+        // Act
+        let moved = ticket.fall_back(0).expect("a later target");
+        let beyond = ticket.fall_back(1);
+
+        // Assert: settled by OpenAI's estimate and book, never unpriced,
+        // with the same hold; no second target to move to.
+        assert_eq!(moved.provider(), "openai");
+        assert_eq!(moved.estimate, later.estimate);
+        assert_eq!(moved.estimated_cost, later.estimated_cost);
+        assert!(!moved.unpriced);
+        assert_eq!(
+            (moved.held, moved.held_tokens, moved.enforcement),
+            (ticket.held, ticket.held_tokens, ticket.enforcement)
+        );
+        assert!(Arc::ptr_eq(&moved.prices, &openai));
+        assert!(beyond.is_none());
     }
 
     #[test]
@@ -625,6 +842,7 @@ mod tests {
         let admission = gate
             .admit(AdmitRequest {
                 forwarded: false,
+                alternates: &[],
                 request_id: &request_id,
                 identity: &identity,
                 provider: crate::provider::ANTHROPIC,
@@ -661,6 +879,7 @@ mod tests {
         let refused = gate
             .admit(AdmitRequest {
                 forwarded: false,
+                alternates: &[],
                 request_id: &request_id,
                 identity: &identity,
                 provider: "ollama",
@@ -759,6 +978,7 @@ mod tests {
             body_len,
             started_at: at,
             forwarded,
+            alternates: &[],
         }
         .cost(prices, 0)
         .expect("costed")

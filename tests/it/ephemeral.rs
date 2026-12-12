@@ -84,17 +84,47 @@ catalog = "openai"
 
 /// The gateway as `main` builds it in ephemeral mode, from `snapshot`.
 fn gateway(providers: Arc<Providers>, snapshot: ControlSnapshot) -> Router {
+    gateway_counted(
+        providers,
+        snapshot,
+        Arc::new(garmr::metrics::Metrics::new(false)),
+    )
+}
+
+/// [`gateway`], counting into `metrics`, as the listener `main` binds
+/// would serve them.
+fn gateway_counted(
+    providers: Arc<Providers>,
+    snapshot: ControlSnapshot,
+    metrics: Arc<garmr::metrics::Metrics>,
+) -> Router {
     let cache = Arc::new(ControlCache::new(snapshot));
     let (gate, sink) = memory_store(Arc::clone(&cache), 10);
     build_app(
-        AppState::from_providers(cache, providers, Arc::new(gate)).with_usage_sink(Arc::new(
-            garmr::record::outbox::Outbox::gateway(None, Arc::new(sink)),
-        )),
+        AppState::from_providers(cache, providers, Arc::new(gate))
+            .with_usage_sink(Arc::new(garmr::record::outbox::Outbox::gateway(
+                None,
+                Arc::new(sink),
+            )))
+            .with_metrics(metrics),
     )
 }
 
 /// The dev identity with `vars` as its environment.
 pub(crate) fn dev_gateway(providers: Arc<Providers>, vars: &[(&str, &str)]) -> Router {
+    dev_gateway_counted(
+        providers,
+        vars,
+        Arc::new(garmr::metrics::Metrics::new(false)),
+    )
+}
+
+/// [`dev_gateway`], counting into `metrics`.
+pub(crate) fn dev_gateway_counted(
+    providers: Arc<Providers>,
+    vars: &[(&str, &str)],
+    metrics: Arc<garmr::metrics::Metrics>,
+) -> Router {
     let lookup = |name: &str| {
         vars.iter()
             .find(|(var, _)| *var == name)
@@ -105,7 +135,7 @@ pub(crate) fn dev_gateway(providers: Arc<Providers>, vars: &[(&str, &str)]) -> R
     };
     let key = DevKey::resolve(settings.key).expect("key");
     let snapshot = dev_snapshot(key.sha256(), settings.daily_limit, &providers.catalogs());
-    gateway(providers, snapshot)
+    gateway_counted(providers, snapshot, metrics)
 }
 
 async fn anthropic(calls: u64) -> MockServer {

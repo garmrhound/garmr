@@ -18,6 +18,7 @@ use std::{
 };
 
 use super::exposition::{Exposition, HistogramSample, Kind, Value};
+use crate::error::ReasonCode;
 
 /// Label sets kept per labelled family before new ones become `other`.
 pub const MAX_SERIES: usize = 10_000;
@@ -327,6 +328,10 @@ pub struct Metrics {
     tokens: Mutex<BTreeMap<SpendKey, u64>>,
     /// Requests settled at $0 flagged `unpriced`, by provider label.
     unpriced: Mutex<BTreeMap<String, u64>>,
+    /// Alias attempts that failed before the first byte and handed the
+    /// request to the next target, by the failed provider's label and the
+    /// reason its send decision gives (5a slice 5, part 3c).
+    alias_fallbacks: Mutex<BTreeMap<(String, &'static str), u64>>,
     refusals: [AtomicU64; Refusal::ALL.len()],
     events: [AtomicU64; Event::ALL.len()],
     /// Strict holds the reaper settled at their estimate (`hold_expired`).
@@ -367,6 +372,7 @@ impl Metrics {
             spend_micros: Mutex::default(),
             tokens: Mutex::default(),
             unpriced: Mutex::default(),
+            alias_fallbacks: Mutex::default(),
             refusals: Default::default(),
             events: Default::default(),
             holds_expired: AtomicU64::new(0),
@@ -431,6 +437,19 @@ impl Metrics {
             &self.unpriced,
             provider.to_owned(),
             |_| OTHER.to_owned(),
+            1,
+            self.max_series,
+        );
+    }
+
+    /// An alias attempt at `provider` (a configured slug, so already
+    /// bounded) failed before the first byte for `reason`, and the next
+    /// target was tried. Past the series cap the provider is `other`.
+    pub fn alias_fell_back(&self, provider: &str, reason: ReasonCode) {
+        add(
+            &self.alias_fallbacks,
+            (provider.to_owned(), reason.as_str()),
+            |(_, reason)| (OTHER.to_owned(), reason),
             1,
             self.max_series,
         );
@@ -520,6 +539,19 @@ impl Metrics {
              flagged unpriced, by provider: they count against token budgets only.",
             unpriced.iter().map(|(provider, count)| {
                 (vec![("provider", provider.as_str())], Value::Int(*count))
+            }),
+        );
+        let fallbacks = lock(&self.alias_fallbacks).clone();
+        out.family(
+            "garmr_alias_fallbacks_total",
+            Kind::Counter,
+            "Alias attempts that failed before the first byte and went to the next target, \
+             by the provider that failed and the reason code; each cost $0.",
+            fallbacks.iter().map(|((provider, reason), count)| {
+                (
+                    vec![("provider", provider.as_str()), ("reason", *reason)],
+                    Value::Int(*count),
+                )
             }),
         );
         out.family(
@@ -727,7 +759,6 @@ impl Histogram {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::error::ReasonCode;
 
     fn scrape(metrics: &Metrics) -> String {
         let mut out = Exposition::new();
@@ -787,6 +818,55 @@ mod tests {
             "garmr_tokens_total{model=\"claude-sonnet-5-5\",provider=\"anthropic\",team=\"payments\"} 40\n"
         ));
         assert!(!text.contains("member"), "off by default");
+    }
+
+    #[test]
+    fn alias_fallbacks_are_counted_by_provider_and_reason() {
+        // Arrange
+        let metrics = Metrics::new(false);
+
+        // Act
+        metrics.alias_fell_back("vllm", ReasonCode::UpstreamError);
+        metrics.alias_fell_back("vllm", ReasonCode::UpstreamError);
+        metrics.alias_fell_back("dead", ReasonCode::UpstreamUnavailable);
+
+        // Assert
+        let text = scrape(&metrics);
+        assert!(
+            text.contains(
+                "garmr_alias_fallbacks_total{provider=\"vllm\",reason=\"upstream_error\"} 2\n"
+            ),
+            "{text}"
+        );
+        assert!(
+            text.contains(
+                "garmr_alias_fallbacks_total{provider=\"dead\",reason=\"upstream_unavailable\"} 1\n"
+            ),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn alias_fallbacks_past_the_series_cap_count_under_other() {
+        // Arrange: room for one series.
+        let metrics = Metrics::bounded(false, 1);
+        metrics.alias_fell_back("vllm", ReasonCode::UpstreamError);
+
+        // Act
+        metrics.alias_fell_back("dead", ReasonCode::UpstreamUnavailable);
+        metrics.alias_fell_back("vllm", ReasonCode::UpstreamError);
+
+        // Assert: the reason is kept, the provider becomes `other`.
+        let text = scrape(&metrics);
+        assert!(
+            text.contains(
+                "garmr_alias_fallbacks_total{provider=\"vllm\",reason=\"upstream_error\"} 2\n"
+            ),
+            "{text}"
+        );
+        assert!(text.contains(
+            "garmr_alias_fallbacks_total{provider=\"other\",reason=\"upstream_unavailable\"} 1\n"
+        ), "{text}");
     }
 
     #[test]

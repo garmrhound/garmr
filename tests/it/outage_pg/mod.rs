@@ -154,6 +154,7 @@ impl Rig {
         self.gate
             .admit(AdmitRequest {
                 forwarded: false,
+                alternates: &[],
                 request_id: id,
                 identity: who,
                 provider: garmr::provider::ANTHROPIC,
@@ -1134,6 +1135,7 @@ async fn a_preview_during_an_outage_is_judged_from_memory_under_allow_and_refuse
             gate.preview(
                 AdmitRequest {
                     forwarded: false,
+                    alternates: &[],
                     request_id: &RequestId::generate(),
                     identity: &who,
                     provider: garmr::provider::ANTHROPIC,

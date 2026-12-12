@@ -45,6 +45,11 @@ pub enum Outcome {
     /// Send: the provider could not be reached, or answered with a status
     /// Garmr does not pass on.
     Failed,
+    /// Send: an alias's target failed before the first byte (it could not
+    /// be reached, or answered 401, 403, 429 or a 5xx), and the alias's
+    /// next target was tried (5a slice 5, part 3c). Nothing of it reached
+    /// the client.
+    FellBack,
 }
 
 impl Outcome {
@@ -60,6 +65,7 @@ impl Outcome {
             Self::Refused => "refused",
             Self::Answered => "answered",
             Self::Failed => "failed",
+            Self::FellBack => "fell_back",
         }
     }
 }

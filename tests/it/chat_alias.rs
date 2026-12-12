@@ -2,8 +2,9 @@
 //! operator maps to `<provider>:<model>` targets is sent to its first
 //! target, with `model` set to the target's, and is held, priced, recorded
 //! and settled exactly as a request naming that target would be, and the
-//! record and the route's decision name the alias. Falling back to a later
-//! target is part 3. No real API is ever called.
+//! record and the route's decision name the alias. An alias with several
+//! targets is held at the dearest of them (part 3b, [`dearest_hold`]);
+//! falling back to a later target is part 3c. No real API is ever called.
 
 use crate::common;
 
@@ -601,4 +602,594 @@ async fn an_aliased_request_refused_at_admission_holds_nothing_and_names_alias_a
             ("admit", "refused", None),
         ]
     );
+}
+
+/// Part 3b: an alias with several targets is held once, at the dearest
+/// target's reservation, against the real in-memory gate (ephemeral mode's
+/// dev key, a strict $5 daily cap), and settles at the book of the target
+/// that answered, releasing the rest. Aliases of one name length each, so
+/// every body is the same size and only the targets differ.
+mod dearest_hold {
+    use super::*;
+    use crate::ephemeral::{DEV_KEY, budget, dev_gateway, send};
+
+    const EXTRA: &str = "\n---\nastr = [\"openai:gpt-6-astra\"]\nqwen = [\"vllm:qwen3\"]\n";
+
+    fn gateway(openai: &str, vllm: &str) -> axum::Router {
+        dev_gateway(
+            providers_with(openai, vllm, EXTRA),
+            &[("GARMR_DEV_KEY", DEV_KEY), ("GARMR_DEV_DAILY_USD", "5")],
+        )
+    }
+
+    fn post(path: &str, model: &str) -> Request<Body> {
+        Request::post(path)
+            .header(header::AUTHORIZATION, format!("Bearer {DEV_KEY}"))
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(asking_for(model).to_string()))
+            .unwrap()
+    }
+
+    fn usd(value: &Value) -> Micros {
+        Micros::parse_usd(value.as_str().expect("a decimal string")).expect("dollars")
+    }
+
+    async fn estimate(app: &axum::Router, model: &str) -> Value {
+        let (status, answer) = send(app, post("/garmr/v1/estimate/chat/completions", model)).await;
+        assert_eq!(status, StatusCode::OK, "{model}: {answer}");
+        assert_eq!(answer["admitted"], true, "{model}: {answer}");
+        answer
+    }
+
+    /// What the dev key has left today, from `GET /garmr/v1/budget`.
+    async fn remaining(app: &axum::Router) -> Micros {
+        let (status, answer) = send(app, budget(DEV_KEY)).await;
+        assert_eq!(status, StatusCode::OK, "{answer}");
+        usd(&answer["budgets"][0]["remaining_usd"])
+    }
+
+    #[tokio::test]
+    async fn an_alias_is_held_at_its_dearest_target_and_estimated_at_its_first() {
+        // Arrange: nothing is sent.
+        let (openai, vllm) = (untouched().await, untouched().await);
+        let app = gateway(&openai.uri(), &vllm.uri());
+
+        // Act
+        let chat = estimate(&app, "chat").await;
+        let first = estimate(&app, "qwen").await;
+        let dearest = estimate(&app, "astr").await;
+
+        // Assert: the hold is OpenAI's (the dearer), the estimate vLLM's
+        // (where the request goes); the dearer is dearer.
+        assert!(
+            usd(&dearest["hold"]["usd"]) > usd(&first["hold"]["usd"]),
+            "the test needs OpenAI dearer: {dearest} {first}"
+        );
+        assert_eq!(chat["hold"], dearest["hold"], "{chat}");
+        assert_eq!(chat["estimate"], first["estimate"], "{chat}");
+    }
+
+    #[tokio::test]
+    async fn an_alias_settles_at_the_target_that_answered_releasing_the_rest_of_its_hold() {
+        // Arrange: the same request twice, by the alias and by a pinned
+        // alias of its first target, each on a fresh gateway and vLLM.
+        let mut seen = Vec::new();
+        for model in ["chat", "qwen"] {
+            let vllm = openai_answering(completion("qwen3")).await;
+            let openai = untouched().await;
+            let app = gateway(&openai.uri(), &vllm.uri());
+            let limit = remaining(&app).await;
+            let held = usd(&estimate(&app, model).await["hold"]["usd"]);
+
+            // Act
+            let response = app
+                .clone()
+                .oneshot(post("/v1/chat/completions", model))
+                .await;
+            let response = response.unwrap();
+
+            // Assert (each): vLLM answered; the hold was the estimate's;
+            // what is spent afterwards is the settled cost alone.
+            assert_eq!(response.status(), StatusCode::OK, "{model}");
+            let headers = response.headers().clone();
+            let _ = text(response).await;
+            assert_eq!(headers["x-garmr-cost-basis"], "settled", "{model}");
+            let cost = usd(&Value::String(
+                headers["x-garmr-cost-usd"].to_str().unwrap().to_owned(),
+            ));
+            let left_while_held = usd(&Value::String(
+                headers["x-garmr-budget-remaining-usd"]
+                    .to_str()
+                    .unwrap()
+                    .to_owned(),
+            ));
+            assert_eq!(left_while_held, limit.checked_sub(held).unwrap(), "{model}");
+            let spent = limit.checked_sub(remaining(&app).await).unwrap();
+            assert_eq!(spent, cost, "{model}: settled, the rest released");
+            seen.push((held, cost));
+        }
+
+        // Assert: the alias held more (OpenAI's reservation) but cost
+        // exactly what vLLM's answer costs by vLLM's book.
+        let ((alias_held, alias_cost), (first_held, first_cost)) = (seen[0], seen[1]);
+        assert!(alias_held > first_held, "{alias_held} vs {first_held}");
+        assert_eq!(alias_cost, first_cost);
+        assert!(alias_cost > Micros::ZERO);
+    }
+
+    #[tokio::test]
+    async fn an_alias_whose_dearest_target_would_pass_the_cap_is_refused_and_nothing_is_sent() {
+        // Arrange: a daily cap between the first target's hold and the
+        // dearest's.
+        let (openai, vllm) = (untouched().await, untouched().await);
+        let probe = gateway(&openai.uri(), &vllm.uri());
+        let first = usd(&estimate(&probe, "qwen").await["hold"]["usd"]);
+        let dearest = usd(&estimate(&probe, "astr").await["hold"]["usd"]);
+        let cap = Micros::new((first.get() + dearest.get()) / 2).to_string();
+        let app = dev_gateway(
+            providers_with(&openai.uri(), &vllm.uri(), EXTRA),
+            &[("GARMR_DEV_KEY", DEV_KEY), ("GARMR_DEV_DAILY_USD", &cap)],
+        );
+
+        // Act
+        let first_alone = estimate(&app, "qwen").await;
+        let (status, answer) = send(&app, post("/v1/chat/completions", "chat")).await;
+
+        // Assert: its first target alone would fit; the alias does not,
+        // and neither provider is called (the mocks check).
+        assert_eq!(first_alone["admitted"], true);
+        assert_eq!(status, StatusCode::FORBIDDEN, "{answer}");
+        assert_eq!(
+            answer["error"]["garmr"]["reason"], "budget_exhausted",
+            "{answer}"
+        );
+    }
+}
+
+/// Part 3c: an alias with several targets tries the next when one fails
+/// before the first byte (it can't be reached, or answers 401, 403, 429 or
+/// a 5xx), under the one hold admission took for the dearest; settles by
+/// the book of the target that answered; and never retries once a status
+/// was passed on or a byte of a body was. `chat` is vLLM then OpenAI.
+mod fallback {
+    use super::*;
+    use crate::ephemeral::{DEV_KEY, budget, dev_gateway, send};
+
+    /// `astr` (OpenAI alone), `slowchat` (a vLLM with a one-second read
+    /// timeout, then OpenAI) and `deadchat` (nothing listening, then
+    /// OpenAI).
+    fn extra(slow: &str) -> String {
+        format!(
+            r#"
+[[providers]]
+slug = "slow"
+format = "openai_chat"
+base_url = "{slow}/v1"
+connect_timeout_secs = 1
+read_timeout_secs = 1
+[providers.models."qwen3-slow"]
+input_usd_per_mtok = "0.50"
+output_usd_per_mtok = "1.50"
+context_window = 32768
+max_output_tokens = 4096
+
+[[providers]]
+slug = "dead"
+format = "openai_chat"
+base_url = "http://127.0.0.1:9/v1"
+[providers.models."qwen3-dead"]
+input_usd_per_mtok = "0.50"
+output_usd_per_mtok = "1.50"
+context_window = 32768
+max_output_tokens = 4096
+---
+astr = ["openai:gpt-6-astra"]
+slowchat = ["slow:qwen3-slow", "openai:gpt-6-astra"]
+deadchat = ["dead:qwen3-dead", "openai:gpt-6-astra"]
+triple = ["dead:qwen3-dead", "vllm:qwen3", "openai:gpt-6-astra"]
+"#
+        )
+    }
+
+    fn gateway(openai: &str, vllm: &str, slow: &str) -> axum::Router {
+        dev_gateway(
+            providers_with(openai, vllm, &extra(slow)),
+            &[("GARMR_DEV_KEY", DEV_KEY), ("GARMR_DEV_DAILY_USD", "5")],
+        )
+    }
+
+    fn post(model: &str) -> Request<Body> {
+        Request::post("/v1/chat/completions")
+            .header(header::AUTHORIZATION, format!("Bearer {DEV_KEY}"))
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(asking_for(model).to_string()))
+            .unwrap()
+    }
+
+    fn usd(text: &str) -> Micros {
+        Micros::parse_usd(text).expect("dollars")
+    }
+
+    async fn remaining(app: &axum::Router) -> Micros {
+        let (status, answer) = send(app, budget(DEV_KEY)).await;
+        assert_eq!(status, StatusCode::OK, "{answer}");
+        usd(answer["budgets"][0]["remaining_usd"].as_str().unwrap())
+    }
+
+    /// A fake answering `status` once with a small JSON error body, and
+    /// failing the test if called again.
+    async fn failing_once(status: u16) -> MockServer {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/v1/chat/completions"))
+            .respond_with(
+                ResponseTemplate::new(status)
+                    .set_body_raw(r#"{"error":{"message":"no"}}"#, "application/json"),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+        server
+    }
+
+    /// OpenAI answering once, and failing the test if called again.
+    async fn openai_once() -> MockServer {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/v1/chat/completions"))
+            .respond_with(completion("gpt-6-astra"))
+            .expect(1)
+            .mount(&server)
+            .await;
+        server
+    }
+
+    /// What one request costs, settled, and what the budget then shows
+    /// spent: `(status, cost, spent, model sent to OpenAI)`.
+    async fn run(app: &axum::Router, model: &str) -> (StatusCode, Micros, Micros) {
+        let limit = remaining(app).await;
+        let response = app.clone().oneshot(post(model)).await.unwrap();
+        let status = response.status();
+        let headers = response.headers().clone();
+        let _ = text(response).await;
+        let cost = headers
+            .get("x-garmr-cost-usd")
+            .map_or(Micros::ZERO, |value| usd(value.to_str().unwrap()));
+        let spent = limit.checked_sub(remaining(app).await).unwrap();
+        (status, cost, spent)
+    }
+
+    /// What `astr` (OpenAI's model, pinned) costs for the same request.
+    async fn openai_alone() -> Micros {
+        let openai = openai_once().await;
+        let (vllm, slow) = (untouched().await, untouched().await);
+        let app = gateway(&openai.uri(), &vllm.uri(), &slow.uri());
+        let (status, cost, _) = run(&app, "astr").await;
+        assert_eq!(status, StatusCode::OK);
+        cost
+    }
+
+    #[tokio::test]
+    async fn each_status_that_means_try_elsewhere_falls_back_and_settles_at_the_answering_book() {
+        let expected = openai_alone().await;
+        assert!(expected > Micros::ZERO);
+        for failure in [503, 500, 502, 429, 401, 403] {
+            // Arrange: vLLM fails once; OpenAI answers once.
+            let vllm = failing_once(failure).await;
+            let openai = openai_once().await;
+            let slow = untouched().await;
+            let app = gateway(&openai.uri(), &vllm.uri(), &slow.uri());
+
+            // Act
+            let (status, cost, spent) = run(&app, "chat").await;
+
+            // Assert: OpenAI's answer, priced by OpenAI's book exactly as
+            // the pinned `astr` is, and only that counted; the failed
+            // attempt cost nothing.
+            assert_eq!(status, StatusCode::OK, "{failure}");
+            assert_eq!(cost, expected, "{failure}");
+            assert_eq!(spent, cost, "{failure}");
+            let (_, sent) = only_request(&openai).await;
+            let sent: Value = serde_json::from_slice(&sent).unwrap();
+            assert_eq!(sent["model"], "gpt-6-astra", "{failure}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_target_that_cannot_be_reached_falls_back() {
+        // Arrange: nothing listens at `dead`'s port.
+        let openai = openai_once().await;
+        let (vllm, slow) = (untouched().await, untouched().await);
+        let app = gateway(&openai.uri(), &vllm.uri(), &slow.uri());
+
+        // Act
+        let (status, cost, spent) = run(&app, "deadchat").await;
+
+        // Assert
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(cost, openai_alone().await);
+        assert_eq!(spent, cost);
+    }
+
+    #[tokio::test]
+    async fn an_alias_falls_back_twice_and_settles_at_the_third_target_s_book() {
+        // Arrange: `triple`: nothing listens at `dead`, vLLM answers 503
+        // once, OpenAI answers once (the mocks fail the test on a second
+        // call to either).
+        let vllm = failing_once(503).await;
+        let openai = openai_once().await;
+        let slow = untouched().await;
+        let metrics = Arc::new(garmr::metrics::Metrics::new(false));
+        let app = crate::ephemeral::dev_gateway_counted(
+            providers_with(&openai.uri(), &vllm.uri(), &extra(&slow.uri())),
+            &[("GARMR_DEV_KEY", DEV_KEY), ("GARMR_DEV_DAILY_USD", "5")],
+            Arc::clone(&metrics),
+        );
+
+        // Act
+        let (status, cost, spent) = run(&app, "triple").await;
+
+        // Assert: OpenAI's answer, priced exactly as the pinned `astr` is
+        // and only that counted; each failed attempt counted once, by the
+        // provider that failed.
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(cost, openai_alone().await);
+        assert_eq!(spent, cost);
+        let (_, sent) = only_request(&openai).await;
+        let sent: Value = serde_json::from_slice(&sent).unwrap();
+        assert_eq!(sent["model"], "gpt-6-astra");
+        assert_eq!(fallbacks(&metrics, "dead", "upstream_unavailable"), Some(1));
+        assert_eq!(fallbacks(&metrics, "vllm", "upstream_error"), Some(1));
+        assert_eq!(fallbacks(&metrics, "openai", "upstream_error"), None);
+    }
+
+    #[tokio::test]
+    async fn a_target_that_times_out_after_the_request_was_sent_does_not_fall_back() {
+        // Arrange: `slow` takes the request and answers after its read
+        // timeout. It may have generated, so trying OpenAI could count one
+        // answer while two were paid for: the attempts end there.
+        let slow = MockServer::start().await;
+        Mock::given(method("POST"))
+            .respond_with(completion("qwen3-slow").set_delay(std::time::Duration::from_secs(3)))
+            .mount(&slow)
+            .await;
+        let (openai, vllm) = (untouched().await, untouched().await);
+        let app = gateway(&openai.uri(), &vllm.uri(), &slow.uri());
+
+        // Act
+        let (status, cost, spent) = run(&app, "slowchat").await;
+
+        // Assert: the timeout the client would get without an alias, its
+        // usage unknown, so the estimate is counted.
+        assert_eq!(status, StatusCode::GATEWAY_TIMEOUT);
+        assert!(cost > Micros::ZERO);
+        assert_eq!(spent, cost);
+    }
+
+    #[tokio::test]
+    async fn any_other_status_is_the_answer_and_nothing_else_is_tried() {
+        for answered in [400, 404, 422] {
+            // Arrange
+            let vllm = failing_once(answered).await;
+            let (openai, slow) = (untouched().await, untouched().await);
+            let app = gateway(&openai.uri(), &vllm.uri(), &slow.uri());
+
+            // Act
+            let (status, cost, spent) = run(&app, "chat").await;
+
+            // Assert: vLLM's status (its body replaced, as for any
+            // self-hosted error), at $0; OpenAI never called.
+            assert_eq!(status.as_u16(), answered);
+            assert_eq!((cost, spent), (Micros::ZERO, Micros::ZERO), "{answered}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_stream_whose_first_byte_arrived_is_never_retried() {
+        // Arrange: vLLM answers 200 and a stream cut short (no usage, no
+        // `[DONE]`): bytes reached the client, so OpenAI is never tried.
+        let vllm = openai_answering(ResponseTemplate::new(200).set_body_raw(
+            "data: {\"choices\":[{\"delta\":{\"content\":\"hi\"}}]}\n\n",
+            "text/event-stream",
+        ))
+        .await;
+        let (openai, slow) = (untouched().await, untouched().await);
+        let app = gateway(&openai.uri(), &vllm.uri(), &slow.uri());
+        let mut body = asking_for("chat");
+        body["stream"] = json!(true);
+        let request = Request::post("/v1/chat/completions")
+            .header(header::AUTHORIZATION, format!("Bearer {DEV_KEY}"))
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(body.to_string()))
+            .unwrap();
+
+        // Act
+        let response = app.clone().oneshot(request).await.unwrap();
+        let status = response.status();
+        let streamed = text(response).await;
+
+        // Assert
+        assert_eq!(status, StatusCode::OK);
+        assert!(streamed.contains("hi"), "{streamed}");
+    }
+
+    #[tokio::test]
+    async fn when_every_target_fails_the_last_answer_is_passed_on_and_costs_nothing() {
+        // Arrange: both fail; OpenAI (hosted) passes its error through.
+        let vllm = failing_once(503).await;
+        let openai = failing_once(429).await;
+        let slow = untouched().await;
+        let app = gateway(&openai.uri(), &vllm.uri(), &slow.uri());
+
+        // Act
+        let (status, cost, spent) = run(&app, "chat").await;
+
+        // Assert: each called once (the mocks check); OpenAI's 429.
+        assert_eq!(status, StatusCode::TOO_MANY_REQUESTS);
+        assert_eq!((cost, spent), (Micros::ZERO, Micros::ZERO));
+    }
+
+    #[tokio::test]
+    async fn the_record_and_each_send_decision_name_every_attempt() {
+        // Arrange
+        let vllm = failing_once(503).await;
+        let openai = openai_once().await;
+        let slow = untouched().await;
+        let app = gateway(&openai.uri(), &vllm.uri(), &slow.uri());
+        let captured = Captured::default();
+        let _guard = tracing::subscriber::set_default(captured.subscriber());
+
+        // Act
+        let (status, _, _) = run(&app, "chat").await;
+
+        // Assert: vLLM fell back on a 503, OpenAI answered; the one usage
+        // line names the provider and model that answered, and the alias.
+        assert_eq!(status, StatusCode::OK);
+        let lines: Vec<Value> = captured
+            .text()
+            .lines()
+            .map(|line| serde_json::from_str(line).expect("a JSON line"))
+            .collect();
+        let sends: Vec<_> = lines
+            .iter()
+            .filter(|line| line["target"] == DECISION_TARGET && line["fields"]["phase"] == "send")
+            .map(|line| {
+                let fields = &line["fields"];
+                (
+                    fields["outcome"].clone(),
+                    fields["provider"].clone(),
+                    fields["reason"].clone(),
+                    fields["upstream_status"].clone(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            sends,
+            [
+                (
+                    json!("fell_back"),
+                    json!("vllm"),
+                    json!("upstream_error"),
+                    json!(503)
+                ),
+                (json!("answered"), json!("openai"), Value::Null, json!(200)),
+            ],
+            "{}",
+            captured.text()
+        );
+        let usage: Vec<_> = lines
+            .iter()
+            .filter(|line| {
+                line["fields"]["alias"] == "chat" && line["fields"]["kind"] == "model_call"
+            })
+            .map(|line| &line["fields"])
+            .collect();
+        assert_eq!(usage.len(), 1, "{}", captured.text());
+        assert_eq!(usage[0]["provider"], "openai");
+        assert_eq!(usage[0]["model"], "gpt-6-astra");
+    }
+
+    #[tokio::test]
+    async fn a_gate_that_priced_no_later_target_never_falls_back() {
+        // Arrange: a gate pricing vLLM alone (its tickets carry no later
+        // target), so nothing could price OpenAI's answer.
+        let vllm = failing_once(503).await;
+        let openai = untouched().await;
+        let providers = providers(&openai.uri(), &vllm.uri());
+        let (app, sink) = app(Arc::clone(&providers), strict(&providers, "vllm"));
+
+        // Act
+        let response = app.oneshot(chat(&asking_for("chat"))).await.unwrap();
+        let status = response.status();
+        let _ = text(response).await;
+
+        // Assert: vLLM's 503 (body replaced), recorded at vLLM.
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+        let records = sink.reports();
+        assert_eq!(records[0].provider.as_deref(), Some("vllm"));
+    }
+
+    /// `garmr_alias_fallbacks_total`'s line for `provider` and `reason`.
+    fn fallbacks(metrics: &garmr::metrics::Metrics, provider: &str, reason: &str) -> Option<u64> {
+        let text = garmr::metrics::render(metrics, &garmr::metrics::Gauges::default());
+        let prefix =
+            format!("garmr_alias_fallbacks_total{{provider=\"{provider}\",reason=\"{reason}\"}} ");
+        text.lines()
+            .find_map(|line| line.strip_prefix(&prefix))
+            .map(|value| value.parse().expect("a count"))
+    }
+
+    #[tokio::test]
+    async fn each_fallback_is_counted_by_the_provider_that_failed_and_why() {
+        // Arrange: vLLM answers 503 then 401; `dead` refuses connections;
+        // OpenAI answers the three requests.
+        let vllm = MockServer::start().await;
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(503))
+            .up_to_n_times(1)
+            .mount(&vllm)
+            .await;
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(401))
+            .mount(&vllm)
+            .await;
+        let openai = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/v1/chat/completions"))
+            .respond_with(completion("gpt-6-astra"))
+            .expect(3)
+            .mount(&openai)
+            .await;
+        let slow = untouched().await;
+        let metrics = Arc::new(garmr::metrics::Metrics::new(false));
+        let app = crate::ephemeral::dev_gateway_counted(
+            providers_with(&openai.uri(), &vllm.uri(), &extra(&slow.uri())),
+            &[("GARMR_DEV_KEY", DEV_KEY), ("GARMR_DEV_DAILY_USD", "5")],
+            Arc::clone(&metrics),
+        );
+
+        // Act
+        for model in ["chat", "chat", "deadchat"] {
+            let response = app.clone().oneshot(post(model)).await.unwrap();
+            assert_eq!(response.status(), StatusCode::OK, "{model}");
+            let _ = text(response).await;
+        }
+
+        // Assert: one per failed attempt, by the provider that failed and
+        // the reason its send decision gives; OpenAI, which answered, has
+        // none.
+        assert_eq!(fallbacks(&metrics, "vllm", "upstream_error"), Some(1));
+        assert_eq!(fallbacks(&metrics, "vllm", "upstream_unavailable"), Some(1));
+        assert_eq!(fallbacks(&metrics, "dead", "upstream_unavailable"), Some(1));
+        assert_eq!(fallbacks(&metrics, "openai", "upstream_error"), None);
+    }
+
+    #[tokio::test]
+    async fn a_request_that_never_falls_back_counts_no_fallback() {
+        // Arrange: a pinned alias whose provider fails, and a two-target
+        // alias whose first answers.
+        let vllm = failing_once(503).await;
+        let openai = openai_once().await;
+        let slow = untouched().await;
+        let metrics = Arc::new(garmr::metrics::Metrics::new(false));
+        let app = crate::ephemeral::dev_gateway_counted(
+            providers_with(&openai.uri(), &vllm.uri(), &extra(&slow.uri())),
+            &[("GARMR_DEV_KEY", DEV_KEY), ("GARMR_DEV_DAILY_USD", "5")],
+            Arc::clone(&metrics),
+        );
+
+        // Act
+        for model in ["local", "hosted"] {
+            let response = app.clone().oneshot(post(model)).await.unwrap();
+            let _ = text(response).await;
+        }
+
+        // Assert: the family is written with no series.
+        let text = garmr::metrics::render(&metrics, &garmr::metrics::Gauges::default());
+        assert!(
+            text.contains("# TYPE garmr_alias_fallbacks_total counter"),
+            "{text}"
+        );
+        assert!(!text.contains("garmr_alias_fallbacks_total{"), "{text}");
+    }
 }

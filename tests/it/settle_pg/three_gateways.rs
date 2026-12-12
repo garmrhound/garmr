@@ -203,6 +203,7 @@ impl Gateway {
             .gate
             .admit(AdmitRequest {
                 forwarded: false,
+                alternates: &[],
                 request_id: &id,
                 identity: &self.who,
                 provider: garmr::provider::ANTHROPIC,

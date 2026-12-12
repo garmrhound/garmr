@@ -61,8 +61,8 @@ use super::{
 };
 use crate::{
     budget::{
-        Admission, AdmitError, AdmitRequest, BudgetGate, BudgetScope, BudgetView, MemoryRead,
-        Preview, rules::OrgRules, settle::DURING_OUTAGE_FLAG,
+        Admission, AdmitError, AdmitRequest, BudgetGate, BudgetScope, BudgetView, Dearest,
+        Fallback, MemoryRead, Preview, rules::OrgRules, settle::DURING_OUTAGE_FLAG,
     },
     control::{AlreadySet, ControlCache},
     identity::Identity,
@@ -739,17 +739,42 @@ pub(super) fn plan(
             );
             AdmitError::Unpriceable
         })?;
-    if !costed.model_listed && team_policies.on_unknown_model == UnknownModel::Block {
+    // An alias's later targets (5a slice 5, part 3b): each priced by its
+    // own provider's book, the same refusals as the first's, and the hold
+    // the dearest of them all, so whichever target answers is covered.
+    let alternates = request.cost_alternates(
+        |provider| rules.prices.get(provider).map(|book| &**book),
+        default_tool_uses,
+    )?;
+    let unlisted = std::iter::once(&costed)
+        .chain(&alternates)
+        .any(|costed| !costed.model_listed);
+    if unlisted && team_policies.on_unknown_model == UnknownModel::Block {
         return Err(AdmitError::ModelNotPriced);
     }
+    let dearest = alternates
+        .iter()
+        .map(Dearest::of)
+        .fold(Dearest::of(&costed), Dearest::max);
+    // Each later target's book goes on the ticket (part 3c), so whichever
+    // target answers settles by its own provider's prices.
+    let fallbacks = request
+        .alternates
+        .iter()
+        .zip(&alternates)
+        .map(|(alternate, costed)| {
+            let book = rules.prices.get(&alternate.provider)?;
+            Some(Fallback::of(costed, Arc::clone(book)))
+        })
+        // Every book was found by `cost_alternates`; one missing now would
+        // shift the targets' order, so refuse rather than misprice.
+        .collect::<Option<Vec<_>>>()
+        .ok_or(AdmitError::NoPriceBook)?;
     let enforcement = team_policies.enforcement;
     let charge = match enforcement {
         Enforcement::Strict => Charge {
-            micros: costed.amount,
-            tokens: costed
-                .estimate
-                .input_tokens
-                .saturating_add(costed.estimate.output_tokens),
+            micros: dearest.micros,
+            tokens: dearest.tokens,
         },
         Enforcement::Loose => Charge::NOTHING,
     };
@@ -769,6 +794,7 @@ pub(super) fn plan(
             during_outage: false,
             far_zone: false,
             view: BudgetView::default(),
+            fallbacks,
         },
         charge,
         on_outage: team_policies.on_store_unavailable,

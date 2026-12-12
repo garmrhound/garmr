@@ -344,6 +344,46 @@ impl UsageRecorder {
         self
     }
 
+    /// Whether the ticket can settle the request if alias target `index`
+    /// answers it ([`Self::fall_back`] would succeed).
+    #[must_use]
+    pub fn can_fall_back(&self, index: usize) -> bool {
+        self.draft
+            .as_ref()
+            .and_then(|draft| draft.admission.as_ref())
+            .is_some_and(|admission| admission.fallbacks.len() > index)
+    }
+
+    /// The request goes to an alias's later target instead, the target
+    /// before it having failed before the first byte (5a slice 5, part
+    /// 3c): the record names `provider` and `model` from here on, and the
+    /// ticket settles by that target's book ([`Admission::fall_back`],
+    /// `index` 0 being the target after the first). Returns false, and
+    /// changes nothing, when there is no ticket or it can't price that
+    /// target: the request must then not be sent there.
+    pub fn fall_back(&mut self, index: usize, provider: &str, model: Option<String>) -> bool {
+        let Some(draft) = self.draft.as_mut() else {
+            return false;
+        };
+        let Some(ticket) = draft
+            .admission
+            .as_ref()
+            .and_then(|admission| admission.fall_back(index))
+        else {
+            return false;
+        };
+        draft.admission = Some(ticket);
+        draft.provider = Some(provider.to_owned());
+        draft.model = model;
+        draft.upstream_request_id = None;
+        // Every attempt that falls back was either never delivered or
+        // answered with an error status (which settles at $0): until the
+        // next is sent, nothing may have been generated, so a client who
+        // leaves now owes nothing.
+        draft.sent_upstream = false;
+        true
+    }
+
     /// Anthropic's `request-id`, once it has answered.
     #[must_use]
     pub fn with_upstream_request_id(mut self, upstream_request_id: Option<String>) -> Self {
@@ -625,6 +665,42 @@ mod tests {
         drop(recorder_into(&sink));
 
         assert!(!sink.0.lock().unwrap()[0].usage_uncertain);
+    }
+
+    #[test]
+    fn a_request_moved_to_a_later_alias_target_names_it_and_owes_nothing_until_sent_again() {
+        // Arrange: a ticket with one later target, sent to the first.
+        let sink = Arc::new(Recorder::default());
+        let later = crate::budget::Fallback {
+            estimate: crate::budget::test_support::admission().estimate,
+            estimated_cost: crate::money::Micros::new(7),
+            model_listed: true,
+            prices: crate::budget::test_support::admission().prices,
+        };
+        let ticket = Admission {
+            fallbacks: vec![later],
+            ..crate::budget::test_support::admission()
+        };
+        let mut recorder = recorder_into(&sink)
+            .with_provider("vllm")
+            .with_admission(ticket)
+            .sent_upstream();
+
+        // Act: it falls back, then the client leaves before the next send.
+        let beyond = recorder.can_fall_back(1);
+        let moved = recorder.fall_back(0, "openai", Some("gpt-6-astra".to_owned()));
+        drop(recorder);
+
+        // Assert
+        assert!(moved && !beyond);
+        let record = sink.0.lock().unwrap().remove(0);
+        assert_eq!(record.provider.as_deref(), Some("openai"));
+        assert_eq!(record.model.as_deref(), Some("gpt-6-astra"));
+        assert!(!record.usage_uncertain, "nothing delivered was pending");
+        assert_eq!(
+            record.admission.map(|ticket| ticket.estimated_cost),
+            Some(crate::money::Micros::new(7))
+        );
     }
 
     #[test]
