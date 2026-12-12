@@ -273,6 +273,7 @@ async fn run_durable(
         ),
         two_zone_strict: Some(two_zone.is_some()),
         decisions: Some(DecisionStorage::of(database, config.admin.is_some())),
+        limits: garmr::accept::describe(&config.listener_limits, config.body_deadline),
     };
 
     let (sink, writer) = ledger(
@@ -409,6 +410,7 @@ async fn run_ephemeral(config: &Config, providers: Arc<Providers>) -> anyhow::Re
         ),
         two_zone_strict: None,
         decisions: None,
+        limits: garmr::accept::describe(&config.listener_limits, config.body_deadline),
     };
 
     let sink = outbox(Arc::new(sink), metrics.as_ref(), &providers, None);

@@ -77,7 +77,7 @@ sequenceDiagram
     participant PG as Postgres
     participant N as network
     participant U as Upstream
-    participant S as axum server
+    participant S as accept loops
 
     M->>M: parse args (no args = serve)
     M->>L: log_filter(RUST_LOG) + force usage=info
@@ -117,8 +117,8 @@ sequenceDiagram
     end
     M->>M: info "admin API listening", "metrics listening", "gateway listening" with the key count
     M->>M: mark ready: /readyz will answer 200
-    M->>M: the banner on stderr (mode, the addresses bound, providers, where the keys came from)
-    M->>S: serve build_app(state), build_admin_app(admin state) and<br/>build_metrics_app(metrics state), with peer addresses
+    M->>M: the banner on stderr (mode, the addresses bound, the listener limits,<br/>providers, where the keys came from)
+    M->>S: serve build_app(state), build_admin_app(admin state) and<br/>build_metrics_app(metrics state), with peer addresses, each through<br/>accept::serve: HTTP/1.1 only, [server] header_read_timeout_ms and<br/>max_connections per listener, body_deadline_ms on the gateway's routes
 ```
 
 **The banner.** Once the listeners are bound and the gateway is ready, just before it serves, Garmr prints a few lines to **stderr**, outside the JSON log on stdout:
@@ -126,6 +126,7 @@ sequenceDiagram
 ```text
 garmr 0.1.0 listening on http://0.0.0.0:8080
   store      ephemeral: keys, budgets and spend are in memory and lost on restart (set DATABASE_URL to keep them)
+  limits     HTTP/1.1 only; headers within 10 s; at most 512 connections per listener; request bodies within 60 s on the gateway's routes
   providers  anthropic (anthropic_messages)
   dev key    printed above, on stderr, once (set GARMR_DEV_KEY to pin one across restarts)
   probes     /healthz (alive), /readyz (ready for traffic)
@@ -186,13 +187,13 @@ sequenceDiagram
     autonumber
     participant O as Orchestrator
     participant M as main
-    participant S as axum servers<br/>(gateway, admin API, metrics)
+    participant S as accept loops<br/>(gateway, admin API, metrics)
     participant R as in-flight requests
     participant Sink as UsageSink
 
     O->>M: SIGTERM (docker stop, Kubernetes)<br/>or Ctrl-C
     M->>M: info "shutdown signal received, draining"<br/>/readyz answers 503 draining
-    M->>S: every server stops accepting new connections
+    M->>S: every listener closes: new connections are refused,<br/>each open one finishes the request in hand and closes
     par drain (up to 6 s)
         R-->>R: streams keep flowing to clients
         R->>Sink: each finishing request writes its record
@@ -200,8 +201,9 @@ sequenceDiagram
     alt all requests done within 6 s
         S-->>M: all servers finished
     else 6 s elapsed
-        M->>M: warn "drain timed out"
-        M->>M: streams still open keep running until the process exits<br/>(their connections are not aborted)
+        M->>M: warn "drain timed out, closing remaining connections"
+        S->>R: the connections still open are aborted
+        R->>Sink: each cut request writes its record, as for a client<br/>that left, before the flush begins
     end
     M->>Sink: write queued settlements until 9 s after the signal,<br/>starting none in its last half second, cutting any still running<br/>(and, mid-outage, wait for Postgres to come back and the buffer to replay)
     alt some still queued or buffered, or a stream recorded after the flush began
@@ -306,7 +308,18 @@ Points to know:
 - **Behind a load balancer, the logged peer IP is the balancer's.** `X-Forwarded-For` is deliberately ignored.
 - Garmr has **no rate limiting yet**, and a key passed in the environment is visible through `docker inspect`. [Limitations](limitations.md) covers both.
 
-The proxy in front does more than terminate TLS. Garmr has no header-read timeout on any listener, no total deadline on reading a request body on the gateway's (the admin API gives each request 10 s, body included, and handles 8 at once) and no cap on connections, and every listener also accepts cleartext HTTP/2 under hyper's default settings (see the [README's "Not there yet" list](../README.md#not-there-yet-know-these-before-deploying)). Have the proxy or load balancer enforce header and body timeouts and limit connections, and let only it reach Garmr's ports. An accept loop of Garmr's own is planned before 1.0.
+Garmr has no TLS, so the reverse proxy or load balancer in front terminates TLS, and it does more than that. Every listener runs Garmr's own accept loop: HTTP/1.1 only (cleartext HTTP/2 is refused), a header-read timeout of 10 s, which also closes a keep-alive connection idle that long, and at most 512 open connections, past which new ones wait in the listen backlog. On the gateway's routes a request's whole body must arrive within 60 s of its headers (`408`, reason `request_timeout`, and nothing is sent upstream); the admin API gives each request 10 s, body included, and handles 8 at once. These are per listener, not per client (see the [README's "Not there yet" list](../README.md#not-there-yet-know-these-before-deploying)), so have the proxy or load balancer limit connections per client, and let only it reach Garmr's ports.
+
+The limits are `[server]` keys, each refused out of range; `garmr check` and the startup banner's `limits` line show them:
+
+```toml
+[server]
+header_read_timeout_ms = 10000   # 1 s to 5 min; headers, and idle keep-alive
+max_connections = 512            # 1 to 65,536, per listener
+body_deadline_ms = 60000         # 1 s to 1 h; the gateway's routes only
+```
+
+**Keep the proxy's idle connections shorter than `header_read_timeout_ms`.** Garmr closes a keep-alive connection that sits idle that long. A proxy that keeps idle connections to Garmr open longer can send a request on one just as Garmr closes it and get a connection error instead of an answer. Set the proxy's idle timeout for its connections to Garmr below 10 s (in nginx, `keepalive_timeout` in the `upstream` block), or raise `header_read_timeout_ms` above the proxy's. A request whose body takes longer than 60 s to upload (a 32 MB body over a link slower than about 4 Mbit/s) needs a larger `body_deadline_ms`.
 
 ## Decision records
 

@@ -699,6 +699,44 @@ fn the_key_alone_and_an_anthropic_entry_warn_of_nothing_deprecated() {
 }
 
 #[test]
+fn the_report_states_the_listener_limits_from_server() {
+    // Arrange
+    let defaults = file("");
+    let custom = file(
+        "[server]\nheader_read_timeout_ms = 5000\nmax_connections = 100\nbody_deadline_ms = 30000\n",
+    );
+
+    // Act
+    let ephemeral = || env(&[("GARMR_ALLOW_EPHEMERAL", "1")]);
+    let default_report = check(Some(&defaults), ephemeral(), no_default_file).unwrap();
+    let custom_report = check(Some(&custom), ephemeral(), no_default_file).unwrap();
+
+    // Assert
+    assert_eq!(
+        default_report.limits,
+        "HTTP/1.1 only; headers within 10 s; at most 512 connections per listener; \
+         request bodies within 60 s on the gateway's routes"
+    );
+    assert!(
+        custom_report.limits.contains("headers within 5 s"),
+        "{}",
+        custom_report.limits
+    );
+    assert!(
+        custom_report.limits.contains("at most 100 connections"),
+        "{}",
+        custom_report.limits
+    );
+    assert!(
+        custom_report.limits.contains("bodies within 30 s"),
+        "{}",
+        custom_report.limits
+    );
+    let printed = custom_report.to_string();
+    assert!(printed.contains("limits       HTTP/1.1 only"), "{printed}");
+}
+
+#[test]
 fn the_store_line_says_whether_two_zone_strict_is_on_and_on_warns_about_older_gateways() {
     // Arrange
     let on = file("[database]\ntwo_zone_strict = true\n");

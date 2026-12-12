@@ -81,6 +81,30 @@ impl Default for Limits {
     }
 }
 
+/// The limits in force, in one line: the banner's `limits` line and
+/// `garmr check`'s. `body_deadline` is the gateway's (`server.body_deadline_ms`).
+#[must_use]
+pub fn describe(limits: &Limits, body_deadline: Duration) -> String {
+    format!(
+        "HTTP/1.1 only; headers within {}; at most {} connections per listener; request \
+         bodies within {} on the gateway's routes",
+        human(limits.header_read_timeout),
+        limits.max_connections,
+        human(body_deadline),
+    )
+}
+
+/// Whole seconds as `N s`, anything else as `N ms` (the keys are in
+/// milliseconds, so nothing finer is configurable).
+fn human(duration: Duration) -> String {
+    let millis = duration.as_millis();
+    if millis.is_multiple_of(1_000) {
+        format!("{} s", millis / 1_000)
+    } else {
+        format!("{millis} ms")
+    }
+}
+
 /// Serves `app` on `listener` until `stop` resolves, then closes the
 /// listener and waits for the open connections to finish, aborting those
 /// still open at [`Limits::drain_limit`] (see the module docs). Accept errors never end it: one about a single connection is
@@ -259,6 +283,32 @@ mod tests {
                 drain_limit: Duration::from_secs(6),
             },
             "the README, SECURITY.md and docs/operations.md state these"
+        );
+    }
+
+    #[test]
+    fn the_limits_are_described_in_one_line_for_the_banner_and_garmr_check() {
+        // Arrange
+        let custom = Limits {
+            header_read_timeout: Duration::from_millis(2_500),
+            max_connections: 64,
+            ..Limits::default()
+        };
+
+        // Act
+        let default = describe(&Limits::default(), BODY_DEADLINE);
+        let custom = describe(&custom, Duration::from_secs(120));
+
+        // Assert
+        assert_eq!(
+            default,
+            "HTTP/1.1 only; headers within 10 s; at most 512 connections per listener; \
+             request bodies within 60 s on the gateway's routes"
+        );
+        assert_eq!(
+            custom,
+            "HTTP/1.1 only; headers within 2500 ms; at most 64 connections per listener; \
+             request bodies within 120 s on the gateway's routes"
         );
     }
 
