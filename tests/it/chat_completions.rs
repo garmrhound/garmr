@@ -320,6 +320,45 @@ async fn a_bad_field_is_a_400_naming_it_in_param() {
 }
 
 #[tokio::test]
+async fn serde_json_s_reserved_key_is_a_400_that_never_goes_upstream() {
+    // Arrange: since serde_json 1.0.157 (RUSTSEC-2026-0649) no raw value may
+    // hold its private key as an object's first key. The facts skip values
+    // unread, so the rewrite, after admission, is where it shows: for a
+    // stream to an `inject` provider and for any request to a config-priced
+    // one.
+    let key = "$serde_json::private::RawValue";
+    let openai = untouched().await;
+    let ollama = untouched().await;
+    let providers = providers(&openai.uri(), &ollama.uri());
+    let to_openai = app(Arc::clone(&providers), strict(&providers, "openai"));
+    let to_ollama = app(Arc::clone(&providers), strict(&providers, "ollama"));
+    let streamed = astra(json!({"stream": true, "tools": [{"type": "function",
+        "function": {"name": "f", "parameters": {key: "x"}}}]}));
+    let capped = json!({"model": OLLAMA_MODEL, "x": {key: "not json"},
+        "messages": [{"role": "user", "content": "hi"}]});
+
+    for ((app, sink), body) in [(to_openai, streamed), (to_ollama, capped)] {
+        // Act
+        let response = app.oneshot(chat(&body)).await.unwrap();
+
+        // Assert: the client's error, with static text, and the hold released.
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST, "{body}");
+        assert_eq!(response.headers()["x-garmr-reason"], "invalid_request");
+        let error: Value = serde_json::from_str(&text(response).await).unwrap();
+        assert_eq!(error["error"]["type"], "invalid_request_error");
+        assert_eq!(
+            error["error"]["message"],
+            "invalid request: the request body holds a reserved JSON key"
+        );
+        let records = sink.reports();
+        assert_eq!(records.len(), 1);
+        let settled = budget_spend(&records[0]).expect("settled");
+        assert_eq!(settled.outcome, SettleOutcome::NotSent);
+        assert_eq!(settled.amount, Micros::ZERO);
+    }
+}
+
+#[tokio::test]
 async fn missing_or_invalid_auth_is_a_401_in_openai_s_shape() {
     // Arrange
     let openai = untouched().await;

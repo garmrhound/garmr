@@ -734,3 +734,62 @@ fn the_serde_json_deep_input_advisory_never_reaches_the_facts() {
         ]
     );
 }
+
+#[test]
+fn facts_aimed_at_an_alias_target_change_only_the_model() {
+    // Arrange
+    let sent = ok(r#"{"model":"chat","max_tokens":7,"n":2,"stream":true}"#);
+
+    // Act
+    let aimed = sent.aimed_at("llama3.1:latest");
+
+    // Assert: the target is the exact name and the label; every other fact
+    // is the client's.
+    let model = aimed.model().expect("a model");
+    assert_eq!(model.exact(), Some("llama3.1:latest"));
+    assert_eq!(model.label(), "llama3.1:latest");
+    assert_eq!(aimed.max_tokens(), Some(7));
+    assert_eq!(aimed.n(), 2);
+    assert!(aimed.stream());
+    assert_eq!(aimed.stream_options(), sent.stream_options());
+}
+
+#[test]
+fn the_deep_input_advisory_s_own_shape_never_reaches_the_facts() {
+    // Arrange: RUSTSEC-2026-0650's shape (the reserved key chained through
+    // strings, which restarted serde_json's 128-level limit when building
+    // a `Value`), 12 links, in each place a client controls.
+    let chain = crate::provider::json::reserved_key_chain(12);
+    let bodies = [
+        ("the whole body", chain.clone()),
+        (
+            "an unknown field",
+            format!(r#"{{"model":"m","x":{chain}}}"#),
+        ),
+        (
+            "message content",
+            format!(r#"{{"model":"m","messages":[{{"role":"user","content":{chain}}}]}}"#),
+        ),
+        (
+            "stream_options",
+            format!(r#"{{"model":"m","stream":true,"stream_options":{chain}}}"#),
+        ),
+    ];
+
+    // Act
+    let outcomes: Vec<_> = bodies
+        .iter()
+        .map(|(at, body)| (*at, parse(body).map(|_| ())))
+        .collect();
+
+    // Assert: each answered without following a link.
+    assert_eq!(
+        outcomes,
+        [
+            ("the whole body", Err(ChatFactsError::NotJson)),
+            ("an unknown field", Ok(())),
+            ("message content", Ok(())),
+            ("stream_options", Err(ChatFactsError::StreamOptions)),
+        ]
+    );
+}

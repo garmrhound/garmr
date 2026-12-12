@@ -29,7 +29,7 @@ use crate::{
         headers::{Cost, cost_headers},
         settle::budget_spend,
     },
-    error::{ErrorShape, GatewayError},
+    error::{ErrorShape, GatewayError, ReasonCode},
     identity::Identity,
     request_id::RequestId,
     usage::{StreamOutcome, Usage},
@@ -38,6 +38,29 @@ use crate::{
 pub mod outbox;
 
 use outbox::{Completed, Consumer, RequestKind};
+
+/// One phase's decision as the record carries it (5a slice 5): owned, so
+/// it outlives the request for `GET /admin/v1/requests/{id}`. Never request
+/// or response text: the phase and outcome are fixed names, the provider
+/// and alias are the operator's configured names, the reason a
+/// [`ReasonCode`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DecisionRow {
+    /// The phase's name (`proxy::context::Phase::as_str`).
+    pub phase: &'static str,
+    /// What it decided (`proxy::context::Outcome::as_str`).
+    pub outcome: &'static str,
+    /// The provider's slug, once the request had one.
+    pub provider: Option<String>,
+    /// Why the request ended here, or why a send failed.
+    pub reason: Option<ReasonCode>,
+    /// The provider's status, once it answered.
+    pub status: Option<u16>,
+    /// The `[aliases]` name the request used, on the route's row.
+    pub alias: Option<String>,
+    /// When the phase decided.
+    pub at: time::UtcDateTime,
+}
 
 /// How a response body ended.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -102,8 +125,12 @@ pub struct UsageRecord {
     /// The slug of the provider the request was routed to; `None` if it
     /// never got that far (an unreadable body, an unrouted model).
     pub provider: Option<String>,
-    /// Model named in the request body (client-supplied, at most 128 bytes).
+    /// Model named in the request body (client-supplied, at most 128 bytes),
+    /// or, when that name was an `[aliases]` entry, the target's model.
     pub model: Option<String>,
+    /// The `[aliases]` name the request sent, as the operator configured
+    /// it; `None` when the name sent was no alias.
+    pub alias: Option<String>,
     /// Model Anthropic reports in its response; the one that is priced.
     pub response_model: Option<String>,
     /// Status sent to the client; `None` if it left before any response.
@@ -128,6 +155,8 @@ pub struct UsageRecord {
     /// `invalid` if the header was malformed, `None` if Anthropic never
     /// answered.
     pub upstream_request_id: Option<String>,
+    /// Each phase's decision, in the order the phases ran.
+    pub decisions: Vec<DecisionRow>,
 }
 
 /// Where usage records go: a log line today, budget accounting in M2.
@@ -161,6 +190,7 @@ macro_rules! log_usage_record {
             key_label = record.identity.key_label.as_str(),
             provider = record.provider.as_deref(),
             model = record.model.as_deref(),
+            alias = record.alias.as_deref(),
             response_model = record.response_model.as_deref(),
             status = record.status.map(|status| status.as_u16()),
             upstream_status = record.upstream_status.map(|status| status.as_u16()),
@@ -230,6 +260,7 @@ struct Draft {
     identity: Arc<Identity>,
     provider: Option<String>,
     model: Option<String>,
+    alias: Option<String>,
     /// How [`UsageRecorder::fail`] renders its error.
     shape: ErrorShape,
     start: Instant,
@@ -237,6 +268,7 @@ struct Draft {
     sent_upstream: bool,
     admission: Option<Admission>,
     upstream_request_id: Option<String>,
+    decisions: Vec<DecisionRow>,
 }
 
 impl UsageRecorder {
@@ -249,12 +281,21 @@ impl UsageRecorder {
                 identity,
                 provider: None,
                 model: None,
+                alias: None,
                 shape: ErrorShape::Anthropic,
                 start: Instant::now(),
                 sent_upstream: false,
                 admission: None,
                 upstream_request_id: None,
+                decisions: Vec::new(),
             }),
+        }
+    }
+
+    /// Adds one phase's decision to the record, after the ones before it.
+    pub fn decided(&mut self, row: DecisionRow) {
+        if let Some(draft) = self.draft.as_mut() {
+            draft.decisions.push(row);
         }
     }
 
@@ -284,6 +325,15 @@ impl UsageRecorder {
         self
     }
 
+    /// The `[aliases]` name the request sent.
+    #[must_use]
+    pub fn with_alias(mut self, alias: &str) -> Self {
+        if let Some(draft) = self.draft.as_mut() {
+            draft.alias = Some(alias.to_owned());
+        }
+        self
+    }
+
     /// The request's budget ticket, which the record carries to settlement.
     #[must_use]
     pub fn with_admission(mut self, admission: Admission) -> Self {
@@ -292,6 +342,46 @@ impl UsageRecorder {
             draft.admission = Some(admission);
         }
         self
+    }
+
+    /// Whether the ticket can settle the request if alias target `index`
+    /// answers it ([`Self::fall_back`] would succeed).
+    #[must_use]
+    pub fn can_fall_back(&self, index: usize) -> bool {
+        self.draft
+            .as_ref()
+            .and_then(|draft| draft.admission.as_ref())
+            .is_some_and(|admission| admission.fallbacks.len() > index)
+    }
+
+    /// The request goes to an alias's later target instead, the target
+    /// before it having failed before the first byte (5a slice 5, part
+    /// 3c): the record names `provider` and `model` from here on, and the
+    /// ticket settles by that target's book ([`Admission::fall_back`],
+    /// `index` 0 being the target after the first). Returns false, and
+    /// changes nothing, when there is no ticket or it can't price that
+    /// target: the request must then not be sent there.
+    pub fn fall_back(&mut self, index: usize, provider: &str, model: Option<String>) -> bool {
+        let Some(draft) = self.draft.as_mut() else {
+            return false;
+        };
+        let Some(ticket) = draft
+            .admission
+            .as_ref()
+            .and_then(|admission| admission.fall_back(index))
+        else {
+            return false;
+        };
+        draft.admission = Some(ticket);
+        draft.provider = Some(provider.to_owned());
+        draft.model = model;
+        draft.upstream_request_id = None;
+        // Every attempt that falls back was either never delivered or
+        // answered with an error status (which settles at $0): until the
+        // next is sent, nothing may have been generated, so a client who
+        // leaves now owes nothing.
+        draft.sent_upstream = false;
+        true
     }
 
     /// Anthropic's `request-id`, once it has answered.
@@ -460,6 +550,7 @@ impl Draft {
             identity: self.identity,
             provider: self.provider,
             model: self.model,
+            alias: self.alias,
             status,
             upstream_status,
             stream: body.as_ref().is_some_and(|body| body.stream),
@@ -471,6 +562,7 @@ impl Draft {
             latency: self.start.elapsed(),
             admission: self.admission,
             upstream_request_id: self.upstream_request_id,
+            decisions: self.decisions,
         };
         (self.sink, record)
     }
@@ -576,6 +668,42 @@ mod tests {
     }
 
     #[test]
+    fn a_request_moved_to_a_later_alias_target_names_it_and_owes_nothing_until_sent_again() {
+        // Arrange: a ticket with one later target, sent to the first.
+        let sink = Arc::new(Recorder::default());
+        let later = crate::budget::Fallback {
+            estimate: crate::budget::test_support::admission().estimate,
+            estimated_cost: crate::money::Micros::new(7),
+            model_listed: true,
+            prices: crate::budget::test_support::admission().prices,
+        };
+        let ticket = Admission {
+            fallbacks: vec![later],
+            ..crate::budget::test_support::admission()
+        };
+        let mut recorder = recorder_into(&sink)
+            .with_provider("vllm")
+            .with_admission(ticket)
+            .sent_upstream();
+
+        // Act: it falls back, then the client leaves before the next send.
+        let beyond = recorder.can_fall_back(1);
+        let moved = recorder.fall_back(0, "openai", Some("gpt-6-astra".to_owned()));
+        drop(recorder);
+
+        // Assert
+        assert!(moved && !beyond);
+        let record = sink.0.lock().unwrap().remove(0);
+        assert_eq!(record.provider.as_deref(), Some("openai"));
+        assert_eq!(record.model.as_deref(), Some("gpt-6-astra"));
+        assert!(!record.usage_uncertain, "nothing delivered was pending");
+        assert_eq!(
+            record.admission.map(|ticket| ticket.estimated_cost),
+            Some(crate::money::Micros::new(7))
+        );
+    }
+
+    #[test]
     fn fail_writes_one_record_with_the_error_status() {
         let sink = Arc::new(Recorder::default());
 
@@ -656,6 +784,7 @@ mod tests {
             identity: alice(),
             provider: Some("anthropic".to_string()),
             model: Some("claude-sonnet-5-5".to_string()),
+            alias: None,
             response_model: Some("claude-sonnet-5-5-20261001".to_string()),
             status: Some(StatusCode::OK),
             upstream_status: Some(StatusCode::OK),
@@ -681,7 +810,26 @@ mod tests {
             latency: Duration::from_millis(1234),
             admission: None,
             upstream_request_id: Some("req_011CUpstream".to_string()),
+            decisions: Vec::new(),
         }
+    }
+
+    #[test]
+    fn the_log_line_names_the_alias_sent_and_leaves_it_out_otherwise() {
+        // Arrange
+        let aliased = UsageRecord {
+            alias: Some("chat".to_string()),
+            ..complete_record()
+        };
+
+        // Act
+        let (with_alias, _) = log_as_json(aliased);
+        let (without, _) = log_as_json(complete_record());
+
+        // Assert
+        assert_eq!(with_alias["fields"]["alias"], "chat");
+        assert_eq!(with_alias["fields"]["model"], "claude-sonnet-5-5");
+        assert!(without["fields"].get("alias").is_none());
     }
 
     #[test]

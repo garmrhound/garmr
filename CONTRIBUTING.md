@@ -69,6 +69,8 @@ cargo deny check
 scripts/check-dco.sh main HEAD                # every commit signed off
 scripts/first-run.sh                          # the README quickstart from a fresh clone (needs Docker)
 scripts/readme-stub.sh                        # then the README's "Try it without a key" block, against the image it built
+scripts/first-run.sh --release                # the README's release image, pulled with no login (needs Docker)
+scripts/first-run.sh --release-binary         # the README's release binary, downloaded and checked (x86_64 Linux)
 ```
 
 - On Windows, the build needs Microsoft's C++ build tools (Visual Studio Build Tools, with "Desktop development with C++"): a `link.exe` error means they are missing. Building under WSL2 works too. CI runs on Linux only.
@@ -77,7 +79,7 @@ scripts/readme-stub.sh                        # then the README's "Try it withou
 - A draft pull request runs no Rust checks. Marking it ready for review starts the full run.
 - `DATABASE_URL` comes from `.cargo/config.toml` for local runs, or from the environment.
 - If you changed a diagram in `docs/`, run `scripts/check-diagrams.sh`. It needs Node, and the first run downloads Chromium. In a sequence diagram, a `;` in message text ends the statement, so use `,`.
-- Changed `scripts/check-dco.sh`? Run `scripts/check-dco-test.sh`. Changed `scripts/ci-changes.sh`, which decides which CI jobs run? Run `scripts/ci-changes-test.sh`. Changed the README check in `scripts/first-run.sh`? Run `scripts/first-run-test.sh`. Changed the one in `scripts/readme-stub.sh`? Run `scripts/readme-stub-test.sh`.
+- Changed `scripts/check-dco.sh`? Run `scripts/check-dco-test.sh`. Changed `scripts/ci-changes.sh`, which decides which CI jobs run? Run `scripts/ci-changes-test.sh`. Changed the README check in `scripts/first-run.sh`? Run `scripts/first-run-test.sh`. Changed the one in `scripts/readme-stub.sh`? Run `scripts/readme-stub-test.sh`. Changed `scripts/bench/pairs.sh` or `scripts/bench/compare.py`? Run `scripts/bench/compare-test.sh`.
 
 Other commands you may want:
 
@@ -90,7 +92,7 @@ docker build -t garmr .                       # the container image
 
 Two scripts measure Garmr against `scripts/stub-upstream.py`, with no real API and no cost. They are not part of the test suite or CI, and you don't need to run them to contribute. They can help when you change the request path, metering, pricing or settlement; if you run one, you can say what it showed in the pull request.
 
-- `scripts/bench/run.sh` measures the latency Garmr adds ([benchmarks](docs/benchmarks.md)).
+- `scripts/bench/run.sh` measures the latency Garmr adds ([benchmarks](docs/benchmarks.md)). `scripts/bench/pairs.sh` and `scripts/bench/compare.py` compare two commits with it.
 - `AUDIT_DOC= scripts/audit/run.sh` measures overshoot at a cap and cost accuracy ([gateway audit](docs/audit.md)). It needs Python 3.11 or later. Without `AUDIT_DOC=` it rewrites `docs/audit.md` with your machine's results: the maintainer commits regenerated results, so leave that file out of your pull request. It exits 2 if an acceptance criterion is not met; the published results meet every one (see the audit's [findings](docs/audit.md#findings)).
 
 Both need the compose Postgres, `python3`, `psql` and `cargo`.

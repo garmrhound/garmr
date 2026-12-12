@@ -9,7 +9,7 @@ use axum::{
     http::{Request, StatusCode, header},
 };
 use common::{
-    ALICE_KEY,
+    ALICE_KEY, RefusingUpstream,
     gate::{FakeGate, allow_all},
     gateway_with_gate,
 };
@@ -253,11 +253,12 @@ async fn the_ticket_reaches_the_record_when_anthropic_fails() {
         .respond_with(ResponseTemplate::new(529).insert_header("request-id", "req bad id"))
         .mount(&failing)
         .await;
-    let closed = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    let unreachable = format!("http://{}", closed.local_addr().unwrap());
-    drop(closed);
+    let refusing = RefusingUpstream::bind();
 
-    for (base_url, expected_id) in [(failing.uri(), Some("invalid")), (unreachable, None)] {
+    for (base_url, expected_id) in [
+        (failing.uri(), Some("invalid")),
+        (refusing.url().to_owned(), None),
+    ] {
         let (app, sink) = gateway_with_gate(&base_url, allow_all());
 
         // Act

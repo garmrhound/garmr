@@ -1,0 +1,12 @@
+== building garmr (release)
+== starting the stub upstream
+== durable, loose
+== machine
+cpu:  Intel(R) Xeon(R) Processor @ 2.30GHz, 2 cores, Linux 6.18.44-fc-v1478
+garmr: 0.1.0, commit 6ed907e4ede8
+load averages before: 0.12, 0.28, 0.58
+load averages after:  0.51, 0.36, 0.60
+== results (/tmp/claude-0/bisect/B/base-01.jsonl)
+| run | format | stub p50 / p99 | gateway p50 / p99 | overhead p50 / p99 | failed | target p99 | met |
+|---|---|---|---|---|---|---|---|
+| durable/loose | messages | 0.57 / 1.90 | 1.48 / 5.11 | 0.90 / 3.21 | 0 | < 10 | yes |

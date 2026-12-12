@@ -62,6 +62,11 @@ catalog = "anthropic"
 # [database]
 # max_connections = 16
 # migrate_on_start = true
+# Store each request's per-phase decisions for the admin API's lookup,
+# GET /admin/v1/requests/{id}, for this many days (needs [admin]). Off (0)
+# by default: storing costs some latency (docs/benchmarks.md). 7 is a good
+# start, 90 the most.
+# decision_retention_days = 7
 
 # The admin API (needs a database and GARMR_ADMIN_TOKEN, 32+ bytes). Its own
 # port, never the gateway's.

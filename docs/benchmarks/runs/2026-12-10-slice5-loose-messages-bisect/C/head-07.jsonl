@@ -1,0 +1,1 @@
+{"label": "durable/loose", "format": "messages", "requests_per_side": 3000, "concurrency": 4, "rounds": 3, "failures": 0, "wall_seconds": 1.83, "direct_ms": {"p50": 0.624, "p90": 1.312, "p99": 2.375}, "gateway_ms": {"p50": 1.465, "p90": 2.892, "p99": 4.304}, "overhead_ms": {"p50": 0.841, "p90": 1.579, "p99": 1.929}}

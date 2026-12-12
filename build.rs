@@ -28,19 +28,35 @@ fn main() {
 fn git_commit() -> Option<String> {
     // HEAD changes on a checkout; the branch's ref (loose or packed) on a
     // commit. Only existing paths: a missing one would rerun every build.
-    let branch = git(&["symbolic-ref", "-q", "HEAD"]);
-    let watched = ["HEAD", "packed-refs"]
-        .into_iter()
-        .map(str::to_owned)
-        .chain(branch);
-    for name in watched {
-        if let Some(path) = git(&["rev-parse", "--git-path", &name])
+    for name in ["HEAD", "packed-refs"] {
+        if let Some(path) = git(&["rev-parse", "--git-path", name])
             && Path::new(&path).exists()
         {
             println!("cargo:rerun-if-changed={path}");
         }
     }
+    // The branch's loose ref is missing while it is packed, and the next
+    // commit writes it: watch it, or the nearest directory above it under
+    // `refs`, so that commit reruns this script (a stale stamp otherwise).
+    if let Some(branch) = git(&["symbolic-ref", "-q", "HEAD"])
+        && let Some(path) = git(&["rev-parse", "--git-path", &branch])
+        && let Some(refs) = git(&["rev-parse", "--git-path", "refs"])
+        && let Some(target) = watch_target(Path::new(&path), Path::new(&refs))
+    {
+        println!("cargo:rerun-if-changed={}", target.display());
+    }
     git(&["rev-parse", "--verify", "HEAD"])
+}
+
+/// What to watch for a ref file at `path` that may not exist yet: the file
+/// itself, else its nearest existing directory still under `refs` (Cargo
+/// rescans a watched directory, so the file's creation there counts as a
+/// change). `None` if nothing under `refs` exists: never a directory above
+/// it, whose rescan would take in all of git's objects.
+pub(crate) fn watch_target<'a>(path: &'a Path, refs: &Path) -> Option<&'a Path> {
+    path.ancestors()
+        .take_while(|dir| dir.starts_with(refs))
+        .find(|dir| dir.exists())
 }
 
 fn git(args: &[&str]) -> Option<String> {

@@ -237,6 +237,36 @@ fn summary(decisions: &[serde_json::Value]) -> Vec<serde_json::Value> {
         .collect()
 }
 
+/// The record's decisions in [`summary`]'s shape, so the two compare.
+fn rows(record: &UsageRecord) -> Vec<serde_json::Value> {
+    record
+        .decisions
+        .iter()
+        .map(|row| {
+            json!([
+                row.phase,
+                row.outcome,
+                row.provider,
+                row.reason.map(|reason| reason.as_str()),
+                row.status,
+            ])
+        })
+        .collect()
+}
+
+/// The record carries exactly the decisions the log wrote, in order and
+/// in time order (5a slice 5: what the decision store keeps).
+fn assert_record_matches_log(record: &UsageRecord, captured: &Captured) {
+    assert_eq!(rows(record), summary(&captured.decisions()));
+    assert!(
+        record
+            .decisions
+            .windows(2)
+            .all(|pair| pair[0].at <= pair[1].at),
+        "in time order"
+    );
+}
+
 #[tokio::test]
 async fn each_phase_of_an_answered_request_writes_its_decision_in_the_request_span() {
     // Arrange: a config-priced provider that answers, and a prompt marker
@@ -249,7 +279,7 @@ async fn each_phase_of_an_answered_request_writes_its_decision_in_the_request_sp
     .await;
     let providers = openai::providers("http://127.0.0.1:9", &ollama.uri());
     let gate = openai::allow_all_for(&providers, "ollama");
-    let (app, _) = openai::app(providers, gate);
+    let (app, sink) = openai::app(providers, gate);
     let body = json!({
         "model": OLLAMA_MODEL,
         "messages": [{"role": "user", "content": marker}],
@@ -283,13 +313,19 @@ async fn each_phase_of_an_answered_request_writes_its_decision_in_the_request_sp
         !captured.text().contains(marker),
         "no prompt in any log line"
     );
+    let record = only_record(&sink);
+    assert_record_matches_log(&record, &captured);
+    assert!(
+        !format!("{:?}", record.decisions).contains(marker),
+        "no prompt in the record's decisions"
+    );
 }
 
 #[tokio::test]
 async fn a_chat_model_nothing_routes_records_the_route_phase_refusing_it() {
     // Arrange
     let providers = openai::providers("http://127.0.0.1:9", "http://127.0.0.1:9");
-    let (app, _) = app(providers);
+    let (app, sink) = app(providers);
     let body = json!({"model": "claude-sonnet-5-5", "messages": []});
     let captured = Captured::default();
     let _guard = tracing::subscriber::set_default(captured.subscriber());
@@ -307,13 +343,14 @@ async fn a_chat_model_nothing_routes_records_the_route_phase_refusing_it() {
             json!(["route", "refused", null, "model_not_found", null]),
         ]
     );
+    assert_record_matches_log(&only_record(&sink), &captured);
 }
 
 #[tokio::test]
 async fn a_bad_messages_body_records_the_read_phase_refusing_it_with_the_clients_reason() {
     // Arrange
     let providers = openai::providers("http://127.0.0.1:9", "http://127.0.0.1:9");
-    let (app, _) = app(providers);
+    let (app, sink) = app(providers);
     let captured = Captured::default();
     let _guard = tracing::subscriber::set_default(captured.subscriber());
 
@@ -327,6 +364,7 @@ async fn a_bad_messages_body_records_the_read_phase_refusing_it_with_the_clients
         summary(&captured.decisions()),
         [json!(["read", "refused", "anthropic", reason, null])]
     );
+    assert_record_matches_log(&only_record(&sink), &captured);
 }
 
 #[tokio::test]
@@ -337,7 +375,7 @@ async fn a_budget_refusal_records_the_admit_phase_refusing_it() {
         scope: BudgetScope::Developer,
         period: Period::Daily,
     });
-    let (app, _) = openai::app(providers, gate);
+    let (app, sink) = openai::app(providers, gate);
     let body = json!({"model": OLLAMA_MODEL, "messages": []});
     let captured = Captured::default();
     let _guard = tracing::subscriber::set_default(captured.subscriber());
@@ -362,6 +400,7 @@ async fn a_budget_refusal_records_the_admit_phase_refusing_it() {
         decisions.iter().all(|decision| decision[0] != "send"),
         "nothing was sent: {decisions:?}"
     );
+    assert_record_matches_log(&only_record(&sink), &captured);
 }
 
 #[tokio::test]
@@ -370,7 +409,7 @@ async fn an_operator_key_the_provider_rejects_records_the_send_phase_failing_wit
     let ollama = openai::openai_answering(ResponseTemplate::new(401)).await;
     let providers = openai::providers("http://127.0.0.1:9", &ollama.uri());
     let gate = openai::allow_all_for(&providers, "ollama");
-    let (app, _) = openai::app(providers, gate);
+    let (app, sink) = openai::app(providers, gate);
     let body = json!({"model": OLLAMA_MODEL, "messages": []});
     let captured = Captured::default();
     let _guard = tracing::subscriber::set_default(captured.subscriber());
@@ -386,4 +425,5 @@ async fn an_operator_key_the_provider_rejects_records_the_send_phase_failing_wit
         decisions.last(),
         Some(&json!(["send", "failed", "ollama", reason, 401]))
     );
+    assert_record_matches_log(&only_record(&sink), &captured);
 }

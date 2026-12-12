@@ -181,9 +181,17 @@ pub fn build_app(state: AppState) -> Router {
     let anthropic_shaped = Router::new()
         .route("/v1/messages", post(proxy::messages))
         .route("/garmr/v1/budget", get(my_budget::my_budget))
+        .route(
+            "/garmr/v1/estimate/messages",
+            post(proxy::estimate_messages),
+        )
         .route_layer(from_fn_with_state(state.clone(), auth::require_identity));
     let openai_shaped = Router::new()
         .route("/v1/chat/completions", post(proxy::chat_completions))
+        .route(
+            "/garmr/v1/estimate/chat/completions",
+            post(proxy::estimate_chat_completions),
+        )
         .route_layer(from_fn_with_state(
             state.clone(),
             auth::require_identity_openai,

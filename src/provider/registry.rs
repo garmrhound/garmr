@@ -28,7 +28,7 @@ use super::{
     upstream::is_cleartext_remote,
 };
 use crate::{
-    config::{ModelConfig, ProviderConfig, UpstreamConfig},
+    config::{AliasConfig, ModelConfig, ProviderConfig, UpstreamConfig},
     model_name::{self, NameMatch},
     pricing::{Catalog, CatalogError, Catalogs, ConfiguredPrice},
 };
@@ -226,6 +226,13 @@ pub enum ProvidersError {
         #[source]
         source: CatalogError,
     },
+    /// An `[aliases]` entry the catalogs refuse. `alias` is a name the
+    /// config has already checked holds only model-name characters.
+    #[error("[aliases] {alias}: {problem}")]
+    Alias {
+        alias: String,
+        problem: &'static str,
+    },
 }
 
 /// `config`'s base prices: its built-in catalog under its own slug, or its
@@ -280,6 +287,14 @@ pub struct Routed<'a> {
     pub forwarded: bool,
 }
 
+/// One target of a model alias: the provider to try and the model to ask
+/// it for, exactly as that provider lists it.
+#[derive(Clone, Copy)]
+pub struct Candidate<'a> {
+    pub provider: &'a Provider,
+    pub model: &'a str,
+}
+
 /// Every provider the gateway can send to.
 pub struct Providers {
     anthropic: Option<Provider>,
@@ -291,6 +306,9 @@ pub struct Providers {
     ollama: HashMap<String, usize>,
     /// The index in `others` of the provider that takes unlisted models.
     forward: Option<usize>,
+    /// `[aliases]`: each name's targets, in order, as (index in `others`,
+    /// model).
+    aliases: BTreeMap<String, Vec<(usize, String)>>,
 }
 
 impl Providers {
@@ -305,6 +323,7 @@ impl Providers {
             openai_chat: HashMap::new(),
             ollama: HashMap::new(),
             forward: None,
+            aliases: BTreeMap::new(),
         })
     }
 
@@ -351,7 +370,78 @@ impl Providers {
             openai_chat,
             ollama,
             forward,
+            aliases: BTreeMap::new(),
         })
+    }
+
+    /// These providers serving `aliases` too (the config's `[aliases]`,
+    /// already checked there for shape and slugs).
+    ///
+    /// # Errors
+    /// An alias reuses a name a provider lists (a client could no longer
+    /// tell which it reaches), or a target's model is not one its provider
+    /// lists: exactly, as a dated snapshot of a catalog model, or as a name
+    /// an `ollama` provider's server resolves to a listed model. A model
+    /// that would only be forwarded is refused too: nothing prices it, and
+    /// an alias is a promise of the operator's choice of provider and
+    /// price.
+    pub fn with_aliases(mut self, aliases: &[AliasConfig]) -> Result<Self, ProvidersError> {
+        let mut resolved = BTreeMap::new();
+        for alias in aliases {
+            let fail = |problem| ProvidersError::Alias {
+                alias: alias.name.clone(),
+                problem,
+            };
+            if self
+                .route_chat(&alias.name)
+                .is_some_and(|routed| !routed.forwarded)
+            {
+                return Err(fail("an alias can't reuse a name a provider lists"));
+            }
+            let mut targets = Vec::with_capacity(alias.targets.len());
+            for target in &alias.targets {
+                let index = self
+                    .route_chat(&target.model)
+                    .filter(|routed| !routed.forwarded && routed.provider.slug == target.provider)
+                    .and_then(|_| self.others.iter().position(|p| p.slug == target.provider))
+                    .ok_or_else(|| fail("a target's model is not one its provider lists"))?;
+                targets.push((index, target.model.clone()));
+            }
+            resolved.insert(alias.name.clone(), targets);
+        }
+        self.aliases = resolved;
+        Ok(self)
+    }
+
+    /// The targets of the alias `name`, in the order to try them, or `None`
+    /// when `name` is no alias. Check this before [`Self::route_chat`]: an
+    /// alias never shadows a listed name (refused at load), but it does
+    /// take precedence over forwarding.
+    #[must_use]
+    pub fn alias(&self, name: &str) -> Option<Vec<Candidate<'_>>> {
+        self.alias_entry(name).map(|(_, targets)| targets)
+    }
+
+    /// [`Self::alias`], with the alias's own name as the registry holds it,
+    /// so a caller can keep it for as long as the registry lives.
+    #[must_use]
+    pub fn alias_entry(&self, name: &str) -> Option<(&str, Vec<Candidate<'_>>)> {
+        let (name, targets) = self.aliases.get_key_value(name)?;
+        let targets = targets
+            .iter()
+            .map(|(index, model)| {
+                self.others.get(*index).map(|provider| Candidate {
+                    provider,
+                    model: model.as_str(),
+                })
+            })
+            .collect::<Option<Vec<_>>>()?;
+        Some((name.as_str(), targets))
+    }
+
+    /// Every alias name, sorted.
+    pub fn alias_names(&self) -> impl Iterator<Item = &str> {
+        self.aliases.keys().map(String::as_str)
     }
 
     /// The provider behind `/v1/messages`, if configured.
@@ -553,3 +643,7 @@ mod forward_tests;
 #[cfg(test)]
 #[path = "ollama_tests.rs"]
 mod ollama_tests;
+
+#[cfg(test)]
+#[path = "alias_tests.rs"]
+mod alias_tests;

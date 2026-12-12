@@ -6,6 +6,10 @@
 # The compose stack's config holds no secrets.
 !/config/gateway.compose.toml
 .env
+# Files the README's quick start writes in the clone's root.
+/garmr.toml
+/garmr.toml.bak
+/stub.toml
 # Personal notes that must never be published (identity, employer, legal).
 /.claude/private/
 # Editor swap files.
@@ -21,3 +25,6 @@ sa-key*.json
 application_default_credentials.json
 /.claude/settings.local.json
 /.claude/worktrees/
+
+# Python wheels (tools such as zizmor installed by hand): never commit one
+*.whl

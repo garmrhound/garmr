@@ -288,6 +288,7 @@ mod tests {
             identity: Arc::new(alice()),
             provider: Some("anthropic".into()),
             model: Some("claude-sonnet-5-5".into()),
+            alias: None,
             response_model: Some("claude-sonnet-5-5".into()),
             status: Some(StatusCode::OK),
             upstream_status: Some(StatusCode::OK),
@@ -299,6 +300,7 @@ mod tests {
             latency: Duration::from_millis(5),
             admission: Some(admission()),
             upstream_request_id: Some("req_up".into()),
+            decisions: Vec::new(),
         }
     }
 
@@ -545,6 +547,7 @@ mod tests {
         };
         let record = UsageRecord {
             model: Some("gpt-6-luna".into()),
+            alias: None,
             response_model: Some("gpt-6-luna".into()),
             admission: Some(openai),
             ..completed(Usage {
@@ -581,6 +584,7 @@ mod tests {
         .unwrap();
         let record = UsageRecord {
             model: Some("big".into()),
+            alias: None,
             response_model: Some("big:latest".into()),
             admission: Some(Admission {
                 prices: Arc::new(crate::pricing::PriceBook::new(
@@ -631,6 +635,7 @@ mod tests {
         };
         let complete = UsageRecord {
             model: Some("llama".into()),
+            alias: None,
             response_model: Some("llama".into()),
             admission: Some(ticket),
             ..completed(Usage {

@@ -464,8 +464,10 @@ fn the_glossary_marks_the_reserved_names_as_not_configurable_yet() {
         .matches("reserved, not configurable before milestone 8")
         .count();
 
-    // Assert: the four ADR 0006 names, each marked.
-    assert_eq!(reserved, 4, "{GLOSSARY} marks {reserved} reserved names");
+    // Assert: ADR 0006's two names still reserved (canonical model,
+    // provider location), each marked; model and pinned aliases are
+    // configurable since 5a slice 5.
+    assert_eq!(reserved, 2, "{GLOSSARY} marks {reserved} reserved names");
 }
 
 #[test]

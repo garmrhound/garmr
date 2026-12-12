@@ -364,6 +364,49 @@ async fn admin_routes_with_a_path_parameter_work_on_the_gateway_s_port(pool: PgP
     assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
 }
 
+#[sqlx::test]
+async fn the_decision_lookup_works_on_the_gateway_s_port(pool: PgPool) {
+    // Arrange: one stored decision record, and the admin API mounted on the
+    // gateway's router (5a slice 5's lookup, #71's review LOW 5).
+    let id = "req_garmr_0123456789abcdef0123456789abcdef";
+    let phases = json!([{"phase": "route", "outcome": "routed", "provider": "openai"}]);
+    sqlx::query("INSERT INTO request_decisions (request_id, decisions) VALUES ($1, $2)")
+        .bind(id)
+        .bind(&phases)
+        .execute(&pool)
+        .await
+        .expect("row");
+    let app = mounted(Some(&pool));
+
+    // Act
+    let (held, found) = admin_call(&app, "GET", &format!("/admin/v1/requests/{id}"), None).await;
+    let (missing, not_found) = admin_call(
+        &app,
+        "GET",
+        "/admin/v1/requests/req_garmr_ffffffffffffffffffffffffffffffff",
+        None,
+    )
+    .await;
+    let (gateway_key, refused) = send(
+        &app,
+        request(
+            "GET",
+            &format!("/admin/v1/requests/{id}"),
+            Some(Credential::Bearer(ALICE_KEY)),
+        ),
+    )
+    .await;
+
+    // Assert: the admin API's own answers, and a gateway key opens nothing.
+    assert_eq!(held, StatusCode::OK, "{found}");
+    assert_eq!(found["request_id"], id);
+    assert_eq!(found["decisions"], phases);
+    assert_eq!(missing, StatusCode::NOT_FOUND, "{not_found}");
+    assert_eq!(not_found["error"]["type"], "not_found");
+    assert_eq!(gateway_key, StatusCode::UNAUTHORIZED, "{refused}");
+    assert!(!refused.to_string().contains("decisions"), "{refused}");
+}
+
 #[tokio::test]
 async fn off_by_default_the_gateway_serves_no_admin_or_metrics_paths() {
     // Arrange: the gateway router alone, as `main` serves it by default.

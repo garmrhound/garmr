@@ -18,6 +18,14 @@ lines=(
   "docker build -t garmr ."
   "docker run --rm -p 127.0.0.1:8080:8080 -e ANTHROPIC_API_KEY garmr"
 )
+release=(
+  "docker run --rm -p 127.0.0.1:8080:8080 -e ANTHROPIC_API_KEY ghcr.io/garmrhound/garmr:0.1.0"
+  "curl -fLO https://github.com/garmrhound/garmr/releases/download/v0.1.0/garmr-0.1.0-x86_64-unknown-linux-musl"
+  "curl -fLO https://github.com/garmrhound/garmr/releases/download/v0.1.0/SHA256SUMS"
+  "sha256sum --check --ignore-missing SHA256SUMS"
+  "chmod +x garmr-0.1.0-x86_64-unknown-linux-musl"
+  "./garmr-0.1.0-x86_64-unknown-linux-musl"
+)
 
 # expect <name> <want: pass|fail> <file>
 expect() {
@@ -31,17 +39,26 @@ expect() {
   fi
 }
 
-{ echo "# Title"; echo '```sh'; printf '%s\n' "${lines[@]}"; echo '```'; } > "$work/same.md"
-expect "a README with every quickstart line passes" pass "$work/same.md"
+{ echo "# Title"; echo '```sh'; printf '%s\n' "${lines[@]}" "${release[@]}"; echo '```'; } > "$work/same.md"
+expect "a README with every quickstart and release line passes" pass "$work/same.md"
 
-{ printf '%s\n' "${lines[0]}" "${lines[2]}"; } > "$work/missing.md"
+{ printf '%s\n' "${lines[0]}" "${lines[2]}" "${release[@]}"; } > "$work/missing.md"
 expect "a README missing a line fails" fail "$work/missing.md"
 
-{ printf '%s\n' "${lines[0]}" "docker build -t garmr:latest ." "${lines[2]}"; } > "$work/changed.md"
+{ printf '%s\n' "${lines[0]}" "docker build -t garmr:latest ." "${lines[2]}" "${release[@]}"; } > "$work/changed.md"
 expect "a README with a changed line fails" fail "$work/changed.md"
 
-{ printf '%s\n' "${lines[0]}" "  ${lines[1]}" "${lines[2]}"; } > "$work/indented.md"
+{ printf '%s\n' "${lines[0]}" "  ${lines[1]}" "${lines[2]}" "${release[@]}"; } > "$work/indented.md"
 expect "a line must match whole, not inside another" fail "$work/indented.md"
+
+{ printf '%s\n' "${lines[@]}" "${release[@]:1}"; } > "$work/no-image.md"
+expect "a README missing the release image line fails" fail "$work/no-image.md"
+
+{ printf '%s\n' "${lines[@]}" "${release[0]/0.1.0/latest}" "${release[@]:1}"; } > "$work/latest.md"
+expect "a README whose image tag differs fails" fail "$work/latest.md"
+
+{ printf '%s\n' "${lines[@]}" "${release[@]:0:3}" "${release[@]:4}"; } > "$work/no-check.md"
+expect "a README missing the checksum line fails" fail "$work/no-check.md"
 
 expect "a missing file fails" fail "$work/nope.md"
 expect "this checkout's README passes" pass "$readme"

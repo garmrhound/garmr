@@ -58,6 +58,41 @@ pub(crate) fn is_too_deep(error: &serde_json::Error) -> bool {
     error.to_string().starts_with("recursion limit exceeded")
 }
 
+/// Whether serde_json refused a raw value holding an object whose first
+/// key is its private raw-value key (`$serde_json::private::RawValue`,
+/// [`RESERVED_RAW_VALUE_KEY`]). serde_json 1.0.157 refuses that key at any
+/// depth (RUSTSEC-2026-0649); only a client puts it in a body. Its own
+/// wording, pinned by a test.
+pub(crate) fn is_reserved_raw_value_key(error: &serde_json::Error) -> bool {
+    error
+        .to_string()
+        .starts_with("unsupported nesting of RawValue")
+}
+
+/// serde_json's private raw-value key, which no raw value may hold as an
+/// object's first key.
+#[cfg(test)]
+pub(crate) const RESERVED_RAW_VALUE_KEY: &str = "$serde_json::private::RawValue";
+
+/// A payload in the shape of RUSTSEC-2026-0650 as we understand it:
+/// serde_json's reserved key chained through strings, `links` times, each
+/// link 120 arrays deep, so a `serde_json::Value` built from it before
+/// 1.0.157 restarted its 128-level limit at every link. Neither request
+/// parser nor the rewrite builds a `Value`.
+#[cfg(test)]
+pub(crate) fn reserved_key_chain(links: usize) -> String {
+    let mut inner = "0".to_owned();
+    for _ in 0..links {
+        let quoted = serde_json::to_string(&inner).expect("a string");
+        inner = format!(
+            "{}{{\"{RESERVED_RAW_VALUE_KEY}\":{quoted}}}{}",
+            "[".repeat(120),
+            "]".repeat(120)
+        );
+    }
+    inner
+}
+
 /// A field value. `null` and absence are `None` around it (`Option<Scalar>`).
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) enum Scalar {
@@ -141,6 +176,7 @@ pub(crate) fn read_count(value: &Scalar) -> Option<(u64, bool)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::value::RawValue;
 
     fn scalar(json: &str) -> Option<Scalar> {
         serde_json::from_str(json).unwrap()
@@ -207,6 +243,51 @@ mod tests {
         // Assert: pins the error text the check relies on.
         assert!(is_too_deep(&too_deep), "{too_deep}");
         assert!(!is_too_deep(&broken), "{broken}");
+    }
+
+    #[test]
+    fn the_reserved_key_check_matches_serde_json_wording() {
+        // Arrange: the key as an object's first key, nested, and escaped.
+        let key = RESERVED_RAW_VALUE_KEY;
+        let refused = [
+            format!(r#"{{"{key}":1}}"#),
+            format!(r#"[{{"a":{{"{key}":"x"}}}}]"#),
+            r#"{"\u0024serde_json::private::RawValue":1}"#.to_owned(),
+        ];
+        // Not first, longer, or only a value: accepted.
+        let accepted = [
+            format!(r#"{{"a":1,"{key}":1}}"#),
+            format!(r#"{{"{key}x":1}}"#),
+            format!(r#"["{key}"]"#),
+        ];
+
+        // Act
+        let errors = refused
+            .iter()
+            .map(|json| serde_json::from_str::<&RawValue>(json).unwrap_err());
+        let broken = serde_json::from_str::<&RawValue>("[1,").unwrap_err();
+
+        // Assert: pins the error text the check relies on.
+        for error in errors {
+            assert!(is_reserved_raw_value_key(&error), "{error}");
+        }
+        assert!(!is_reserved_raw_value_key(&broken), "{broken}");
+        for json in &accepted {
+            assert!(serde_json::from_str::<&RawValue>(json).is_ok(), "{json}");
+        }
+    }
+
+    #[test]
+    fn serde_json_refuses_the_deep_input_advisory_s_shape() {
+        // Arrange: 12 links, 1,452 levels in all.
+        let chain = reserved_key_chain(12);
+
+        // Act
+        let value = serde_json::from_str::<serde_json::Value>(&chain).unwrap_err();
+
+        // Assert: 1.0.157 refuses it before following a link; an older
+        // serde_json, which followed them, fails here.
+        assert!(is_reserved_raw_value_key(&value), "{value}");
     }
 
     #[test]

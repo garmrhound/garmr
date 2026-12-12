@@ -88,24 +88,25 @@ expect "code moved into docs/ counts as code" "true false" GITHUB_EVENT_NAME=pul
 merge_pr "$code" src/main.rs
 expect "a draft runs neither" "false false" GITHUB_EVENT_NAME=pull_request DRAFT=true
 
-# Pushes to main.
+# Pushes to main. Every push runs everything, whatever it changed: a
+# push's run can be cancelled before it starts (GitHub keeps one pending run
+# per concurrency group), so a docs-only push can't lean on the run of the
+# push before it (5 December: three merges' runs were cancelled and the
+# docs-only push after them skipped every Rust job).
 git_ checkout -q --detach "$code"
 before="$(git_ rev-parse HEAD)"
 merge_pr "$before" docs/a.md assets/x.svg .claude/plans/p.md
-expect "docs-only push runs the docs scans" "false true" GITHUB_EVENT_NAME=push BEFORE="$before"
+expect "docs-only push runs everything" "true false" GITHUB_EVENT_NAME=push BEFORE="$before"
+# The 5 December case: code merged by an earlier push whose run never
+# finished, then a docs-only push whose before is that code push.
+git_ checkout -q --detach "$before"
+code_push="$(commit src/store.rs)"
+merge_pr "$code_push" docs/plan.md
+expect "docs-only push after an unchecked code push runs everything" "true false" GITHUB_EVENT_NAME=push BEFORE="$code_push"
 merge_pr "$before" docs/a.md Cargo.toml
-expect "push with code runs the Rust jobs" "true false" GITHUB_EVENT_NAME=push BEFORE="$before"
-merge_pr "$before" docs/a.md
-expect "push from an empty before runs everything" "true false" GITHUB_EVENT_NAME=push BEFORE=
-expect "push from an all-zero before runs everything" "true false" GITHUB_EVENT_NAME=push BEFORE=0000000000000000000000000000000000000000
-expect "push from an unknown before runs everything" "true false" GITHUB_EVENT_NAME=push BEFORE=1234567890abcdef1234567890abcdef12345678
-# A force-push: the old tip is not an ancestor of the new one.
-git_ checkout -q --detach "$root"
-gone="$(commit docs/b.md)"
-git_ checkout -q --detach "$code"
-commit docs/c.md > /dev/null
-expect "push whose before is not an ancestor runs everything" "true false" GITHUB_EVENT_NAME=push BEFORE="$gone"
-expect "a draft flag on a push is ignored" "true false" GITHUB_EVENT_NAME=push BEFORE="$gone" DRAFT=true
+expect "push with code runs everything" "true false" GITHUB_EVENT_NAME=push BEFORE="$before"
+expect "push with no before runs everything" "true false" GITHUB_EVENT_NAME=push
+expect "a draft flag on a push is ignored" "true false" GITHUB_EVENT_NAME=push DRAFT=true
 
 # Other events and missing inputs.
 expect "another event runs everything" "true false" GITHUB_EVENT_NAME=workflow_dispatch

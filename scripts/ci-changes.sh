@@ -6,13 +6,15 @@
 #   both false a draft pull request: neither runs until it is ready for review
 #
 # Inputs, from the environment: GITHUB_EVENT_NAME, DRAFT ("true" for a draft
-# pull request), BEFORE (a push's previous tip). Run from the checkout:
-# HEAD is the commit under test (for a pull request, the merge of its head
-# into the base, so HEAD^1 is the base).
+# pull request). Run from the checkout: HEAD is the commit under test (for a
+# pull request, the merge of its head into the base, so HEAD^1 is the base).
 #
-# Anything this can't classify runs everything: an event other than a pull
-# request or a push, a push with no usable BEFORE (empty, all zeros, missing
-# from the clone, or not an ancestor of HEAD), a path git quotes, a file
+# Only a pull request can skip the Rust jobs. A push to main runs everything,
+# whatever it changed: GitHub keeps one pending run per concurrency group, so
+# a push's run can be cancelled before it starts, and a docs-only push judged
+# against the push before it would then leave that push's code unchecked on
+# main. Pushes to main are merges, and few. Anything else this can't
+# classify runs everything too: another event, a path git quotes, a file
 # outside the documentation. A failed diff exits non-zero, which fails `ci`.
 # scripts/ci-changes-test.sh tests it.
 set -euo pipefail
@@ -20,7 +22,6 @@ set -euo pipefail
 out="${GITHUB_OUTPUT:?GITHUB_OUTPUT is not set}"
 event="${GITHUB_EVENT_NAME:?GITHUB_EVENT_NAME is not set}"
 draft="${DRAFT:-false}"
-before="${BEFORE:-}"
 
 emit() {
   echo "Full Rust jobs run: $1; docs scans run: $2"
@@ -41,14 +42,7 @@ case "$event" in
     base="HEAD^1"
     ;;
   push)
-    if [ -n "$before" ] \
-      && ! [[ "$before" =~ ^0+$ ]] \
-      && git cat-file -e "$before^{commit}" 2>/dev/null \
-      && git merge-base --is-ancestor "$before" HEAD; then
-      base="$before"
-    else
-      echo "No usable previous commit for this push: everything runs."
-    fi
+    echo "Push to main: everything runs."
     ;;
   *)
     echo "Event $event: everything runs."

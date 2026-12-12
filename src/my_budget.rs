@@ -21,7 +21,7 @@ use time::OffsetDateTime;
 
 use crate::{
     AppState,
-    budget::{BudgetView, Remaining},
+    budget::{AdmitError, BudgetView, Remaining},
     error::GatewayError,
     identity::Identity,
 };
@@ -45,6 +45,14 @@ pub fn budget_reads_for(connections: u32) -> usize {
 struct MyBudget {
     #[serde(with = "time::serde::rfc3339")]
     as_of: OffsetDateTime,
+    #[serde(flatten)]
+    left: Left,
+}
+
+/// What is left, as `budgets` and `tightest`: this endpoint's fields, and
+/// the pre-flight cost read's (`crate::proxy`), so both say it alike.
+#[derive(Serialize)]
+pub(crate) struct Left {
     budgets: Vec<Budget>,
     tightest: Tightest,
 }
@@ -79,10 +87,9 @@ struct TightestTokens {
     remaining_tokens: u64,
 }
 
-impl MyBudget {
-    fn new(as_of: OffsetDateTime, view: &BudgetView) -> Self {
+impl Left {
+    pub(crate) fn new(view: &BudgetView) -> Self {
         Self {
-            as_of,
             budgets: view.budgets.iter().map(Budget::from).collect(),
             tightest: Tightest {
                 usd: view.tightest_usd().map(|tightest| TightestUsd {
@@ -96,6 +103,15 @@ impl MyBudget {
                     remaining_tokens: tightest.remaining,
                 }),
             },
+        }
+    }
+}
+
+impl MyBudget {
+    fn new(as_of: OffsetDateTime, view: &BudgetView) -> Self {
+        Self {
+            as_of,
+            left: Left::new(view),
         }
     }
 }
@@ -118,15 +134,30 @@ pub async fn my_budget(
     State(state): State<AppState>,
     Extension(identity): Extension<Arc<Identity>>,
 ) -> Response {
+    let now = OffsetDateTime::now_utc();
+    // From memory while the gate can (the resync's fresh copy, or
+    // ephemeral mode): no database connection, so no read limit either.
+    if let Some(read) = state.budget.remaining_in_memory(&identity, now.to_utc()) {
+        return answer(read.map(|read| (OffsetDateTime::from(read.as_of), read.view)));
+    }
     let Ok(_permit) = state.budget_reads.try_acquire() else {
         return GatewayError::BudgetUnavailable.into_response();
     };
-    let now = OffsetDateTime::now_utc();
-    match state.budget.remaining(&identity, now.to_utc()).await {
+    answer(
+        state
+            .budget
+            .remaining(&identity, now.to_utc())
+            .await
+            .map(|view| (now, view)),
+    )
+}
+
+fn answer(read: Result<(OffsetDateTime, BudgetView), AdmitError>) -> Response {
+    match read {
         // Personal: no shared cache may keep it.
-        Ok(view) => (
+        Ok((as_of, view)) => (
             [(CACHE_CONTROL, HeaderValue::from_static("no-store"))],
-            Json(MyBudget::new(now, &view)),
+            Json(MyBudget::new(as_of, &view)),
         )
             .into_response(),
         Err(error) => GatewayError::from(error).into_response(),

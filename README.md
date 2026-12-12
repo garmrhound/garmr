@@ -27,7 +27,31 @@ Matching a real invoice isn't shown yet: the audit compares Garmr with an indepe
 
 ## Quick start
 
-You need Docker, and an Anthropic API key exported as `ANTHROPIC_API_KEY`.
+You need an Anthropic API key exported as `ANTHROPIC_API_KEY`. With no key, [try it without a key](#try-it-without-a-key) against a stub provider instead. Run Garmr one of three ways.
+
+### From a release
+
+The [v0.1.0](https://github.com/garmrhound/garmr/releases/tag/v0.1.0) container image (linux/amd64 and linux/arm64), with Docker and no build:
+
+```sh
+docker run --rm -p 127.0.0.1:8080:8080 -e ANTHROPIC_API_KEY ghcr.io/garmrhound/garmr:0.1.0
+```
+
+Or its static Linux binary, with no Docker (x86_64 here; `aarch64-unknown-linux-musl` for Arm). Check it against `SHA256SUMS` and set the executable bit, which a download loses:
+
+```sh
+curl -fLO https://github.com/garmrhound/garmr/releases/download/v0.1.0/garmr-0.1.0-x86_64-unknown-linux-musl
+curl -fLO https://github.com/garmrhound/garmr/releases/download/v0.1.0/SHA256SUMS
+sha256sum --check --ignore-missing SHA256SUMS
+chmod +x garmr-0.1.0-x86_64-unknown-linux-musl
+./garmr-0.1.0-x86_64-unknown-linux-musl
+```
+
+Both are signed with cosign (keyless); the header of [`release.yml`](.github/workflows/release.yml) lists the commands that verify them.
+
+### From source
+
+This README describes `main`, which may be ahead of the release: the [changelog](CHANGELOG.md)'s Unreleased section lists the difference. With Docker:
 
 ```sh
 git clone https://github.com/garmrhound/garmr && cd garmr
@@ -35,7 +59,11 @@ docker build -t garmr .
 docker run --rm -p 127.0.0.1:8080:8080 -e ANTHROPIC_API_KEY garmr
 ```
 
-The first build takes a few minutes. With no config file and no database, Garmr starts in [ephemeral mode](#without-a-database-ephemeral-mode) and prints a dev key once to stderr, with a $5 daily hard cap. From another terminal, send one request with that key:
+The first build takes a few minutes.
+
+### Send a request
+
+With no config file and no database, Garmr starts in [ephemeral mode](#without-a-database-ephemeral-mode) and prints a dev key once to stderr, with a $5 daily hard cap. From another terminal, send one request with that key:
 
 ```sh
 curl -sS -D - http://127.0.0.1:8080/v1/messages \
@@ -52,7 +80,7 @@ The recording at the top of this page is this same flow, run by [`scripts/demo.s
 
 ### Try it without a key
 
-[`scripts/stub-upstream.py`](scripts/stub-upstream.py) stands in for Anthropic: it answers every request with fixed token counts and calls nothing, so you need no key and nothing is billed. It needs Python 3. Point the `anthropic` provider at it with a config file, start it where Garmr can reach it, and run Garmr with that config. With the image from the quick start:
+[`scripts/stub-upstream.py`](scripts/stub-upstream.py) stands in for Anthropic: it answers every request with fixed token counts and calls nothing, so you need no key and nothing is billed. It needs Python 3. Point the `anthropic` provider at it with a config file, start it where Garmr can reach it, and run Garmr with that config. With the image built [from source](#from-source) (the release image, `ghcr.io/garmrhound/garmr:0.1.0`, works the same in place of `garmr`):
 
 ```sh
 cat > stub.toml <<'EOF'
@@ -85,7 +113,7 @@ python3 scripts/stub-upstream.py --port 8099 &
 GARMR_CONFIG=garmr.toml GARMR_ALLOW_EPHEMERAL=1 ANTHROPIC_API_KEY=stub ./target/release/garmr
 ```
 
-Either way Garmr prints a dev key to stderr; send the request above with it. The cost headers price the stub's counts at the catalog's real rates.
+Either way Garmr prints a dev key to stderr; send the request above with it. The cost headers price the stub's counts at the catalog's real rates. Ctrl-C stops Garmr but not the stub, which keeps port 8099 until you stop it: `kill %1` in the same shell.
 
 ## Connect a client
 
@@ -225,6 +253,8 @@ docker run --rm -p 127.0.0.1:8080:8080 --stop-timeout 10 \
   garmr
 ```
 
+To skip the build, use the release image, `ghcr.io/garmrhound/garmr:0.1.0`, in place of `garmr` ([from a release](#from-a-release)); it is v0.1.0, which may be behind this README.
+
 The image sets `GARMR_LISTEN_ADDR=0.0.0.0:8080`, so it listens on every interface inside the container whatever the config's `server.listen_addr` says, and a platform's `PORT` (Cloud Run, Heroku-style hosts) changes only the port. It sets no config path: pass `GARMR_CONFIG` with the mount.
 
 A provider's key is passed the same way as `ANTHROPIC_API_KEY` (`-e OPENAI_API_KEY`, or a mounted file and `OPENAI_API_KEY_FILE`). Inside the container, `127.0.0.1` is the container itself: point `DATABASE_URL` at a host the container can reach (with Docker Desktop and the compose Postgres, `host.docker.internal`). Don't publish Postgres beyond loopback, and use `sslmode=verify-full` for a remote one: Garmr refuses a non-local server without it. That includes `host.docker.internal` and the compose Postgres, which has no TLS, so for a local trial the mounted config needs `allow_insecure_tls = true` under `[database]` (as [`config/gateway.compose.toml`](config/gateway.compose.toml) has). A durable setup that was only `DATABASE_URL`, with no config file, needs that file too. A config file does not add the `openai` provider from `OPENAI_API_KEY` the way a file-less setup does (`ANTHROPIC_API_KEY` alone still configures Anthropic), so list it in the new file with a `[[providers]]` entry (`garmr init` writes a commented one) and check the routing table with `garmr check`. A seed file needs its own read-only mount, at the path `seed_file` names.
@@ -246,6 +276,7 @@ Settings come from a TOML file. Its path is `GARMR_CONFIG`, defaulting to `confi
 ```sh
 garmr init                                       # writes garmr.toml
 ANTHROPIC_API_KEY=... DATABASE_URL=... garmr check --config garmr.toml
+ANTHROPIC_API_KEY=... GARMR_ALLOW_EPHEMERAL=1 garmr check --config garmr.toml   # no database
 garmr version                                    # version, build commit, built-in catalogs, MSRV
 ```
 
@@ -271,7 +302,7 @@ docker run --rm -v "$PWD/garmr.toml:/work/garmr.toml:ro" \
 | `database.connect_timeout_secs` | `5` | How long to wait for a database connection, 1 to 300. |
 | `database.refresh_interval_secs` | `30` | How often keys are reloaded even without a change notice, 1 to 300. Changes normally arrive within a second through `LISTEN/NOTIFY`; this catches any notice missed while the listener reconnects, so it is the worst case for a revocation to land while Postgres is reachable. |
 | `database.reserve_timeout_ms` | `250` | How long a request's budget check may take, 10 to 10000 ms; past it, the budget store counts as unavailable and the request gets `503`. A hard-cap reservation's commit, once sent, gets at least 2 s for its answer, since giving up on it can't undo it; with no answer, Garmr asks Postgres (up to 1 s more, on another connection) whether it committed. |
-| `database.spend_resync_interval_ms` | `1000` | How often each gateway rereads every gateway's spend from Postgres into memory, 100 to 60000 ms. The soft cap (`loose`) admits from that copy while it is younger than three intervals, with no Postgres round trip, and asks Postgres per request otherwise. With several gateways, each sees the others' spend about one interval late. |
+| `database.spend_resync_interval_ms` | `1000` | How often each gateway rereads every gateway's spend from Postgres into memory, 100 to 60000 ms. The soft cap (`loose`) admits from that copy while it is younger than three intervals, with no Postgres round trip, and asks Postgres per request otherwise. With several gateways, each normally sees the others' spend one interval late, and up to three intervals late while resyncs fail. |
 | `database.two_zone_strict` | `false` | The hard cap (`strict`) also admits from memory: each gateway claims a share of a budget's headroom in Postgres, under the counter's lock, and admits requests within that claim with no Postgres round trip, asking Postgres per request only near a cap or while its claims can't be trusted (a failed or late resync). Turn it on only once every gateway on the database runs this version or later: an older one admits near a cap without counting claims. `garmr check` and the startup banner say whether it is on, and `garmr check` warns while it is; `garmr_far_zone_*` shows it on `/metrics`. In testing for milestone 5a: see [running more than one instance](docs/operations.md#running-more-than-one-instance). |
 | `database.settle_queue_entries` | `16384` | Settlements (finished requests' real cost) waiting to be written, 64 to 1000000. Requests in flight count against it too: past three quarters, new requests get `503`. |
 | `database.outage_buffer_entries` | `50000` | Ledger writes buffered while Postgres is down (under `on_store_unavailable = allow`), 2 to 200000, about 1–2 KB each. When full, requests get `503` until it drains. |
@@ -315,7 +346,8 @@ Each authenticated request produces exactly one JSON log line with target `usage
 | `request_id` | The same value as the `x-garmr-request-id` response header. |
 | `kind` | What kind of request finished: `model_call` for `/v1/messages` and `/v1/chat/completions`, the only kind today. |
 | `org`, `team`, `member`, `key_id`, `key_label` | Who made the request: the slugs of the key's org, team and member, and the key's id (a UUID) and label. |
-| `model` | The model named in the request: cut to 128 characters, and replaced by `invalid` if it contains anything but model-name characters. The client supplies it, so treat it as a label. |
+| `model` | The model named in the request: cut to 128 characters, and replaced by `invalid` if it contains anything but model-name characters. The client supplies it, so treat it as a label. When the request named a model alias, this is the alias's target model. |
+| `alias` | The model alias the request named (an `[aliases]` name, as the operator configured it). Absent when the request named no alias. |
 | `provider` | The slug of the provider that served the request. Empty if no provider was routed. |
 | `status`, `upstream_status` | What the client got, and what the provider returned (these differ when, for example, the provider rejects Garmr's key). |
 | `stream` | Whether the response was streamed (SSE). |
@@ -357,6 +389,7 @@ Garmr is before 1.0. [Limitations](docs/limitations.md) lists what it doesn't do
 | `POST /v1/messages` | gateway key | Anthropic Messages API, streaming and non-streaming. Always the `anthropic` provider. |
 | `POST /v1/chat/completions` | gateway key | OpenAI Chat Completions, streaming and non-streaming, passed through to the `openai_chat` provider that lists the requested model (exact name; under the `ollama` quirk, any name Ollama resolves to a listed model, such as `Llama3.1` for `llama3.1:latest`, which is then priced and capped as that model). A model no provider lists, a Claude model included, is `404 model_not_found` (translation is milestone 8), unless one provider sets `unlisted_models = "forward"`: then it goes there (see [limitations](docs/limitations.md)). A dated snapshot of a catalog model (`gpt-6-astra-2026-11-01`) routes and is priced as that model. Garmr changes two things in the body: `stream_options.include_usage` is forced on for streams, and a self-hosted (config-priced) provider gets `max_tokens` capped at what was reserved, in place of `max_completion_tokens`. Errors, authentication's included, are in OpenAI's shape. A provider's own error answer is passed through from a hosted (catalog-priced) provider such as OpenAI; from a self-hosted (config-priced) one such as vLLM or Ollama, only its status, `retry-after`, `x-ratelimit-*` and `x-request-id` come back, with a static `upstream_error` body, since its text may name internal hosts. |
 | `GET /v1/models` | gateway key | The models the caller can route, in the client's shape: with `anthropic-version`, Anthropic's list of the models `/v1/messages` serves; otherwise OpenAI's list of the models `/v1/chat/completions` routes by name, each `owned_by` its provider. Listed names only (a forwarding provider shows its listed models), one page, from configuration alone. See [listing models](docs/clients.md#listing-models). |
+| `POST /garmr/v1/estimate/messages`, `POST /garmr/v1/estimate/chat/completions` | gateway key | What the same body sent to `/v1/messages` or `/v1/chat/completions` would be estimated at and hold, and whether it would be admitted now. Holds, sends and records nothing; advisory. See [connecting clients](docs/clients.md#what-a-request-would-cost-before-sending-it). |
 | `GET /garmr/v1/budget` | gateway key | The caller's own and team budgets: what is left, in dollars and tokens, and the tightest of each. Never the org's. Bounded to a quarter of the database pool (four at most) per gateway. See [connecting clients](docs/clients.md#seeing-what-is-left). |
 | `GET /healthz` | none | Liveness: `200 ok`. |
 | `GET /readyz` | none | Readiness: `200 ready` once the key snapshot has loaded; `503 draining` during shutdown, on connections already open. The binary's port opens only once the snapshot has loaded; `503 starting` comes only from an embedded router not yet marked ready. |

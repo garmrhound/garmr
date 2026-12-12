@@ -10,7 +10,7 @@ use axum::{
     http::{Request, StatusCode, header},
     response::Response,
 };
-use common::{ALICE_KEY, REAL_ANTHROPIC_KEY, gateway};
+use common::{ALICE_KEY, REAL_ANTHROPIC_KEY, RefusingUpstream, gateway};
 use http_body_util::BodyExt;
 use serde_json::{Value, json};
 use tower::ServiceExt;
@@ -261,15 +261,13 @@ async fn redirects_are_not_followed() {
 
 #[tokio::test]
 async fn unreachable_upstream_returns_502() {
-    // Bind then drop a listener to get a port that refuses connections.
-    let closed = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    let base_url = format!("http://{}", closed.local_addr().unwrap());
-    drop(closed);
+    let refusing = RefusingUpstream::bind();
+    let base_url = refusing.url();
     let request = sdk_request(&message_request())
         .body(Body::from(message_request().to_string()))
         .unwrap();
 
-    let response = send(gateway(&base_url, ""), request).await;
+    let response = send(gateway(base_url, ""), request).await;
 
     assert_eq!(response.status(), StatusCode::BAD_GATEWAY);
     assert_eq!(json_body(response).await["error"]["type"], "api_error");

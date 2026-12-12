@@ -36,6 +36,7 @@ mod keys;
 mod limits;
 mod money;
 mod reads;
+mod requests;
 mod views;
 
 use std::{sync::Arc, time::Duration};
@@ -223,6 +224,11 @@ fn table() -> Vec<(Method, &'static str, MethodRouter<AdminState>)> {
         (Method::GET, "/orgs/{id}/spend", get(reads::org_spend)),
         (Method::GET, "/catalog", get(catalog::catalog)),
         (Method::GET, "/audit", get(reads::audit)),
+        (
+            Method::GET,
+            "/requests/{id}",
+            get(requests::request_decisions),
+        ),
         (Method::GET, "/admin-keys", get(admin_keys::list_admin_keys)),
         (
             Method::POST,

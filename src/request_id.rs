@@ -30,6 +30,18 @@ impl RequestId {
     pub fn as_str(&self) -> &str {
         &self.0
     }
+
+    /// Whether `id` has the shape [`Self::generate`] makes: `req_garmr_`
+    /// and 32 lowercase hex digits (the decision store's key).
+    #[must_use]
+    pub fn is_gateway_id(id: &str) -> bool {
+        id.strip_prefix("req_garmr_").is_some_and(|hex| {
+            hex.len() == 32
+                && hex
+                    .bytes()
+                    .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+        })
+    }
 }
 
 tokio::task_local! {
@@ -69,6 +81,21 @@ pub async fn assign_request_id(mut request: Request, next: Next) -> Response {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_generated_id_has_the_gateway_shape_and_nothing_else_does() {
+        assert!(RequestId::is_gateway_id(RequestId::generate().as_str()));
+        for id in [
+            "",
+            "req_garmr_",
+            "req_garmr_0123456789ABCDEF0123456789abcdef",
+            "req_garmr_0123456789abcdef0123456789abcde",
+            "req_garmr_0123456789abcdef0123456789abcdef0",
+            "req_other_0123456789abcdef0123456789abcdef",
+        ] {
+            assert!(!RequestId::is_gateway_id(id), "{id}");
+        }
+    }
 
     #[test]
     fn generated_ids_are_prefixed_and_unique() {

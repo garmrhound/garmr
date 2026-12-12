@@ -9,6 +9,7 @@ mod append_only;
 mod budgets;
 mod claims;
 mod control;
+mod decisions;
 mod fixtures;
 mod heartbeats;
 mod ledger;

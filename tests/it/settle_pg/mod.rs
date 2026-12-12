@@ -6,7 +6,10 @@
 
 use crate::control::fixtures;
 
+mod alias_fallback;
 mod claims;
+mod decision_expiry;
+mod decisions;
 mod detail;
 mod failpoints;
 mod far_zone;
@@ -97,6 +100,7 @@ async fn admit_at(
     let facts = RequestFacts::parse(BODY.as_bytes()).expect("facts");
     gate.admit(AdmitRequest {
         forwarded: false,
+        alternates: &[],
         request_id: id,
         identity: who,
         provider: garmr::provider::ANTHROPIC,
@@ -119,6 +123,7 @@ fn completed(
         identity: Arc::clone(who),
         provider: Some("anthropic".into()),
         model: Some(MODEL.into()),
+        alias: None,
         response_model: Some(MODEL.into()),
         status: Some(StatusCode::OK),
         upstream_status: Some(StatusCode::OK),
@@ -130,6 +135,7 @@ fn completed(
         latency: Duration::from_millis(5),
         admission: Some(admission),
         upstream_request_id: Some("req_011CUpstream".into()),
+        decisions: Vec::new(),
     }
 }
 

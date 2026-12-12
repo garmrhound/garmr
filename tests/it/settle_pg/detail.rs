@@ -72,6 +72,7 @@ async fn admit_chat(gate: &PgBudgetGate, who: &Identity, id: &RequestId, model: 
     let facts = ChatFacts::parse(body.as_bytes()).expect("facts");
     gate.admit(AdmitRequest {
         forwarded: false,
+        alternates: &[],
         request_id: id,
         identity: who,
         provider: OLLAMA,
@@ -137,6 +138,7 @@ async fn settle_chat(pool: &PgPool, model: &str, response_model: &str, usage: Us
     let record = garmr::record::UsageRecord {
         provider: Some(OLLAMA.into()),
         model: Some(model.into()),
+        alias: None,
         response_model: Some(response_model.into()),
         ..completed(&who, &id, ticket, usage)
     };
@@ -244,6 +246,7 @@ async fn the_batch_writer_and_the_single_writer_write_identical_rows(pool: PgPoo
         |id: RequestId, ticket: Admission, who: &Arc<Identity>| garmr::record::UsageRecord {
             provider: Some(OLLAMA.into()),
             model: Some("big".into()),
+            alias: None,
             response_model: Some("big:latest".into()),
             ..completed(who, &id, ticket, usage)
         };

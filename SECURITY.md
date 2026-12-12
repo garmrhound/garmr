@@ -20,7 +20,7 @@ Only the latest release gets security fixes. Before the first release, that mean
 
 Anything in this repository:
 
-- the gateway (`/v1/messages`, `/v1/chat/completions`, `/garmr/v1/budget`), the admin API and the metrics listener;
+- the gateway (`/v1/messages`, `/v1/chat/completions`, `/v1/models`, `/garmr/v1/budget`, `/garmr/v1/estimate/…`), the admin API and the metrics listener;
 - the container image built from the `Dockerfile`, and the release artefacts once releases exist;
 - the CI workflows under `.github/`.
 

@@ -9,12 +9,16 @@
 //! slow resync therefore only sends loose admission back to Postgres. The
 //! hard cap (`strict`) is unchanged: it still reserves in Postgres.
 //!
-//! **What the copy may miss.** A gateway sees another's spend at most one
-//! resync later (plus the read's own time), so with several gateways the
-//! soft cap can be passed by what the others admit in that window, on top
-//! of what is in flight, as `docs/limitations.md` says. A change this
-//! gateway makes while a read is under way is added again on top of it:
-//! over-counted until the next resync, never under.
+//! **What the copy may miss.** A gateway normally sees another's spend one
+//! resync later (plus the read's own time); while resyncs fail, the copy
+//! is trusted for up to [`STALE_AFTER`] intervals before loose asks
+//! Postgres again. So with several gateways the soft cap can be passed by
+//! what the others admit in that window, on top of what is in flight, as
+//! `docs/limitations.md` says. A change this gateway makes while a read is
+//! under way, or commits just before a read replaces the copy, may or may
+//! not be in what the read returns: its increases are added on top, its
+//! decreases left for the next resync, so the copy over-counts until then,
+//! never under ([`Outage::counted_since`]).
 //!
 //! **Heartbeat.** The same statement upserts this gateway's row in
 //! `gateway_heartbeats` (last seen on Postgres's clock, and how long it
@@ -40,6 +44,7 @@ use uuid::Uuid;
 use super::{PgStore, claims::BudgetClaims, counters::Spent, outage::Outage, two_zone::TwoZone};
 use crate::{
     control::{AlreadySet, ControlCache},
+    logging::LogThrottle,
     period::{Period, PeriodStarts},
 };
 
@@ -380,14 +385,61 @@ impl SpendResync {
             Err(_) => return Err(ResyncError::TimedOut),
         };
         std::mem::forget(read_guard);
-        Ok(self.outage.finish_resync_read(
+        let replaced = self.outage.finish_resync_read(
             starts,
             rows.into_iter()
                 .filter_map(|(subject, period, start, micros, tokens)| {
                     let period = Period::from_stored(&period)?;
                     Some(((subject, period, start), Spent { micros, tokens }))
                 }),
-        ))
+        );
+        if replaced {
+            self.forget_ended_holds(&mut conn, deadline).await;
+        }
+        Ok(replaced)
+    }
+
+    /// Asks Postgres about each hold whose commit nobody could confirm
+    /// ([`Outage::unanswered_transactions`]) and forgets those whose
+    /// transaction ended: the next read, begun after this answer, sees
+    /// what each left (its hold if it committed, nothing if it rolled
+    /// back). One still in progress is asked again next time. If Postgres
+    /// can't say now, every hold stays counted (over, never under): this
+    /// never fails the resync.
+    ///
+    /// What counts as ended is [`ended_transactions`]'s rule. A check that
+    /// fails or times out is logged at warn, at most once a minute, with
+    /// how many were suppressed: one that fails every pass (a permissions
+    /// change) would otherwise leave early refusals with no line saying why.
+    async fn forget_ended_holds(&self, conn: &mut PgConnection, deadline: Instant) {
+        let asked = self.outage.unanswered_transactions();
+        if asked.is_empty() {
+            return;
+        }
+        let limit = deadline.min(Instant::now() + self.timeout() + CLIENT_MARGIN);
+        let ask = ended_transactions(conn, &asked);
+        match tokio::time::timeout_at(limit.into(), ask).await {
+            Ok(Ok(ended)) => self.outage.transactions_ended(&ended),
+            Ok(Err(error)) => {
+                if let Some(suppressed) = ENDED_CHECK_FAILED.allow() {
+                    tracing::warn!(
+                        %error,
+                        suppressed,
+                        "cannot ask whether unanswered budget holds committed: \
+                         they stay counted in memory (an over-count) until it works"
+                    );
+                }
+            }
+            Err(_) => {
+                if let Some(suppressed) = ENDED_CHECK_FAILED.allow() {
+                    tracing::warn!(
+                        suppressed,
+                        "asking whether unanswered budget holds committed timed out: \
+                         they stay counted in memory (an over-count) until it works"
+                    );
+                }
+            }
+        }
     }
 
     /// Runs the resync every interval until the handle is dropped. Loose
@@ -401,7 +453,9 @@ impl SpendResync {
             loop {
                 tick.tick().await;
                 match self.pass().await {
-                    Ok(_) if failing => {
+                    // Only a read that replaced the copy is working again:
+                    // `Ok(false)` (the store not up) still is not.
+                    Ok(true) if failing => {
                         failing = false;
                         tracing::info!("spend resync working again");
                     }
@@ -420,6 +474,47 @@ impl SpendResync {
         });
         ResyncHandle { task }
     }
+}
+
+/// One warn line a minute for a failing ended-transactions check.
+static ENDED_CHECK_FAILED: LogThrottle = LogThrottle::per(60);
+
+/// Of `asked` (transaction IDs as text), the ones Postgres says have
+/// ended, so a read begun after this answer sees what each left.
+///
+/// Ended means rolled back (`aborted`), too old to remember (`NULL` from
+/// `pg_xact_status`), or committed *and* visible to a new snapshot:
+/// Postgres marks a commit in its log before it ends the transaction for
+/// other sessions (with synchronous replication, the wait for the standby
+/// sits between the two), and a read in that gap would miss it.
+///
+/// An ID at or past the snapshot's `xmax` is never reported. `xmax` is
+/// one past the highest *completed* transaction ID, not the next one to
+/// be assigned: a transaction still in progress and newer than everything
+/// completed sits there, and so does an ID never assigned on this server
+/// (a failover to a standby that was behind), which `pg_xact_status`
+/// refuses. Either way it is "can't say yet": the hold stays counted (an
+/// over-count) and is asked about again next pass. A promoted standby's
+/// IDs pass the old ones within its next transactions (each resync's
+/// heartbeat assigns one), so that case heals itself.
+#[doc(hidden)]
+pub async fn ended_transactions(
+    conn: &mut PgConnection,
+    asked: &[String],
+) -> Result<Vec<String>, sqlx::Error> {
+    sqlx::query_scalar::<_, String>(
+        "SELECT x FROM unnest($1::text[]) AS x,
+             LATERAL (SELECT pg_current_snapshot() AS snap) AS s,
+             LATERAL (SELECT CASE WHEN x::xid8 < pg_snapshot_xmax(s.snap)
+                                  THEN pg_xact_status(x::xid8) END AS status) AS t
+         WHERE x::xid8 < pg_snapshot_xmax(s.snap)
+           AND (t.status IS NULL
+                OR t.status = 'aborted'
+                OR (t.status = 'committed' AND pg_visible_in_snapshot(x::xid8, s.snap)))",
+    )
+    .bind(asked)
+    .fetch_all(&mut *conn)
+    .await
 }
 
 /// The running resync. Dropping it stops the task; the copy then goes

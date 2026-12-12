@@ -46,6 +46,7 @@ fn completed(model: &str, input: u64, output: u64) -> UsageRecord {
         identity: Arc::new(alice()),
         provider: Some("openai".into()),
         model: Some(FORWARDED.into()),
+        alias: None,
         response_model: Some(model.into()),
         status: Some(StatusCode::OK),
         upstream_status: Some(StatusCode::OK),
@@ -61,6 +62,7 @@ fn completed(model: &str, input: u64, output: u64) -> UsageRecord {
         latency: Duration::from_millis(5),
         admission: Some(unpriced_ticket()),
         upstream_request_id: Some("req_up".into()),
+        decisions: Vec::new(),
     }
 }
 

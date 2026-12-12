@@ -242,6 +242,25 @@ impl ChatFacts {
         self.model.as_ref()
     }
 
+    /// These facts with the model replaced by `model`, the target an
+    /// `[aliases]` entry resolved the requested name to (5a slice 5): the
+    /// request is then sized, priced, rewritten and recorded as one for
+    /// that model. `model` is a name the operator's config lists, never
+    /// client text; it is kept as the exact name only if it could route,
+    /// as a parsed one is.
+    #[must_use]
+    pub fn aimed_at(&self, model: &str) -> Self {
+        let exact = model_name::exact_label(model);
+        let exact = (exact == model && exact != INVALID_MODEL_LABEL).then_some(exact);
+        Self {
+            model: Some(RequestedModel {
+                exact,
+                label: model_name::label(model),
+            }),
+            ..self.clone()
+        }
+    }
+
     /// The client's `max_completion_tokens`, always above zero.
     #[must_use]
     pub fn max_completion_tokens(&self) -> Option<u64> {

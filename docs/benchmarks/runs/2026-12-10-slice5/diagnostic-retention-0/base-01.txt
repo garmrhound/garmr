@@ -1,0 +1,18 @@
+== building garmr (release)
+== starting the stub upstream
+== durable, strict
+decisions: 6600 decision records stored
+== durable, loose
+decisions: 6600 decision records stored
+== machine
+cpu:  Intel(R) Xeon(R) Processor @ 2.30GHz, 2 cores, Linux 6.18.44-fc-v1478
+garmr: 0.1.0, commit 559c382fe838
+load averages before: 0.34, 0.95, 1.17
+load averages after:  1.49, 1.16, 1.23
+== results (/tmp/claude-0/-home-claude/c2e2b056-fb61-5afb-bf49-0c522fc00619/scratchpad/diag-ret0/base-01.jsonl)
+| run | format | stub p50 / p99 | gateway p50 / p99 | overhead p50 / p99 | failed | target p99 | met |
+|---|---|---|---|---|---|---|---|
+| durable/strict | messages | 0.48 / 1.49 | 6.71 / 14.29 | 6.23 / 12.80 | 0 | < 50 | yes |
+| durable/strict | chat | 0.51 / 2.13 | 6.71 / 14.32 | 6.20 / 12.20 | 0 | < 50 | yes |
+| durable/loose | messages | 0.54 / 1.60 | 1.79 / 5.40 | 1.25 / 3.79 | 0 | < 10 | yes |
+| durable/loose | chat | 0.50 / 1.51 | 1.61 / 4.92 | 1.11 / 3.41 | 0 | < 10 | yes |

@@ -45,16 +45,17 @@ use wiremock::{
 use crate::common::coverage;
 
 /// A pinned dev key, in `garmr keygen`'s shape.
-const DEV_KEY: &str = "sk-garmr-1111111111111111111111111111111111111111111111111111111111111111";
+pub(crate) const DEV_KEY: &str =
+    "sk-garmr-1111111111111111111111111111111111111111111111111111111111111111";
 const WRONG_KEY: &str = "sk-garmr-2222222222222222222222222222222222222222222222222222222222222222";
-const ANTHROPIC_KEY: &str = "sk-ant-real-operator-key";
-const OPENAI_KEY: &str = "sk-openai-real-operator-key";
+pub(crate) const ANTHROPIC_KEY: &str = "sk-ant-real-operator-key";
+pub(crate) const OPENAI_KEY: &str = "sk-openai-real-operator-key";
 const OPENAI_KEY_ENV: &str = "OPENAI_API_KEY";
 const BUDGET: &str = "/garmr/v1/budget";
 
 /// Anthropic and OpenAI at the two fakes, from a config file run without a
 /// database (`GARMR_ALLOW_EPHEMERAL=1`).
-fn providers(anthropic: &str, openai: &str) -> Arc<Providers> {
+pub(crate) fn providers(anthropic: &str, openai: &str) -> Arc<Providers> {
     let source = format!(
         r#"
 [upstream]
@@ -83,17 +84,47 @@ catalog = "openai"
 
 /// The gateway as `main` builds it in ephemeral mode, from `snapshot`.
 fn gateway(providers: Arc<Providers>, snapshot: ControlSnapshot) -> Router {
+    gateway_counted(
+        providers,
+        snapshot,
+        Arc::new(garmr::metrics::Metrics::new(false)),
+    )
+}
+
+/// [`gateway`], counting into `metrics`, as the listener `main` binds
+/// would serve them.
+fn gateway_counted(
+    providers: Arc<Providers>,
+    snapshot: ControlSnapshot,
+    metrics: Arc<garmr::metrics::Metrics>,
+) -> Router {
     let cache = Arc::new(ControlCache::new(snapshot));
     let (gate, sink) = memory_store(Arc::clone(&cache), 10);
     build_app(
-        AppState::from_providers(cache, providers, Arc::new(gate)).with_usage_sink(Arc::new(
-            garmr::record::outbox::Outbox::gateway(None, Arc::new(sink)),
-        )),
+        AppState::from_providers(cache, providers, Arc::new(gate))
+            .with_usage_sink(Arc::new(garmr::record::outbox::Outbox::gateway(
+                None,
+                Arc::new(sink),
+            )))
+            .with_metrics(metrics),
     )
 }
 
 /// The dev identity with `vars` as its environment.
-fn dev_gateway(providers: Arc<Providers>, vars: &[(&str, &str)]) -> Router {
+pub(crate) fn dev_gateway(providers: Arc<Providers>, vars: &[(&str, &str)]) -> Router {
+    dev_gateway_counted(
+        providers,
+        vars,
+        Arc::new(garmr::metrics::Metrics::new(false)),
+    )
+}
+
+/// [`dev_gateway`], counting into `metrics`.
+pub(crate) fn dev_gateway_counted(
+    providers: Arc<Providers>,
+    vars: &[(&str, &str)],
+    metrics: Arc<garmr::metrics::Metrics>,
+) -> Router {
     let lookup = |name: &str| {
         vars.iter()
             .find(|(var, _)| *var == name)
@@ -104,7 +135,7 @@ fn dev_gateway(providers: Arc<Providers>, vars: &[(&str, &str)]) -> Router {
     };
     let key = DevKey::resolve(settings.key).expect("key");
     let snapshot = dev_snapshot(key.sha256(), settings.daily_limit, &providers.catalogs());
-    gateway(providers, snapshot)
+    gateway_counted(providers, snapshot, metrics)
 }
 
 async fn anthropic(calls: u64) -> MockServer {
@@ -168,14 +199,14 @@ fn chat(key: &str) -> Request<Body> {
         .unwrap()
 }
 
-fn budget(key: &str) -> Request<Body> {
+pub(crate) fn budget(key: &str) -> Request<Body> {
     Request::get(BUDGET)
         .header(header::AUTHORIZATION, format!("Bearer {key}"))
         .body(Body::empty())
         .unwrap()
 }
 
-async fn send(app: &Router, request: Request<Body>) -> (StatusCode, Value) {
+pub(crate) async fn send(app: &Router, request: Request<Body>) -> (StatusCode, Value) {
     let response = app.clone().oneshot(request).await.unwrap();
     let status = response.status();
     let bytes = response.into_body().collect().await.unwrap().to_bytes();

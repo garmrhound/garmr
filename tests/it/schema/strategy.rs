@@ -130,8 +130,12 @@ async fn rows_from_before_providers_default_to_anthropic_and_strict(pool: PgPool
     );
 }
 
+/// Migration 0008: since 5a slice 5's aliases, a request held for its
+/// first target may be answered, and so settled, by a later one; the
+/// settle names the provider that answered. Everything else must still
+/// match its reserve.
 #[sqlx::test]
-async fn a_settle_must_keep_its_reserves_provider_and_strategy(pool: PgPool) {
+async fn a_settle_must_keep_its_reserves_strategy_but_may_name_another_provider(pool: PgPool) {
     // Arrange
     let tenant = tenant(&pool, "acme").await;
     let id = request_id();
@@ -156,7 +160,7 @@ async fn a_settle_must_keep_its_reserves_provider_and_strategy(pool: PgPool) {
     };
 
     // Act + Assert
-    for (provider, enforcement) in [("bedrock", "strict"), ("anthropic", "loose")] {
+    for (provider, enforcement) in [("anthropic", "loose"), ("bedrock", "loose")] {
         assert_violates(
             settle(provider, enforcement).await,
             FOREIGN_KEY,
@@ -164,9 +168,9 @@ async fn a_settle_must_keep_its_reserves_provider_and_strategy(pool: PgPool) {
             &format!("{provider} {enforcement}"),
         );
     }
-    settle("anthropic", "strict")
+    settle("bedrock", "strict")
         .await
-        .expect("a matching settle");
+        .expect("a settle by the provider an alias fell back to");
 }
 
 #[sqlx::test]
