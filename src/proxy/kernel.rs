@@ -34,7 +34,7 @@ use axum::{body::Bytes, extract::rejection::BytesRejection, http::HeaderMap, res
 use time::UtcDateTime;
 
 use super::{
-    Exchange, body_rejection,
+    Exchange, OnFailure, body_rejection,
     chat::{self, ChatRoute},
     context::{Decision, Outcome, Phase},
     estimate, read_facts,
@@ -222,6 +222,7 @@ impl<'a> Kernel<'a> {
         let (recorder, body, facts) = self.read(recorder, pinned, body, headers).await?;
         let (recorder, to, facts) = self.route(recorder, pinned, facts)?;
         let routed = to.routed;
+        let aliased = to.aliased.is_some();
         let (alternates, later) = self.alternates(to, &facts);
         let (recorder, rewrite, later) = self.prepare(recorder, &facts, to, &alternates, later)?;
         let exchange = self.exchange(routed.provider);
@@ -243,7 +244,16 @@ impl<'a> Kernel<'a> {
         let (recorder, body) = self
             .rewrite(recorder, &view, rewrite, routed.provider, body)
             .await?;
-        Ok(exchange.send(recorder, &view, body, headers).await)
+        // A pinned alias's provider failing is a retryable 503, never its
+        // own answer (ADR 0006); any other name answers as its provider.
+        let on_failure = if aliased {
+            OnFailure::Refuse
+        } else {
+            OnFailure::Answer
+        };
+        Ok(exchange
+            .send(recorder, &view, body, headers, on_failure)
+            .await)
     }
 
     /// The core that admits the request and sends it to `provider`.
@@ -266,7 +276,9 @@ impl<'a> Kernel<'a> {
     /// fails before the first byte ([`Exchange::try_send`]) and the ticket
     /// can price that target; then the record names it and settlement uses
     /// its book, under the one hold admission took for the dearest. The
-    /// last target's answer, whatever it is, goes to the client. The
+    /// last target's answer goes to the client, unless it too failed
+    /// before the first byte: then ADR 0006's retryable 503
+    /// ([`OnFailure::Refuse`]). The
     /// client's body is kept until the attempts end, so each target's is
     /// made from it.
     async fn attempts(
@@ -285,19 +297,27 @@ impl<'a> Kernel<'a> {
             let (attempt, sent) = self
                 .rewrite(recorder, view, rewrite, provider, body.clone())
                 .await?;
-            let may_fall_back = later
+            // The last target, or one the ticket can't price after it,
+            // ends the attempts: a failure there is the alias's 503.
+            let on_failure = if later
                 .peek()
-                .is_some_and(|(index, _)| attempt.can_fall_back(*index));
+                .is_some_and(|(index, _)| attempt.can_fall_back(*index))
+            {
+                OnFailure::FallBack
+            } else {
+                OnFailure::Refuse
+            };
             let tried = self
                 .exchange(provider)
-                .try_send(attempt, view, sent, headers, may_fall_back)
+                .try_send(attempt, view, sent, headers, on_failure)
                 .await;
             let mut attempt = match tried {
                 Ok(response) => return Ok(response),
                 Err(attempt) => *attempt,
             };
             let Some((index, target)) = later.next() else {
-                // `try_send` falls back only when a next target exists.
+                // `try_send` falls back only on `OnFailure::FallBack`,
+                // when a next target exists.
                 tracing::error!("an alias attempt fell back with no target left");
                 return Ok(attempt.fail(GatewayError::UpstreamUnavailable, None, false));
             };

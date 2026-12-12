@@ -149,21 +149,24 @@ impl<'a> Exchange<'a> {
 
     /// Sends `body` with the provider's key and the allowlisted client
     /// headers, and streams the answer back, metered. `body` is what goes
-    /// upstream, so reqwest sets `Content-Length` from it.
+    /// upstream, so reqwest sets `Content-Length` from it. `on_failure`
+    /// says what a failure before the first byte becomes: the provider's
+    /// answer, or, for an alias's only target, ADR 0006's retryable 503.
     async fn send(
         &self,
         recorder: UsageRecorder,
         view: &BudgetView,
         body: Bytes,
         client_headers: &HeaderMap,
+        on_failure: OnFailure,
     ) -> Response {
         match self
-            .try_send(recorder, view, body, client_headers, false)
+            .try_send(recorder, view, body, client_headers, on_failure)
             .await
         {
             Ok(response) => response,
-            // Unreachable: `try_send` hands the recorder back only when it
-            // may fall back, and this call says it may not.
+            // Unreachable: `try_send` hands the recorder back only on
+            // `OnFailure::FallBack`, which no caller of `send` passes.
             Err(recorder) => {
                 tracing::error!("a send that may not fall back handed its recorder back");
                 with_view(
@@ -174,13 +177,15 @@ impl<'a> Exchange<'a> {
         }
     }
 
-    /// [`Self::send`], except that when `may_fall_back` (an alias with a
-    /// later target its ticket can price, 5a slice 5, part 3c) and the
-    /// attempt fails before the first byte in a way the next target may
-    /// be tried after ([`falls_back`]), nothing goes to the client: the
+    /// [`Self::send`], except that on [`OnFailure::FallBack`] (an alias
+    /// with a later target its ticket can price, 5a slice 5, part 3c) an
+    /// attempt that fails before the first byte in a way the next target
+    /// may be tried after ([`falls_back`]) sends nothing to the client: the
     /// failed answer is dropped unread, the send's decision record says
     /// `fell_back` and why, and the recorder comes back for the next
-    /// target. The attempt costs nothing: nothing was generated. The
+    /// target. On [`OnFailure::Refuse`] (an alias's last target) the same
+    /// failure is ADR 0006's retryable 503 instead ([`Self::refuse`]).
+    /// Either way the attempt costs nothing: nothing was generated. The
     /// recorder comes back boxed: it is large, and only a fallback moves it.
     async fn try_send(
         &self,
@@ -188,7 +193,7 @@ impl<'a> Exchange<'a> {
         view: &BudgetView,
         body: Bytes,
         client_headers: &HeaderMap,
-        may_fall_back: bool,
+        on_failure: OnFailure,
     ) -> Result<Response, Box<UsageRecorder>> {
         let mut recorder = recorder.sent_upstream();
         let slug = Some(self.provider.slug());
@@ -198,12 +203,23 @@ impl<'a> Exchange<'a> {
                 let (error, usage_uncertain) = upstream_send_error(error);
                 // Only a request that never reached the provider: one
                 // that may have been delivered may have been generated.
-                if may_fall_back && !usage_uncertain {
-                    self.fell_back(error.reason(), None);
-                    Decision::passed(Phase::Send, Outcome::FellBack, slug)
-                        .because(error.reason())
-                        .write(&mut recorder);
-                    return Err(Box::new(recorder));
+                if !usage_uncertain {
+                    match on_failure {
+                        OnFailure::FallBack => {
+                            self.fell_back(error.reason(), None);
+                            Decision::passed(Phase::Send, Outcome::FellBack, slug)
+                                .because(error.reason())
+                                .write(&mut recorder);
+                            return Err(Box::new(recorder));
+                        }
+                        OnFailure::Refuse => {
+                            return Ok(with_view(
+                                self.refuse(recorder, error.reason(), None, None),
+                                view,
+                            ));
+                        }
+                        OnFailure::Answer => {}
+                    }
                 }
                 Decision::passed(Phase::Send, Outcome::Failed, slug)
                     .because(error.reason())
@@ -215,15 +231,30 @@ impl<'a> Exchange<'a> {
         let mut recorder =
             recorder.with_upstream_request_id(upstream_request_id(format, response.headers()));
         let status = response.status();
-        if may_fall_back && let Some(reason) = falls_back(status) {
-            self.fell_back(reason, Some(status));
-            // Dropped unread: the connection closes, nothing is buffered.
-            drop(response);
-            Decision::passed(Phase::Send, Outcome::FellBack, slug)
-                .because(reason)
-                .with_status(status.as_u16())
-                .write(&mut recorder);
-            return Err(Box::new(recorder));
+        if let Some(reason) = falls_back(status) {
+            match on_failure {
+                OnFailure::FallBack => {
+                    self.fell_back(reason, Some(status));
+                    // Dropped unread: the connection closes, nothing is
+                    // buffered.
+                    drop(response);
+                    Decision::passed(Phase::Send, Outcome::FellBack, slug)
+                        .because(reason)
+                        .with_status(status.as_u16())
+                        .write(&mut recorder);
+                    return Err(Box::new(recorder));
+                }
+                OnFailure::Refuse => {
+                    let after = retry_after_seconds(response.headers());
+                    // Dropped unread, as for a fallback.
+                    drop(response);
+                    return Ok(with_view(
+                        self.refuse(recorder, reason, Some(status), after),
+                        view,
+                    ));
+                }
+                OnFailure::Answer => {}
+            }
         }
         if let Err(error) = check_upstream_status(status, self.provider.slug()) {
             // The provider answered with a status it does not bill for.
@@ -238,6 +269,47 @@ impl<'a> Exchange<'a> {
             .write(&mut recorder);
         // After the upstream allowlist, so only Garmr sets these.
         Ok(with_view(self.relay(response, recorder).await, view))
+    }
+
+    /// An alias's last target failed before the first byte for `reason`
+    /// (with the provider's `status`, if it answered): ADR 0006's
+    /// retryable 503, [`GatewayError::AliasUnavailable`], never another
+    /// provider and never the provider's own answer, whose body is dropped
+    /// unread. It costs $0 like any failure before generation (the record
+    /// keeps the provider's status). The send's decision record says
+    /// `failed` with the provider's reason and status, so the last failure
+    /// is on the record; `retry-after` is the provider's when it gave one
+    /// in seconds, else Garmr's one second.
+    fn refuse(
+        &self,
+        mut recorder: UsageRecorder,
+        reason: ReasonCode,
+        status: Option<StatusCode>,
+        retry_after: Option<HeaderValue>,
+    ) -> Response {
+        static REFUSAL_LOG: LogThrottle = LogThrottle::new();
+        if let Some(suppressed) = REFUSAL_LOG.allow() {
+            tracing::warn!(
+                request_id = self.request_id.as_str(),
+                provider = self.provider.slug(),
+                reason = reason.as_str(),
+                status = status.map(|status| status.as_u16()),
+                suppressed,
+                "an alias's last target failed before the first byte; answering 503"
+            );
+        }
+        let mut decision =
+            Decision::passed(Phase::Send, Outcome::Failed, Some(self.provider.slug()))
+                .because(reason);
+        if let Some(status) = status {
+            decision = decision.with_status(status.as_u16());
+        }
+        decision.write(&mut recorder);
+        let mut response = recorder.fail(GatewayError::AliasUnavailable, status, false);
+        if let Some(after) = retry_after {
+            response.headers_mut().insert(RETRY_AFTER, after);
+        }
+        response
     }
 
     /// An alias attempt at this provider failed before the first byte
@@ -550,6 +622,30 @@ fn falls_back(status: StatusCode) -> Option<ReasonCode> {
     } else {
         None
     }
+}
+
+/// What a send does when its provider fails before the first byte in a
+/// way [`falls_back`] (or a refused connection) names.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum OnFailure {
+    /// Not an alias: the provider's answer, as it always was.
+    Answer,
+    /// An alias with a later target its ticket can price: try that one.
+    FallBack,
+    /// An alias's last target, or a pinned alias's only one: a retryable
+    /// 503 (ADR 0006).
+    Refuse,
+}
+
+const RETRY_AFTER: HeaderName = HeaderName::from_static("retry-after");
+
+/// A provider's `retry-after` when it is a plain count of seconds (one to
+/// six digits), to pass on with an alias's 503; `None` for anything else
+/// (an HTTP date, junk), so Garmr's own one second stands.
+fn retry_after_seconds(headers: &HeaderMap) -> Option<HeaderValue> {
+    let value = headers.get(RETRY_AFTER)?;
+    let bytes = value.as_bytes();
+    ((1..=6).contains(&bytes.len()) && bytes.iter().all(u8::is_ascii_digit)).then(|| value.clone())
 }
 
 /// Rejects upstream statuses that must not reach the client as-is.

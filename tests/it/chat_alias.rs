@@ -787,6 +787,7 @@ astr = ["openai:gpt-6-astra"]
 slowchat = ["slow:qwen3-slow", "openai:gpt-6-astra"]
 deadchat = ["dead:qwen3-dead", "openai:gpt-6-astra"]
 triple = ["dead:qwen3-dead", "vllm:qwen3", "openai:gpt-6-astra"]
+deadone = ["dead:qwen3-dead"]
 "#
         )
     }
@@ -943,6 +944,68 @@ triple = ["dead:qwen3-dead", "vllm:qwen3", "openai:gpt-6-astra"]
         assert_eq!(fallbacks(&metrics, "openai", "upstream_error"), None);
     }
 
+    /// A listener whose accept queue is full, so a new connection to it
+    /// hangs until the client's connect timeout (Linux drops a SYN that a
+    /// full queue can't take): the listener, the connections that filled
+    /// it (kept open), and its base URL.
+    async fn hung_listener() -> (tokio::net::TcpListener, Vec<tokio::net::TcpStream>, String) {
+        let socket = tokio::net::TcpSocket::new_v4().unwrap();
+        socket.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+        let listener = socket.listen(0).unwrap();
+        let addr = listener.local_addr().unwrap();
+        let mut filled = Vec::new();
+        for _ in 0..64 {
+            let connect = tokio::net::TcpStream::connect(addr);
+            match tokio::time::timeout(std::time::Duration::from_millis(300), connect).await {
+                Ok(Ok(stream)) => filled.push(stream),
+                Ok(Err(error)) => panic!("connect: {error}"),
+                Err(_) => return (listener, filled, format!("http://{addr}")),
+            }
+        }
+        panic!("the accept queue never filled");
+    }
+
+    #[tokio::test]
+    async fn a_target_whose_connect_times_out_falls_back() {
+        // Arrange: `hung` never completes a connection (nothing was sent,
+        // so nothing can have been generated); OpenAI answers once.
+        let (_listener, _filled, hung) = hung_listener().await;
+        let openai = openai_once().await;
+        let vllm = untouched().await;
+        let extra = format!(
+            r#"
+[[providers]]
+slug = "hung"
+format = "openai_chat"
+base_url = "{hung}/v1"
+connect_timeout_secs = 1
+[providers.models."qwen3-hung"]
+input_usd_per_mtok = "0.50"
+output_usd_per_mtok = "1.50"
+context_window = 32768
+max_output_tokens = 4096
+---
+hungchat = ["hung:qwen3-hung", "openai:gpt-6-astra"]
+"#
+        );
+        let metrics = Arc::new(garmr::metrics::Metrics::new(false));
+        let app = crate::ephemeral::dev_gateway_counted(
+            providers_with(&openai.uri(), &vllm.uri(), &extra),
+            &[("GARMR_DEV_KEY", DEV_KEY), ("GARMR_DEV_DAILY_USD", "5")],
+            Arc::clone(&metrics),
+        );
+
+        // Act
+        let (status, cost, spent) = run(&app, "hungchat").await;
+
+        // Assert: OpenAI's answer at OpenAI's book; the hung attempt cost
+        // nothing and is counted as a timeout.
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(cost, openai_alone().await);
+        assert_eq!(spent, cost);
+        assert_eq!(fallbacks(&metrics, "hung", "upstream_timeout"), Some(1));
+    }
+
     #[tokio::test]
     async fn a_target_that_times_out_after_the_request_was_sent_does_not_fall_back() {
         // Arrange: `slow` takes the request and answers after its read
@@ -1013,20 +1076,202 @@ triple = ["dead:qwen3-dead", "vllm:qwen3", "openai:gpt-6-astra"]
         assert!(streamed.contains("hi"), "{streamed}");
     }
 
+    /// The status, `x-garmr-reason`, `x-should-retry` and `retry-after`
+    /// of one request, and what it cost and counted.
+    async fn refused(
+        app: &axum::Router,
+        model: &str,
+    ) -> (
+        StatusCode,
+        Option<String>,
+        Option<String>,
+        Option<String>,
+        Micros,
+        Micros,
+    ) {
+        let limit = remaining(app).await;
+        let response = app.clone().oneshot(post(model)).await.unwrap();
+        let status = response.status();
+        let header_of = |name: &str| {
+            response
+                .headers()
+                .get(name)
+                .map(|value| value.to_str().unwrap().to_string())
+        };
+        let (reason, retry, after) = (
+            header_of("x-garmr-reason"),
+            header_of("x-should-retry"),
+            header_of("retry-after"),
+        );
+        let cost = header_of("x-garmr-cost-usd").map_or(Micros::ZERO, |value| usd(&value));
+        let body = text(response).await;
+        assert!(
+            !body.contains("\"no\""),
+            "the provider's body is never passed on: {body}"
+        );
+        let spent = limit.checked_sub(remaining(app).await).unwrap();
+        (status, reason, retry, after, cost, spent)
+    }
+
     #[tokio::test]
-    async fn when_every_target_fails_the_last_answer_is_passed_on_and_costs_nothing() {
-        // Arrange: both fail; OpenAI (hosted) passes its error through.
+    async fn when_every_target_fails_the_alias_answers_a_retryable_503_and_costs_nothing() {
+        // Arrange: both fail; OpenAI (hosted) answers 429.
         let vllm = failing_once(503).await;
         let openai = failing_once(429).await;
         let slow = untouched().await;
         let app = gateway(&openai.uri(), &vllm.uri(), &slow.uri());
 
         // Act
-        let (status, cost, spent) = run(&app, "chat").await;
+        let (status, reason, retry, after, cost, spent) = refused(&app, "chat").await;
 
-        // Assert: each called once (the mocks check); OpenAI's 429.
-        assert_eq!(status, StatusCode::TOO_MANY_REQUESTS);
+        // Assert: each called once (the mocks check); ADR 0006's retryable
+        // 503 with its own reason, never the last provider's answer, at $0.
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(reason.as_deref(), Some("alias_unavailable"));
+        assert_eq!(retry.as_deref(), Some("true"));
+        assert_eq!(after.as_deref(), Some("1"));
         assert_eq!((cost, spent), (Micros::ZERO, Micros::ZERO));
+    }
+
+    #[tokio::test]
+    async fn a_pinned_alias_whose_provider_fails_answers_a_retryable_503() {
+        for failure in [503, 500, 429, 401, 403] {
+            // Arrange: `local` is pinned to vLLM, which fails once.
+            let vllm = failing_once(failure).await;
+            let (openai, slow) = (untouched().await, untouched().await);
+            let app = gateway(&openai.uri(), &vllm.uri(), &slow.uri());
+
+            // Act
+            let (status, reason, retry, _, cost, spent) = refused(&app, "local").await;
+
+            // Assert: never another provider (OpenAI is untouched), at $0.
+            assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{failure}");
+            assert_eq!(reason.as_deref(), Some("alias_unavailable"), "{failure}");
+            assert_eq!(retry.as_deref(), Some("true"), "{failure}");
+            assert_eq!((cost, spent), (Micros::ZERO, Micros::ZERO), "{failure}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_pinned_alias_whose_provider_cannot_be_reached_answers_a_retryable_503() {
+        // Arrange: `deadone` is pinned to `dead`, where nothing listens.
+        let (openai, vllm, slow) = (untouched().await, untouched().await, untouched().await);
+        let app = gateway(&openai.uri(), &vllm.uri(), &slow.uri());
+
+        // Act
+        let (status, reason, retry, _, cost, spent) = refused(&app, "deadone").await;
+
+        // Assert
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(reason.as_deref(), Some("alias_unavailable"));
+        assert_eq!(retry.as_deref(), Some("true"));
+        assert_eq!((cost, spent), (Micros::ZERO, Micros::ZERO));
+    }
+
+    #[tokio::test]
+    async fn the_last_target_s_retry_after_in_seconds_is_kept() {
+        // Arrange: OpenAI asks for 30 seconds on its 429.
+        let openai = MockServer::start().await;
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(429).insert_header("retry-after", "30"))
+            .expect(1)
+            .mount(&openai)
+            .await;
+        let (vllm, slow) = (untouched().await, untouched().await);
+        let app = gateway(&openai.uri(), &vllm.uri(), &slow.uri());
+
+        // Act
+        let (status, reason, _, after, _, _) = refused(&app, "astr").await;
+
+        // Assert: a client told to come back in a second would retry
+        // thirty times into the provider's limit.
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(reason.as_deref(), Some("alias_unavailable"));
+        assert_eq!(after.as_deref(), Some("30"));
+    }
+
+    #[tokio::test]
+    async fn a_pinned_alias_still_passes_on_an_answer_that_is_not_a_failure() {
+        // Arrange: vLLM refuses the request itself (a 400): the client's
+        // to fix, so it is the answer, as without an alias.
+        let vllm = failing_once(400).await;
+        let (openai, slow) = (untouched().await, untouched().await);
+        let app = gateway(&openai.uri(), &vllm.uri(), &slow.uri());
+
+        // Act
+        let (status, cost, _) = run(&app, "local").await;
+
+        // Assert
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(cost, Micros::ZERO);
+    }
+
+    #[tokio::test]
+    async fn the_same_model_by_its_own_name_still_answers_as_its_provider_does() {
+        // Arrange: `qwen3` is vLLM's listed name, not an alias.
+        let vllm = failing_once(503).await;
+        let (openai, slow) = (untouched().await, untouched().await);
+        let app = gateway(&openai.uri(), &vllm.uri(), &slow.uri());
+
+        // Act
+        let (status, reason, _, _, _, _) = refused(&app, "qwen3").await;
+
+        // Assert: vLLM's 503, its body replaced as for any self-hosted
+        // error, and no alias reason.
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(reason.as_deref(), Some("upstream_error"));
+    }
+
+    #[tokio::test]
+    async fn the_last_failure_is_on_the_send_decision() {
+        // Arrange
+        let vllm = failing_once(503).await;
+        let openai = failing_once(429).await;
+        let slow = untouched().await;
+        let app = gateway(&openai.uri(), &vllm.uri(), &slow.uri());
+        let captured = Captured::default();
+        let _guard = tracing::subscriber::set_default(captured.subscriber());
+
+        // Act
+        let (status, ..) = refused(&app, "chat").await;
+
+        // Assert: vLLM fell back, OpenAI's 429 failed the request, and
+        // its decision says why.
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+        let sends: Vec<_> = captured
+            .text()
+            .lines()
+            .map(|line| serde_json::from_str::<Value>(line).expect("a JSON line"))
+            .filter(|line| line["target"] == DECISION_TARGET && line["fields"]["phase"] == "send")
+            .map(|line| {
+                let fields = &line["fields"];
+                (
+                    fields["outcome"].clone(),
+                    fields["provider"].clone(),
+                    fields["reason"].clone(),
+                    fields["upstream_status"].clone(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            sends,
+            [
+                (
+                    json!("fell_back"),
+                    json!("vllm"),
+                    json!("upstream_error"),
+                    json!(503)
+                ),
+                (
+                    json!("failed"),
+                    json!("openai"),
+                    json!("upstream_error"),
+                    json!(429)
+                ),
+            ],
+            "{}",
+            captured.text()
+        );
     }
 
     #[tokio::test]
