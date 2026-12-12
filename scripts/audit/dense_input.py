@@ -22,6 +22,31 @@ token count is the same for both; only the estimate differs.
         sample and encoding to FILE, after a header line naming the date, the
         model and the endpoint. Manual, like the other live checks.
 
+    VERTEX_PROJECT=... GOOGLE_APPLICATION_CREDENTIALS=... \
+        python3 -I scripts/audit/dense_input.py count --via vertex --out FILE
+        The same count from Claude on Vertex AI instead, for an account that
+        reaches Claude only through Google Cloud. The token comes exactly as
+        scripts/live-vertex.py gets it (that script's own code, loaded from
+        beside this one): VERTEX_TOKEN if set, else minted from the key file
+        in a throwaway gcloud profile. VERTEX_LOCATION defaults to `global`.
+        Every result line records which counter answered (`counter`).
+
+Vertex AI's token counting for Claude, as documented on 13 December 2026:
+
+    POST https://LOCATION-aiplatform.googleapis.com/v1/projects/PROJECT_ID/
+         locations/LOCATION/publishers/anthropic/models/count-tokens:rawPredict
+    body {"model": "<Claude model ID>", "messages": [...]}  ->  {"input_tokens": N}
+
+"There is no cost for using the count-tokens endpoint" (Google Cloud,
+https://docs.cloud.google.com/vertex-ai/generative-ai/docs/partner-models/claude/count-tokens,
+page last updated 2026-12-07, read 2026-12-13). The host for each location
+follows Anthropic's page on Claude on Google Cloud (read 2026-12-13,
+https://platform.claude.com/docs/en/build-with-claude/claude-models-on-google-cloud/google-managed.md):
+`aiplatform.googleapis.com` for `global`, `aiplatform.{us,eu}.rep.googleapis.com`
+for the multi-regions, `{region}-aiplatform.googleapis.com` otherwise. Unlike
+rawPredict for a model, the model is named in the body, because the URL names
+the counter.
+
     python3 -I scripts/audit/dense_input.py report FILE
         The table from a results file: real tokens / estimate per sample and
         encoding, the largest ratio last. A ratio above 1 means the estimate
@@ -29,6 +54,7 @@ token count is the same for both; only the estimate differs.
 """
 
 import argparse
+import importlib.util
 import json
 import os
 import sys
@@ -42,6 +68,15 @@ SAMPLES = Path(__file__).resolve().parent / "dense-input"
 BYTES_PER_TOKEN = 3
 ENCODINGS = ("utf8", "escaped")
 COUNT_URL = "https://api.anthropic.com/v1/messages/count_tokens"
+COUNTERS = ("anthropic", "vertex")
+VERTEX_DEFAULT_LOCATION = "global"
+VERTEX_MULTI_REGIONS = ("us", "eu")
+VERTEX_COUNT_PATH = "/v1/projects/{project}/locations/{location}/publishers/anthropic/models/count-tokens:rawPredict"
+LIVE_VERTEX = Path(__file__).resolve().parent.parent / "live-vertex.py"
+# Tests only: send to a stub on this machine instead. Nothing else is accepted,
+# so a token or key never leaves for a host this script doesn't name.
+TEST_HOST_ENV = "DENSE_INPUT_TEST_HOST"
+TEST_HOST_PREFIX = "http://127.0.0.1:"
 ANTHROPIC_VERSION = "2023-06-01"
 # count_tokens takes the prompt, not the generation settings.
 COUNTED_FIELDS = ("model", "messages", "system", "tools", "tool_choice", "thinking")
@@ -86,8 +121,9 @@ def samples(directory=SAMPLES):
     return out
 
 
-def measure(name, body, encoding, tokens=None):
-    """One result line: bytes, estimate and, when known, the real count."""
+def measure(name, body, encoding, tokens=None, counter=None):
+    """One result line: bytes, estimate and, when known, the real count and
+    which counter gave it."""
     size = len(encode(body, encoding))
     line = {
         "sample": name,
@@ -97,34 +133,133 @@ def measure(name, body, encoding, tokens=None):
     }
     if tokens is not None:
         line["input_tokens"] = tokens
+        line["counter"] = counter
     return line
 
 
-def count_tokens(body, key, url=COUNT_URL):
-    """Anthropic's own input-token count for the body's prompt."""
-    counted = {field: body[field] for field in COUNTED_FIELDS if field in body}
+def counted_prompt(body):
+    """The fields a token count takes: the prompt, not the generation settings."""
+    return {field: body[field] for field in COUNTED_FIELDS if field in body}
+
+
+def test_host():
+    """The stub's origin when a test names one, else None. Only loopback."""
+    host = os.environ.get(TEST_HOST_ENV, "")
+    if not host:
+        return None
+    port = host[len(TEST_HOST_PREFIX):]
+    if not host.startswith(TEST_HOST_PREFIX) or not port.isdigit():
+        raise DenseInputError(f"{TEST_HOST_ENV} must be {TEST_HOST_PREFIX}<port>")
+    return host
+
+
+def post_count(url, payload, headers, name):
+    """POSTs a count request and returns its input_tokens."""
     request = urllib.request.Request(
         url,
-        data=json.dumps(counted).encode("utf-8"),
+        data=json.dumps(payload).encode("utf-8"),
         method="POST",
-        headers={
-            "x-api-key": key,
-            "anthropic-version": ANTHROPIC_VERSION,
-            "content-type": "application/json",
-        },
+        headers={**headers, "content-type": "application/json"},
     )
     try:
         with urllib.request.urlopen(request, timeout=HTTP_TIMEOUT_SECONDS) as response:
             answer = json.load(response)
     except urllib.error.HTTPError as error:
         # The status only: the body may echo the request.
-        raise DenseInputError(f"count_tokens answered {error.code}") from None
+        raise DenseInputError(f"{name} answered {error.code}") from None
     except (urllib.error.URLError, OSError, ValueError) as error:
-        raise DenseInputError(f"count_tokens failed: {type(error).__name__}") from None
+        raise DenseInputError(f"{name} failed: {type(error).__name__}") from None
     tokens = answer.get("input_tokens") if isinstance(answer, dict) else None
     if not isinstance(tokens, int) or isinstance(tokens, bool) or tokens <= 0:
-        raise DenseInputError("count_tokens gave no input_tokens")
+        raise DenseInputError(f"{name} gave no input_tokens")
     return tokens
+
+
+def count_tokens(body, key, url=COUNT_URL):
+    """Anthropic's own input-token count for the body's prompt."""
+    return post_count(
+        url,
+        counted_prompt(body),
+        {"x-api-key": key, "anthropic-version": ANTHROPIC_VERSION},
+        "count_tokens",
+    )
+
+
+def vertex_host(location):
+    """The Vertex AI origin that serves this location."""
+    if location == "global":
+        return "https://aiplatform.googleapis.com"
+    if location in VERTEX_MULTI_REGIONS:
+        return f"https://aiplatform.{location}.rep.googleapis.com"
+    return f"https://{location}-aiplatform.googleapis.com"
+
+
+def vertex_count_url(project, location, host=None):
+    """Vertex AI's count-tokens:rawPredict URL for Claude models."""
+    for name, value in (("VERTEX_PROJECT", project), ("VERTEX_LOCATION", location)):
+        if not value or not all(c.isalnum() or c in "-_" for c in value):
+            raise DenseInputError(f"{name} must be letters, digits, '-' or '_'")
+    origin = host or vertex_host(location)
+    return origin + VERTEX_COUNT_PATH.format(project=project, location=location)
+
+
+def vertex_token():
+    """A Vertex token, exactly as scripts/live-vertex.py gets one: its own code."""
+    token = os.environ.get("VERTEX_TOKEN")
+    if token:
+        return token
+    spec = importlib.util.spec_from_file_location("live_vertex", LIVE_VERTEX)
+    if spec is None or spec.loader is None:
+        raise DenseInputError(f"cannot load {LIVE_VERTEX.name}")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    token = module.mint_token()
+    if not token:
+        raise DenseInputError("no Vertex token was produced")
+    return token
+
+
+def vertex_count_tokens(body, token, url):
+    """Claude's input-token count for the body's prompt, from Vertex AI."""
+    return post_count(
+        url,
+        counted_prompt(body),
+        {"authorization": f"Bearer {token}"},
+        "Vertex count-tokens",
+    )
+
+
+class Counter:
+    """One way to count: its name, its header text and its call."""
+
+    def __init__(self, via):
+        host = test_host()
+        if via == "anthropic":
+            key = os.environ.get("ANTHROPIC_API_KEY", "")
+            if not key:
+                raise DenseInputError("count needs ANTHROPIC_API_KEY")
+            url = (host + "/v1/messages/count_tokens") if host else COUNT_URL
+            self.name = "anthropic"
+            self.text = f"Anthropic's POST /v1/messages/count_tokens (anthropic-version {ANTHROPIC_VERSION})"
+            self.count = lambda body: count_tokens(body, key, url)
+        elif via == "vertex":
+            project = os.environ.get("VERTEX_PROJECT", "")
+            if not project:
+                raise DenseInputError("count --via vertex needs VERTEX_PROJECT")
+            location = os.environ.get("VERTEX_LOCATION", "") or VERTEX_DEFAULT_LOCATION
+            url = vertex_count_url(project, location, host)
+            self.name = "vertex"
+            self.text = f"Vertex AI's POST publishers/anthropic/models/count-tokens:rawPredict (location {location})"
+            self._url = url
+            self._token = None
+            self.count = self._vertex
+        else:
+            raise DenseInputError(f"unknown counter {via!r}")
+
+    def _vertex(self, body):
+        if self._token is None:
+            self._token = vertex_token()
+        return vertex_count_tokens(body, self._token, self._url)
 
 
 def ratio(line):
@@ -169,8 +304,17 @@ def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     commands = parser.add_subparsers(dest="command", required=True)
     commands.add_parser("estimate", help="bytes and estimate per sample, no network")
-    count = commands.add_parser("count", help="add Anthropic's count (needs ANTHROPIC_API_KEY)")
+    count = commands.add_parser(
+        "count",
+        help="add Claude's own count (ANTHROPIC_API_KEY, or --via vertex with VERTEX_PROJECT)",
+    )
     count.add_argument("--out", required=True, help="results file to write (refuses to overwrite)")
+    count.add_argument(
+        "--via",
+        choices=COUNTERS,
+        default="anthropic",
+        help="who counts: Anthropic's API (default) or Claude on Vertex AI",
+    )
     reported = commands.add_parser("report", help="the table from a results file")
     reported.add_argument("results")
     args = parser.parse_args(argv)
@@ -184,9 +328,7 @@ def main(argv=None):
                     line = measure(name, body, encoding)
                     print(f"| {name} | {encoding} | {line['bytes']} | {line['estimate']} |")
         elif args.command == "count":
-            key = os.environ.get("ANTHROPIC_API_KEY", "")
-            if not key:
-                raise DenseInputError("count needs ANTHROPIC_API_KEY")
+            counter = Counter(args.via)
             out = Path(args.out)
             if out.exists():
                 raise DenseInputError(f"{out} exists: a second run is written to a new file")
@@ -199,11 +341,12 @@ def main(argv=None):
                 "results_version": RESULTS_VERSION,
                 "date": datetime.now(timezone.utc).strftime("%Y-%m-%d"),
                 "model": models.pop(),
-                "counter": f"Anthropic's POST /v1/messages/count_tokens (anthropic-version {ANTHROPIC_VERSION})",
+                "counter": counter.text,
+                "via": counter.name,
             }]
             for name, body in found:
-                tokens = count_tokens(body, key)
-                lines += [measure(name, body, encoding, tokens) for encoding in ENCODINGS]
+                tokens = counter.count(body)
+                lines += [measure(name, body, encoding, tokens, counter.name) for encoding in ENCODINGS]
             out.parent.mkdir(parents=True, exist_ok=True)
             with out.open("x", encoding="utf-8") as file:
                 for line in lines:

@@ -1,7 +1,8 @@
 //! `scripts/audit/dense_input.py` (handoff 10): the input estimate on dense
-//! text beside a real token count. These tests run only the parts with no
-//! network: its estimate must be admission's own for every sample, and its
-//! report must read a results file. The count itself is a manual live check.
+//! text beside a real token count. Its estimate must be admission's own for
+//! every sample, and its report must read a results file. The count is a
+//! manual live check; here both counters (Anthropic's API and Claude on
+//! Vertex AI) answer from a wiremock stub on loopback.
 
 use std::{
     path::{Path, PathBuf},
@@ -11,6 +12,12 @@ use std::{
 use garmr::{
     budget::{RequestFacts, estimate::estimate},
     pricing::Limits,
+};
+
+use serde_json::Value;
+use wiremock::{
+    Mock, MockServer, ResponseTemplate,
+    matchers::{header, method, path},
 };
 
 use crate::stub_upstream::harness::{python3_available, scratch_dir};
@@ -25,15 +32,56 @@ const NO_CLAMP: Limits = Limits {
     max_output: 64,
 };
 
+/// The variables the script reads, none inherited from the test's own
+/// environment.
+const SCRIPT_ENV: [&str; 7] = [
+    "ANTHROPIC_API_KEY",
+    "VERTEX_PROJECT",
+    "VERTEX_LOCATION",
+    "VERTEX_TOKEN",
+    "GOOGLE_APPLICATION_CREDENTIALS",
+    "DENSE_INPUT_TEST_HOST",
+    "CLOUDSDK_CONFIG",
+];
+
 fn run(args: &[&str], key: Option<&str>) -> Output {
+    match key {
+        Some(key) => run_with(args, &[("ANTHROPIC_API_KEY", key)]),
+        None => run_with(args, &[]),
+    }
+}
+
+fn run_with(args: &[&str], env: &[(&str, &str)]) -> Output {
     let mut command = Command::new("python3");
     command.arg("-I").arg(SCRIPT).args(args);
-    command.env_remove("ANTHROPIC_API_KEY");
-    if let Some(key) = key {
-        command.env("ANTHROPIC_API_KEY", key);
+    for name in SCRIPT_ENV {
+        command.env_remove(name);
     }
+    command.envs(env.iter().copied());
     command.output().expect("run dense_input.py")
 }
+
+/// Runs the script off the runtime's threads, so the stub keeps answering.
+async fn run_async(args: Vec<String>, env: Vec<(String, String)>) -> Output {
+    tokio::task::spawn_blocking(move || {
+        let args: Vec<&str> = args.iter().map(String::as_str).collect();
+        let env: Vec<(&str, &str)> = env.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
+        run_with(&args, &env)
+    })
+    .await
+    .expect("script task")
+}
+
+fn result_lines(path: &Path) -> Vec<Value> {
+    std::fs::read_to_string(path)
+        .expect("results file")
+        .lines()
+        .map(|line| serde_json::from_str(line).expect("a JSON line"))
+        .collect()
+}
+
+const VERTEX_COUNT_PATH: &str = "/v1/projects/test-project/locations/global/publishers/anthropic/models/count-tokens:rawPredict";
+const TEST_TOKEN: &str = "ya29.not-a-real-token";
 
 fn stdout(output: &Output) -> String {
     String::from_utf8(output.stdout.clone()).expect("utf-8 stdout")
@@ -242,4 +290,192 @@ fn count_needs_a_key_and_never_overwrites_results() {
         std::fs::read_to_string(&existing).expect("results"),
         format!("{HEADER}\n")
     );
+}
+
+#[tokio::test]
+async fn count_via_vertex_asks_vertex_count_tokens_and_records_the_counter() {
+    if !python3_available() {
+        return;
+    }
+    // Arrange: Vertex's documented request (the model in the body, a bearer
+    // token, the counter's own URL), answered with a fixed count.
+    let stub = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path(VERTEX_COUNT_PATH))
+        .and(header(
+            "authorization",
+            format!("Bearer {TEST_TOKEN}").as_str(),
+        ))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_json(serde_json::json!({"input_tokens": 777})),
+        )
+        .expect(SAMPLE_NAMES.len() as u64)
+        .mount(&stub)
+        .await;
+    let out = scratch_dir().join("vertex.jsonl");
+
+    // Act
+    let output = run_async(
+        vec![
+            "count".into(),
+            "--via".into(),
+            "vertex".into(),
+            "--out".into(),
+            out.to_str().expect("path").into(),
+        ],
+        vec![
+            ("VERTEX_PROJECT".into(), "test-project".into()),
+            ("VERTEX_TOKEN".into(), TEST_TOKEN.into()),
+            ("DENSE_INPUT_TEST_HOST".into(), stub.uri()),
+        ],
+    )
+    .await;
+
+    // Assert
+    assert!(output.status.success(), "{}", stderr(&output));
+    assert!(!stdout(&output).contains(TEST_TOKEN) && !stderr(&output).contains(TEST_TOKEN));
+    let lines = result_lines(&out);
+    assert_eq!(lines[0]["via"], "vertex");
+    assert!(
+        lines[0]["counter"].as_str().expect("counter").starts_with(
+            "Vertex AI's POST publishers/anthropic/models/count-tokens:rawPredict (location global)"
+        ),
+        "{}",
+        lines[0]
+    );
+    assert_eq!(lines.len(), 1 + SAMPLE_NAMES.len() * 2);
+    for line in &lines[1..] {
+        assert_eq!(line["counter"], "vertex", "{line}");
+        assert_eq!(line["input_tokens"], 777, "{line}");
+    }
+    for request in stub.received_requests().await.expect("recorded") {
+        let body: Value = serde_json::from_slice(&request.body).expect("JSON body");
+        assert_eq!(
+            body["model"], "claude-opus-5-5",
+            "the model is named in the body"
+        );
+        assert!(body["messages"].is_array());
+        assert!(body.get("max_tokens").is_none(), "the prompt only: {body}");
+    }
+}
+
+#[tokio::test]
+async fn count_via_anthropic_records_its_counter_on_every_line() {
+    if !python3_available() {
+        return;
+    }
+    // Arrange
+    let stub = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/v1/messages/count_tokens"))
+        .and(header("x-api-key", "sk-ant-not-a-real-key"))
+        .and(header("anthropic-version", "2023-06-01"))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_json(serde_json::json!({"input_tokens": 41})),
+        )
+        .expect(SAMPLE_NAMES.len() as u64)
+        .mount(&stub)
+        .await;
+    let out = scratch_dir().join("anthropic.jsonl");
+
+    // Act
+    let output = run_async(
+        vec![
+            "count".into(),
+            "--out".into(),
+            out.to_str().expect("path").into(),
+        ],
+        vec![
+            ("ANTHROPIC_API_KEY".into(), "sk-ant-not-a-real-key".into()),
+            ("DENSE_INPUT_TEST_HOST".into(), stub.uri()),
+        ],
+    )
+    .await;
+
+    // Assert
+    assert!(output.status.success(), "{}", stderr(&output));
+    let lines = result_lines(&out);
+    assert_eq!(lines[0]["via"], "anthropic");
+    for line in &lines[1..] {
+        assert_eq!(line["counter"], "anthropic", "{line}");
+        assert_eq!(line["input_tokens"], 41, "{line}");
+    }
+}
+
+#[tokio::test]
+async fn a_vertex_error_names_only_its_status() {
+    if !python3_available() {
+        return;
+    }
+    // Arrange: a refusal whose body echoes the token.
+    let stub = MockServer::start().await;
+    Mock::given(method("POST"))
+        .respond_with(
+            ResponseTemplate::new(400).set_body_string(format!("bad request from {TEST_TOKEN}")),
+        )
+        .mount(&stub)
+        .await;
+    let out = scratch_dir().join("refused.jsonl");
+
+    // Act
+    let output = run_async(
+        vec![
+            "count".into(),
+            "--via".into(),
+            "vertex".into(),
+            "--out".into(),
+            out.to_str().expect("path").into(),
+        ],
+        vec![
+            ("VERTEX_PROJECT".into(), "test-project".into()),
+            ("VERTEX_TOKEN".into(), TEST_TOKEN.into()),
+            ("DENSE_INPUT_TEST_HOST".into(), stub.uri()),
+        ],
+    )
+    .await;
+
+    // Assert
+    assert_eq!(output.status.code(), Some(1));
+    assert!(
+        stderr(&output).contains("Vertex count-tokens answered 400"),
+        "{}",
+        stderr(&output)
+    );
+    assert!(!stderr(&output).contains(TEST_TOKEN));
+    assert!(!out.exists(), "no partial results file");
+}
+
+#[test]
+fn count_via_vertex_needs_a_project_and_a_loopback_test_host() {
+    if !python3_available() {
+        return;
+    }
+    // Arrange: every refusal comes before any request is sent.
+    let out = scratch_dir().join("never.jsonl");
+    let out = out.to_str().expect("path");
+    let args = ["count", "--via", "vertex", "--out", out];
+
+    // Act
+    let no_project = run_with(&args, &[("VERTEX_TOKEN", TEST_TOKEN)]);
+    let bad_project = run_with(
+        &args,
+        &[("VERTEX_PROJECT", "a/../b"), ("VERTEX_TOKEN", TEST_TOKEN)],
+    );
+    let remote_host = run_with(
+        &args,
+        &[
+            ("VERTEX_PROJECT", "test-project"),
+            ("VERTEX_TOKEN", TEST_TOKEN),
+            ("DENSE_INPUT_TEST_HOST", "https://example.com"),
+        ],
+    );
+
+    // Assert
+    assert_eq!(no_project.status.code(), Some(1));
+    assert!(stderr(&no_project).contains("count --via vertex needs VERTEX_PROJECT"));
+    assert_eq!(bad_project.status.code(), Some(1));
+    assert!(stderr(&bad_project).contains("VERTEX_PROJECT must be"));
+    assert_eq!(remote_host.status.code(), Some(1));
+    assert!(stderr(&remote_host).contains("DENSE_INPUT_TEST_HOST must be http://127.0.0.1:<port>"));
+    assert!(!Path::new(out).exists());
 }
