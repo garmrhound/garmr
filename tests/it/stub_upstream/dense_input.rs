@@ -402,6 +402,72 @@ async fn count_via_anthropic_records_its_counter_on_every_line() {
     }
 }
 
+/// Runs `count` against a counter that redirects to a second server, and
+/// returns the script's output and how many requests the second one saw.
+async fn count_through_a_redirect(status: u16, via: &str) -> (Output, usize, PathBuf) {
+    let elsewhere = MockServer::start().await;
+    Mock::given(method("POST"))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_json(serde_json::json!({"input_tokens": 5})),
+        )
+        .mount(&elsewhere)
+        .await;
+    let stub = MockServer::start().await;
+    Mock::given(method("POST"))
+        .respond_with(
+            ResponseTemplate::new(status)
+                .insert_header("location", format!("{}/count", elsewhere.uri()).as_str()),
+        )
+        .mount(&stub)
+        .await;
+    let out = scratch_dir().join(format!("redirected-{via}-{status}.jsonl"));
+    let mut env = vec![("DENSE_INPUT_TEST_HOST".to_string(), stub.uri())];
+    if via == "vertex" {
+        env.push(("VERTEX_PROJECT".into(), "test-project".into()));
+        env.push(("VERTEX_TOKEN".into(), TEST_TOKEN.into()));
+    } else {
+        env.push(("ANTHROPIC_API_KEY".into(), "sk-ant-not-a-real-key".into()));
+    }
+    let output = run_async(
+        vec![
+            "count".into(),
+            "--via".into(),
+            via.into(),
+            "--out".into(),
+            out.to_str().expect("path").into(),
+        ],
+        env,
+    )
+    .await;
+    let seen = elsewhere.received_requests().await.expect("recorded").len();
+    (output, seen, out)
+}
+
+#[tokio::test]
+async fn a_redirect_fails_the_count_and_never_carries_the_token_elsewhere() {
+    if !python3_available() {
+        return;
+    }
+    // Arrange: each redirect status urllib would follow, on both counters.
+    let cases = [
+        (302, "vertex", "Vertex count-tokens answered 302"),
+        (301, "vertex", "Vertex count-tokens answered 301"),
+        (303, "anthropic", "count_tokens answered 303"),
+        (307, "anthropic", "count_tokens answered 307"),
+    ];
+
+    for (status, via, message) in cases {
+        // Act
+        let (output, seen, out) = count_through_a_redirect(status, via).await;
+
+        // Assert
+        assert_eq!(output.status.code(), Some(1), "{via} {status}");
+        assert!(stderr(&output).contains(message), "{}", stderr(&output));
+        assert_eq!(seen, 0, "{via} {status}: the second server saw a request");
+        assert!(!out.exists(), "no partial results file");
+    }
+}
+
 #[tokio::test]
 async fn a_vertex_error_names_only_its_status() {
     if !python3_available() {

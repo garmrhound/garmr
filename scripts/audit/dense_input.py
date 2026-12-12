@@ -153,8 +153,20 @@ def test_host():
     return host
 
 
+class NoRedirect(urllib.request.HTTPRedirectHandler):
+    """Refuses every redirect: a 3xx would carry the key or token to another
+    host and take that host's answer as the count."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
+OPENER = urllib.request.build_opener(NoRedirect)
+
+
 def post_count(url, payload, headers, name):
-    """POSTs a count request and returns its input_tokens."""
+    """POSTs a count request and returns its input_tokens. A redirect is an
+    error ("<name> answered 302"), never followed."""
     request = urllib.request.Request(
         url,
         data=json.dumps(payload).encode("utf-8"),
@@ -162,7 +174,7 @@ def post_count(url, payload, headers, name):
         headers={**headers, "content-type": "application/json"},
     )
     try:
-        with urllib.request.urlopen(request, timeout=HTTP_TIMEOUT_SECONDS) as response:
+        with OPENER.open(request, timeout=HTTP_TIMEOUT_SECONDS) as response:
             answer = json.load(response)
     except urllib.error.HTTPError as error:
         # The status only: the body may echo the request.
