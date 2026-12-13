@@ -78,6 +78,7 @@ About 6½ engineer-days in six pull requests: one at a time in stream A's slot, 
 - The two templates pass `garmr callout test` in CI.
 - A callout never receives a key or a header (the captured-request test in task 4).
 - The vocabulary and deployment-doc scans pass, and the open list (ADR 0008) is unchanged: callouts are open and documented, with nothing held back.
+- ADR 0008's two requirements, checked here as the PRD's milestone 5 row asks: 5c adds no admin action or read (callouts are config, like providers), so it needs no admin API route; and it touches no admin sign-in, so sign-in stays pluggable as before. If a later task finds callouts need to be listed at runtime, that becomes an admin API read in `docs/admin-api.openapi.yaml`, never something only inside the binary.
 
 ## Open questions for Product
 
