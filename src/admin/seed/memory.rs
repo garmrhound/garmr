@@ -7,12 +7,19 @@ use std::{collections::HashMap, sync::Arc};
 use time::{OffsetDateTime, UtcDateTime};
 use uuid::Uuid;
 
+#[cfg(feature = "mcp")]
+use super::validate::GrantPrincipalRef;
 use super::{Seed, SeedError, invalid, validate::TargetRef};
 use crate::{
     budget::rules::{BudgetVersion, OrgRules, PolicyVersion, Target},
     control::{ControlSnapshot, KeyRecord},
     identity::Identity,
     pricing::{Catalogs, PriceBooks, PriceOverride},
+};
+#[cfg(feature = "mcp")]
+use crate::{
+    control::{GrantPrincipal, McpGrants},
+    mcp::grants::Target as GrantTarget,
 };
 
 /// The ids given to the seed's entries, by slug.
@@ -23,6 +30,8 @@ struct Ids {
     developers: HashMap<(String, String), Uuid>,
     /// (org, team, developer) → (membership, developer).
     memberships: HashMap<(String, String, String), (Uuid, Uuid)>,
+    #[cfg(feature = "mcp")]
+    keys: HashMap<(String, String, String, String), Uuid>,
 }
 
 impl Ids {
@@ -57,6 +66,34 @@ impl Ids {
                 )
             })
     }
+
+    #[cfg(feature = "mcp")]
+    fn developer(&self, entry: &str, org: &str, developer: &str) -> Result<Uuid, SeedError> {
+        self.developers
+            .get(&(org.to_owned(), developer.to_owned()))
+            .copied()
+            .ok_or_else(|| invalid(entry, format!("member \"{developer}\" is not in the seed")))
+    }
+
+    #[cfg(feature = "mcp")]
+    fn key(
+        &self,
+        entry: &str,
+        org: &str,
+        team: &str,
+        developer: &str,
+        label: &str,
+    ) -> Result<Uuid, SeedError> {
+        self.keys
+            .get(&(
+                org.to_owned(),
+                team.to_owned(),
+                developer.to_owned(),
+                label.to_owned(),
+            ))
+            .copied()
+            .ok_or_else(|| invalid(entry, format!("key \"{label}\" is not in the seed")))
+    }
 }
 
 /// One org's versions, gathered before its [`OrgRules`] is built.
@@ -82,8 +119,23 @@ impl Seed {
         catalogs: &Catalogs,
         now: UtcDateTime,
     ) -> Result<ControlSnapshot, SeedError> {
+        #[cfg(feature = "mcp")]
+        let mut ids = self.ids()?;
+        #[cfg(not(feature = "mcp"))]
         let ids = self.ids()?;
         let keys = self.key_records(&ids)?;
+        #[cfg(feature = "mcp")]
+        for key in &keys {
+            ids.keys.insert(
+                (
+                    key.identity.org.clone(),
+                    key.identity.team.clone(),
+                    key.identity.developer.clone(),
+                    key.identity.key_label.clone(),
+                ),
+                key.identity.key_id,
+            );
+        }
         let mut parts: HashMap<Uuid, Parts> = ids
             .orgs
             .values()
@@ -153,7 +205,43 @@ impl Seed {
             .into_iter()
             .map(|(org, parts)| (org, Arc::new(org_rules(catalogs, org, parts))))
             .collect();
-        Ok(ControlSnapshot::new(keys).with_rules(rules))
+        let snapshot = ControlSnapshot::new(keys).with_rules(rules);
+        #[cfg(feature = "mcp")]
+        let snapshot = snapshot.with_mcp_grants(self.mcp_grants(&ids)?);
+        Ok(snapshot)
+    }
+
+    #[cfg(feature = "mcp")]
+    fn mcp_grants(&self, ids: &Ids) -> Result<McpGrants, SeedError> {
+        let mut grants = McpGrants::new();
+        for (index, entry) in self.mcp_grants.iter().enumerate() {
+            let org_id = ids.org(&entry.entry, &entry.org)?;
+            let principal = match &entry.principal {
+                GrantPrincipalRef::Org => GrantPrincipal::Org { org_id },
+                GrantPrincipalRef::Team(team) => GrantPrincipal::Team {
+                    org_id,
+                    team_id: ids.team(&entry.entry, &entry.org, team)?,
+                },
+                GrantPrincipalRef::Member(developer) => GrantPrincipal::Member {
+                    org_id,
+                    developer_id: ids.developer(&entry.entry, &entry.org, developer)?,
+                },
+                GrantPrincipalRef::Key {
+                    team,
+                    developer,
+                    label,
+                } => GrantPrincipal::Key {
+                    org_id,
+                    key_id: ids.key(&entry.entry, &entry.org, team, developer, label)?,
+                },
+            };
+            grants.push(
+                principal,
+                Some(format!("seed:mcp_grants[{index}]")),
+                GrantTarget::Mcp(entry.target.clone()),
+            );
+        }
+        Ok(grants)
     }
 
     /// A fresh id for every org, team, member and membership.

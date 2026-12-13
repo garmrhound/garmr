@@ -506,19 +506,21 @@ fn a_certificate_without_its_key_or_the_other_way_round_is_refused() {
 }
 
 #[test]
-fn an_empty_tls_path_is_refused() {
-    // Act
-    let message = refusal(&entry(
-        "x",
-        "https://policy.internal/check",
-        &format!("tls_ca_file = \"\"\n{SIGNED}"),
-    ));
+fn an_empty_or_blank_tls_path_is_refused() {
+    for path in ["", "   "] {
+        // Act
+        let message = refusal(&entry(
+            "x",
+            "https://policy.internal/check",
+            &format!("tls_ca_file = \"{path}\"\n{SIGNED}"),
+        ));
 
-    // Assert
-    assert!(
-        message.contains("tls_ca_file must not be empty"),
-        "{message}"
-    );
+        // Assert
+        assert!(
+            message.contains("tls_ca_file must not be empty"),
+            "{path:?}: {message}"
+        );
+    }
 }
 
 #[test]

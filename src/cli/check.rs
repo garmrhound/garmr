@@ -255,7 +255,9 @@ fn callout_warnings(callouts: &[ExtensionConfig]) -> Vec<String> {
         })
         .collect();
     if !callouts.is_empty() {
-        warnings.push(format!("serve: {NOT_CALLED_YET}"));
+        warnings.push(format!(
+            "this check passes, but serve will not start with these callouts: {NOT_CALLED_YET}"
+        ));
     }
     warnings
 }

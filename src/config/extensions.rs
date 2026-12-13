@@ -526,7 +526,9 @@ fn tls(
 }
 
 fn non_empty(entry: &str, field: &str, path: &std::path::Path) -> Result<PathBuf, ConfigError> {
-    if path.as_os_str().is_empty() {
+    let blank =
+        path.as_os_str().is_empty() || path.to_str().is_some_and(|text| text.trim().is_empty());
+    if blank {
         Err(invalid(entry, format!("{field} must not be empty")))
     } else {
         Ok(path.to_path_buf())

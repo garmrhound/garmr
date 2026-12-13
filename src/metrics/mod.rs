@@ -11,7 +11,11 @@ mod sink;
 
 pub use callout::CalloutOutcome;
 pub use exposition::{CONTENT_TYPE, Exposition};
+#[cfg(feature = "mcp")]
+pub use labels::ToolLabels;
 pub use labels::{ModelLabels, UNROUTED};
+#[cfg(feature = "mcp")]
+pub use registry::ToolSeries;
 pub use registry::{
     DecisionDrop, EstimateOutcome, Event, MAX_SERIES, Metrics, OTHER, ReaperFailure, Refusal,
     Series,
