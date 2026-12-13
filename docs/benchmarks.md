@@ -97,6 +97,10 @@ With storage off, the default path is not entirely free in durable mode on this 
 
 Every durable result on this page was taken before 5a slice 5, so none of them stored decision records: the bench's durable gateway serves `[admin]` only from that slice on (see Method), and its runs print how many records they stored. Compare a later durable result with these knowing that.
 
+### 2026-12-13, the accept loop, sixteen interleaved pairs, sandbox
+
+Garmr's own accept loop (HTTP/1 only, the header-read timeout, the connection cap and the write stall guard on every connection) and the gateway's body deadline, at e1dd956, storage off: against `main` 027c099 every cell is within the bar, the largest change durable/loose messages at +0.18 ms (+5.5%, inside the 0.25 ms floor) ([`runs/2026-12-13-accept-loop/`](benchmarks/runs/2026-12-13-accept-loop/README.md)). Against 535c6fe, reported so the relative bar does not ratchet, every cell is within 5% or 0.25 ms, and durable/loose chat, +0.33 ms in slice 5's closing session on another machine, is +0.01 ms ([`runs/2026-12-13-accept-loop-vs-535c6fe/`](benchmarks/runs/2026-12-13-accept-loop-vs-535c6fe/README.md)).
+
 ### 2026-12-01, 2-core cloud machine, both modes, five runs
 
 - **Machine:** Intel Xeon at 2.10 GHz, 2 cores, 7 GiB, Linux 6.18 (a cloud sandbox). The load client, the stub, the gateway and Postgres share the 2 cores. Load averages 1.9 before the first run and 3.6 after the fifth: the runs' own load, nothing else was running.
