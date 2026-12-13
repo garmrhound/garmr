@@ -39,6 +39,8 @@ mod healthz;
 mod init_check;
 mod kernel;
 mod layout;
+#[cfg(feature = "mcp")]
+mod mcp;
 mod metering;
 mod metrics;
 mod models;

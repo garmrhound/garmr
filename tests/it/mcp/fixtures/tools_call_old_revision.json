@@ -1,0 +1,55 @@
+{
+  "sdk": "@modelcontextprotocol/server",
+  "sdk_version": "2.5.0",
+  "revision": "2026-07-28",
+  "recorded_at": "2026-12-13T01:40:46.089Z",
+  "recorder": "scripts/mcp/record-fixtures.sh",
+  "server": "files",
+  "description": "2025-11-25 tools/call with Mcp-Session-Id refused naming 2026-07-28",
+  "scrubbed": [],
+  "request": {
+    "method": "POST",
+    "path": "/mcp",
+    "headers": {
+      "accept": "application/json, text/event-stream",
+      "content-type": "application/json",
+      "mcp-protocol-version": "2025-11-25",
+      "mcp-session-id": "session-legacy-001"
+    },
+    "body": {
+      "jsonrpc": "2.0",
+      "id": 112,
+      "method": "tools/call",
+      "params": {
+        "name": "read",
+        "arguments": {
+          "path": "/docs/a.md"
+        }
+      }
+    }
+  },
+  "response": {
+    "status": 400,
+    "headers": {
+      "connection": "keep-alive",
+      "content-length": "164",
+      "content-type": "application/json",
+      "date": "Sun, 13 Dec 2026 01:40:46 GMT",
+      "keep-alive": "timeout=5"
+    },
+    "body": {
+      "jsonrpc": "2.0",
+      "error": {
+        "code": -32022,
+        "message": "Unsupported protocol version: 2025-11-25",
+        "data": {
+          "supported": [
+            "2026-07-28"
+          ],
+          "requested": "2025-11-25"
+        }
+      },
+      "id": 112
+    }
+  }
+}
