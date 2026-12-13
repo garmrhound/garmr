@@ -485,7 +485,10 @@ async fn a_pass_stops_claiming_in_time_for_the_next_heartbeat(pool: PgPool) {
     // another, they would outlast the heartbeat's window (five intervals)
     // and the gateway, no longer live to the others, would lose the claims
     // covering its open far-zone holds.
-    let interval = Duration::from_millis(200);
+    // The file's interval: the bounds below are in intervals, so a wider one
+    // keeps them while leaving more room for a slow runner's fixed costs
+    // (at 200 ms the heartbeat once took 804 ms against an 800 ms bound).
+    let interval = INTERVAL;
     let who = acme(&pool).await;
     six_budgets(&pool, &who).await;
     let gw = gateway_every(&pool, pool.clone(), interval).await;
