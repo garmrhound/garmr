@@ -19,6 +19,8 @@ STRICT_BOUND = Fraction(105, 100)
 EXACT_SCENARIOS = ("cache-heavy", "reasoning", "over-estimate")
 # What results.jsonl's lines hold; a file from another version is refused.
 RESULTS_VERSION = 2
+# The target part one audits: a measurement line naming no target is its.
+GARMR = "garmr"
 DOC_START = "<!-- audit:results:start -->"
 DOC_END = "<!-- audit:results:end -->"
 
@@ -359,8 +361,21 @@ STUB_NOTE = (
 )
 
 
+def target_of(line):
+    """The target a measurement line is about; part one's lines name none
+    and are Garmr's."""
+    return line.get("target", GARMR)
+
+
 def render(header, lines, previous):
-    """The results block, and whether every criterion was met."""
+    """The results block, and whether every criterion was met: Garmr's lines
+    only. Other targets' lines (Gateway Audit Part Two) stay in the results
+    file, named below, until Part Two's own tables; they never decide
+    whether Garmr met its criteria."""
+    others = sorted({target_of(line) for line in lines} - {GARMR})
+    lines = [line for line in lines if target_of(line) == GARMR]
+    if previous is not None:
+        previous = (previous[0], [line for line in previous[1] if target_of(line) == GARMR])
     kinds = by_kind(lines)
     text, met = tables(kinds)
     catalogs = header.get("catalogs", {})
@@ -386,6 +401,12 @@ def render(header, lines, previous):
         "",
         *acceptance(kinds),
     ]
+    if others:
+        parts.insert(
+            parts.index("#### Acceptance") - 1,
+            f"Also measured, not tabled here: {', '.join(others)} (Gateway Audit Part Two; "
+            "its lines are in the results file).\n",
+        )
     if previous is not None:
         agreed, notes, under, loose = compare_lines(previous, lines)
         parts.append(
@@ -481,7 +502,15 @@ def compare_lines(previous, lines):
     _, before = previous
 
     def key(line):
-        return (line["kind"], line["scenario"], line["strategy"], line.get("format"))
+        return (line["kind"], target_of(line), line["scenario"], line["strategy"],
+                line.get("format"))
+
+    def label(found):
+        """The line's name in a note: Garmr's as in part one, another
+        target's with its name first."""
+        _, target, *rest = found
+        parts = rest if target == GARMR else [target, *rest]
+        return " ".join(str(part) for part in parts if part)
 
     old = {key(line): line for line in before}
     if not any(line["kind"] == "calibration" for line in before):
@@ -491,11 +520,11 @@ def compare_lines(previous, lines):
     notes, under, loose = [], [], []
     seen = {key(line) for line in lines}
     for missing in [k for k in old if k not in seen]:
-        name = " ".join(str(part) for part in missing[1:] if part)
+        name = label(missing)
         notes.append(f"{name}: not in the later run")
     for line in lines:
         other = old.get(key(line))
-        name = " ".join(str(part) for part in key(line)[1:] if part)
+        name = label(key(line))
         if other is None:
             notes.append(f"{name}: not in the earlier run")
         elif line["kind"] == "steady":
