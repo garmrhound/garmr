@@ -18,6 +18,13 @@ pub const DEADLINE: Duration = Duration::from_secs(9);
 /// The longest the drain may take, so the flush always keeps
 /// `DEADLINE - DRAIN_LIMIT` (3 s).
 pub const DRAIN_LIMIT: Duration = Duration::from_secs(6);
+/// After [`DRAIN_LIMIT`], how long `main` still waits for the accept loops
+/// to finish aborting what was open. Each loop starts its own drain clock
+/// when it sees the stop, a moment after the signal, and drops the
+/// connections it aborts (writing their records) before it returns; this
+/// keeps `main` from cancelling that, so the records land before the flush
+/// starts. Only a loop stuck past it is cut off.
+pub const ABORT_GRACE: Duration = Duration::from_millis(250);
 
 /// When a shutdown began, and so when each of its halves must end.
 #[derive(Debug, Clone, Copy)]
@@ -38,6 +45,13 @@ impl ShutdownClock {
     #[must_use]
     pub fn drain_ends(&self) -> Instant {
         self.signalled + DRAIN_LIMIT
+    }
+
+    /// When `main` stops waiting for the accept loops:
+    /// [`Self::drain_ends`] plus [`ABORT_GRACE`].
+    #[must_use]
+    pub fn servers_end(&self) -> Instant {
+        self.drain_ends() + ABORT_GRACE
     }
 
     /// When the process must be done: the end of the flush.
@@ -61,6 +75,19 @@ mod tests {
     fn the_drain_leaves_the_flush_at_least_three_seconds() {
         assert_eq!(DEADLINE - DRAIN_LIMIT, Duration::from_secs(3));
         assert!(DEADLINE < Duration::from_secs(10), "inside Docker's 10 s");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn main_waits_past_the_drain_limit_for_the_aborts_and_the_flush_keeps_most_of_its_time() {
+        // Arrange
+        let clock = ShutdownClock::start();
+
+        // Act
+        tokio::time::sleep_until(clock.servers_end()).await;
+
+        // Assert
+        assert!(clock.servers_end() > clock.drain_ends());
+        assert_eq!(clock.remaining(), Duration::from_millis(2_750));
     }
 
     #[tokio::test(start_paused = true)]

@@ -485,6 +485,17 @@ impl Run {
         self.replies.iter().map(|r| r.took).collect()
     }
 
+    /// Final answers that were not `200`, at most `limit` of them: what a
+    /// failed "every request admitted" assertion prints, so a flake says
+    /// which status, error type and reason it was.
+    pub fn not_ok(&self, limit: usize) -> Vec<&Reply> {
+        self.replies
+            .iter()
+            .filter(|r| r.status != StatusCode::OK)
+            .take(limit)
+            .collect()
+    }
+
     /// Every busy answer that was retried.
     pub fn busy(&self) -> impl Iterator<Item = &Reply> {
         self.replies.iter().flat_map(|r| &r.busy)

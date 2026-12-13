@@ -688,7 +688,10 @@ fn check_upstream_status(status: StatusCode, provider: &str) -> Result<(), Gatew
 
 /// Turns axum's plain-text body rejection into a gateway error.
 fn body_rejection(rejection: BytesRejection) -> GatewayError {
-    if rejection.status() == StatusCode::PAYLOAD_TOO_LARGE {
+    if crate::body_deadline::is_deadline(&rejection) {
+        tracing::info!("request body not received before the deadline");
+        GatewayError::RequestTimeout
+    } else if rejection.status() == StatusCode::PAYLOAD_TOO_LARGE {
         GatewayError::PayloadTooLarge
     } else {
         tracing::info!(error = %rejection.body_text(), "cannot read request body");

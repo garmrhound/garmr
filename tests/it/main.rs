@@ -18,6 +18,7 @@
 mod admin;
 mod admin_api;
 mod aliases;
+mod body_deadline;
 mod budget_admission;
 mod budget_headers;
 mod budget_pg;
@@ -38,6 +39,8 @@ mod healthz;
 mod init_check;
 mod kernel;
 mod layout;
+#[cfg(feature = "mcp")]
+mod mcp;
 mod metering;
 mod metrics;
 mod models;
