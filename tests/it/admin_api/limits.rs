@@ -8,9 +8,11 @@ use axum::{
     http::{Request, StatusCode},
 };
 use garmr::{
-    admin_api::MAX_CONCURRENT_ADMIN_REQUESTS,
+    admin_api::{ADMIN_REQUEST_TIMEOUT, MAX_CONCURRENT_ADMIN_REQUESTS},
     store::{ADMIN_CONNECTIONS, ADMIN_STATEMENT_TIMEOUT, PgStore},
 };
+use http_body_util::BodyExt;
+use serde_json::Value;
 use sqlx::PgPool;
 use tower::ServiceExt;
 
@@ -76,4 +78,39 @@ async fn requests_past_the_in_flight_cap_get_503(pool: PgPool) {
     for request in held {
         request.abort();
     }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_request_whose_body_never_finishes_gets_503_after_the_timeout() {
+    // Arrange: an authenticated request whose body never finishes arriving.
+    // The bootstrap token is checked without the database, and the body is
+    // never read whole, so a pool that never connects is enough.
+    let pool = PgPool::connect_lazy("postgres://garmr@127.0.0.1:1/never").expect("lazy pool");
+    let app = admin(&pool);
+    let body = futures_util::stream::pending::<Result<Bytes, Infallible>>();
+    let request = Request::post("/admin/v1/orgs")
+        .header("authorization", format!("Bearer {TOKEN}"))
+        .header("content-type", "application/json")
+        .body(Body::from_stream(body))
+        .unwrap();
+    let started = tokio::time::Instant::now();
+
+    // Act: time is paused, so it moves only to the next timer; without the
+    // admin timeout, this outer bound fires instead.
+    let response = tokio::time::timeout(ADMIN_REQUEST_TIMEOUT * 6, app.oneshot(request))
+        .await
+        .expect("the admin API answers before the outer bound")
+        .unwrap();
+    let waited = started.elapsed();
+    let status = response.status();
+    let bytes = response.into_body().collect().await.unwrap().to_bytes();
+    let body: Value = serde_json::from_slice(&bytes).expect("json");
+
+    // Assert
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{body}");
+    assert_eq!(body["error"]["type"], "unavailable", "{body}");
+    assert!(
+        waited >= ADMIN_REQUEST_TIMEOUT && waited < ADMIN_REQUEST_TIMEOUT + Duration::from_secs(1),
+        "answered after {waited:?}, not the {ADMIN_REQUEST_TIMEOUT:?} timeout"
+    );
 }
