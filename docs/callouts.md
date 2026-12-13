@@ -40,13 +40,13 @@ Each entry declares the most it may receive with `data_classification`: `metadat
 |---|---|---|
 | `version` | `metadata` | Always `garmr-callout/v1`. |
 | `slot` | `metadata` | Where in the request the callout runs. `policy` in 5c. |
-| `request_id` | `metadata` | Garmr's ID for the request: the client's `x-request-id`, and the ledger's `request_id`. |
+| `request_id` | `metadata` | Garmr's ID for the request: the `x-garmr-request-id` header the client gets, and the ledger's `request_id`. |
 | `estimate` | `metadata` | `true` when the call comes from `POST /garmr/v1/estimate/*`. Nothing will be sent upstream, so a callout that counts requests can skip it. |
 | `kind` | `metadata` | `model_call`. Milestone 17 adds `tool_call`. |
 | `endpoint` | `metadata` | `messages` (`POST /v1/messages`) or `chat_completions` (`POST /v1/chat/completions`). |
 | `provider` | `metadata` | The slug of the provider the request routes to. |
 | `model` | `metadata` | The model the request routes to. For an alias, its first target. |
-| `alias` | `metadata` | The `[aliases]` name the client sent, or `null`. |
+| `alias` | `metadata` | The `[aliases]` name the client sent, or `null`. `alias` and `alias_targets` are both `null` or both set. |
 | `alias_targets` | `metadata` | For an alias, every target (`provider`, `model`) Garmr may send the request to, in order, or `null`. When one fails before its first byte, Garmr tries the next without calling you again, so your decision covers them all: deny if any target is one you'd refuse. |
 | `cost_estimate_usd` | `metadata` | The admission estimate in dollars, six decimal places, as a string. `null` when no price book prices the model (a forwarded unpriced model); a model priced at $0 is `"0.000000"`. |
 | `identity` | `identity` | `org`, `team` and `member` slugs and the key's label. Needs `read_identity`. |
