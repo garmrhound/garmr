@@ -1,7 +1,7 @@
 //! `scripts/audit/audit_test.py`: the audit harness's own unit tests, the
 //! stub ID read from the response body and each target's refusal statuses
-//! (Gateway Audit Part Two, step A). Only Python runs here, against a fake
-//! target on a local port: no gateway, stub or database.
+//! (Gateway Audit Part Two, step A), and `--targets` end to end: the real
+//! stub behind a fake gateway on a local port. No Garmr or database.
 
 use std::process::Command;
 
