@@ -97,7 +97,12 @@ async fn fleet(options: PgPoolOptions, connect: PgConnectOptions, enforcement: E
         "[fleet]   {admitted} admitted, {busy} busy answers retried; store marked down {} times",
         finished.store_downs
     );
-    assert_eq!(admitted, REQUESTS, "every request admitted, once retried");
+    assert_eq!(
+        admitted,
+        REQUESTS,
+        "every request admitted, once retried; the first answers that weren't: {:#?}",
+        run.not_ok(5)
+    );
     run.assert_busy_is_retryable();
     assert!(
         finished.store_downs <= MAX_STORE_DOWNS,
@@ -168,7 +173,12 @@ async fn unloaded(options: PgPoolOptions, connect: PgConnectOptions, enforcement
     let finished = gateway.finish().await;
 
     // Assert
-    assert_eq!(run.count(StatusCode::OK), SEQUENTIAL);
+    assert_eq!(
+        run.count(StatusCode::OK),
+        SEQUENTIAL,
+        "the first answers that weren't 200: {:#?}",
+        run.not_ok(5)
+    );
     assert_eq!(finished.store_downs, 0, "a healthy store never marked down");
     let latencies = run.latencies();
     eprintln!(
@@ -237,7 +247,12 @@ async fn a_strict_burst_on_one_key_waits_for_a_connection_rather_than_failing(
         busy_first_time * 100 <= BURST * MAX_BUSY_FIRST_TIME_PERCENT,
         "{busy_first_time} of {BURST} busy the first time: cut off rather than queued"
     );
-    assert_eq!(admitted, BURST, "every request admitted, once retried");
+    assert_eq!(
+        admitted,
+        BURST,
+        "every request admitted, once retried; the first answers that weren't: {:#?}",
+        run.not_ok(5)
+    );
     run.assert_busy_is_retryable();
     assert_eq!(finished.store_downs, 0, "a healthy store never marked down");
     assert_settled(&pool, &run).await;

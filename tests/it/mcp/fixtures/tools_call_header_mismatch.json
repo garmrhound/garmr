@@ -1,0 +1,69 @@
+{
+  "sdk": "@modelcontextprotocol/server",
+  "sdk_version": "2.5.0",
+  "revision": "2026-07-28",
+  "recorded_at": "2026-12-13T01:40:46.087Z",
+  "recorder": "scripts/mcp/record-fixtures.sh",
+  "server": "files",
+  "description": "tools/call where Mcp-Name disagrees with params.name (400 HeaderMismatch -32020)",
+  "scrubbed": [],
+  "request": {
+    "method": "POST",
+    "path": "/mcp",
+    "headers": {
+      "accept": "application/json, text/event-stream",
+      "content-type": "application/json",
+      "mcp-method": "tools/call",
+      "mcp-name": "read",
+      "mcp-protocol-version": "2026-07-28"
+    },
+    "body": {
+      "jsonrpc": "2.0",
+      "id": 110,
+      "method": "tools/call",
+      "params": {
+        "name": "delete",
+        "arguments": {
+          "path": "/etc/hosts"
+        },
+        "_meta": {
+          "io.modelcontextprotocol/protocolVersion": "2026-07-28",
+          "io.modelcontextprotocol/clientCapabilities": {
+            "elicitation": {
+              "form": {}
+            }
+          },
+          "io.modelcontextprotocol/clientInfo": {
+            "name": "garmr-fixture-recorder",
+            "version": "0.1.0"
+          },
+          "traceparent": "00-8fd046c3adc029837cb29a8f8291ea58-a75e0f215b8c770f-01"
+        }
+      }
+    }
+  },
+  "response": {
+    "status": 400,
+    "headers": {
+      "connection": "keep-alive",
+      "content-length": "319",
+      "content-type": "application/json",
+      "date": "Sun, 13 Dec 2026 01:40:46 GMT",
+      "keep-alive": "timeout=5"
+    },
+    "body": {
+      "jsonrpc": "2.0",
+      "error": {
+        "code": -32020,
+        "message": "Bad Request: the request headers and body disagree: the body carries params.name=\"delete\" but the Mcp-Name header names \"read\"",
+        "data": {
+          "mismatch": {
+            "header": "read",
+            "body": "the body carries params.name=\"delete\" but the Mcp-Name header names \"read\""
+          }
+        }
+      },
+      "id": 110
+    }
+  }
+}

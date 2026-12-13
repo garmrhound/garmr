@@ -145,6 +145,7 @@ A stream that ends without that chunk is charged its estimate, and its record is
 | Budget used up | 403 | `insufficient_quota` / `insufficient_quota` | `x-should-retry: false` |
 | Model Garmr can't price, under `on_unpriced_model = block` | 403 | `invalid_request_error` / `model_not_priced` | `param`: `model`; `x-should-retry: false` |
 | Body over 32 MiB | 413 | `invalid_request_error` / `request_too_large` | |
+| Body not received within the deadline (60 s by default) | 408 | `invalid_request_error` / `request_timeout` | |
 | Budget store or large-body slots busy | 503 | `server_error` | `x-should-retry: true`, `retry-after: 1` |
 | Provider unreachable, timed out, or its key rejected (401/403) | 502 or 504 | `server_error` | the provider's key is never named |
 | Hosted provider's own error (OpenAI) | as sent | as sent | passed through |
@@ -252,6 +253,7 @@ Every error Garmr writes, on any route and in either shape, names its cause twic
 | `invalid_field` | 400 | One field is invalid. OpenAI's `param` names it. | Fix or drop that field. |
 | `model_not_found` | 404 | No provider on this route serves the model. | Use a model the gateway lists, on the route for its format. |
 | `request_too_large` | 413 | The body is over 32 MiB. | Send less: smaller files, or fewer of them. |
+| `request_timeout` | 408 | The whole body didn't arrive within the gateway's deadline (60 s by default, `server.body_deadline_ms`). | Retry on a faster link, or send less. |
 | `upstream_unavailable` | 502 | The provider couldn't be reached, redirected, or refused the operator's key. | Retry later with back-off. If it persists, tell your admin. |
 | `upstream_timeout` | 504 | The provider didn't answer in time. | Retry with back-off, or ask for less output. |
 | `upstream_error` | as sent | A self-hosted provider answered with an error, and Garmr replaced its body. | Back off by `retry-after` and `x-ratelimit-*` if sent, else as for the status. |
