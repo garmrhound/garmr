@@ -809,3 +809,72 @@ fn mcp_servers_are_refused_without_the_mcp_feature_and_never_echo_secrets_or_url
     assert!(!error.contains("secret-pass"), "{error}");
     assert!(!error.contains("SEARCH_MCP_TOKEN"), "{error}");
 }
+
+#[test]
+fn the_listener_limits_default_to_the_accept_loops() {
+    // Arrange
+    let source = config_toml("");
+
+    // Act
+    let config = Config::parse(&source, env_with_secrets).unwrap();
+
+    // Assert
+    assert_eq!(config.listener_limits, crate::accept::Limits::default());
+    assert_eq!(config.body_deadline, crate::accept::BODY_DEADLINE);
+}
+
+#[test]
+fn the_listener_limits_can_be_set_in_server() {
+    // Arrange
+    let source = config_toml(
+        "header_read_timeout_ms = 5000\nmax_connections = 64\nwrite_stall_timeout_ms = 2000\n\
+         body_deadline_ms = 120000\n",
+    );
+
+    // Act
+    let config = Config::parse(&source, env_with_secrets).unwrap();
+
+    // Assert
+    assert_eq!(
+        config.listener_limits.header_read_timeout,
+        Duration::from_secs(5)
+    );
+    assert_eq!(config.listener_limits.max_connections, 64);
+    assert_eq!(
+        config.listener_limits.write_stall_timeout,
+        Duration::from_secs(2)
+    );
+    assert_eq!(config.body_deadline, Duration::from_secs(120));
+}
+
+#[test]
+fn listener_limits_out_of_range_are_refused() {
+    // Arrange, Act
+    let cases = [
+        "header_read_timeout_ms = 999\n",
+        "header_read_timeout_ms = 300001\n",
+        "max_connections = 0\n",
+        "max_connections = 65537\n",
+        "write_stall_timeout_ms = 999\n",
+        "write_stall_timeout_ms = 300001\n",
+        "body_deadline_ms = 999\n",
+        "body_deadline_ms = 3600001\n",
+    ]
+    .map(|line| assert_invalid(&config_toml(line)));
+
+    // Assert
+    assert_eq!(
+        cases,
+        [
+            "invalid config: server.header_read_timeout_ms must be from 1000 to 300000",
+            "invalid config: server.header_read_timeout_ms must be from 1000 to 300000",
+            "invalid config: server.max_connections must be from 1 to 65536",
+            "invalid config: server.max_connections must be from 1 to 65536",
+            "invalid config: server.write_stall_timeout_ms must be from 1000 to 300000",
+            "invalid config: server.write_stall_timeout_ms must be from 1000 to 300000",
+            "invalid config: server.body_deadline_ms must be from 1000 to 3600000",
+            "invalid config: server.body_deadline_ms must be from 1000 to 3600000",
+        ]
+        .map(String::from)
+    );
+}

@@ -3,7 +3,9 @@
 //! tokens, so strict dollar and token budgets both gate it, then settled
 //! at its real tokens and $0 (releasing the dollar hold), flagged
 //! `unpriced` in the ledger for back-pricing (milestone 13), unless the
-//! response names a model the catalog prices.
+//! response names a model the catalog prices. A hold that is never
+//! settled is reaped at its dollar estimate, flagged `hold_expired` and not
+//! `unpriced` (docs/usage-accounting.md).
 
 use std::{sync::Arc, time::Duration};
 
@@ -19,7 +21,7 @@ use garmr::{
     provider::openai::ChatFacts,
     record::{UsageRecord, UsageSink},
     request_id::RequestId,
-    store::{PgBudgetGate, PgStore, ledger},
+    store::{HOLD_EXPIRED, HoldReaper, PgBudgetGate, PgStore, ReaperTiming, ledger},
     usage::{OpenAiServiceTier, OpenAiUsage, Usage, UsageDetail},
 };
 use serde_json::{Value, json};
@@ -299,4 +301,68 @@ async fn a_forwarded_request_whose_response_names_a_listed_model_settles_priced(
     assert!(settle.flags.is_empty(), "{:?}", settle.flags);
     assert_eq!(settle.outcome.as_deref(), Some("completed"));
     assert_eq!(spent_on(&pool, &who, started).await, Some((600, 2_000)));
+}
+
+#[sqlx::test]
+async fn a_reaped_unpriced_hold_stays_at_its_dollar_estimate_flagged_hold_expired_not_unpriced(
+    pool: PgPool,
+) {
+    // Arrange: a forwarded unpriced request admitted through the real gate
+    // under a strict dollar budget, then never settled (a crash between the
+    // reservation and its settlement), and left past a short lifetime.
+    let mut conn = conn(&pool).await;
+    let t = tenant(&mut conn, "acme", ALICE_KEY).await;
+    org_budget(&pool, t.org, Some(1_000_000), None).await;
+    let gate = openai_gate(&pool).await;
+    let who = identity(&pool, ALICE_KEY).await;
+    let id = RequestId::generate();
+    let started = UtcDateTime::now();
+    let ticket = admit(&gate, &who, &id).await.expect("admitted");
+    let reserve = row(&pool, &id, "reserve").await;
+    let before = spent_on(&pool, &who, started).await;
+    let ttl = Duration::from_millis(50);
+    tokio::time::sleep(ttl * 2).await;
+    let timing = ReaperTiming {
+        ttl,
+        every: Duration::from_millis(10),
+        lookback: Duration::from_secs(3600),
+        window: Duration::from_secs(600),
+        statement_timeout: Duration::from_secs(5),
+    };
+    let mut reaper = HoldReaper::with_timing(&PgStore::from_pool(pool.clone()), timing);
+
+    // Act
+    let reaped = reaper.pass().await.expect("pass");
+
+    // Assert: the reserve held the dearest-rate dollar estimate and the
+    // tokens, with no `unpriced` flag (settlement alone adds it).
+    assert!(ticket.unpriced);
+    assert!(ticket.held > Micros::ZERO, "the dearest-rate reservation");
+    assert_eq!(reserve.amount_micros, ticket.held.get());
+    assert_eq!(reserve.tokens, held_tokens() as i64);
+    assert!(
+        !reserve.flags.iter().any(|f| f == "unpriced"),
+        "{:?}",
+        reserve.flags
+    );
+    // The reaper settled it at the reserve's dollar estimate, not the $0 an
+    // answered unpriced request settles at (docs/usage-accounting.md), with
+    // the reserve's tokens and flags plus hold_expired, and not unpriced.
+    assert_eq!(reaped.len(), 1);
+    assert_eq!(reaped[0].request_id, id.as_str());
+    assert_eq!(reaped[0].amount_micros, ticket.held.get());
+    let settle = row(&pool, &id, "settle").await;
+    assert_eq!(settle.amount_micros, reserve.amount_micros);
+    assert_ne!(settle.amount_micros, 0);
+    assert_eq!(settle.tokens, reserve.tokens);
+    assert_eq!(settle.outcome.as_deref(), Some(HOLD_EXPIRED));
+    let mut expected = reserve.flags.clone();
+    expected.push(HOLD_EXPIRED.to_owned());
+    assert_eq!(settle.flags, expected);
+    assert!(!settle.flags.iter().any(|f| f == "unpriced"));
+    assert_eq!(settle.provider, OPENAI);
+    assert_eq!(settle.requested_model.as_deref(), Some(FORWARDED));
+    // No counter moved: the hold stays counted at its estimate.
+    assert_eq!(before, Some((ticket.held.get(), held_tokens() as i64)));
+    assert_eq!(spent_on(&pool, &who, started).await, before);
 }

@@ -79,6 +79,21 @@ pub fn gateway_with_metrics(
     )
 }
 
+/// Like [`gateway_with_sink`], with `deadline` as the whole-body deadline
+/// (`server.body_deadline_ms`), so a test of it needn't wait a minute.
+pub fn gateway_with_body_deadline(
+    base_url: &str,
+    deadline: Duration,
+) -> (Router, Arc<RecordingSink>) {
+    let sink = Arc::new(RecordingSink::default());
+    let app = build_app(
+        state(base_url, "")
+            .with_usage_sink(sink.clone())
+            .with_body_deadline(deadline),
+    );
+    (app, sink)
+}
+
 /// Like [`gateway_with_sink`], with `budget` deciding admission.
 pub fn gateway_with_gate(
     base_url: &str,

@@ -177,6 +177,12 @@ pub struct Config {
     /// gateway's listener (their `listen_addr` is then the gateway's), each
     /// behind its own token. Off by default.
     pub single_port: bool,
+    /// `server.header_read_timeout_ms` and `server.max_connections`: every
+    /// listener's (gateway, admin, metrics) accept loop limits.
+    pub listener_limits: crate::accept::Limits,
+    /// `server.body_deadline_ms`: how long the gateway's routes may take to
+    /// receive a request's whole body, from its headers.
+    pub body_deadline: Duration,
     /// Old names the file used, each once, in first-use order: the caller
     /// shows them (`Config` itself logs nothing). See [`crate::alias`].
     pub deprecations: Vec<Deprecation>,
@@ -399,6 +405,10 @@ struct FileConfig {
 struct FileServer {
     listen_addr: Option<SocketAddr>,
     single_port: Option<bool>,
+    header_read_timeout_ms: Option<u64>,
+    max_connections: Option<u64>,
+    write_stall_timeout_ms: Option<u64>,
+    body_deadline_ms: Option<u64>,
 }
 
 #[derive(Deserialize, Default)]
@@ -505,6 +515,7 @@ impl Config {
             .server
             .as_ref()
             .is_some_and(|server| server.single_port.unwrap_or(false));
+        let (listener_limits, body_deadline) = server_limits(file.server.as_ref())?;
         let listen_addr = listen_addr(file.server.and_then(|server| server.listen_addr), &env)?;
         let store = validate_store(file.database, origin, &env)?;
         if file.admin.is_some() && matches!(store, StoreConfig::Ephemeral) {
@@ -554,6 +565,8 @@ impl Config {
             admin,
             metrics,
             single_port,
+            listener_limits,
+            body_deadline,
             deprecations,
         })
     }
@@ -935,6 +948,61 @@ fn timeouts(
         Duration::from_secs(connect_secs),
         Duration::from_secs(read_secs),
     ))
+}
+
+/// `server.header_read_timeout_ms`'s range: at least a second, so a slow
+/// link still sends its headers; at most five minutes.
+const HEADER_READ_TIMEOUT_MS: std::ops::RangeInclusive<u64> = 1_000..=300_000;
+/// `server.max_connections`'s range, per listener.
+const MAX_CONNECTIONS: std::ops::RangeInclusive<u64> = 1..=65_536;
+/// `server.write_stall_timeout_ms`'s range: a second to five minutes.
+const WRITE_STALL_TIMEOUT_MS: std::ops::RangeInclusive<u64> = 1_000..=300_000;
+/// `server.body_deadline_ms`'s range: a second to an hour.
+const BODY_DEADLINE_MS: std::ops::RangeInclusive<u64> = 1_000..=3_600_000;
+
+/// The accept loop's limits and the gateway's body deadline, from
+/// `[server]`, each defaulting to [`crate::accept`]'s.
+fn server_limits(
+    server: Option<&FileServer>,
+) -> Result<(crate::accept::Limits, Duration), ConfigError> {
+    let defaults = crate::accept::Limits::default();
+    let millis = |duration: Duration| u64::try_from(duration.as_millis()).unwrap_or(u64::MAX);
+    let header_read_timeout = in_range(
+        "server.header_read_timeout_ms",
+        server
+            .and_then(|server| server.header_read_timeout_ms)
+            .unwrap_or_else(|| millis(defaults.header_read_timeout)),
+        HEADER_READ_TIMEOUT_MS,
+    )?;
+    let max_connections = in_range(
+        "server.max_connections",
+        server
+            .and_then(|server| server.max_connections)
+            .unwrap_or(defaults.max_connections as u64),
+        MAX_CONNECTIONS,
+    )?;
+    let write_stall_timeout = in_range(
+        "server.write_stall_timeout_ms",
+        server
+            .and_then(|server| server.write_stall_timeout_ms)
+            .unwrap_or_else(|| millis(defaults.write_stall_timeout)),
+        WRITE_STALL_TIMEOUT_MS,
+    )?;
+    let body_deadline = in_range(
+        "server.body_deadline_ms",
+        server
+            .and_then(|server| server.body_deadline_ms)
+            .unwrap_or_else(|| millis(crate::accept::BODY_DEADLINE)),
+        BODY_DEADLINE_MS,
+    )?;
+    let limits = crate::accept::Limits {
+        header_read_timeout: Duration::from_millis(header_read_timeout),
+        // In range, so it fits any usize Garmr builds for.
+        max_connections: usize::try_from(max_connections).unwrap_or(usize::MAX),
+        write_stall_timeout: Duration::from_millis(write_stall_timeout),
+        ..defaults
+    };
+    Ok((limits, Duration::from_millis(body_deadline)))
 }
 
 fn in_range<T: PartialOrd + fmt::Display>(

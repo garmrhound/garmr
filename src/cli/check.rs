@@ -1,7 +1,8 @@
 //! `garmr check`: loads the config and secrets as `serve` would, then
-//! prints what would run: the store mode, the listeners, where keys come
-//! from, each provider, and the routing table (model → provider → price
-//! source). It opens no network connection: no database, no provider.
+//! prints what would run: the store mode, the listeners and their limits,
+//! where keys come from, each provider, and the routing table (model →
+//! provider → price source). It opens no network connection: no database,
+//! no provider.
 //!
 //! Secret values are never printed, and neither are base URLs (one may hold
 //! credentials). Errors are the config's own, which never echo a value.
@@ -42,6 +43,8 @@ pub struct CheckReport {
     pub listen_addr: SocketAddr,
     pub admin_addr: Option<SocketAddr>,
     pub metrics_addr: Option<SocketAddr>,
+    /// Every listener's limits, from `[server]` ([`crate::accept::describe`]).
+    pub limits: String,
     pub providers: Vec<ProviderRow>,
     pub routes: Vec<RouteRow>,
     #[cfg(feature = "mcp")]
@@ -161,6 +164,7 @@ pub fn check(
         listen_addr: loaded.listen_addr,
         admin_addr: loaded.admin.as_ref().map(|admin| admin.listen_addr),
         metrics_addr: loaded.metrics.as_ref().map(|metrics| metrics.listen_addr),
+        limits: crate::accept::describe(&loaded.listener_limits, loaded.body_deadline),
         providers: providers.iter().map(provider_row).collect(),
         routes: routes(&providers),
         #[cfg(feature = "mcp")]
@@ -400,6 +404,7 @@ impl fmt::Display for CheckReport {
             ["store", &self.store],
             ["keys", &self.keys],
             ["listen", &self.listen_addr.to_string()],
+            ["limits", &self.limits],
             ["admin API", &off(self.admin_addr)],
             ["metrics", &off(self.metrics_addr)],
         ];

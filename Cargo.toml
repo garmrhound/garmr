@@ -14,6 +14,10 @@ bytes = "1.12.1"
 futures-util = "0.3.34"
 getrandom = "0.4.3"
 hex = "0.4.3"
+# Garmr's own accept loop (src/accept.rs): HTTP/1 only, a header-read timeout,
+# a connection cap and graceful shutdown. Already in the tree through axum.
+hyper = { version = "1.12.0", features = ["http1", "server"] }
+hyper-util = { version = "0.1.21", features = ["tokio", "http1", "server", "server-graceful"] }
 reqwest = { version = "0.13.5", default-features = false, features = ["rustls", "http2", "stream", "json"] }
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = { version = "1.0.157", features = ["raw_value"] }
@@ -23,6 +27,7 @@ thiserror = "2.0.21"
 time = { version = "0.3.55", features = ["serde-well-known"] }
 tokio = { version = "1.54.1", features = ["macros", "rt-multi-thread", "net", "signal", "sync", "time"] }
 toml = "1.2.0"
+tower = { version = "0.5.3", features = ["util"] }
 tracing = "0.1.44"
 tracing-subscriber = { version = "0.3.23", features = ["json", "env-filter"] }
 url = "2.5.8"
