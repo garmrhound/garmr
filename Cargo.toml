@@ -14,6 +14,8 @@ bytes = "1.12.1"
 futures-util = "0.3.34"
 getrandom = "0.4.3"
 hex = "0.4.3"
+# Callout signatures (milestone 5c). Already in the tree through sqlx; same digest as sha2.
+hmac = "0.13.0"
 # Garmr's own accept loop (src/accept.rs): HTTP/1 only, a header-read timeout,
 # a connection cap and graceful shutdown. Already in the tree through axum.
 hyper = { version = "1.12.0", features = ["http1", "server"] }

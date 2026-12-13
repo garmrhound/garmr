@@ -7,12 +7,14 @@
 //!   from what Garmr already holds and filtered by the entry's grants.
 //! - [`answer`]: how an answer is read (allow, deny, a malformed denial,
 //!   or a failure), held to the published fixtures.
+//! - [`signing`]: the `garmr-signature` header.
 //! - [`messages`]: the message text a `read_prompt` entry receives, read
 //!   from the client's body in either format.
 
 pub mod answer;
 pub mod messages;
 pub mod projection;
+pub mod signing;
 
 pub use projection::{
     Endpoint, Grants, MAX_PROJECTION_BYTES, MessageText, Projection, ProjectionTooLarge,
