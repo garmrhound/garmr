@@ -13,6 +13,8 @@ mod flow;
 mod input;
 mod limits;
 mod logs;
+#[cfg(feature = "mcp")]
+mod mcp;
 mod providers;
 mod requests;
 mod slugs;

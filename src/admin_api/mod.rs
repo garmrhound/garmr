@@ -34,6 +34,8 @@ mod error;
 mod extract;
 mod keys;
 mod limits;
+#[cfg(feature = "mcp")]
+mod mcp;
 mod money;
 mod reads;
 mod requests;
@@ -55,6 +57,8 @@ use tokio::sync::Semaphore;
 pub use auth::{ADMIN_CALLER, ADMIN_KEY_CALLER_PREFIX, AdminToken};
 pub use error::ApiError;
 
+#[cfg(feature = "mcp")]
+use crate::mcp::McpServers;
 use crate::{
     admin::ChangeContext,
     alias::{MEMBER_PATH, ORG_MEMBERS_PATH, Rename},
@@ -86,6 +90,9 @@ pub struct AdminState {
     /// Every configured provider's base prices, by slug: the catalog view,
     /// and the provider (and its format) a price override names.
     catalogs: Arc<Catalogs>,
+    /// Declared MCP servers, for `GET /admin/v1/mcp/servers`.
+    #[cfg(feature = "mcp")]
+    mcp_servers: Arc<McpServers>,
 }
 
 impl AdminState {
@@ -104,7 +111,17 @@ impl AdminState {
             in_flight: Arc::new(Semaphore::new(MAX_CONCURRENT_ADMIN_REQUESTS)),
             cache,
             catalogs: Arc::new(catalogs.into()),
+            #[cfg(feature = "mcp")]
+            mcp_servers: Arc::new(McpServers::default()),
         }
+    }
+
+    /// Attaches the declared MCP servers for `GET /admin/v1/mcp/servers`.
+    #[cfg(feature = "mcp")]
+    #[must_use]
+    pub fn with_mcp_servers(mut self, servers: impl Into<Arc<McpServers>>) -> Self {
+        self.mcp_servers = servers.into();
+        self
     }
 
     async fn conn(&self) -> Result<PoolConnection<Postgres>, ApiError> {
@@ -239,6 +256,18 @@ fn table() -> Vec<(Method, &'static str, MethodRouter<AdminState>)> {
             Method::POST,
             "/admin-keys/{id}/revoke",
             post(admin_keys::revoke_admin_key),
+        ),
+        #[cfg(feature = "mcp")]
+        (Method::GET, "/mcp/servers", get(mcp::list_servers)),
+        #[cfg(feature = "mcp")]
+        (Method::GET, "/mcp/grants", get(mcp::list_grants)),
+        #[cfg(feature = "mcp")]
+        (Method::POST, "/mcp/grants", post(mcp::create_grant)),
+        #[cfg(feature = "mcp")]
+        (
+            Method::DELETE,
+            "/mcp/grants/{id}",
+            delete(mcp::revoke_grant),
         ),
     ]
 }
