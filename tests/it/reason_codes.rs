@@ -114,6 +114,7 @@ reason_tests! {
     } => "invalid_field";
     model_not_found: || GatewayError::ModelNotFound => "model_not_found";
     request_too_large: || GatewayError::PayloadTooLarge => "request_too_large";
+    request_timeout: || GatewayError::RequestTimeout => "request_timeout";
     upstream_unavailable: || GatewayError::UpstreamUnavailable => "upstream_unavailable";
     upstream_timeout: || GatewayError::UpstreamTimeout => "upstream_timeout";
     auth_unavailable: || GatewayError::AuthUnavailable => "auth_unavailable";
