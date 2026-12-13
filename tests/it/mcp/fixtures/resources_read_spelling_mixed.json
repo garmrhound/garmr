@@ -1,0 +1,74 @@
+{
+  "sdk": "@modelcontextprotocol/server",
+  "sdk_version": "2.5.0",
+  "revision": "2026-07-28",
+  "recorded_at": "2026-12-13T01:40:46.100Z",
+  "recorder": "scripts/mcp/record-fixtures.sh",
+  "server": "spelling",
+  "description": "resources/read for x://Host/a%7Eb forwarded byte-for-byte as sent",
+  "scrubbed": [],
+  "request": {
+    "method": "POST",
+    "path": "/mcp",
+    "headers": {
+      "accept": "application/json, text/event-stream",
+      "content-type": "application/json",
+      "mcp-method": "resources/read",
+      "mcp-name": "x://Host/a%7Eb",
+      "mcp-protocol-version": "2026-07-28"
+    },
+    "body": {
+      "jsonrpc": "2.0",
+      "id": 118,
+      "method": "resources/read",
+      "params": {
+        "uri": "x://Host/a%7Eb",
+        "_meta": {
+          "io.modelcontextprotocol/protocolVersion": "2026-07-28",
+          "io.modelcontextprotocol/clientCapabilities": {
+            "elicitation": {
+              "form": {}
+            }
+          },
+          "io.modelcontextprotocol/clientInfo": {
+            "name": "garmr-fixture-recorder",
+            "version": "0.1.0"
+          },
+          "traceparent": "00-bdf4805773a32d0cb395b0646877086e-cf60f0722d7b2e9d-01"
+        }
+      }
+    }
+  },
+  "response": {
+    "status": 200,
+    "headers": {
+      "connection": "keep-alive",
+      "content-length": "295",
+      "content-type": "application/json",
+      "date": "Sun, 13 Dec 2026 01:40:46 GMT",
+      "keep-alive": "timeout=5"
+    },
+    "body": {
+      "result": {
+        "contents": [
+          {
+            "uri": "x://Host/a%7Eb",
+            "mimeType": "text/plain",
+            "text": "Exact URI received: x://Host/a%7Eb"
+          }
+        ],
+        "resultType": "complete",
+        "ttlMs": 0,
+        "cacheScope": "private",
+        "_meta": {
+          "io.modelcontextprotocol/serverInfo": {
+            "name": "local-mcp-spelling",
+            "version": "0.1.0"
+          }
+        }
+      },
+      "jsonrpc": "2.0",
+      "id": 118
+    }
+  }
+}

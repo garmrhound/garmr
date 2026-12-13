@@ -13,23 +13,24 @@ use crate::admin_api::fixtures::{admin, request, send};
 const SPEC: &str = include_str!("../../../docs/admin-api.openapi.yaml");
 const METHODS: [&str; 5] = ["get", "post", "put", "patch", "delete"];
 
-/// One operation under `paths:`: whether it says `deprecated: true`, and
-/// its lines.
+/// One operation under `paths:`: whether it says `deprecated: true`,
+/// its optional `x-garmr-feature` Cargo feature gate, and its lines.
 #[derive(Default)]
 struct Operation {
     deprecated: bool,
+    feature: Option<String>,
     text: String,
 }
 
 /// (METHOD, path) and the operation, for every operation under `paths:`.
 /// Paths sit at two spaces of indent, their operations at four, an
 /// operation's own keys at six.
-fn spec_operations() -> BTreeMap<(String, String), Operation> {
+fn spec_operations(spec: &str) -> BTreeMap<(String, String), Operation> {
     let mut operations: BTreeMap<(String, String), Operation> = BTreeMap::new();
     let mut in_paths = false;
     let mut path: Option<&str> = None;
     let mut current: Option<(String, String)> = None;
-    for line in SPEC.lines() {
+    for line in spec.lines() {
         if !line.starts_with(' ') {
             in_paths = line.trim_end() == "paths:";
             current = None;
@@ -51,7 +52,18 @@ fn spec_operations() -> BTreeMap<(String, String), Operation> {
             operations.insert(key.clone(), Operation::default());
             current = Some(key);
         } else if let Some(operation) = current.as_ref().and_then(|key| operations.get_mut(key)) {
-            operation.deprecated |= line.trim_end() == "      deprecated: true";
+            let trimmed = line.trim_end();
+            operation.deprecated |= trimmed == "      deprecated: true";
+            if let Some(feature) = trimmed
+                .strip_prefix("      x-garmr-feature:")
+                .map(str::trim)
+            {
+                assert!(
+                    operation.feature.is_none(),
+                    "duplicate x-garmr-feature on {current:?}"
+                );
+                operation.feature = Some(feature.to_owned());
+            }
             operation.text.push_str(line);
             operation.text.push('\n');
         }
@@ -59,8 +71,23 @@ fn spec_operations() -> BTreeMap<(String, String), Operation> {
     operations
 }
 
-fn spec_routes() -> BTreeSet<(String, String)> {
-    spec_operations().into_keys().collect()
+/// Whether an operation's `x-garmr-feature` gate is enabled in this build.
+/// An unknown feature name fails loudly so a typo in the spec cannot silently
+/// hide a route.
+fn feature_is_built(feature: Option<&str>) -> bool {
+    match feature {
+        None => true,
+        Some("mcp") => cfg!(feature = "mcp"),
+        Some(other) => panic!("unknown x-garmr-feature in spec: {other:?}"),
+    }
+}
+
+fn spec_routes(spec: &str) -> BTreeSet<(String, String)> {
+    spec_operations(spec)
+        .into_iter()
+        .filter(|(_, operation)| feature_is_built(operation.feature.as_deref()))
+        .map(|(key, _)| key)
+        .collect()
 }
 
 fn router_routes() -> BTreeSet<(String, String)> {
@@ -73,7 +100,7 @@ fn router_routes() -> BTreeSet<(String, String)> {
 #[test]
 fn the_spec_lists_exactly_the_router_s_routes() {
     // Act
-    let spec = spec_routes();
+    let spec = spec_routes(SPEC);
     let router = router_routes();
 
     // Assert
@@ -100,7 +127,7 @@ fn the_spec_marks_exactly_the_alias_routes_deprecated() {
     let aliases = alias_operations();
 
     // Act
-    let deprecated: BTreeSet<_> = spec_operations()
+    let deprecated: BTreeSet<_> = spec_operations(SPEC)
         .into_iter()
         .filter_map(|(key, operation)| operation.deprecated.then_some(key))
         .collect();
@@ -121,7 +148,7 @@ fn the_spec_marks_exactly_the_alias_routes_deprecated() {
 
 #[test]
 fn every_deprecated_operation_documents_its_two_response_headers() {
-    let operations = spec_operations();
+    let operations = spec_operations(SPEC);
 
     for key in alias_operations() {
         // Act
@@ -180,6 +207,55 @@ fn the_spec_keeps_the_word_actor_out() {
 
     // Assert: the request's actor type (milestone 6a) has the word to itself.
     assert!(used.is_empty(), "{used:?}");
+}
+
+#[test]
+fn a_feature_gated_operation_is_included_only_when_its_feature_is_built() {
+    // Arrange
+    let snippet = "\
+openapi: 3.1.0
+paths:
+  /admin/v1/orgs:
+    get:
+      operationId: listOrgs
+  /admin/v1/mcp/fake:
+    get:
+      operationId: listFakeMcp
+      x-garmr-feature: mcp
+";
+
+    // Act
+    let routes = spec_routes(snippet);
+
+    // Assert
+    let always = ("GET".to_owned(), "/admin/v1/orgs".to_owned());
+    let gated = ("GET".to_owned(), "/admin/v1/mcp/fake".to_owned());
+    assert!(
+        routes.contains(&always),
+        "unmarked route missing: {routes:?}"
+    );
+    assert_eq!(
+        routes.contains(&gated),
+        cfg!(feature = "mcp"),
+        "feature-gated route visibility must match cfg!(feature = \"mcp\"): {routes:?}"
+    );
+}
+
+#[test]
+#[should_panic(expected = "unknown x-garmr-feature")]
+fn an_unknown_feature_marker_fails_the_spec_check() {
+    // Arrange
+    let snippet = "\
+openapi: 3.1.0
+paths:
+  /admin/v1/fake:
+    get:
+      operationId: fakeRoute
+      x-garmr-feature: nonexistent
+";
+
+    // Act + Assert
+    let _ = spec_routes(snippet);
 }
 
 #[sqlx::test]

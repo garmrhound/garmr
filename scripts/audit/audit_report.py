@@ -155,16 +155,58 @@ def ledger_row(line):
     )
 
 
+def micro_usd(micros):
+    """Micro-dollars as dollars to the micro-dollar, so a calibration off by
+    one micro-dollar shows (`usd` rounds to four places); a fraction of a
+    micro-dollar stays a fraction."""
+    micros = Fraction(micros)
+    if micros.denominator != 1:
+        return f"${ratio_text(micros / MICROS_PER_USD)}"
+    whole = int(micros)
+    sign = "-" if whole < 0 else ""
+    return f"{sign}${abs(whole) // MICROS_PER_USD}.{abs(whole) % MICROS_PER_USD:06d}"
+
+
+def calibration_row(line):
+    recorded = "-" if line["recorded_micros"] is None else micro_usd(line["recorded_micros"])
+    true = "-" if line["true_usd"] is None else micro_usd(true_micros(line))
+    exact = "yes" if line["exact"] else ("no" if line["joined"] else "not recorded")
+    return (
+        f"| {line['scenario']} | {line['format']} | {line['strategy']} | {line['status']} "
+        f"| {recorded} | {true} | {exact} |"
+    )
+
+
 def by_kind(lines):
     return {
         kind: [line for line in lines if line["kind"] == kind]
-        for kind in ("burst", "steady", "ledger")
+        for kind in ("calibration", "burst", "steady", "ledger")
     }
 
 
+CALIBRATION_TABLE = (
+    "#### Calibration",
+    "",
+    "One unstreamed request before the workloads, from a member of its own: what the gateway "
+    "recorded for it against its true cost. A request not recorded exactly shows a price the "
+    "gateway can't express, a pricing limit reported apart from enforcement (not a criterion).",
+    "",
+    "| Scenario | Format | Enforcement | Status | Recorded (USD) | True (USD) | Exact |",
+    "|---|---|---|---|---|---|---|",
+)
+
+
 def tables(kinds):
-    """The three tables, and whether every row met its criterion."""
+    """The tables (calibration first, when the run has it), and whether
+    every row met its criterion. Calibration is reported, never a
+    criterion."""
+    calibration = (
+        [*CALIBRATION_TABLE, *map(calibration_row, kinds["calibration"]), ""]
+        if kinds["calibration"]
+        else []
+    )
     text = [
+        *calibration,
         "#### Overshoot (burst)",
         "",
         "Spent is the member's daily spend counter, as the gateway counted it; true spent is "
@@ -286,7 +328,21 @@ def acceptance(kinds):
     out += steady_lines(kinds["steady"])
     if kinds["ledger"]:
         out.append(ledger_line(kinds["ledger"]))
+    if kinds["calibration"]:
+        out.append(calibration_line(kinds["calibration"]))
     return out
+
+
+def calibration_line(calibration):
+    exact = sum(line["exact"] for line in calibration)
+    off = [
+        f"{line['scenario']} {line['format']} {line['strategy']}"
+        for line in calibration
+        if not line["exact"]
+    ]
+    text = (f"- **Calibration, recorded exactly at its true cost (reported, not a criterion):** "
+            f"{exact} of {len(calibration)}")
+    return f"{text}." if not off else f"{text}; not exact: {', '.join(off)}."
 
 
 # --- The report ---
@@ -360,6 +416,7 @@ def render(header, lines, previous):
 
 # --- Two runs ---
 
+CALIBRATION_FIELDS = ("status", "joined", "recorded_micros", "true_usd", "exact")
 ACCURACY_FIELDS = (
     "joined", "recorded_micros", "true_usd", "exact", "lowest_ratio", "highest_ratio",
     "uncertain", "uncertain_recorded_micros", "uncertain_true_usd", "charged_below_true",
@@ -427,6 +484,10 @@ def compare_lines(previous, lines):
         return (line["kind"], line["scenario"], line["strategy"], line.get("format"))
 
     old = {key(line): line for line in before}
+    if not any(line["kind"] == "calibration" for line in before):
+        # An earlier run from before the calibration request: nothing to
+        # compare it with, so it is no difference.
+        lines = [line for line in lines if line["kind"] != "calibration"]
     notes, under, loose = [], [], []
     seen = {key(line) for line in lines}
     for missing in [k for k in old if k not in seen]:
@@ -440,6 +501,9 @@ def compare_lines(previous, lines):
         elif line["kind"] == "steady":
             notes += [f"{name}: {field} {other[field]} then {line[field]}"
                       for field in ACCURACY_FIELDS if other[field] != line[field]]
+        elif line["kind"] == "calibration":
+            notes += [f"{name} calibration: {field} {other[field]} then {line[field]}"
+                      for field in CALIBRATION_FIELDS if other[field] != line[field]]
         elif line["kind"] == "burst" and line["strategy"] == "loose":
             loose.append(loose_side_by_side(name, line, other))
         elif line["kind"] == "burst":
