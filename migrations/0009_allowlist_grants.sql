@@ -46,7 +46,8 @@ CREATE TABLE allowlist_grants (
         FOREIGN KEY (membership_id, key_id) REFERENCES keys (membership_id, id),
 
     -- Today's four levels; milestone 6a extends this named constraint with
-    -- `'idp_group'` and `'agent'`.
+    -- `'idp_group'` (which uses a text subject column rather than an FK) and
+    -- `'agent'`.
     CONSTRAINT allowlist_grants_principal_level_known
         CHECK (principal_level IN ('org', 'team', 'member', 'key')),
     CONSTRAINT allowlist_grants_principal_matches_level CHECK (
@@ -65,13 +66,15 @@ CREATE TABLE allowlist_grants (
     ),
 
     -- Today's target domain; milestone 6a extends this named constraint with
-    -- `'model'`.
+    -- `'model'` (whose rows use kinds `'name'` and `'tag'`).
     CONSTRAINT allowlist_grants_target_domain_known
         CHECK (target_domain IN ('mcp')),
     CONSTRAINT allowlist_grants_server_slug_not_sentinel
         CHECK (server_slug IS NULL OR server_slug NOT IN ('other', 'none')),
-    CONSTRAINT allowlist_grants_target_kind_known
-        CHECK (target_kind IN ('all', 'tool', 'resource', 'prompt')),
+    CONSTRAINT allowlist_grants_target_kind_known CHECK (
+        target_domain <> 'mcp'
+        OR target_kind IN ('all', 'tool', 'resource', 'prompt')
+    ),
     CONSTRAINT allowlist_grants_target_name_bounded
         CHECK (char_length(target_name) BETWEEN 1 AND 2048
                AND target_name = btrim(target_name)),

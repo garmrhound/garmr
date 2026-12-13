@@ -472,6 +472,67 @@ async fn target_domain_kind_slug_and_name_are_constrained(pool: PgPool) {
 }
 
 #[sqlx::test]
+async fn target_kind_constraint_is_scoped_to_mcp_domain(pool: PgPool) {
+    // Arrange: simulate milestone 6a extending only the target-domain allowlist
+    // with `model`, leaving `allowlist_grants_target_kind_known` untouched.
+    let t = tenant(&pool, "acme").await;
+    sqlx::query(
+        "ALTER TABLE allowlist_grants
+             DROP CONSTRAINT allowlist_grants_target_domain_known,
+             ADD CONSTRAINT allowlist_grants_target_domain_known
+                 CHECK (target_domain IN ('mcp', 'model'))",
+    )
+    .execute(&pool)
+    .await
+    .expect("extend target_domain_known");
+
+    // Act & Assert: non-mcp rows may use milestone 6a kinds (`name`, `tag`),
+    // while `mcp` rows remain constrained to the four MCP kinds.
+    insert_grant(
+        &pool, t.org, "org", None, None, None, None, "model", None, "name", "gpt-4o",
+    )
+    .await
+    .expect("model grant by name");
+
+    insert_grant(
+        &pool,
+        t.org,
+        "org",
+        None,
+        None,
+        None,
+        None,
+        "model",
+        None,
+        "tag",
+        "tier:prod",
+    )
+    .await
+    .expect("model grant by tag");
+
+    let mcp_with_model_kind = insert_grant(
+        &pool,
+        t.org,
+        "org",
+        None,
+        None,
+        None,
+        None,
+        "mcp",
+        Some("files"),
+        "name",
+        "read",
+    )
+    .await;
+    assert_violates(
+        mcp_with_model_kind,
+        CHECK,
+        "allowlist_grants_target_kind_known",
+        "mcp row with non-mcp kind",
+    );
+}
+
+#[sqlx::test]
 async fn duplicate_active_grant_is_refused_but_regrant_after_revoke_is_allowed(pool: PgPool) {
     // Arrange
     let t = tenant(&pool, "acme").await;
