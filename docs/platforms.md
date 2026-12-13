@@ -39,4 +39,4 @@ See [graceful shutdown](operations.md#graceful-shutdown).
 
 ## TLS and timeouts come from the platform
 
-Garmr speaks plain HTTP and has no header-read timeout, no total deadline on reading a request body and no connection cap yet. Put it behind the platform's load balancer or a reverse proxy that terminates TLS, enforces header and body timeouts and limits connections ([limitations](limitations.md)). A managed platform's front end (Cloud Run's, for example) terminates TLS for you; check what it does about slow clients.
+Garmr speaks plain HTTP/1.1. Its own limits are per listener (10 s for headers, 60 s for a body, 30 s for a client that reads nothing, 512 connections), not per client. Put it behind the platform's load balancer or a reverse proxy that terminates TLS and limits connections per client, and keep the balancer's idle timeout for its connections to Garmr below `server.header_read_timeout_ms` ([operations](operations.md#deployment-topology), [limitations](limitations.md)). A managed platform's front end (Cloud Run's, for example) terminates TLS for you; check what it does about slow clients.
