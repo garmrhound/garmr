@@ -17,6 +17,7 @@ use std::{
     time::{Duration, Instant},
 };
 
+use super::callout::{CalloutOutcome, CalloutSeries};
 use super::exposition::{Exposition, HistogramSample, Kind, Value};
 use crate::error::ReasonCode;
 
@@ -346,6 +347,8 @@ pub struct Metrics {
     reaper_caught_up: Mutex<Option<Instant>>,
     admission: Histogram,
     request_duration: Histogram,
+    /// The configured callouts, registered once at startup.
+    callouts: std::sync::OnceLock<Vec<CalloutSeries>>,
 }
 
 impl std::fmt::Debug for Metrics {
@@ -384,6 +387,35 @@ impl Metrics {
             reaper_caught_up: Mutex::new(None),
             admission: Histogram::new(ADMISSION_BOUNDS),
             request_duration: Histogram::new(REQUEST_BOUNDS),
+            callouts: std::sync::OnceLock::new(),
+        }
+    }
+
+    /// Registers the configured callouts, `(name, slot)` in config order,
+    /// so their series exist from the first scrape. Only the first call
+    /// counts: the entries are fixed for the process.
+    pub fn register_callouts<'a>(
+        &self,
+        entries: impl IntoIterator<Item = (&'a str, &'static str)>,
+    ) {
+        let _ = self.callouts.set(
+            entries
+                .into_iter()
+                .map(|(name, slot)| CalloutSeries::new(name.to_owned(), slot))
+                .collect(),
+        );
+    }
+
+    /// One callout call by the entry `name` (registered), or a call not
+    /// made, ended with `outcome`; `took` is the call's time when one was
+    /// made. A name never registered is not counted.
+    pub fn callout_called(&self, name: &str, outcome: CalloutOutcome, took: Option<Duration>) {
+        if let Some(entry) = self
+            .callouts
+            .get()
+            .and_then(|entries| entries.iter().find(|entry| entry.name() == name))
+        {
+            entry.record(outcome, took);
         }
     }
 
@@ -590,6 +622,9 @@ impl Metrics {
             "Time from request to the end of the response, streams included.",
             &self.request_duration.sample(),
         );
+        if let Some(callouts) = self.callouts.get() {
+            super::callout::write(callouts, out);
+        }
     }
 
     fn write_decisions(&self, out: &mut Exposition) {
@@ -706,7 +741,7 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 
 /// Counts per bucket (the last is `+Inf`), the sum in microseconds, and the
 /// total.
-struct Histogram {
+pub(super) struct Histogram {
     bounds: &'static [f64],
     counts: Vec<AtomicU64>,
     sum_micros: AtomicU64,
@@ -714,7 +749,7 @@ struct Histogram {
 }
 
 impl Histogram {
-    fn new(bounds: &'static [f64]) -> Self {
+    pub(super) fn new(bounds: &'static [f64]) -> Self {
         Self {
             bounds,
             counts: (0..=bounds.len()).map(|_| AtomicU64::new(0)).collect(),
@@ -723,7 +758,7 @@ impl Histogram {
         }
     }
 
-    fn observe(&self, took: Duration) {
+    pub(super) fn observe(&self, took: Duration) {
         let seconds = took.as_secs_f64();
         let bucket = self
             .bounds
@@ -737,7 +772,7 @@ impl Histogram {
     }
 
     /// Cumulative counts at each bound, as the format wants.
-    fn sample(&self) -> HistogramSample {
+    pub(super) fn sample(&self) -> HistogramSample {
         let mut cumulative = 0;
         let buckets = self
             .bounds
