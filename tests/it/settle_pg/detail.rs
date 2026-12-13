@@ -25,7 +25,7 @@ use super::{
     spent_on, tenant,
 };
 
-const OLLAMA: &str = "ollama";
+pub(super) const OLLAMA: &str = "ollama";
 
 fn price(input: &str, output: &str) -> ConfiguredPrice {
     ConfiguredPrice {
@@ -38,7 +38,7 @@ fn price(input: &str, output: &str) -> ConfiguredPrice {
 
 /// `ollama`, priced in config: `llama` free, `big` at $5 in and $15 out,
 /// and anything else at the free default.
-fn ollama_prices() -> Arc<Catalog> {
+pub(super) fn ollama_prices() -> Arc<Catalog> {
     let catalog = Catalog::configured(
         OLLAMA,
         [
@@ -52,7 +52,7 @@ fn ollama_prices() -> Arc<Catalog> {
     Arc::new(catalog)
 }
 
-async fn ollama_gate(pool: &PgPool) -> PgBudgetGate {
+pub(super) async fn ollama_gate(pool: &PgPool) -> PgBudgetGate {
     let catalogs = Catalogs::new([super::catalog(), ollama_prices()]);
     let snapshot = PgStore::from_pool(pool.clone())
         .load_snapshot(catalogs)
