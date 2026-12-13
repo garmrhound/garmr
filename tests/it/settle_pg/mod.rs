@@ -11,6 +11,7 @@ mod claims;
 mod decision_expiry;
 mod decisions;
 mod detail;
+mod drain;
 mod failpoints;
 mod far_zone;
 mod near_zone;
