@@ -1,0 +1,268 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/garmrhound/garmr/blob/main/docs/callouts/garmr-callout-v1.schema.json",
+  "title": "garmr-callout/v1",
+  "description": "The request Garmr sends to a callout and the answer it reads back. docs/callouts.md explains each field; ADR 0005 is the decision. A v1 service ignores request fields it doesn't know: Garmr adds fields only in ways a v1 service can ignore. The answer is closed: any field the answer schema doesn't name makes the answer invalid. Each request property's x-garmr-class is the smallest data_classification that sends it.",
+  "$defs": {
+    "slug": {
+      "type": "string",
+      "pattern": "^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$"
+    },
+    "provider": {
+      "type": "string",
+      "pattern": "^[a-z][a-z0-9_-]{0,31}$"
+    },
+    "model": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 128
+    },
+    "request": {
+      "title": "A callout request",
+      "type": "object",
+      "required": [
+        "version",
+        "slot",
+        "request_id",
+        "estimate",
+        "kind",
+        "endpoint",
+        "provider",
+        "model",
+        "alias",
+        "alias_targets",
+        "cost_estimate_usd"
+      ],
+      "dependentRequired": {
+        "messages": [
+          "messages_omitted"
+        ],
+        "messages_omitted": [
+          "messages"
+        ]
+      },
+      "additionalProperties": true,
+      "anyOf": [
+        {
+          "properties": {
+            "alias": {
+              "type": "null"
+            },
+            "alias_targets": {
+              "type": "null"
+            }
+          }
+        },
+        {
+          "properties": {
+            "alias": {
+              "type": "string"
+            },
+            "alias_targets": {
+              "type": "array"
+            }
+          }
+        }
+      ],
+      "properties": {
+        "version": {
+          "description": "Always garmr-callout/v1. A new format comes as v2, sent only to entries that ask for it.",
+          "const": "garmr-callout/v1",
+          "x-garmr-class": "metadata"
+        },
+        "slot": {
+          "description": "Where in the request the callout runs. Milestone 5c opens policy only.",
+          "enum": [
+            "policy"
+          ],
+          "x-garmr-class": "metadata"
+        },
+        "request_id": {
+          "description": "Garmr's ID for the request, the same as the x-garmr-request-id header the client gets and the ledger's request_id.",
+          "type": "string",
+          "pattern": "^req_garmr_[0-9a-f]{32}$",
+          "x-garmr-class": "metadata"
+        },
+        "estimate": {
+          "description": "True when the call comes from POST /garmr/v1/estimate/*: nothing will be sent upstream, and a callout that counts requests can skip it.",
+          "type": "boolean",
+          "x-garmr-class": "metadata"
+        },
+        "kind": {
+          "description": "What the request is. model_call today; milestone 17 adds tool_call.",
+          "enum": [
+            "model_call"
+          ],
+          "x-garmr-class": "metadata"
+        },
+        "endpoint": {
+          "description": "The client's route: messages (POST /v1/messages) or chat_completions (POST /v1/chat/completions).",
+          "enum": [
+            "messages",
+            "chat_completions"
+          ],
+          "x-garmr-class": "metadata"
+        },
+        "provider": {
+          "description": "The slug of the provider the request routes to.",
+          "$ref": "#/$defs/provider",
+          "x-garmr-class": "metadata"
+        },
+        "model": {
+          "description": "The model the request routes to, as the provider names it. For an alias, its first target; alias_targets lists every target Garmr may send the request to.",
+          "$ref": "#/$defs/model",
+          "x-garmr-class": "metadata"
+        },
+        "alias": {
+          "description": "The [aliases] name the client asked for, or null.",
+          "type": [
+            "string",
+            "null"
+          ],
+          "minLength": 1,
+          "maxLength": 128,
+          "x-garmr-class": "metadata"
+        },
+        "alias_targets": {
+          "description": "For an alias, every target Garmr may send this request to, in the order it tries them: when one fails before its first byte, the next is tried without calling the callout again, so the decision covers them all. null when the client named no alias.",
+          "type": [
+            "array",
+            "null"
+          ],
+          "minItems": 1,
+          "maxItems": 4,
+          "items": {
+            "type": "object",
+            "required": [
+              "provider",
+              "model"
+            ],
+            "additionalProperties": true,
+            "properties": {
+              "provider": {
+                "$ref": "#/$defs/provider"
+              },
+              "model": {
+                "$ref": "#/$defs/model"
+              }
+            }
+          },
+          "x-garmr-class": "metadata"
+        },
+        "cost_estimate_usd": {
+          "description": "The admission estimate in US dollars, six decimal places, as a string so no float rounds it. null when no price book prices the model (a forwarded unpriced model), never \"0.000000\" for that; a model priced at $0 is \"0.000000\".",
+          "type": [
+            "string",
+            "null"
+          ],
+          "pattern": "^(0|[1-9][0-9]*)\\.[0-9]{6}$",
+          "x-garmr-class": "metadata"
+        },
+        "identity": {
+          "description": "Who is asking. Sent only to an entry granted read_identity, which needs data_classification identity or content.",
+          "type": "object",
+          "required": [
+            "org",
+            "team",
+            "member",
+            "key"
+          ],
+          "additionalProperties": true,
+          "properties": {
+            "org": {
+              "$ref": "#/$defs/slug"
+            },
+            "team": {
+              "$ref": "#/$defs/slug"
+            },
+            "member": {
+              "$ref": "#/$defs/slug"
+            },
+            "key": {
+              "description": "The key's label, as the admin API shows it.",
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 200
+            }
+          },
+          "x-garmr-class": "identity"
+        },
+        "messages": {
+          "description": "The request's message text: the text parts of every message, and Anthropic's top-level system prompt as role system, first. Nothing else: no images, files or audio, no tool definitions, no tool_use or tool_result blocks and no tool or function messages, no thinking blocks, and no tool call arguments (milestone 17's read_tool_arguments). Sent only to an entry granted read_prompt, which needs data_classification content.",
+          "type": "array",
+          "items": {
+            "type": "object",
+            "required": [
+              "role",
+              "text"
+            ],
+            "additionalProperties": true,
+            "properties": {
+              "role": {
+                "description": "Who wrote the part. Garmr sends only these roles. Tool results (OpenAI's tool and function messages, Anthropic's tool_result blocks) are never sent; a request with any other role is refused before the callout is called.",
+                "enum": [
+                  "system",
+                  "developer",
+                  "user",
+                  "assistant"
+                ]
+              },
+              "text": {
+                "description": "The text of one part. A message with several text parts is sent as several entries, in order, with the same role.",
+                "type": "string"
+              }
+            }
+          },
+          "x-garmr-class": "content"
+        },
+        "messages_omitted": {
+          "description": "Sent with messages: how many parts and messages were left out of them (images, files, audio, tool calls, tool results, thinking, tool and function messages). The client chooses what it marks as a tool result, so a policy that must see everything the model reads can deny when this is above 0.",
+          "type": "integer",
+          "minimum": 0,
+          "x-garmr-class": "content"
+        }
+      }
+    },
+    "answer": {
+      "title": "A callout answer",
+      "description": "Sent with HTTP 200 and at most 16 KiB. Any other status, a bigger body, or a body that isn't one of these two shapes is invalid. How Garmr reads an invalid answer is in docs/callouts.md: one whose decision is deny is still a denial; anything else is a failure.",
+      "oneOf": [
+        {
+          "title": "Allow",
+          "type": "object",
+          "required": [
+            "decision"
+          ],
+          "additionalProperties": false,
+          "properties": {
+            "decision": {
+              "const": "allow"
+            }
+          }
+        },
+        {
+          "title": "Deny",
+          "type": "object",
+          "required": [
+            "decision",
+            "reason"
+          ],
+          "additionalProperties": false,
+          "properties": {
+            "decision": {
+              "const": "deny"
+            },
+            "reason": {
+              "description": "The callout's own code for why. Shown to the client as callout_reason. invalid_reason is Garmr's own, for a denial whose reason it couldn't read.",
+              "type": "string",
+              "pattern": "^[a-z0-9_]{1,64}$",
+              "not": {
+                "const": "invalid_reason"
+              }
+            }
+          }
+        }
+      ]
+    }
+  }
+}

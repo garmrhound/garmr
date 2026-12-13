@@ -1,0 +1,38 @@
+{
+  "version": "garmr-callout/v1",
+  "slot": "policy",
+  "request_id": "req_garmr_0123456789abcdef0123456789abcdef",
+  "estimate": false,
+  "kind": "model_call",
+  "endpoint": "chat_completions",
+  "provider": "local",
+  "model": "llama3.2",
+  "alias": null,
+  "alias_targets": [
+    {
+      "provider": "local",
+      "model": "llama3.2"
+    },
+    {
+      "provider": "openai",
+      "model": "gpt-4.1-mini"
+    }
+  ],
+  "cost_estimate_usd": "0.000000",
+  "identity": {
+    "org": "acme",
+    "team": "search",
+    "member": "ana",
+    "key": "ana-laptop"
+  },
+  "messages": [
+    {
+      "role": "system",
+      "text": "You answer in one sentence."
+    },
+    {
+      "role": "user",
+      "text": "What is a callout?"
+    }
+  ]
+}
