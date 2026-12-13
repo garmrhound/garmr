@@ -35,6 +35,14 @@ pub(super) struct StallGuard<Io> {
     io: Io,
     limit: Duration,
     /// Running while a write is pending; `None` once one completes.
+    ///
+    /// Only a completed write clears it. A clock left by a write hyper
+    /// abandoned would carry over to the next one, but on a live connection
+    /// hyper polls a pending write again until it completes or fails, and it
+    /// abandons one only as the connection closes, when no later write
+    /// comes. A read's progress deliberately doesn't clear it: a client that
+    /// keeps sending while it reads nothing must still run out of time
+    /// (#95's review, LOW 1).
     stalled: Option<Pin<Box<Sleep>>>,
 }
 
