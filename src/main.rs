@@ -121,6 +121,9 @@ async fn run() -> anyhow::Result<()> {
         .context("the request kernel's modules don't fit together")?;
     let config = Config::load(location.file.as_deref()).context("failed to load configuration")?;
     warn_deprecated(&config.deprecations);
+    if !config.extensions.is_empty() {
+        anyhow::bail!(garmr::config::extensions::NOT_CALLED_YET);
+    }
     match &location.file {
         Some(file) => tracing::info!(file = %file.display(), "config file loaded"),
         None => tracing::info!(
@@ -280,6 +283,7 @@ async fn run_durable(
         two_zone_strict: Some(two_zone.is_some()),
         decisions: Some(DecisionStorage::of(database, config.admin.is_some())),
         limits: garmr::accept::describe(&config.listener_limits, config.body_deadline),
+        callouts: garmr::config::extensions::describe(&config.extensions),
     };
 
     let (sink, writer) = ledger(
@@ -417,6 +421,7 @@ async fn run_ephemeral(config: &Config, providers: Arc<Providers>) -> anyhow::Re
         two_zone_strict: None,
         decisions: None,
         limits: garmr::accept::describe(&config.listener_limits, config.body_deadline),
+        callouts: garmr::config::extensions::describe(&config.extensions),
     };
 
     let sink = outbox(Arc::new(sink), metrics.as_ref(), &providers, None);

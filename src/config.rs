@@ -18,6 +18,9 @@ use self::database::{FileDatabase, validate_database};
 pub use self::mcp_servers::McpServerConfig;
 pub use self::{
     database::{DatabaseConfig, DecisionStorage},
+    extensions::{
+        Capabilities, ClientTls, DataClassification, ExtensionConfig, ExtensionSlot, OnFailure,
+    },
     providers::{ModelConfig, ProviderConfig},
 };
 use crate::{
@@ -29,6 +32,7 @@ use crate::{
 mod aliases;
 mod database;
 mod database_tls;
+pub mod extensions;
 pub use aliases::{AliasConfig, AliasTarget, MAX_ALIAS_TARGETS};
 pub(crate) use database::MIN_TWO_ZONE_RESYNC_INTERVAL_MS;
 #[cfg(feature = "mcp")]
@@ -90,10 +94,6 @@ const SERVER_TOOL_USES: std::ops::RangeInclusive<u64> = 0..=1000;
 const KEYS_MOVED: &str = "[[keys]] is no longer read from the gateway config: keys live in \
      the database. Move each entry to the seed file ([database] seed_file; see \
      config/seed.example.toml), giving it a label and naming its org, team and member";
-
-const EXTENSIONS_PLANNED: &str = "[[extensions]] is not read yet: extensions are planned for \
-     milestone 5 (the draft config shape is in docs/adr/0005-extensions-config.md). Remove the \
-     [[extensions]] entries to start";
 
 #[cfg(not(feature = "mcp"))]
 const MCP_SERVERS_DISABLED: &str = "[[mcp_servers]] requires the `mcp` Cargo feature, which is \
@@ -164,6 +164,9 @@ pub struct Config {
     /// `[aliases]`: names clients send on `/v1/chat/completions`, each
     /// tried at its targets in order, sorted by name.
     pub aliases: Vec<AliasConfig>,
+    /// `[[extensions]]`: callouts, in file order (the order they run in
+    /// within their slot).
+    pub extensions: Vec<ExtensionConfig>,
     /// Declared remote MCP servers (`[[mcp_servers]]`), in file order.
     #[cfg(feature = "mcp")]
     pub mcp_servers: Vec<McpServerConfig>,
@@ -388,9 +391,8 @@ struct FileConfig {
     metrics: Option<FileMetrics>,
     /// Only so an old config gets a helpful error instead of "unknown field".
     keys: Option<toml::Value>,
-    /// Only so a config written from the ADR 0005 draft gets a pointer to
-    /// milestone 5 instead of "unknown field". Never read.
-    extensions: Option<toml::Value>,
+    #[serde(default)]
+    extensions: Vec<extensions::FileExtension>,
     /// Only so a build without `--features mcp` gives a pointer to the `mcp`
     /// Cargo feature instead of "unknown field". Never read.
     #[cfg(not(feature = "mcp"))]
@@ -483,9 +485,6 @@ impl Config {
         if file.keys.is_some() {
             return Err(ConfigError::Invalid(KEYS_MOVED.to_string()));
         }
-        if file.extensions.is_some() {
-            return Err(ConfigError::Invalid(EXTENSIONS_PLANNED.to_string()));
-        }
         #[cfg(not(feature = "mcp"))]
         if file.mcp_servers.is_some() {
             return Err(ConfigError::Invalid(MCP_SERVERS_DISABLED.to_string()));
@@ -500,6 +499,7 @@ impl Config {
         let (upstream, providers) =
             providers::validate(file.upstream, file.providers, &env, &mut key_owners)?;
         let aliases = aliases::validate(file.aliases, &providers)?;
+        let extensions = extensions::validate(file.extensions, &mut key_owners, &env)?;
         #[cfg(feature = "mcp")]
         let mcp_servers = {
             let mut provider_slugs: std::collections::HashSet<&str> = providers
@@ -558,6 +558,7 @@ impl Config {
             upstream,
             providers,
             aliases,
+            extensions,
             #[cfg(feature = "mcp")]
             mcp_servers,
             store,
