@@ -4,6 +4,8 @@
 //! LLM provider registry ([`crate::provider::Providers`]): MCP is a third
 //! endpoint, never a provider `WireFormat` (ADR 0009 section 5).
 
+pub mod grants;
+
 use std::{collections::HashMap, fmt, time::Duration};
 
 use url::Url;
