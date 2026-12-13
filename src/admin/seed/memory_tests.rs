@@ -253,3 +253,107 @@ fn an_org_with_no_rows_still_has_rules_at_catalog_prices() {
     assert_eq!(orgs_with_rules, 2);
     assert!(snapshot.rules(alice.org_id).is_some());
 }
+
+#[cfg(feature = "mcp")]
+#[test]
+fn mcp_grants_load_into_the_ephemeral_snapshot_and_evaluate() {
+    // Arrange: org ceiling `files:*`, team narrows to `tool:read` + `resource:file:///docs/`,
+    // alice's key narrows to `tool:read` only; bob has no key grant so inherits team grants.
+    let source = format!(
+        r#"
+[[orgs]]
+slug = "acme"
+name = "Acme"
+
+[[teams]]
+org = "acme"
+slug = "payments"
+name = "Payments"
+
+[[members]]
+org = "acme"
+slug = "alice"
+display_name = "Alice"
+
+[[members]]
+org = "acme"
+slug = "bob"
+display_name = "Bob"
+
+[[memberships]]
+org = "acme"
+team = "payments"
+member = "alice"
+
+[[memberships]]
+org = "acme"
+team = "payments"
+member = "bob"
+
+[[keys]]
+org = "acme"
+team = "payments"
+member = "alice"
+label = "laptop"
+key_sha256 = "{alice}"
+
+[[keys]]
+org = "acme"
+team = "payments"
+member = "bob"
+label = "ci"
+key_sha256 = "{bob}"
+
+[[mcp_grants]]
+org = "acme"
+scope = "org"
+server = "files"
+kind = "all"
+name = "*"
+
+[[mcp_grants]]
+org = "acme"
+scope = "team"
+team = "payments"
+server = "files"
+kind = "tool"
+name = "read"
+
+[[mcp_grants]]
+org = "acme"
+scope = "team"
+team = "payments"
+server = "files"
+kind = "resource"
+name = "file:///docs/"
+
+[[mcp_grants]]
+org = "acme"
+scope = "key"
+team = "payments"
+member = "alice"
+key = "laptop"
+server = "files"
+kind = "tool"
+name = "read"
+"#,
+        alice = hex::encode(hash_key(ALICE_KEY)),
+        bob = hex::encode(hash_key(BOB_KEY)),
+    );
+    let seed = Seed::parse(&source).expect("valid seed");
+
+    // Act
+    let snapshot = seed
+        .snapshot(&Catalogs::new([catalog()]), NOW)
+        .expect("snapshot");
+    let alice_id = snapshot.lookup(&hash_key(ALICE_KEY), now()).expect("alice");
+    let bob_id = snapshot.lookup(&hash_key(BOB_KEY), now()).expect("bob");
+
+    // Assert
+    assert_eq!(snapshot.mcp_grants().len(), 4);
+    let alice_grants = snapshot.grants_for(&alice_id);
+    let bob_grants = snapshot.grants_for(&bob_id);
+    assert_eq!(alice_grants.entries().len(), 4);
+    assert_eq!(bob_grants.entries().len(), 3);
+    assert!(alice_grants.entries().iter().all(|g| g.id.is_none()));
+}

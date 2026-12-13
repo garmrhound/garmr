@@ -246,3 +246,93 @@ fn a_seed_rejects_unknown_fields() {
     // Assert
     assert!(matches!(error, SeedError::Parse { .. }), "{error:?}");
 }
+
+#[cfg(not(feature = "mcp"))]
+#[test]
+fn a_seed_with_mcp_grants_is_refused_without_the_mcp_feature() {
+    // Arrange
+    let source = format!(
+        "{MINIMAL}
+[[mcp_grants]]
+org = \"acme\"
+scope = \"org\"
+server = \"files\"
+kind = \"all\"
+name = \"*\"
+"
+    );
+
+    // Act
+    let error = Seed::parse(&source).expect_err("must fail without mcp feature");
+
+    // Assert
+    assert!(error.to_string().contains("--features mcp"), "{error}");
+}
+
+#[cfg(feature = "mcp")]
+#[sqlx::test]
+async fn a_seed_with_mcp_grants_applies_audits_and_loads_into_snapshot(pool: PgPool) {
+    // Arrange
+    let source = format!(
+        "{MINIMAL}
+[[mcp_grants]]
+org = \"acme\"
+scope = \"org\"
+server = \"files\"
+kind = \"all\"
+name = \"*\"
+
+[[mcp_grants]]
+org = \"acme\"
+scope = \"team\"
+team = \"payments\"
+server = \"files\"
+kind = \"tool\"
+name = \"read\"
+
+[[mcp_grants]]
+org = \"acme\"
+scope = \"member\"
+member = \"alice\"
+server = \"files\"
+kind = \"resource\"
+name = \"x://Host/a%7Eb\"
+
+[[mcp_grants]]
+org = \"acme\"
+scope = \"key\"
+team = \"payments\"
+member = \"alice\"
+key = \"laptop\"
+server = \"files\"
+kind = \"prompt\"
+name = \"summarise\"
+"
+    );
+    let seed = Seed::parse(&source).expect("parse");
+
+    // Act
+    let outcome = seed.apply(&pool).await.expect("apply");
+
+    // Assert
+    let SeedOutcome::Applied(summary) = outcome else {
+        panic!("expected seed to apply, got {outcome:?}");
+    };
+    assert_eq!(summary.mcp_grants, 4);
+
+    let mut conn = conn(&pool).await;
+    let rows = audit_rows(&mut conn).await;
+    let grant_audits: Vec<_> = rows
+        .iter()
+        .filter(|row| row.action == "allowlist_grant.create")
+        .collect();
+    assert_eq!(grant_audits.len(), 4);
+    assert!(grant_audits.iter().all(|row| row.actor == "seed"));
+
+    let catalog = std::sync::Arc::new(garmr::pricing::Catalog::built_in().expect("catalog"));
+    let snapshot = garmr::store::PgStore::from_pool(pool)
+        .load_snapshot(&catalog)
+        .await
+        .expect("load snapshot");
+    assert_eq!(snapshot.mcp_grants().len(), 4);
+}

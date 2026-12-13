@@ -14,6 +14,8 @@ mod failpoint;
 mod far_zone;
 mod gate;
 mod ledger;
+#[cfg(feature = "mcp")]
+mod mcp_grants;
 mod memory;
 mod outage;
 mod reaper;

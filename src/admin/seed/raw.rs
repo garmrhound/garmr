@@ -32,6 +32,13 @@ pub(super) struct RawSeed {
     pub(super) policies: Vec<RawPolicy>,
     #[serde(default)]
     pub(super) price_overrides: Vec<RawPriceOverride>,
+    /// Only so a build without `--features mcp` gives a pointer to the `mcp`
+    /// Cargo feature instead of "unknown field". Never read.
+    #[cfg(not(feature = "mcp"))]
+    pub(super) mcp_grants: Option<toml::Value>,
+    #[cfg(feature = "mcp")]
+    #[serde(default)]
+    pub(super) mcp_grants: Vec<RawMcpGrant>,
 }
 
 #[derive(Deserialize)]
@@ -130,4 +137,50 @@ pub(super) struct RawRates {
     pub(super) cache_write_5m: String,
     pub(super) cache_write_1h: String,
     pub(super) cache_read: String,
+}
+
+#[cfg(feature = "mcp")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(super) enum McpGrantScope {
+    Org,
+    Team,
+    Member,
+    Key,
+}
+
+#[cfg(feature = "mcp")]
+impl McpGrantScope {
+    pub(super) const fn as_str(self) -> &'static str {
+        match self {
+            Self::Org => "org",
+            Self::Team => "team",
+            Self::Member => "member",
+            Self::Key => "key",
+        }
+    }
+}
+
+#[cfg(feature = "mcp")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(super) enum McpGrantKind {
+    All,
+    Tool,
+    Resource,
+    Prompt,
+}
+
+#[cfg(feature = "mcp")]
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct RawMcpGrant {
+    pub(super) org: String,
+    pub(super) scope: McpGrantScope,
+    pub(super) team: Option<String>,
+    pub(super) member: Option<String>,
+    pub(super) key: Option<String>,
+    pub(super) server: String,
+    pub(super) kind: McpGrantKind,
+    pub(super) name: String,
 }

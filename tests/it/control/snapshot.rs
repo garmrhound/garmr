@@ -288,3 +288,300 @@ async fn each_providers_overrides_load_into_its_own_book(pool: PgPool) {
         ["anthropic", "bedrock"]
     );
 }
+
+#[cfg(feature = "mcp")]
+mod mcp_grants_snapshot {
+    use garmr::{
+        admin::{self, NameUpdate},
+        identity::hash_key,
+        mcp::{
+            grants::{
+                Decision, McpRequest, McpTarget, PrincipalChain, PrincipalLevel, ResourceMatcher,
+                Target,
+            },
+            uri::{ResourceGrant, ResourceUri},
+        },
+        store::PgStore,
+    };
+    use sqlx::PgPool;
+    use time::OffsetDateTime;
+    use uuid::Uuid;
+
+    use crate::control::fixtures::{ALICE_KEY, catalog, conn, ctx, tenant};
+
+    struct TestUriMatcher;
+
+    impl ResourceMatcher for TestUriMatcher {
+        fn is_admissible_uri(&self, uri: &str) -> bool {
+            ResourceUri::parse(uri).is_ok()
+        }
+
+        fn is_admissible_template(&self, template: &str) -> bool {
+            template.contains('{') || ResourceUri::parse(template).is_ok()
+        }
+
+        fn matches(&self, grant: &str, uri: &str) -> bool {
+            let (Ok(grant), Ok(uri)) = (ResourceGrant::parse(grant), ResourceUri::parse(uri))
+            else {
+                return false;
+            };
+            grant.matches(&uri)
+        }
+
+        fn matches_template(&self, grant: &str, template: &str) -> bool {
+            ResourceGrant::parse(grant)
+                .map(|grant| grant.matches_template(template))
+                .unwrap_or(false)
+        }
+    }
+
+    #[sqlx::test]
+    async fn active_mcp_grants_load_across_all_four_levels_and_evaluate(pool: PgPool) {
+        // Arrange: one live tenant with grants at org, team, member and key levels,
+        // including a resource grant whose URI normalises under RFC 3986 6.2.2.
+        let mut conn = conn(&pool).await;
+        let alice = tenant(&mut conn, "acme", ALICE_KEY).await;
+
+        let org_grant_id: Uuid = sqlx::query_scalar(
+            "INSERT INTO allowlist_grants
+                 (org_id, principal_level, target_domain, server_slug, target_kind, target_name, created_by)
+             VALUES ($1, 'org', 'mcp', 'files', 'all', '*', 'test')
+             RETURNING id",
+        )
+        .bind(alice.org)
+        .fetch_one(&mut *conn)
+        .await
+        .expect("org grant");
+
+        let team_grant_id: Uuid = sqlx::query_scalar(
+            "INSERT INTO allowlist_grants
+                 (org_id, principal_level, team_id, target_domain, server_slug, target_kind, target_name, created_by)
+             VALUES ($1, 'team', $2, 'mcp', 'files', 'tool', 'read', 'test')
+             RETURNING id",
+        )
+        .bind(alice.org)
+        .bind(alice.team)
+        .fetch_one(&mut *conn)
+        .await
+        .expect("team grant");
+
+        let team_res_id: Uuid = sqlx::query_scalar(
+            "INSERT INTO allowlist_grants
+                 (org_id, principal_level, team_id, target_domain, server_slug, target_kind, target_name, created_by)
+             VALUES ($1, 'team', $2, 'mcp', 'files', 'resource', 'x://Host/a%7Eb', 'test')
+             RETURNING id",
+        )
+        .bind(alice.org)
+        .bind(alice.team)
+        .fetch_one(&mut *conn)
+        .await
+        .expect("team resource grant");
+
+        let member_grant_id: Uuid = sqlx::query_scalar(
+            "INSERT INTO allowlist_grants
+                 (org_id, principal_level, developer_id, target_domain, server_slug, target_kind, target_name, created_by)
+             VALUES ($1, 'member', $2, 'mcp', 'files', 'all', '*', 'test')
+             RETURNING id",
+        )
+        .bind(alice.org)
+        .bind(alice.developer)
+        .fetch_one(&mut *conn)
+        .await
+        .expect("member grant");
+
+        let key_grant_id: Uuid = sqlx::query_scalar(
+            "INSERT INTO allowlist_grants
+                 (org_id, principal_level, team_id, membership_id, key_id,
+                  target_domain, server_slug, target_kind, target_name, created_by)
+             VALUES ($1, 'key', $2, $3, $4, 'mcp', 'files', 'all', '*', 'test')
+             RETURNING id",
+        )
+        .bind(alice.org)
+        .bind(alice.team)
+        .bind(alice.membership)
+        .bind(alice.key)
+        .fetch_one(&mut *conn)
+        .await
+        .expect("key grant");
+
+        // Act
+        let snapshot = PgStore::from_pool(pool.clone())
+            .load_snapshot(&catalog())
+            .await
+            .expect("load");
+        let identity = snapshot
+            .lookup(&hash_key(ALICE_KEY), OffsetDateTime::now_utc())
+            .expect("alice identity");
+        let grants = snapshot.grants_for(&identity);
+
+        // Assert
+        assert_eq!(snapshot.mcp_grants().len(), 5);
+        assert_eq!(grants.entries().len(), 5);
+        assert!(grants.entries().iter().any(|g| {
+            g.id.as_deref() == Some(&org_grant_id.to_string())
+                && g.level == PrincipalLevel::Org
+                && g.target == Target::Mcp(McpTarget::server_all("files"))
+        }));
+        assert!(grants.entries().iter().any(|g| {
+            g.id.as_deref() == Some(&team_grant_id.to_string())
+                && g.level == PrincipalLevel::Team
+                && g.target == Target::Mcp(McpTarget::tool("files", "read"))
+        }));
+        assert!(grants.entries().iter().any(|g| {
+            g.id.as_deref() == Some(&team_res_id.to_string())
+                && g.level == PrincipalLevel::Team
+                && g.target == Target::Mcp(McpTarget::resource("files", "x://host/a~b"))
+        }));
+        assert!(grants.entries().iter().any(|g| {
+            g.id.as_deref() == Some(&member_grant_id.to_string())
+                && g.level == PrincipalLevel::Member
+        }));
+        assert!(grants.entries().iter().any(|g| {
+            g.id.as_deref() == Some(&key_grant_id.to_string()) && g.level == PrincipalLevel::Key
+        }));
+
+        let chain = PrincipalChain::single(grants);
+        let matcher = TestUriMatcher;
+        assert!(matches!(
+            chain.decide(
+                &McpRequest::ToolsCall {
+                    server: "files".into(),
+                    name: "read".into(),
+                },
+                &matcher,
+            ),
+            Decision::Allowed { .. }
+        ));
+        assert!(matches!(
+            chain.decide(
+                &McpRequest::ToolsCall {
+                    server: "files".into(),
+                    name: "write".into(),
+                },
+                &matcher,
+            ),
+            Decision::Denied { .. }
+        ));
+        assert!(matches!(
+            chain.decide(
+                &McpRequest::ResourcesRead {
+                    server: "files".into(),
+                    uri: "x://HOST/a%7eb".into(),
+                },
+                &matcher,
+            ),
+            Decision::Allowed { .. }
+        ));
+    }
+
+    #[sqlx::test]
+    async fn revoked_and_archived_org_mcp_grants_are_left_out_of_snapshot(pool: PgPool) {
+        // Arrange
+        let mut conn = conn(&pool).await;
+        let live = tenant(&mut conn, "live", "sk-garmr-live").await;
+        let archived = tenant(&mut conn, "archived", "sk-garmr-archived").await;
+
+        let active_id: Uuid = sqlx::query_scalar(
+            "INSERT INTO allowlist_grants
+                 (org_id, principal_level, target_domain, server_slug, target_kind, target_name, created_by)
+             VALUES ($1, 'org', 'mcp', 'files', 'tool', 'read', 'test')
+             RETURNING id",
+        )
+        .bind(live.org)
+        .fetch_one(&mut *conn)
+        .await
+        .expect("active grant");
+
+        let revoked_id: Uuid = sqlx::query_scalar(
+            "INSERT INTO allowlist_grants
+                 (org_id, principal_level, target_domain, server_slug, target_kind, target_name, created_by)
+             VALUES ($1, 'org', 'mcp', 'files', 'tool', 'delete', 'test')
+             RETURNING id",
+        )
+        .bind(live.org)
+        .fetch_one(&mut *conn)
+        .await
+        .expect("revoked grant");
+        sqlx::query(
+            "UPDATE allowlist_grants SET revoked_at = now(), revoked_by = 'test' WHERE id = $1",
+        )
+        .bind(revoked_id)
+        .execute(&mut *conn)
+        .await
+        .expect("revoke");
+
+        sqlx::query(
+            "INSERT INTO allowlist_grants
+                 (org_id, principal_level, target_domain, server_slug, target_kind, target_name, created_by)
+             VALUES ($1, 'org', 'mcp', 'files', 'all', '*', 'test')",
+        )
+        .bind(archived.org)
+        .execute(&mut *conn)
+        .await
+        .expect("archived org grant");
+
+        admin::update_org(
+            &mut conn,
+            &ctx(),
+            archived.org,
+            NameUpdate {
+                archived: Some(true),
+                ..NameUpdate::default()
+            },
+        )
+        .await
+        .expect("archive org");
+
+        // Act
+        let snapshot = PgStore::from_pool(pool.clone())
+            .load_snapshot(&catalog())
+            .await
+            .expect("load");
+        let live_id = snapshot
+            .lookup(&hash_key("sk-garmr-live"), OffsetDateTime::now_utc())
+            .expect("live identity");
+
+        // Assert
+        assert_eq!(snapshot.mcp_grants().len(), 1);
+        let entries = snapshot.grants_for(&live_id);
+        assert_eq!(entries.entries().len(), 1);
+        assert_eq!(
+            entries.entries()[0].id.as_deref(),
+            Some(active_id.to_string().as_str())
+        );
+        assert_eq!(
+            entries.entries()[0].target,
+            Target::Mcp(McpTarget::tool("files", "read"))
+        );
+    }
+
+    #[sqlx::test]
+    async fn a_stored_resource_grant_with_a_refused_uri_fails_snapshot_load_without_echoing_it(
+        pool: PgPool,
+    ) {
+        // Arrange: a row with a traversal URI written directly to Postgres.
+        let mut conn = conn(&pool).await;
+        let alice = tenant(&mut conn, "acme", ALICE_KEY).await;
+        let bad_uri = "file:///docs/../secret-token-value";
+        sqlx::query(
+            "INSERT INTO allowlist_grants
+                 (org_id, principal_level, target_domain, server_slug, target_kind, target_name, created_by)
+             VALUES ($1, 'org', 'mcp', 'files', 'resource', $2, 'test')",
+        )
+        .bind(alice.org)
+        .bind(bad_uri)
+        .execute(&mut *conn)
+        .await
+        .expect("insert bad resource grant");
+
+        // Act
+        let error = PgStore::from_pool(pool)
+            .load_snapshot(&catalog())
+            .await
+            .expect_err("refused URI must fail snapshot load");
+
+        // Assert
+        let shown = format!("{error} {error:?}");
+        assert!(!shown.contains("secret-token-value"), "{shown}");
+    }
+}
