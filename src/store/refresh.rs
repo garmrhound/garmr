@@ -54,8 +54,9 @@ const LISTENER_STABLE: Duration = Duration::from_secs(30);
 /// middlebox dropped its connection without telling either end.
 const LISTENER_IDLE: Duration = Duration::from_secs(300);
 
-/// How often the refresher reloads, and how soon it retries.
-/// [`RefreshTiming::every`] is production's; tests shorten both.
+/// How often the refresher reloads, how soon it retries, and how long its
+/// listener stays idle before reconnecting.
+/// [`RefreshTiming::every`] is production's; tests shorten them.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct RefreshTiming {
     /// The reload timer's interval.
@@ -64,6 +65,9 @@ pub struct RefreshTiming {
     /// listener (1 s); it doubles up to 30 s, and for reloads up to
     /// `interval`.
     pub retry_first_wait: Duration,
+    /// How long the listener waits without a notice before it reconnects
+    /// (5 min), in case a middlebox dropped its connection silently.
+    pub listener_idle: Duration,
 }
 
 impl RefreshTiming {
@@ -73,6 +77,7 @@ impl RefreshTiming {
         Self {
             interval: interval.max(MIN_INTERVAL),
             retry_first_wait: RETRY_FIRST_WAIT,
+            listener_idle: LISTENER_IDLE,
         }
     }
 }
@@ -112,6 +117,7 @@ impl Refresher {
         let timing = RefreshTiming {
             interval: timing.interval.max(MIN_WAIT),
             retry_first_wait: timing.retry_first_wait.max(MIN_WAIT),
+            listener_idle: timing.listener_idle.max(MIN_WAIT),
         };
         let catalogs = Arc::new(catalogs.into());
         let wanted = Arc::new(Notify::new());
@@ -125,6 +131,7 @@ impl Refresher {
                     Arc::clone(&wanted),
                     Arc::clone(&cache),
                     timing.retry_first_wait,
+                    timing.listener_idle,
                 )
             }
         }));
@@ -164,14 +171,20 @@ where
     }
 }
 
-async fn listen(pool: PgPool, wanted: Arc<Notify>, cache: Arc<ControlCache>, first_wait: Duration) {
+async fn listen(
+    pool: PgPool,
+    wanted: Arc<Notify>,
+    cache: Arc<ControlCache>,
+    first_wait: Duration,
+    idle: Duration,
+) {
     let mut wait = first_wait;
     loop {
         match subscribe(&pool).await {
             Ok(mut listener) => {
                 let connected = Instant::now();
                 wanted.notify_one();
-                match forward_notices(&mut listener, &wanted).await {
+                match forward_notices(&mut listener, &wanted, idle).await {
                     Ok(()) => tracing::debug!("control-change listener idle; reconnecting"),
                     Err(sqlx::Error::PoolClosed) => {
                         tracing::debug!("pool closed; control-change listener stopping");
@@ -215,10 +228,15 @@ async fn subscribe(pool: &PgPool) -> Result<PgListener, sqlx::Error> {
 }
 
 /// Asks for a reload on every notice and every reconnect. Returns `Ok` after
-/// [`LISTENER_IDLE`] without a notice, and `Err` when the connection fails.
-async fn forward_notices(listener: &mut PgListener, wanted: &Notify) -> Result<(), sqlx::Error> {
+/// `idle` ([`LISTENER_IDLE`] in production) without a notice, and `Err` when
+/// the connection fails.
+async fn forward_notices(
+    listener: &mut PgListener,
+    wanted: &Notify,
+    idle: Duration,
+) -> Result<(), sqlx::Error> {
     loop {
-        let Ok(received) = tokio::time::timeout(LISTENER_IDLE, listener.try_recv()).await else {
+        let Ok(received) = tokio::time::timeout(idle, listener.try_recv()).await else {
             return Ok(());
         };
         // `None`: the connection dropped and was re-established (and
@@ -350,6 +368,7 @@ mod tests {
             RefreshTiming {
                 interval,
                 retry_first_wait: Duration::from_secs(1),
+                listener_idle: Duration::from_secs(300),
             }
         );
         assert_eq!(floored.interval, Duration::from_secs(1));
