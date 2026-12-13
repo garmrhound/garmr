@@ -1,0 +1,77 @@
+{
+  "sdk": "@modelcontextprotocol/server",
+  "sdk_version": "2.5.0",
+  "revision": "2026-07-28",
+  "recorded_at": "2026-12-13T01:40:46.097Z",
+  "recorder": "scripts/mcp/record-fixtures.sh",
+  "server": "docs",
+  "description": "resources/templates/list returning allowed and disallowed URI templates",
+  "scrubbed": [],
+  "request": {
+    "method": "POST",
+    "path": "/mcp",
+    "headers": {
+      "accept": "application/json, text/event-stream",
+      "content-type": "application/json",
+      "mcp-method": "resources/templates/list",
+      "mcp-protocol-version": "2026-07-28"
+    },
+    "body": {
+      "jsonrpc": "2.0",
+      "id": 116,
+      "method": "resources/templates/list",
+      "params": {
+        "_meta": {
+          "io.modelcontextprotocol/protocolVersion": "2026-07-28",
+          "io.modelcontextprotocol/clientCapabilities": {
+            "elicitation": {
+              "form": {}
+            }
+          },
+          "io.modelcontextprotocol/clientInfo": {
+            "name": "garmr-fixture-recorder",
+            "version": "0.1.0"
+          },
+          "traceparent": "00-92146d9613c302f794ca1164c804697b-0baa4903fefba900-01"
+        }
+      }
+    }
+  },
+  "response": {
+    "status": 200,
+    "headers": {
+      "connection": "keep-alive",
+      "content-length": "386",
+      "content-type": "application/json",
+      "date": "Sun, 13 Dec 2026 01:40:46 GMT",
+      "keep-alive": "timeout=5"
+    },
+    "body": {
+      "result": {
+        "resourceTemplates": [
+          {
+            "name": "Public docs",
+            "uriTemplate": "file:///docs/{name}",
+            "mimeType": "text/markdown"
+          },
+          {
+            "name": "Private secrets",
+            "uriTemplate": "file:///secrets/{name}",
+            "mimeType": "text/plain"
+          }
+        ],
+        "resultType": "complete",
+        "ttlMs": 60000,
+        "cacheScope": "public",
+        "_meta": {
+          "io.modelcontextprotocol/serverInfo": {
+            "name": "local-mcp-docs",
+            "version": "0.1.0"
+          }
+        }
+      },
+      "jsonrpc": "2.0",
+      "id": 116
+    }
+  }
+}

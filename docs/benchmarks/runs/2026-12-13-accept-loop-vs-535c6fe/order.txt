@@ -1,0 +1,67 @@
+pairs: 16, base 535c6fee66b2, head e1dd956d1032
+settle: 30s idle, then until the 1-minute load is at most 1 (up to 30s more)
+== pair 01 side base strategies 'strict loose' load1 1.00 start 2026-12-13T01:56:57Z
+   exit 0 end 2026-12-13T01:57:25Z
+== pair 01 side head strategies 'strict loose' load1 0.92 start 2026-12-13T01:57:55Z
+   exit 0 end 2026-12-13T01:58:22Z
+== pair 02 side head strategies 'loose strict' load1 0.93 start 2026-12-13T01:59:23Z
+   exit 0 end 2026-12-13T01:59:50Z
+== pair 02 side base strategies 'loose strict' load1 0.96 start 2026-12-13T02:00:33Z
+   exit 0 end 2026-12-13T02:01:00Z
+== pair 03 side base strategies 'strict loose' load1 0.96 start 2026-12-13T02:01:43Z
+   exit 0 end 2026-12-13T02:02:10Z
+== pair 03 side head strategies 'strict loose' load1 1.00 start 2026-12-13T02:02:48Z
+   exit 0 end 2026-12-13T02:03:15Z
+== pair 04 side head strategies 'loose strict' load1 0.97 start 2026-12-13T02:03:45Z
+   exit 0 end 2026-12-13T02:04:13Z
+== pair 04 side base strategies 'loose strict' load1 0.93 start 2026-12-13T02:05:03Z
+   exit 0 end 2026-12-13T02:05:30Z
+== pair 05 side base strategies 'strict loose' load1 0.94 start 2026-12-13T02:06:00Z
+   exit 0 end 2026-12-13T02:06:27Z
+== pair 05 side head strategies 'strict loose' load1 0.93 start 2026-12-13T02:07:18Z
+   exit 0 end 2026-12-13T02:07:46Z
+== pair 06 side head strategies 'loose strict' load1 0.95 start 2026-12-13T02:08:16Z
+   exit 0 end 2026-12-13T02:08:43Z
+== pair 06 side base strategies 'loose strict' load1 0.97 start 2026-12-13T02:09:33Z
+   exit 0 end 2026-12-13T02:10:02Z
+== pair 07 side base strategies 'strict loose' load1 0.96 start 2026-12-13T02:10:32Z
+   exit 0 end 2026-12-13T02:11:00Z
+== pair 07 side head strategies 'strict loose' load1 0.98 start 2026-12-13T02:11:48Z
+   exit 0 end 2026-12-13T02:12:15Z
+== pair 08 side head strategies 'loose strict' load1 0.93 start 2026-12-13T02:13:03Z
+   exit 0 end 2026-12-13T02:13:29Z
+== pair 08 side base strategies 'loose strict' load1 0.98 start 2026-12-13T02:13:59Z
+   exit 0 end 2026-12-13T02:14:25Z
+== pair 09 side base strategies 'strict loose' load1 1.00 start 2026-12-13T02:14:55Z
+   exit 0 end 2026-12-13T02:15:21Z
+== pair 09 side head strategies 'strict loose' load1 1.00 start 2026-12-13T02:15:58Z
+   exit 0 end 2026-12-13T02:16:25Z
+== pair 10 side head strategies 'loose strict' load1 1.00 start 2026-12-13T02:17:08Z
+   exit 0 end 2026-12-13T02:17:35Z
+== pair 10 side base strategies 'loose strict' load1 1.00 start 2026-12-13T02:18:19Z
+   exit 0 end 2026-12-13T02:18:45Z
+== pair 11 side base strategies 'strict loose' load1 1.00 start 2026-12-13T02:19:23Z
+   exit 0 end 2026-12-13T02:19:50Z
+== pair 11 side head strategies 'strict loose' load1 0.94 start 2026-12-13T02:20:33Z
+   exit 0 end 2026-12-13T02:21:00Z
+== pair 12 side head strategies 'loose strict' load1 0.98 start 2026-12-13T02:21:39Z
+   exit 0 end 2026-12-13T02:22:05Z
+== pair 12 side base strategies 'loose strict' load1 0.93 start 2026-12-13T02:22:54Z
+   exit 0 end 2026-12-13T02:23:20Z
+== pair 13 side base strategies 'strict loose' load1 0.94 start 2026-12-13T02:23:59Z
+   exit 0 end 2026-12-13T02:24:26Z
+== pair 13 side head strategies 'strict loose' load1 1.00 start 2026-12-13T02:24:56Z
+   exit 0 end 2026-12-13T02:25:23Z
+== pair 14 side head strategies 'loose strict' load1 0.98 start 2026-12-13T02:26:04Z
+   exit 0 end 2026-12-13T02:26:30Z
+== pair 14 side base strategies 'loose strict' load1 0.93 start 2026-12-13T02:27:19Z
+   exit 0 end 2026-12-13T02:27:45Z
+== pair 15 side base strategies 'strict loose' load1 0.98 start 2026-12-13T02:28:34Z
+   exit 0 end 2026-12-13T02:29:00Z
+== pair 15 side head strategies 'strict loose' load1 0.93 start 2026-12-13T02:29:34Z
+   exit 0 end 2026-12-13T02:30:00Z
+== pair 16 side head strategies 'loose strict' load1 0.98 start 2026-12-13T02:30:49Z
+   exit 0 end 2026-12-13T02:31:15Z
+== pair 16 side base strategies 'loose strict' load1 0.99 start 2026-12-13T02:32:14Z
+   exit 0 end 2026-12-13T02:32:41Z
+done

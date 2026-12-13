@@ -2,11 +2,13 @@
 
 #![forbid(unsafe_code)]
 
+pub mod accept;
 pub mod admin;
 pub mod admin_api;
 pub mod alias;
 pub mod auth;
 pub mod banner;
+pub mod body_deadline;
 pub mod budget;
 pub mod cli;
 pub mod config;
@@ -15,6 +17,8 @@ pub mod error;
 pub mod identity;
 pub mod keygen;
 pub mod logging;
+#[cfg(feature = "mcp")]
+pub mod mcp;
 pub mod metering;
 pub mod metrics;
 pub mod metrics_api;
@@ -84,6 +88,9 @@ pub struct AppState {
     readiness: Readiness,
     /// Ephemeral mode marks every response ([`store_mode::STORE_MODE_HEADER`]).
     store_mode: StoreMode,
+    /// How long the gateway's routes give a request's body
+    /// ([`body_deadline`]).
+    body_deadline: std::time::Duration,
 }
 
 impl AppState {
@@ -118,6 +125,7 @@ impl AppState {
             metrics: Arc::new(Metrics::new(false)),
             large_bodies: proxy::LargeBodies::default(),
             readiness: Readiness::default(),
+            body_deadline: accept::BODY_DEADLINE,
             store_mode: StoreMode::default(),
         }
     }
@@ -151,6 +159,16 @@ impl AppState {
     #[must_use]
     pub fn with_readiness(self, readiness: Readiness) -> Self {
         Self { readiness, ..self }
+    }
+
+    /// The gateway's whole-body deadline (`server.body_deadline_ms`);
+    /// [`accept::BODY_DEADLINE`] unless set.
+    #[must_use]
+    pub fn with_body_deadline(self, body_deadline: std::time::Duration) -> Self {
+        Self {
+            body_deadline,
+            ..self
+        }
     }
 
     /// Sets the store mode (durable by default).
@@ -206,7 +224,13 @@ pub fn build_app(state: AppState) -> Router {
     let api = anthropic_shaped
         .merge(openai_shaped)
         .merge(either_shaped)
-        .layer(DefaultBodyLimit::max(proxy::MAX_REQUEST_BODY_BYTES));
+        .layer(DefaultBodyLimit::max(proxy::MAX_REQUEST_BODY_BYTES))
+        // Outermost on the API, so the clock starts as the headers arrive,
+        // before authentication.
+        .layer(from_fn_with_state(
+            state.body_deadline,
+            body_deadline::enforce,
+        ));
 
     let store_mode = state.store_mode;
     let app = Router::new()

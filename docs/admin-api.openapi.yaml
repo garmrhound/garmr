@@ -51,6 +51,10 @@ servers:
   - url: http://127.0.0.1:8081
 security:
   - adminToken: []
+# Operations compiled only behind a Cargo feature carry the
+# `x-garmr-feature: <feature>` vendor extension. Unmarked operations are
+# always built; `tests/it/admin_api/spec.rs` compares the router against
+# the operations whose feature is enabled in the current build.
 paths:
   /admin/v1/orgs:
     get:

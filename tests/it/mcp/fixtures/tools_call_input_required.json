@@ -1,0 +1,91 @@
+{
+  "sdk": "@modelcontextprotocol/server",
+  "sdk_version": "2.5.0",
+  "revision": "2026-07-28",
+  "recorded_at": "2026-12-13T01:40:46.079Z",
+  "recorder": "scripts/mcp/record-fixtures.sh",
+  "server": "search",
+  "description": "tools/call returning resultType input_required with requestState and inputRequests",
+  "scrubbed": [],
+  "request": {
+    "method": "POST",
+    "path": "/mcp",
+    "headers": {
+      "accept": "application/json, text/event-stream",
+      "content-type": "application/json",
+      "mcp-method": "tools/call",
+      "mcp-name": "web",
+      "mcp-protocol-version": "2026-07-28"
+    },
+    "body": {
+      "jsonrpc": "2.0",
+      "id": 107,
+      "method": "tools/call",
+      "params": {
+        "name": "web",
+        "arguments": {
+          "query": "garmr",
+          "mode": "needs_confirmation"
+        },
+        "_meta": {
+          "io.modelcontextprotocol/protocolVersion": "2026-07-28",
+          "io.modelcontextprotocol/clientCapabilities": {
+            "elicitation": {
+              "form": {}
+            }
+          },
+          "io.modelcontextprotocol/clientInfo": {
+            "name": "garmr-fixture-recorder",
+            "version": "0.1.0"
+          },
+          "traceparent": "00-13ead2524004384a03ea7815a80539de-8d213b89f48dc8c7-01"
+        }
+      }
+    }
+  },
+  "response": {
+    "status": 200,
+    "headers": {
+      "connection": "keep-alive",
+      "content-length": "576",
+      "content-type": "application/json",
+      "date": "Sun, 13 Dec 2026 01:40:46 GMT",
+      "keep-alive": "timeout=5"
+    },
+    "body": {
+      "result": {
+        "resultType": "input_required",
+        "inputRequests": {
+          "confirm": {
+            "method": "elicitation/create",
+            "params": {
+              "message": "Confirm paid deep search?",
+              "requestedSchema": {
+                "type": "object",
+                "properties": {
+                  "approved": {
+                    "type": "boolean"
+                  }
+                },
+                "required": [
+                  "approved"
+                ],
+                "$schema": "https://json-schema.org/draft/2020-12/schema"
+              },
+              "mode": "form"
+            }
+          }
+        },
+        "requestState": "v1.eyJwIjp7InN0ZXAiOjEsInF1ZXJ5IjoiZ2FybXIifSwiZXhwIjoxNzk3MTI2MzQ2fQ.pRMBvLwKVbjZSe4hWLDUOSSQZ3PjLareMb8NQc-NPZ8",
+        "_meta": {
+          "io.modelcontextprotocol/serverInfo": {
+            "name": "local-mcp-search",
+            "version": "0.1.0"
+          }
+        }
+      },
+      "jsonrpc": "2.0",
+      "id": 107
+    }
+  }
+}

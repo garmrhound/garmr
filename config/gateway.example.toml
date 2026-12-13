@@ -10,6 +10,17 @@ listen_addr = "127.0.0.1:8080"
 # instead of their own, for platforms that route one port. Each keeps its own
 # token; [admin] and [metrics] may then not set listen_addr.
 # single_port = false
+# Every listener's limits (gateway, admin, metrics), refused out of range:
+# how long a connection has to send its headers (and may sit idle between
+# requests), and how many may be open at once per listener. Keep a proxy's
+# idle timeout for its connections to Garmr below header_read_timeout_ms.
+# header_read_timeout_ms = 10000
+# max_connections = 512
+# How long a write to a client may make no progress before its connection is
+# closed (a client that stopped reading its responses).
+# write_stall_timeout_ms = 30000
+# How long the gateway's routes give a request's whole body to arrive.
+# body_deadline_ms = 60000
 
 # Anthropic: its models and prices come from the built-in catalog, and
 # POST /v1/messages always goes here. Needs ANTHROPIC_API_KEY.

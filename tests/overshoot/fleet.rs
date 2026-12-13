@@ -28,7 +28,7 @@ use sqlx::postgres::{PgConnectOptions, PgPoolOptions};
 
 use crate::{
     harness::{
-        self, Answer, Client, Gateway, assert_settled, mismatched_counters, one_at_a_time,
+        self, Answer, Client, Gateway, Reply, assert_settled, mismatched_counters, one_at_a_time,
         percentile, scalar,
     },
     tenants::{self, DOLLAR},
@@ -97,7 +97,12 @@ async fn fleet(options: PgPoolOptions, connect: PgConnectOptions, enforcement: E
         "[fleet]   {admitted} admitted, {busy} busy answers retried; store marked down {} times",
         finished.store_downs
     );
-    assert_eq!(admitted, REQUESTS, "every request admitted, once retried");
+    assert_eq!(
+        admitted,
+        REQUESTS,
+        "every request admitted, once retried; the first answers that weren't: {:#?}",
+        run.not_ok(5)
+    );
     run.assert_busy_is_retryable();
     assert!(
         finished.store_downs <= MAX_STORE_DOWNS,
@@ -151,6 +156,18 @@ async fn a_loose_fleet_is_admitted_settled_and_accounted_for(
 
 /// Requests for the unloaded latency run, one at a time.
 const SEQUENTIAL: usize = 500;
+/// First answers of the unloaded run that may be a retryable busy `503`
+/// (`budget_unavailable`, `x-should-retry: true`): one in 500. A strict
+/// request takes the org's nine counter locks, which the writer's
+/// settlement of the request before it may still hold, so the
+/// reservation's production bound (`database.reserve_timeout_ms`, 250 ms)
+/// covers that transaction too. On CI's 2-CPU runner, shared with Postgres
+/// in Docker and a debug build, a stall past it has happened (run
+/// 49069421990, on a branch with #90's diagnostics: one such answer after
+/// 251.8 ms in the strict run). That answer is the documented one for a
+/// slow store, and the one an SDK retries; anything else, a second one, or
+/// the store marked down, is still a finding.
+const MAX_UNLOADED_BUSY: usize = 1;
 
 async fn unloaded(options: PgPoolOptions, connect: PgConnectOptions, enforcement: Enforcement) {
     // Arrange
@@ -162,13 +179,27 @@ async fn unloaded(options: PgPoolOptions, connect: PgConnectOptions, enforcement
     tenants::policy(&pool, org, enforcement, BudgetExhausted::Block).await;
     let gateway = Gateway::start(&pool, &config).await;
 
-    // Act: first answers only; unloaded, a 503 is itself a finding.
+    // Act: first answers only; unloaded, a 503 is a finding beyond one
+    // retryable busy answer (`MAX_UNLOADED_BUSY`).
     let run = gateway.send(&keys, SEQUENTIAL, 1, Client::Once).await;
     let admits = gateway.admits.all();
     let finished = gateway.finish().await;
 
     // Assert
-    assert_eq!(run.count(StatusCode::OK), SEQUENTIAL);
+    let busy: Vec<_> = run.replies.iter().filter(|r| is_busy(r)).collect();
+    assert_eq!(
+        run.count(StatusCode::OK) + busy.len(),
+        SEQUENTIAL,
+        "every first answer a 200 or a retryable busy 503; the first that weren't 200: {:#?}",
+        run.not_ok(5)
+    );
+    assert!(
+        busy.len() <= MAX_UNLOADED_BUSY,
+        "at most {MAX_UNLOADED_BUSY} busy first answer unloaded: {busy:#?}"
+    );
+    if !busy.is_empty() {
+        eprintln!("[latency] {enforcement:?}, one at a time: busy first answers {busy:#?}");
+    }
     assert_eq!(finished.store_downs, 0, "a healthy store never marked down");
     let latencies = run.latencies();
     eprintln!(
@@ -179,6 +210,14 @@ async fn unloaded(options: PgPoolOptions, connect: PgConnectOptions, enforcement
         ms(percentile(&latencies, 50)),
         ms(percentile(&latencies, 99)),
     );
+}
+
+/// The answer a reservation past its bound gets: a `503` `api_error`,
+/// `budget_unavailable`, that the gateway says to retry.
+fn is_busy(reply: &Reply) -> bool {
+    reply.retryable()
+        && reply.error_type.as_deref() == Some("api_error")
+        && reply.reason.as_deref() == Some("budget_unavailable")
 }
 
 #[sqlx::test]
@@ -237,7 +276,12 @@ async fn a_strict_burst_on_one_key_waits_for_a_connection_rather_than_failing(
         busy_first_time * 100 <= BURST * MAX_BUSY_FIRST_TIME_PERCENT,
         "{busy_first_time} of {BURST} busy the first time: cut off rather than queued"
     );
-    assert_eq!(admitted, BURST, "every request admitted, once retried");
+    assert_eq!(
+        admitted,
+        BURST,
+        "every request admitted, once retried; the first answers that weren't: {:#?}",
+        run.not_ok(5)
+    );
     run.assert_busy_is_retryable();
     assert_eq!(finished.store_downs, 0, "a healthy store never marked down");
     assert_settled(&pool, &run).await;
