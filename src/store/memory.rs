@@ -170,6 +170,15 @@ impl BudgetGate for MemoryBudgetGate {
         Box::pin(std::future::ready(previewed))
     }
 
+    /// Planned as admission plans, judged against nothing.
+    fn price(
+        &self,
+        request: &AdmitRequest<'_>,
+    ) -> Result<Option<crate::money::Micros>, AdmitError> {
+        plan(&self.cache, self.default_tool_uses, request, |_| {})
+            .map(|planned| planned.admission.priced_estimate())
+    }
+
     /// Memory is the record in ephemeral mode: always answered here, as of
     /// `at`, and never under the database's concurrency limit.
     fn remaining_in_memory(
