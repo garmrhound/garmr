@@ -1,6 +1,6 @@
 # AI assistance in contributions
 
-You may use AI tools to write code, tests and docs for Garmr. Much of Garmr itself is written with Claude Code. These rules apply to every contribution, whoever or whatever wrote it.
+You may use AI tools to write code, tests and docs for Garmr. Much of Garmr itself is written with Claude Code. Gemini, through Google's Antigravity, also contributes, mostly milestone 17 (the MCP gateway) and second-opinion review comments; its commits carry the trailer `Assisted-by: Gemini (Antigravity)`. These rules apply to every contribution, whoever or whatever wrote it.
 
 ## The rules
 
