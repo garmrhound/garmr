@@ -1,0 +1,11 @@
+{
+  "version": "garmr-callout/v1", "slot": "policy", "request_id": "req_garmr_0123456789abcdef0123456789abcdef",
+  "estimate": false,
+  "kind": "model_call",
+  "endpoint": "chat_completions",
+  "provider": "openai",
+  "model": "gpt-4.1-mini",
+  "alias": null,
+  "cost_estimate_usd": "0.012000",
+  "a_field_from_v1_point_1": {"a v1 service": "ignores it"}
+}

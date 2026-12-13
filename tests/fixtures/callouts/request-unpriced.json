@@ -1,0 +1,10 @@
+{
+  "version": "garmr-callout/v1", "slot": "policy", "request_id": "req_garmr_0123456789abcdef0123456789abcdef",
+  "estimate": false,
+  "kind": "model_call",
+  "endpoint": "chat_completions",
+  "provider": "openrouter",
+  "model": "some-unlisted-model",
+  "alias": null,
+  "cost_estimate_usd": null
+}

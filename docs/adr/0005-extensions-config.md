@@ -1,8 +1,8 @@
 # ADR 0005: Operators add their own code as `[[extensions]]` entries, each granted explicit capabilities
 
-- **Status:** Proposed (draft). Accepted, or replaced, when milestone 5 builds the request kernel.
-- **Date:** 2026-11-15
-- **Milestone:** 4b (the config shape, as a draft), 5 (the kernel, the slots and the callout format)
+- **Status:** Accepted (2026-12-13), with the amendments in "Amendments on acceptance" below, which take precedence over the draft where they differ.
+- **Date:** 2026-11-15 (draft); 2026-12-13 (accepted)
+- **Milestone:** 4b (the config shape, as a draft), 5c (callouts: the format, one slot, the client); the plan is `.claude/plans/ai-gateway-m5c-callouts.plan.md`
 
 ## Context
 
@@ -72,7 +72,36 @@ capabilities = ["read_identity"]
 
 **Vocabulary.** "Extension" is the user-facing term (the PRD's glossary). "Slot", "module", "plan", "phase" and "capability" are internal terms, with one exception: an extension's author must name a slot and capabilities, so the two field names appear in `[[extensions]]` entries and in the callout docs, and nowhere else in user-facing text.
 
-**Until milestone 5,** the config loader refuses any `[[extensions]]` table with a static error that points here. Nothing reads the entries yet (YAGNI), and a silently ignored guardrail would be worse than a refusal.
+**Until milestone 5c's config task,** the config loader refuses any `[[extensions]]` table with a static error that points here. Nothing reads the entries yet (YAGNI), and a silently ignored guardrail would be worse than a refusal.
+
+## Amendments on acceptance (2026-12-13, milestone 5c)
+
+Milestone 5c builds callouts only. Linked extensions moved to milestone 18. These amendments settle the details the draft left open. `docs/callouts.md` is the author's guide, and `docs/callouts/garmr-callout-v1.schema.json` is the contract; a test holds the fixtures in `tests/fixtures/callouts/` and the guide's field table to it.
+
+1. **One slot in 5c: `policy`.** An allow-or-deny check in the admit phase, after the request is read, routed and prepared, and before the budget gate holds anything. `guardrail` (with `redact_messages`) is milestone 10's, `sink` is 9's, and `router` is 12's. An entry naming any other slot is refused with a static error naming the milestone that opens it. In the PRD's policy order (allowlists, rate limits, guardrails, budgets), `policy` callouts run last before budgets, after guardrails once milestone 10 adds them.
+2. **Each entry has a `name`,** required: a lowercase letter, then lowercase letters, digits, `-` or `_`, 1 to 64 characters in all, unique among the entries. It is shown in decision records, logs, the metrics' `name` label and the denied client's error, so it is an identifier the operator controls, never text from the callout.
+3. **A static denial with two identifiers.** A denial is a `403`, reason code `callout_denied`, with a fixed message in the route's error shape. The error's `garmr` object carries `callout` (the entry's `name`) and `callout_reason` (the callout's own code, `^[a-z0-9_]{1,64}$`). No text from the callout reaches the client. A failure under `on_failure = "deny"` is a retryable `503`, `callout_unavailable`.
+4. **A malformed denial is still a denial.** An answer whose `decision` is `"deny"` refuses the request even if the rest of it is invalid (a missing or malformed reason, or an unknown field). Its `callout_reason` is then Garmr's fixed `invalid_reason`, which a callout may not send itself. Only an answer with no readable denial is a failure, which `on_failure` decides. So no malformed answer admits a request that said deny, even under `skip`.
+5. **Data classification per entry:** `data_classification` is `metadata` (the default), `identity` or `content`, the most the entry may receive. `read_identity` needs `identity`. `read_prompt` and milestone 17's `read_tool_arguments` need `content`. A capability above the declared class is refused at load with an error naming the class it needs. An `identity` or `content` entry may not use an `http://` URL, even with `allow_cleartext`.
+6. **Signed or mutually authenticated calls.** With `signing_secret_env`, each call carries `garmr-signature: t=<unix seconds>,v1=<hex HMAC-SHA256 of "<t>.<body>">`, using a secret of 32 or more bytes from the environment or its `*_FILE`. With `tls_client_cert_file` and `tls_client_key_file`, Garmr presents a client certificate; `tls_ca_file` pins the server's CA. A callout beyond loopback with neither is refused unless the entry sets `allow_unauthenticated = true`, and `garmr check` warns while it does.
+7. **Timeouts:** `timeout_ms` is required, from 5 to 1,000, with no default.
+8. **Size caps:** the request body is at most 1 MiB; a bigger one is not sent and counts as a failure. The answer is read up to 16 KiB; anything bigger is a failure.
+9. **The estimate route runs the callout,** with `"estimate": true` in the request, because a denial is part of what the real request would do.
+10. **Capabilities in 5c:** `read_identity` and `read_prompt`. With none, the entry gets the `metadata` fields only (the request's ID, kind, endpoint, provider, model, alias and estimate), so the draft's "an empty list sends the request's ID and the slot's own inputs" stands. `redact_messages` arrives with the `guardrail` slot.
+
+The draft's config example shows `guardrail` and `sink` entries, which 5c refuses. A 5c entry looks like this:
+
+```toml
+[[extensions]]
+name = "office-hours"
+slot = "policy"
+url = "https://policy.internal:8443/v1/check"
+timeout_ms = 50
+on_failure = "deny"
+data_classification = "identity"
+capabilities = ["read_identity"]
+signing_secret_env = "OFFICE_HOURS_SIGNING_SECRET"
+```
 
 ## Consequences
 
