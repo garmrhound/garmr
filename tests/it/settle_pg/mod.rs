@@ -13,6 +13,7 @@ mod decisions;
 mod detail;
 mod failpoints;
 mod far_zone;
+mod free_model;
 mod near_zone;
 mod reaper;
 mod resync;
