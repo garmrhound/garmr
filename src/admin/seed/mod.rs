@@ -418,80 +418,32 @@ impl Seed {
         for grant in &self.mcp_grants {
             let entry = &grant.entry;
             let org_id = created.org(entry, &grant.org)?;
-            let (level, team_id, developer_id, membership_id, key_id) = match &grant.principal {
-                GrantPrincipalRef::Org => ("org", None, None, None, None),
-                GrantPrincipalRef::Team(team) => (
-                    "team",
-                    Some(created.team(entry, &grant.org, team)?),
-                    None,
-                    None,
-                    None,
-                ),
-                GrantPrincipalRef::Member(dev) => (
-                    "member",
-                    None,
-                    Some(created.developer(entry, &grant.org, dev)?),
-                    None,
-                    None,
+            let principal = match &grant.principal {
+                GrantPrincipalRef::Org => super::mcp_grants::GrantPrincipal::Org,
+                GrantPrincipalRef::Team(team) => {
+                    super::mcp_grants::GrantPrincipal::Team(created.team(entry, &grant.org, team)?)
+                }
+                GrantPrincipalRef::Member(dev) => super::mcp_grants::GrantPrincipal::Member(
+                    created.developer(entry, &grant.org, dev)?,
                 ),
                 GrantPrincipalRef::Key {
                     team,
                     developer,
                     label,
-                } => (
-                    "key",
-                    Some(created.team(entry, &grant.org, team)?),
-                    None,
-                    Some(created.membership(entry, &grant.org, team, developer)?),
-                    Some(created.key(entry, &grant.org, team, developer, label)?),
+                } => super::mcp_grants::GrantPrincipal::Key(
+                    created.key(entry, &grant.org, team, developer, label)?,
                 ),
             };
-            let kind = grant.target.kind.as_str();
-            let id: Uuid = sqlx::query_scalar(
-                "INSERT INTO allowlist_grants (
-                     org_id, principal_level, team_id, developer_id, membership_id, key_id,
-                     target_domain, server_slug, target_kind, target_name, created_by
-                 )
-                 VALUES ($1, $2, $3, $4, $5, $6, 'mcp', $7, $8, $9, $10)
-                 RETURNING id",
-            )
-            .bind(org_id)
-            .bind(level)
-            .bind(team_id)
-            .bind(developer_id)
-            .bind(membership_id)
-            .bind(key_id)
-            .bind(&grant.target.server)
-            .bind(kind)
-            .bind(&grant.target.name)
-            .bind(&ctx.caller)
-            .fetch_one(&mut *conn)
-            .await
-            .map_err(SeedError::Store)?;
-            let after = serde_json::json!({
-                "id": id,
-                "org_id": org_id,
-                "principal_level": level,
-                "team_id": team_id,
-                "developer_id": developer_id,
-                "membership_id": membership_id,
-                "key_id": key_id,
-                "target_domain": "mcp",
-                "server_slug": grant.target.server,
-                "target_kind": kind,
-                "target_name": grant.target.name,
-            });
-            sqlx::query(
-                "INSERT INTO admin_audit (actor, action, entity_kind, entity_id, before, after, request_id)
-                 VALUES ($1, 'allowlist_grant.create', 'allowlist_grant', $2, NULL, $3::jsonb, $4)",
-            )
-            .bind(&ctx.caller)
-            .bind(id)
-            .bind(after.to_string())
-            .bind(&ctx.request_id)
-            .execute(&mut *conn)
-            .await
-            .map_err(SeedError::Store)?;
+            let new = super::mcp_grants::NewMcpGrant {
+                org_id,
+                principal,
+                server: grant.target.server.clone(),
+                kind: grant.target.kind,
+                name: grant.target.name.clone(),
+            };
+            super::mcp_grants::create_mcp_grant(conn, ctx, &new)
+                .await
+                .map_err(at(entry))?;
         }
         Ok(())
     }

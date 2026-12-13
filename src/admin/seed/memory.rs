@@ -214,7 +214,7 @@ impl Seed {
     #[cfg(feature = "mcp")]
     fn mcp_grants(&self, ids: &Ids) -> Result<McpGrants, SeedError> {
         let mut grants = McpGrants::new();
-        for entry in &self.mcp_grants {
+        for (index, entry) in self.mcp_grants.iter().enumerate() {
             let org_id = ids.org(&entry.entry, &entry.org)?;
             let principal = match &entry.principal {
                 GrantPrincipalRef::Org => GrantPrincipal::Org { org_id },
@@ -235,7 +235,11 @@ impl Seed {
                     key_id: ids.key(&entry.entry, &entry.org, team, developer, label)?,
                 },
             };
-            grants.push(principal, None, GrantTarget::Mcp(entry.target.clone()));
+            grants.push(
+                principal,
+                Some(format!("seed:mcp_grants[{index}]")),
+                GrantTarget::Mcp(entry.target.clone()),
+            );
         }
         Ok(grants)
     }

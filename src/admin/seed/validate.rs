@@ -918,11 +918,23 @@ fn validate_mcp_grant(
     if kind == TargetKind::All && raw.name != "*" {
         return Err(invalid(&entry, "kind \"all\" requires name = \"*\""));
     }
+    if matches!(kind, TargetKind::Tool | TargetKind::Prompt)
+        && raw.name.bytes().any(|byte| byte.is_ascii_control())
+    {
+        return Err(invalid(&entry, "name must not contain control characters"));
+    }
     let name = if kind == TargetKind::Resource && raw.name != "*" {
-        ResourceGrant::parse(&raw.name)
+        let normalised = ResourceGrant::parse(&raw.name)
             .map_err(|error| invalid(&entry, format!("name: {error}")))?
             .normalised()
-            .to_owned()
+            .to_owned();
+        if normalised.chars().count() > MAX_GRANT_NAME_CHARS {
+            return Err(invalid(
+                &entry,
+                "name must be 1–2048 characters with no leading or trailing whitespace",
+            ));
+        }
+        normalised
     } else {
         raw.name
     };

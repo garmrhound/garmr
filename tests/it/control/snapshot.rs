@@ -556,32 +556,263 @@ mod mcp_grants_snapshot {
     }
 
     #[sqlx::test]
-    async fn a_stored_resource_grant_with_a_refused_uri_fails_snapshot_load_without_echoing_it(
+    async fn a_stored_resource_grant_with_a_refused_uri_loads_as_a_never_matching_entry_that_still_narrows(
         pool: PgPool,
     ) {
-        // Arrange: a row with a traversal URI written directly to Postgres.
+        // Arrange:
+        // - `acme` has an org ceiling `files:*`, and a team-level grant with a refused
+        //   traversal URI. Replacing the bad team row with a never-matching entry must
+        //   still narrow the team (denying `files`), NOT widen the team to the org ceiling.
+        // - `beta` has only an org-level grant with a refused URI; it must also deny.
         let mut conn = conn(&pool).await;
         let alice = tenant(&mut conn, "acme", ALICE_KEY).await;
+        let beta = tenant(&mut conn, "beta", "sk-garmr-beta").await;
         let bad_uri = "file:///docs/../secret-token-value";
+
+        sqlx::query(
+            "INSERT INTO allowlist_grants
+                 (org_id, principal_level, target_domain, server_slug, target_kind, target_name, created_by)
+             VALUES ($1, 'org', 'mcp', 'files', 'all', '*', 'test')",
+        )
+        .bind(alice.org)
+        .execute(&mut *conn)
+        .await
+        .expect("insert org grant");
+
+        sqlx::query(
+            "INSERT INTO allowlist_grants
+                 (org_id, principal_level, team_id, target_domain, server_slug, target_kind, target_name, created_by)
+             VALUES ($1, 'team', $2, 'mcp', 'files', 'resource', $3, 'test')",
+        )
+        .bind(alice.org)
+        .bind(alice.team)
+        .bind(bad_uri)
+        .execute(&mut *conn)
+        .await
+        .expect("insert bad team resource grant");
+
         sqlx::query(
             "INSERT INTO allowlist_grants
                  (org_id, principal_level, target_domain, server_slug, target_kind, target_name, created_by)
              VALUES ($1, 'org', 'mcp', 'files', 'resource', $2, 'test')",
         )
-        .bind(alice.org)
+        .bind(beta.org)
         .bind(bad_uri)
         .execute(&mut *conn)
         .await
-        .expect("insert bad resource grant");
+        .expect("insert bad org resource grant");
 
         // Act
-        let error = PgStore::from_pool(pool)
+        let snapshot = PgStore::from_pool(pool)
             .load_snapshot(&catalog())
             .await
-            .expect_err("refused URI must fail snapshot load");
+            .expect("bad stored URI must not fail snapshot load");
 
         // Assert
-        let shown = format!("{error} {error:?}");
-        assert!(!shown.contains("secret-token-value"), "{shown}");
+        assert_eq!(snapshot.mcp_grants().refused_rows(), 2);
+        let matcher = TestUriMatcher;
+        let alice_id = snapshot
+            .lookup(&hash_key(ALICE_KEY), OffsetDateTime::now_utc())
+            .expect("alice identity");
+        let alice_chain = PrincipalChain::single(snapshot.grants_for(&alice_id));
+        assert!(matches!(
+            alice_chain.decide(
+                &McpRequest::ToolsCall {
+                    server: "files".into(),
+                    name: "read".into(),
+                },
+                &matcher,
+            ),
+            Decision::Denied { .. }
+        ));
+        assert!(matches!(
+            alice_chain.decide(
+                &McpRequest::ServerDiscover {
+                    server: "files".into(),
+                },
+                &matcher,
+            ),
+            Decision::Denied { .. }
+        ));
+
+        let beta_id = snapshot
+            .lookup(&hash_key("sk-garmr-beta"), OffsetDateTime::now_utc())
+            .expect("beta identity");
+        let beta_chain = PrincipalChain::single(snapshot.grants_for(&beta_id));
+        assert!(matches!(
+            beta_chain.decide(
+                &McpRequest::ResourcesRead {
+                    server: "files".into(),
+                    uri: "file:///docs/readme.md".into(),
+                },
+                &matcher,
+            ),
+            Decision::Denied { .. }
+        ));
+    }
+
+    #[sqlx::test]
+    async fn grants_for_archived_teams_members_removed_memberships_and_revoked_keys_are_left_out(
+        pool: PgPool,
+    ) {
+        // Arrange: one live org with an active org grant, plus grants on a team,
+        // a member, a membership's key, and a second revoked key that will all
+        // become inactive.
+        let mut conn = conn(&pool).await;
+        let live = tenant(&mut conn, "acme", ALICE_KEY).await;
+
+        let inactive_team = admin::create_team(&mut conn, &ctx(), live.org, "old", "Old")
+            .await
+            .expect("inactive team");
+        let inactive_dev = admin::create_developer(
+            &mut conn,
+            &ctx(),
+            live.org,
+            admin::NewDeveloper {
+                slug: "bob".into(),
+                display_name: "Bob".into(),
+                email: None,
+            },
+        )
+        .await
+        .expect("inactive dev");
+        let removed_dev = admin::create_developer(
+            &mut conn,
+            &ctx(),
+            live.org,
+            admin::NewDeveloper {
+                slug: "carol".into(),
+                display_name: "Carol".into(),
+                email: None,
+            },
+        )
+        .await
+        .expect("removed dev");
+        let removed_membership =
+            admin::add_membership(&mut conn, &ctx(), live.team, removed_dev.id)
+                .await
+                .expect("removed membership");
+        let removed_key = admin::import_key(
+            &mut conn,
+            &ctx(),
+            removed_membership.id,
+            "carol-key",
+            hash_key("sk-garmr-carol"),
+        )
+        .await
+        .expect("carol key");
+        let revoked_key = admin::import_key(
+            &mut conn,
+            &ctx(),
+            live.membership,
+            "revoked-key",
+            hash_key("sk-garmr-revoked"),
+        )
+        .await
+        .expect("revoked key");
+
+        // Active org grant (should remain).
+        sqlx::query(
+            "INSERT INTO allowlist_grants
+                 (org_id, principal_level, target_domain, server_slug, target_kind, target_name, created_by)
+             VALUES ($1, 'org', 'mcp', 'files', 'tool', 'read', 'test')",
+        )
+        .bind(live.org)
+        .execute(&mut *conn)
+        .await
+        .expect("org grant");
+
+        // Team grant on soon-to-be-archived team.
+        sqlx::query(
+            "INSERT INTO allowlist_grants
+                 (org_id, principal_level, team_id, target_domain, server_slug, target_kind, target_name, created_by)
+             VALUES ($1, 'team', $2, 'mcp', 'files', 'tool', 'read', 'test')",
+        )
+        .bind(live.org)
+        .bind(inactive_team.id)
+        .execute(&mut *conn)
+        .await
+        .expect("team grant");
+
+        // Member grant on soon-to-be-archived developer.
+        sqlx::query(
+            "INSERT INTO allowlist_grants
+                 (org_id, principal_level, developer_id, target_domain, server_slug, target_kind, target_name, created_by)
+             VALUES ($1, 'member', $2, 'mcp', 'files', 'tool', 'read', 'test')",
+        )
+        .bind(live.org)
+        .bind(inactive_dev.id)
+        .execute(&mut *conn)
+        .await
+        .expect("member grant");
+
+        // Key grant on soon-to-be-removed membership.
+        sqlx::query(
+            "INSERT INTO allowlist_grants
+                 (org_id, principal_level, team_id, membership_id, key_id,
+                  target_domain, server_slug, target_kind, target_name, created_by)
+             VALUES ($1, 'key', $2, $3, $4, 'mcp', 'files', 'tool', 'read', 'test')",
+        )
+        .bind(live.org)
+        .bind(live.team)
+        .bind(removed_membership.id)
+        .bind(removed_key.id)
+        .execute(&mut *conn)
+        .await
+        .expect("removed-membership key grant");
+
+        // Key grant on soon-to-be-revoked key.
+        sqlx::query(
+            "INSERT INTO allowlist_grants
+                 (org_id, principal_level, team_id, membership_id, key_id,
+                  target_domain, server_slug, target_kind, target_name, created_by)
+             VALUES ($1, 'key', $2, $3, $4, 'mcp', 'files', 'tool', 'read', 'test')",
+        )
+        .bind(live.org)
+        .bind(live.team)
+        .bind(live.membership)
+        .bind(revoked_key.id)
+        .execute(&mut *conn)
+        .await
+        .expect("revoked-key grant");
+
+        // Deactivate team, developer, membership, and key.
+        admin::update_team(
+            &mut conn,
+            &ctx(),
+            inactive_team.id,
+            NameUpdate {
+                archived: Some(true),
+                ..NameUpdate::default()
+            },
+        )
+        .await
+        .expect("archive team");
+        admin::update_developer(
+            &mut conn,
+            &ctx(),
+            inactive_dev.id,
+            admin::DeveloperUpdate {
+                archived: Some(true),
+                ..admin::DeveloperUpdate::default()
+            },
+        )
+        .await
+        .expect("archive developer");
+        admin::remove_membership(&mut conn, &ctx(), removed_membership.id)
+            .await
+            .expect("remove membership");
+        admin::revoke_key(&mut conn, &ctx(), revoked_key.id)
+            .await
+            .expect("revoke key");
+
+        // Act
+        let snapshot = PgStore::from_pool(pool)
+            .load_snapshot(&catalog())
+            .await
+            .expect("load");
+
+        // Assert: only the single active org grant was loaded.
+        assert_eq!(snapshot.mcp_grants().len(), 1);
     }
 }

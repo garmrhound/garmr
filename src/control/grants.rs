@@ -43,6 +43,7 @@ pub struct McpGrants {
     by_member: HashMap<(Uuid, Uuid), Vec<Grant>>,
     by_key: HashMap<(Uuid, Uuid), Vec<Grant>>,
     count: usize,
+    refused_rows: usize,
 }
 
 impl McpGrants {
@@ -50,6 +51,19 @@ impl McpGrants {
     #[must_use]
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Records one stored row that failed Rust-side validation on snapshot load
+    /// (replaced with a never-matching sentinel so its level still narrows).
+    pub fn record_refused(&mut self) {
+        self.refused_rows += 1;
+    }
+
+    /// Number of stored rows that failed Rust-side validation when this grant
+    /// store was loaded.
+    #[must_use]
+    pub const fn refused_rows(&self) -> usize {
+        self.refused_rows
     }
 
     /// Records one active grant for `principal`.

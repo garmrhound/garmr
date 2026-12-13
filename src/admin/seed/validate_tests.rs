@@ -976,8 +976,18 @@ name = \"read\"
                 "padded-secret",
             ),
             (
+                "server = \"files\"\nkind = \"tool\"\nname = \"read\\nsecret-tool\"",
+                "name must not contain control characters",
+                "secret-tool",
+            ),
+            (
+                "server = \"files\"\nkind = \"prompt\"\nname = \"sum\\tsecret-prompt\"",
+                "name must not contain control characters",
+                "secret-prompt",
+            ),
+            (
                 "server = \"files\"\nkind = \"resource\"\nname = \"file:///docs/../secret-path\"",
-                "name: resource URI contains a dot segment in its path",
+                "name: resource URI contains a dot segment",
                 "secret-path",
             ),
             (

@@ -355,5 +355,100 @@ name = "read"
     let bob_grants = snapshot.grants_for(&bob_id);
     assert_eq!(alice_grants.entries().len(), 4);
     assert_eq!(bob_grants.entries().len(), 3);
-    assert!(alice_grants.entries().iter().all(|g| g.id.is_none()));
+    let alice_ids: Vec<_> = alice_grants
+        .entries()
+        .iter()
+        .map(|g| g.id.as_deref())
+        .collect();
+    assert_eq!(
+        alice_ids,
+        vec![
+            Some("seed:mcp_grants[0]"),
+            Some("seed:mcp_grants[1]"),
+            Some("seed:mcp_grants[2]"),
+            Some("seed:mcp_grants[3]"),
+        ]
+    );
+}
+
+#[cfg(feature = "mcp")]
+#[test]
+fn a_key_scoped_grant_lands_only_on_the_named_key_when_a_membership_has_two_keys() {
+    // Arrange: alice has two keys (`laptop` and `ci`) under the same membership.
+    // Only `ci` has a key-scoped narrowing grant.
+    let source = format!(
+        r#"
+[[orgs]]
+slug = "acme"
+name = "Acme"
+
+[[teams]]
+org = "acme"
+slug = "payments"
+name = "Payments"
+
+[[members]]
+org = "acme"
+slug = "alice"
+display_name = "Alice"
+
+[[memberships]]
+org = "acme"
+team = "payments"
+member = "alice"
+
+[[keys]]
+org = "acme"
+team = "payments"
+member = "alice"
+label = "laptop"
+key_sha256 = "{laptop}"
+
+[[keys]]
+org = "acme"
+team = "payments"
+member = "alice"
+label = "ci"
+key_sha256 = "{ci}"
+
+[[mcp_grants]]
+org = "acme"
+scope = "org"
+server = "files"
+kind = "all"
+name = "*"
+
+[[mcp_grants]]
+org = "acme"
+scope = "key"
+team = "payments"
+member = "alice"
+key = "ci"
+server = "files"
+kind = "tool"
+name = "read"
+"#,
+        laptop = hex::encode(hash_key(ALICE_KEY)),
+        ci = hex::encode(hash_key(BOB_KEY)),
+    );
+    let seed = Seed::parse(&source).expect("valid seed");
+
+    // Act
+    let snapshot = seed
+        .snapshot(&Catalogs::new([catalog()]), NOW)
+        .expect("snapshot");
+    let laptop_id = snapshot
+        .lookup(&hash_key(ALICE_KEY), now())
+        .expect("laptop");
+    let ci_id = snapshot.lookup(&hash_key(BOB_KEY), now()).expect("ci");
+    let laptop_grants = snapshot.grants_for(&laptop_id);
+    let ci_grants = snapshot.grants_for(&ci_id);
+
+    // Assert
+    assert_eq!(laptop_grants.entries().len(), 1);
+    assert_eq!(ci_grants.entries().len(), 2);
+    assert_eq!(
+        ci_grants.entries()[1].id.as_deref(),
+        Some("seed:mcp_grants[1]")
+    );
 }
