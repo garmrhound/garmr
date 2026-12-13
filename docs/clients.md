@@ -119,7 +119,7 @@ curl https://garmr.internal.example/v1/chat/completions \
        "messages": [{"role": "user", "content": "Hello"}]}'
 ```
 
-**Streaming.** Garmr sets `stream_options.include_usage` on every streamed request, even when the client sent `false`, so the stream always ends with one more chunk before `[DONE]`: `"choices": []` and the `usage` object. The SDKs handle it, but code that reads `choices[0]` from every chunk must skip the empty one:
+**Streaming.** Garmr sets `stream_options.include_usage` on every streamed request to a provider whose `stream_usage` is `inject` (the default; `always_sent` providers report usage unasked and get the stream unchanged), even when the client sent `false`, so the stream always ends with one more chunk before `[DONE]`: `"choices": []` and the `usage` object. The SDKs handle it, but code that reads `choices[0]` from every chunk must skip the empty one:
 
 ```python
 stream = client.chat.completions.create(
@@ -133,7 +133,7 @@ for chunk in stream:
     print(chunk.choices[0].delta.content or "", end="")
 ```
 
-A stream that ends without that chunk is charged its estimate, and its record is marked uncertain. Garmr doesn't change anything else in the body except `max_tokens`, which it sends for self-hosted providers in place of `max_completion_tokens` (see the [README](../README.md#api-surface)).
+A stream that ends without that chunk is charged its estimate, and its record is marked uncertain. Garmr doesn't change anything else in the body except `max_tokens`, which it sends for self-hosted providers in place of `max_completion_tokens`, and `model`, which it sets to the target's model when the request names a model alias (see [Listing models](#listing-models) and the [README](../README.md#api-surface)).
 
 **Errors.** Errors on this route use OpenAI's shape, `{"error": {"message", "type", "param", "code"}}`, whatever the status, plus Garmr's `garmr` object (see [reason codes](#reason-codes)):
 
@@ -141,7 +141,7 @@ A stream that ends without that chunk is charged its estimate, and its record is
 |---|---|---|---|
 | Missing, unknown or revoked key | 401 | `invalid_request_error` / `invalid_api_key` | |
 | Model no provider lists (or a Claude model) | 404 | `invalid_request_error` / `model_not_found` | `param`: `model` |
-| Field Garmr can't price or bound (`audio`, `web_search_options`, `prediction`, `n` out of range, a repeated or odd-case field) | 400 | `invalid_request_error` | `param` names the field |
+| Field Garmr can't price or bound (`audio`, `web_search_options`, `prediction`, `n` out of range, a repeated or odd-case field) | 400 | `invalid_request_error` | `param` names the field (`null` for a repeated field: the message says it repeats) |
 | Budget used up | 403 | `insufficient_quota` / `insufficient_quota` | `x-should-retry: false` |
 | Model Garmr can't price, under `on_unpriced_model = block` | 403 | `invalid_request_error` / `model_not_priced` | `param`: `model`; `x-should-retry: false` |
 | Body over 32 MiB | 413 | `invalid_request_error` / `request_too_large` | |
@@ -399,4 +399,4 @@ An agent on a managed platform that calls Claude through the Anthropic SDK works
 - **Providers beyond the launch set** (OpenAI, vLLM, Ollama). DeepSeek is next; the rest follow one at a time ([operations](operations.md#providers)).
 - **Tools that send requests from their vendor's cloud**, not from the developer's machine: they can't reach a Garmr on a private network.
 - **Claude through Vertex AI or Bedrock** (milestone 8).
-- **Endpoints other than `POST /v1/messages`, `POST /v1/chat/completions`, `GET /v1/models` and `GET /garmr/v1/budget`**: token counting, a single model (`GET /v1/models/{id}`), the Responses API, embeddings, Message Batches and Files get `404`.
+- **Endpoints other than `POST /v1/messages`, `POST /v1/chat/completions`, `GET /v1/models`, `GET /garmr/v1/budget`, the two pre-flight estimates (`POST /garmr/v1/estimate/messages` and `/garmr/v1/estimate/chat/completions`) and the probes (`GET /healthz`, `GET /readyz`)**: token counting, a single model (`GET /v1/models/{id}`), the Responses API, embeddings, Message Batches and Files get `404`.
