@@ -118,21 +118,19 @@ struct FileModel {
     max_output_tokens: u64,
 }
 
-/// The `anthropic` provider's upstream, and every other provider in file
-/// order. `upstream` is the `[upstream]` table, if the file has one.
-/// Slugs the metrics use as provider labels (`metrics::OTHER` for an
-/// unconfigured provider or overflow, `metrics::UNROUTED` for a request no
-/// provider served): a provider with one of them would be indistinguishable.
-const RESERVED_SLUGS: [&str; 2] = [crate::metrics::OTHER, crate::metrics::UNROUTED];
+/// Slugs the metrics use as labels (`metrics::OTHER` for an unconfigured
+/// entry or overflow, `metrics::UNROUTED` for none): a provider or MCP
+/// server with one of them would be indistinguishable.
+pub(super) const RESERVED_SLUGS: [&str; 2] = [crate::metrics::OTHER, crate::metrics::UNROUTED];
 
 pub(super) fn validate(
     upstream: Option<FileUpstream>,
     entries: Vec<FileProvider>,
     env: &impl Fn(&str) -> Option<String>,
+    key_owners: &mut HashMap<String, String>,
 ) -> Result<(Option<UpstreamConfig>, Vec<ProviderConfig>), ConfigError> {
     let mut slugs = HashSet::new();
     let mut owners = HashMap::new();
-    let mut key_owners = HashMap::new();
     let mut anthropic = None;
     let mut forwarder: Option<String> = None;
     let mut others = Vec::new();
@@ -147,7 +145,7 @@ pub(super) fn validate(
         if !slugs.insert(raw.slug.clone()) {
             return Err(invalid(&entry, "the slug is already used"));
         }
-        claim_key_env(&entry, &raw, &mut key_owners)?;
+        claim_key_env(&entry, &raw, key_owners)?;
         if raw.slug != ANTHROPIC {
             let provider = validate_other(&entry, raw, env)?;
             let catalog_ids = catalog_model_ids(&entry, provider.catalog.as_deref())?;
@@ -406,7 +404,12 @@ fn check_catalog(
 /// `name` must look like an environment variable, so a key-shaped value is
 /// refused before any error names it. It must not be a `_FILE` form, nor one
 /// of Garmr's own secrets except `allowed`.
-fn check_key_env(entry: &str, name: &str, allowed: Option<&str>) -> Result<(), ConfigError> {
+pub(super) fn check_env_var_name(
+    entry: &str,
+    field: &str,
+    name: &str,
+    allowed: Option<&str>,
+) -> Result<(), ConfigError> {
     let mut bytes = name.bytes();
     let shaped = name.len() <= MAX_ENV_NAME_LEN
         && bytes
@@ -417,7 +420,7 @@ fn check_key_env(entry: &str, name: &str, allowed: Option<&str>) -> Result<(), C
         return Err(invalid(
             entry,
             format!(
-                "api_key_env must be an environment variable name (A-Z, 0-9 and _, up to \
+                "{field} must be an environment variable name (A-Z, 0-9 and _, up to \
                  {MAX_ENV_NAME_LEN} characters)"
             ),
         ));
@@ -425,18 +428,24 @@ fn check_key_env(entry: &str, name: &str, allowed: Option<&str>) -> Result<(), C
     if name.ends_with(FILE_SUFFIX) {
         return Err(invalid(
             entry,
-            "api_key_env must name the variable itself, not its _FILE form: Garmr reads \
-             <NAME>_FILE",
+            format!(
+                "{field} must name the variable itself, not its _FILE form: Garmr reads \
+                 <NAME>_FILE"
+            ),
         ));
     }
     let garmrs = GARMR_SECRETS.contains(&name) || name.starts_with(GARMR_PREFIX);
     if garmrs && allowed != Some(name) {
         return Err(invalid(
             entry,
-            "api_key_env names one of Garmr's own secrets",
+            format!("{field} names one of Garmr's own secrets"),
         ));
     }
     Ok(())
+}
+
+fn check_key_env(entry: &str, name: &str, allowed: Option<&str>) -> Result<(), ConfigError> {
+    check_env_var_name(entry, "api_key_env", name, allowed)
 }
 
 /// An upstream before its key is read.

@@ -787,3 +787,25 @@ fn metrics_beyond_loopback_need_a_token_or_an_explicit_choice() {
     assert!(allowed.unwrap().metrics.unwrap().token.is_none());
     assert!(tokened.unwrap().metrics.unwrap().token.is_some());
 }
+
+#[cfg(not(feature = "mcp"))]
+#[test]
+fn mcp_servers_are_refused_without_the_mcp_feature_and_never_echo_secrets_or_urls() {
+    // Arrange
+    let source = config_toml(
+        "[[mcp_servers]]\n\
+         slug = \"search\"\n\
+         base_url = \"https://secret-user:secret-pass@mcp.internal/search\"\n\
+         credential_env = \"SEARCH_MCP_TOKEN\"\n",
+    );
+
+    // Act
+    let error = assert_invalid(&source);
+
+    // Assert
+    assert!(error.contains("mcp"), "{error}");
+    assert!(!error.contains("mcp.internal"), "{error}");
+    assert!(!error.contains("secret-user"), "{error}");
+    assert!(!error.contains("secret-pass"), "{error}");
+    assert!(!error.contains("SEARCH_MCP_TOKEN"), "{error}");
+}

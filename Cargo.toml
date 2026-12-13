@@ -39,6 +39,8 @@ strip = true
 # Failure injection for the settlement guarantee's tests (src/store/failpoint.rs).
 # Never in a release build: only the dev-dependency below turns it on.
 failpoints = []
+# Milestone 17: MCP gateway, off by default until the milestone is merged whole.
+mcp = []
 
 [dev-dependencies]
 # The crate itself, with its test-only failure injection.

@@ -15,6 +15,8 @@ pub mod error;
 pub mod identity;
 pub mod keygen;
 pub mod logging;
+#[cfg(feature = "mcp")]
+pub mod mcp;
 pub mod metering;
 pub mod metrics;
 pub mod metrics_api;
