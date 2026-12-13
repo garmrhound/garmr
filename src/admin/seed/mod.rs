@@ -81,10 +81,14 @@ pub struct SeedSummary {
     pub budgets: usize,
     pub policies: usize,
     pub price_overrides: usize,
+    #[cfg(feature = "mcp")]
+    pub mcp_grants: usize,
 }
 
 pub use validate::Seed;
 
+#[cfg(feature = "mcp")]
+use validate::GrantPrincipalRef;
 use validate::{TargetRef, invalid, shown};
 
 // ---- Applying ----
@@ -96,6 +100,8 @@ struct Created {
     teams: HashMap<(String, String), Uuid>,
     developers: HashMap<(String, String), Uuid>,
     memberships: HashMap<(String, String, String), Uuid>,
+    #[cfg(feature = "mcp")]
+    keys: HashMap<(String, String, String, String), Uuid>,
 }
 
 impl Created {
@@ -118,6 +124,34 @@ impl Created {
             .get(&(org.to_owned(), team.to_owned(), dev.to_owned()))
             .copied()
             .ok_or_else(|| invalid(entry, format!("membership of \"{dev}\" was not created")))
+    }
+
+    #[cfg(feature = "mcp")]
+    fn developer(&self, entry: &str, org: &str, dev: &str) -> Result<Uuid, SeedError> {
+        self.developers
+            .get(&(org.to_owned(), dev.to_owned()))
+            .copied()
+            .ok_or_else(|| invalid(entry, format!("member \"{dev}\" was not created")))
+    }
+
+    #[cfg(feature = "mcp")]
+    fn key(
+        &self,
+        entry: &str,
+        org: &str,
+        team: &str,
+        dev: &str,
+        label: &str,
+    ) -> Result<Uuid, SeedError> {
+        self.keys
+            .get(&(
+                org.to_owned(),
+                team.to_owned(),
+                dev.to_owned(),
+                label.to_owned(),
+            ))
+            .copied()
+            .ok_or_else(|| invalid(entry, format!("key \"{label}\" was not created")))
     }
 }
 
@@ -163,10 +197,17 @@ impl Seed {
         let mut created = Created::default();
         let ctx = ChangeContext::new(ChangeContext::SEED_CALLER, None);
         self.write_directory(&mut tx, &ctx, &mut created).await?;
+        #[cfg(feature = "mcp")]
+        {
+            created.keys = self.write_keys(&mut tx, &ctx, &created).await?;
+        }
+        #[cfg(not(feature = "mcp"))]
         self.write_keys(&mut tx, &ctx, &created).await?;
         self.write_budgets(&mut tx, &ctx, &created).await?;
         self.write_policies(&mut tx, &ctx, &created).await?;
         self.write_price_overrides(&mut tx, &ctx, &created).await?;
+        #[cfg(feature = "mcp")]
+        self.write_mcp_grants(&mut tx, &ctx, &created).await?;
         tx.commit().await.map_err(SeedError::Store)?;
         Ok(SeedOutcome::Applied(self.summary()))
     }
@@ -181,6 +222,8 @@ impl Seed {
             budgets: self.budgets.len(),
             policies: self.policies.len(),
             price_overrides: self.price_overrides.len(),
+            #[cfg(feature = "mcp")]
+            mcp_grants: self.mcp_grants.len(),
         }
     }
 
@@ -239,6 +282,34 @@ impl Seed {
         Ok(())
     }
 
+    #[cfg(feature = "mcp")]
+    async fn write_keys(
+        &self,
+        conn: &mut PgConnection,
+        ctx: &ChangeContext,
+        created: &Created,
+    ) -> Result<HashMap<(String, String, String, String), Uuid>, SeedError> {
+        let mut key_ids = HashMap::new();
+        for key in &self.keys {
+            let membership_id =
+                created.membership(&key.entry, &key.org, &key.team, &key.developer)?;
+            let imported = super::import_key(conn, ctx, membership_id, &key.label, key.sha256)
+                .await
+                .map_err(at(&key.entry))?;
+            key_ids.insert(
+                (
+                    key.org.clone(),
+                    key.team.clone(),
+                    key.developer.clone(),
+                    key.label.clone(),
+                ),
+                imported.id,
+            );
+        }
+        Ok(key_ids)
+    }
+
+    #[cfg(not(feature = "mcp"))]
     async fn write_keys(
         &self,
         conn: &mut PgConnection,
@@ -333,6 +404,46 @@ impl Seed {
             super::create_price_override(conn, ctx, new)
                 .await
                 .map_err(at(&price.entry))?;
+        }
+        Ok(())
+    }
+
+    #[cfg(feature = "mcp")]
+    async fn write_mcp_grants(
+        &self,
+        conn: &mut PgConnection,
+        ctx: &ChangeContext,
+        created: &Created,
+    ) -> Result<(), SeedError> {
+        for grant in &self.mcp_grants {
+            let entry = &grant.entry;
+            let org_id = created.org(entry, &grant.org)?;
+            let principal = match &grant.principal {
+                GrantPrincipalRef::Org => super::mcp_grants::GrantPrincipal::Org,
+                GrantPrincipalRef::Team(team) => {
+                    super::mcp_grants::GrantPrincipal::Team(created.team(entry, &grant.org, team)?)
+                }
+                GrantPrincipalRef::Member(dev) => super::mcp_grants::GrantPrincipal::Member(
+                    created.developer(entry, &grant.org, dev)?,
+                ),
+                GrantPrincipalRef::Key {
+                    team,
+                    developer,
+                    label,
+                } => super::mcp_grants::GrantPrincipal::Key(
+                    created.key(entry, &grant.org, team, developer, label)?,
+                ),
+            };
+            let new = super::mcp_grants::NewMcpGrant {
+                org_id,
+                principal,
+                server: grant.target.server.clone(),
+                kind: grant.target.kind,
+                name: grant.target.name.clone(),
+            };
+            super::mcp_grants::create_mcp_grant(conn, ctx, &new)
+                .await
+                .map_err(at(entry))?;
         }
         Ok(())
     }

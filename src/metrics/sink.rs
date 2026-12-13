@@ -5,11 +5,13 @@
 use std::sync::Arc;
 
 use super::{Metrics, ModelLabels, Series};
+#[cfg(feature = "mcp")]
+use super::{ToolLabels, ToolSeries};
 use crate::{
     budget::settle::budget_spend,
     record::{
         UsageRecord,
-        outbox::{Completed, Consumer},
+        outbox::{Completed, Consumer, RequestKind},
     },
 };
 
@@ -19,12 +21,29 @@ pub struct MetricsSink {
     /// Bounds the provider and model labels: a provider that isn't
     /// configured, or a model its catalog or config doesn't list, is `other`.
     labels: Arc<ModelLabels>,
+    /// Bounds the MCP `server` and `tool` labels on `tool_call` events.
+    #[cfg(feature = "mcp")]
+    tool_labels: Arc<ToolLabels>,
 }
 
 impl MetricsSink {
     #[must_use]
     pub fn new(metrics: Arc<Metrics>, labels: Arc<ModelLabels>) -> Self {
-        Self { metrics, labels }
+        Self {
+            metrics,
+            labels,
+            #[cfg(feature = "mcp")]
+            tool_labels: Arc::new(ToolLabels::default()),
+        }
+    }
+
+    /// Bounds the `server` and `tool` labels emitted for `RequestKind::ToolCall`
+    /// events to the declared MCP servers.
+    #[cfg(feature = "mcp")]
+    #[must_use]
+    pub fn with_tool_labels(mut self, tool_labels: Arc<ToolLabels>) -> Self {
+        self.tool_labels = tool_labels;
+        self
     }
 
     fn count(&self, record: &UsageRecord) {
@@ -49,6 +68,22 @@ impl MetricsSink {
             }
         }
     }
+
+    #[cfg(feature = "mcp")]
+    fn count_tool_call(&self, record: &UsageRecord) {
+        let server = self.tool_labels.server(record.provider.as_deref());
+        let tool = self.tool_labels.tool(server, record.model.as_deref());
+        let identity = &record.identity;
+        let series = ToolSeries {
+            server,
+            tool,
+            team: &identity.team,
+            developer: &identity.developer,
+        };
+        self.metrics
+            .tool_call(record.status.map(|status| status.as_u16()), series);
+        self.metrics.request_took(record.latency);
+    }
 }
 
 /// A panic here is caught by the outbox, which still hands the event to
@@ -59,7 +94,11 @@ impl Consumer for MetricsSink {
     }
 
     fn consume(&self, event: &Completed) {
-        self.count(event.record());
+        match event.kind() {
+            RequestKind::ModelCall => self.count(event.record()),
+            #[cfg(feature = "mcp")]
+            RequestKind::ToolCall => self.count_tool_call(event.record()),
+        }
     }
 }
 
@@ -210,5 +249,78 @@ mod tests {
             assert!(text.contains(&line), "{line}in\n{text}");
         }
         assert!(!text.contains("vllm") && !text.contains("gpt-6"));
+    }
+
+    #[cfg(feature = "mcp")]
+    #[test]
+    fn a_tool_call_event_is_counted_with_server_and_tool_labels_not_as_a_model_call() {
+        // Arrange
+        let metrics = Arc::new(Metrics::new(false));
+        let sink = MetricsSink::new(Arc::clone(&metrics), Arc::new(ModelLabels::default()))
+            .with_tool_labels(Arc::new(ToolLabels::new(["search"])));
+        let mut tool_record = record("web", false);
+        tool_record.provider = Some("search".into());
+        tool_record.model = Some("web".into());
+        tool_record.response_model = None;
+        let event = Completed::tool_call(tool_record);
+        let team = &alice().team;
+
+        // Act
+        sink.consume(&event);
+
+        // Assert
+        let text = scrape(&metrics);
+        assert!(
+            text.contains(&format!(
+                "garmr_tool_calls_total{{server=\"search\",status=\"200\",team=\"{team}\",tool=\"web\"}} 1\n"
+            )),
+            "{text}"
+        );
+        assert!(
+            !text.contains("garmr_requests_total{"),
+            "tool calls must not be counted under model requests:\n{text}"
+        );
+        assert!(text.contains("garmr_request_duration_seconds_count 1\n"));
+    }
+
+    #[cfg(feature = "mcp")]
+    #[test]
+    fn a_tool_call_with_an_unknown_server_or_url_tool_name_is_counted_as_other() {
+        // Arrange
+        let metrics = Arc::new(Metrics::new(false));
+        let sink = MetricsSink::new(Arc::clone(&metrics), Arc::new(ModelLabels::default()))
+            .with_tool_labels(Arc::new(ToolLabels::new(["search"])));
+        let team = &alice().team;
+        let make = |server: Option<&str>, tool: Option<&str>| {
+            let mut rec = record("unused", false);
+            rec.provider = server.map(str::to_owned);
+            rec.model = tool.map(str::to_owned);
+            rec.response_model = None;
+            Completed::tool_call(rec)
+        };
+
+        // Act
+        sink.consume(&make(Some("unknown-server"), Some("web")));
+        sink.consume(&make(Some("search"), Some("https://secret.internal/path")));
+        sink.consume(&make(Some("search"), Some(r#"{"arg":"secret"}"#)));
+        sink.consume(&make(None, Some("web")));
+
+        // Assert
+        let text = scrape(&metrics);
+        for line in [
+            format!(
+                "garmr_tool_calls_total{{server=\"other\",status=\"200\",team=\"{team}\",tool=\"other\"}} 1\n"
+            ),
+            format!(
+                "garmr_tool_calls_total{{server=\"search\",status=\"200\",team=\"{team}\",tool=\"other\"}} 2\n"
+            ),
+            format!(
+                "garmr_tool_calls_total{{server=\"none\",status=\"200\",team=\"{team}\",tool=\"other\"}} 1\n"
+            ),
+        ] {
+            assert!(text.contains(&line), "missing {line:?} in\n{text}");
+        }
+        assert!(!text.contains("unknown-server"), "{text}");
+        assert!(!text.contains("secret"), "{text}");
     }
 }

@@ -273,6 +273,60 @@ pub struct Series<'a> {
     pub model: &'a str,
 }
 
+/// The labels of one MCP `tool_call` series, already safe and bounded: the
+/// server and tool from [`super::ToolLabels`], the team and member
+/// (`developer` here, the schema's name for it) from the snapshot.
+#[cfg(feature = "mcp")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ToolSeries<'a> {
+    pub server: &'a str,
+    pub tool: &'a str,
+    pub team: &'a str,
+    pub developer: &'a str,
+}
+
+/// MCP `tool_call` requests by server, status, team, tool and (if enabled)
+/// member.
+#[cfg(feature = "mcp")]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+struct ToolCallKey {
+    /// The HTTP status as written, such as `200`.
+    status: String,
+    server: String,
+    tool: String,
+    team: String,
+    developer: Option<String>,
+}
+
+#[cfg(feature = "mcp")]
+impl ToolCallKey {
+    /// Every label set past the cap is counted here: server, tool, team and
+    /// member become `other`; the HTTP status stays.
+    fn overflow(&self) -> Self {
+        Self {
+            status: self.status.clone(),
+            server: OTHER.into(),
+            tool: OTHER.into(),
+            team: OTHER.into(),
+            developer: self.developer.as_ref().map(|_| OTHER.into()),
+        }
+    }
+
+    /// Labels in the order they are written.
+    fn labels(&self) -> Vec<(&'static str, &str)> {
+        let mut labels = vec![
+            ("server", self.server.as_str()),
+            ("status", self.status.as_str()),
+            ("team", self.team.as_str()),
+            ("tool", self.tool.as_str()),
+        ];
+        if let Some(developer) = &self.developer {
+            labels.push(("member", developer));
+        }
+        labels
+    }
+}
+
 /// Requests by status, provider, team, model and (if enabled) member.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 struct RequestKey {
@@ -324,6 +378,8 @@ pub struct Metrics {
     per_developer: bool,
     max_series: usize,
     requests: Mutex<BTreeMap<RequestKey, u64>>,
+    #[cfg(feature = "mcp")]
+    tool_calls: Mutex<BTreeMap<ToolCallKey, u64>>,
     spend_micros: Mutex<BTreeMap<SpendKey, u64>>,
     tokens: Mutex<BTreeMap<SpendKey, u64>>,
     /// Requests settled at $0 flagged `unpriced`, by provider label.
@@ -369,6 +425,8 @@ impl Metrics {
             per_developer,
             max_series,
             requests: Mutex::default(),
+            #[cfg(feature = "mcp")]
+            tool_calls: Mutex::default(),
             spend_micros: Mutex::default(),
             tokens: Mutex::default(),
             unpriced: Mutex::default(),
@@ -400,6 +458,27 @@ impl Metrics {
             spend: key.spend.overflow(),
         };
         add(&self.requests, key, overflow, 1, self.max_series);
+    }
+
+    /// A finished MCP `tool_call` request. `status` is `None` for a request
+    /// that ended with no response.
+    #[cfg(feature = "mcp")]
+    pub fn tool_call(&self, status: Option<u16>, series: ToolSeries<'_>) {
+        let status = status.map_or_else(|| "none".to_owned(), |status| status.to_string());
+        let key = ToolCallKey {
+            status,
+            server: series.server.to_owned(),
+            tool: series.tool.to_owned(),
+            team: series.team.to_owned(),
+            developer: self.per_developer.then(|| series.developer.to_owned()),
+        };
+        add(
+            &self.tool_calls,
+            key,
+            ToolCallKey::overflow,
+            1,
+            self.max_series,
+        );
     }
 
     /// Spend settled against the budgets.
@@ -530,6 +609,18 @@ impl Metrics {
                 (labels, Value::Int(*count))
             }),
         );
+        #[cfg(feature = "mcp")]
+        {
+            let tool_calls = lock(&self.tool_calls).clone();
+            out.family(
+                "garmr_tool_calls_total",
+                Kind::Counter,
+                "Finished MCP tool_call requests by server, status, team and tool.",
+                tool_calls
+                    .iter()
+                    .map(|(key, count)| (key.labels(), Value::Int(*count))),
+            );
+        }
         self.write_spend(out);
         let unpriced = lock(&self.unpriced).clone();
         out.family(
@@ -1035,6 +1126,102 @@ mod tests {
         assert!(after.contains("garmr_holds_expired_total 3\n"), "{after}");
         assert!(after.contains("garmr_reaper_pass_failures_total{reason=\"timeout\"} 1\n"));
         assert!(after.contains("garmr_reaper_pass_failures_total{reason=\"read\"} 0\n"));
+    }
+
+    #[cfg(feature = "mcp")]
+    #[test]
+    fn tool_calls_are_counted_by_server_tool_status_and_team() {
+        // Arrange
+        let metrics = Metrics::new(false);
+        let call = |server, tool, team, developer| ToolSeries {
+            server,
+            tool,
+            team,
+            developer,
+        };
+
+        // Act
+        metrics.tool_call(Some(200), call("search", "web", "payments", "alice"));
+        metrics.tool_call(Some(200), call("search", "web", "payments", "bob"));
+        metrics.tool_call(Some(403), call("files", "delete", "search", "carol"));
+        metrics.tool_call(None, call("search", "web", "payments", "alice"));
+
+        // Assert
+        let text = scrape(&metrics);
+        for line in [
+            "garmr_tool_calls_total{server=\"search\",status=\"200\",team=\"payments\",tool=\"web\"} 2\n",
+            "garmr_tool_calls_total{server=\"files\",status=\"403\",team=\"search\",tool=\"delete\"} 1\n",
+            "garmr_tool_calls_total{server=\"search\",status=\"none\",team=\"payments\",tool=\"web\"} 1\n",
+        ] {
+            assert!(text.contains(line), "missing {line:?} in\n{text}");
+        }
+        assert!(!text.contains("member"), "off by default");
+    }
+
+    #[cfg(feature = "mcp")]
+    #[test]
+    fn tool_calls_include_member_label_when_per_member_is_enabled() {
+        // Arrange
+        let metrics = Metrics::new(true);
+
+        // Act
+        metrics.tool_call(
+            Some(200),
+            ToolSeries {
+                server: "search",
+                tool: "web",
+                team: "payments",
+                developer: "alice",
+            },
+        );
+
+        // Assert
+        let text = scrape(&metrics);
+        assert!(
+            text.contains(
+                "garmr_tool_calls_total{server=\"search\",status=\"200\",team=\"payments\",tool=\"web\",member=\"alice\"} 1\n"
+            ),
+            "{text}"
+        );
+    }
+
+    #[cfg(feature = "mcp")]
+    #[test]
+    fn tool_calls_past_the_series_cap_count_under_other() {
+        // Arrange: room for two label sets.
+        let metrics = Metrics::bounded(true, 2);
+        let call = |server, tool, team, developer| ToolSeries {
+            server,
+            tool,
+            team,
+            developer,
+        };
+
+        // Act: two series fill the cap; new server/tool/team/member overflow to `other`.
+        metrics.tool_call(Some(200), call("search", "web", "a", "alice"));
+        metrics.tool_call(Some(200), call("files", "read", "b", "bob"));
+        metrics.tool_call(Some(200), call("extra", "write", "c", "carol"));
+        metrics.tool_call(Some(200), call("search", "fetch", "d", "dave"));
+        // Existing series still increments its own bucket.
+        metrics.tool_call(Some(200), call("search", "web", "a", "alice"));
+
+        // Assert
+        let text = scrape(&metrics);
+        assert!(
+            text.contains(
+                "garmr_tool_calls_total{server=\"search\",status=\"200\",team=\"a\",tool=\"web\",member=\"alice\"} 2\n"
+            ),
+            "{text}"
+        );
+        assert!(
+            text.contains(
+                "garmr_tool_calls_total{server=\"other\",status=\"200\",team=\"other\",tool=\"other\",member=\"other\"} 2\n"
+            ),
+            "{text}"
+        );
+        assert!(!text.contains("server=\"extra\""), "{text}");
+        assert!(!text.contains("tool=\"write\""), "{text}");
+        assert!(!text.contains("tool=\"fetch\""), "{text}");
     }
 
     #[test]

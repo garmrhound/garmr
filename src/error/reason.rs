@@ -56,6 +56,35 @@ pub enum ReasonCode {
     /// A model alias's provider failed before the first byte: a pinned
     /// alias's one, or every target of one with several (ADR 0006).
     AliasUnavailable,
+    /// The caller's grants do not allow the requested MCP target, or the
+    /// method is disallowed by policy (ADR 0009, section 3 and section 7).
+    #[cfg(feature = "mcp")]
+    McpNotAllowed,
+    /// The request's `Origin` header is unlisted or duplicated on an MCP
+    /// server route (ADR 0009, section 7 point 5).
+    #[cfg(feature = "mcp")]
+    McpOriginNotAllowed,
+    /// A non-`POST` HTTP method was sent to an MCP server route (ADR 0009,
+    /// section 7 point 3).
+    #[cfg(feature = "mcp")]
+    McpHttpMethodNotAllowed,
+    /// A required MCP header (`MCP-Protocol-Version`, `Mcp-Method` or
+    /// `Mcp-Name`) is missing, duplicated, malformed, unexpected or
+    /// disagrees with the JSON-RPC body (ADR 0009, section 7 point 3).
+    #[cfg(feature = "mcp")]
+    McpInvalidHeader,
+    /// The `MCP-Protocol-Version` header names a revision Garmr does not
+    /// serve (ADR 0009, section 7 point 3).
+    #[cfg(feature = "mcp")]
+    McpUnsupportedProtocolVersion,
+    /// The request carries more than 32 `Mcp-Param-*` headers or one whose
+    /// value exceeds 8,192 bytes (ADR 0009, section 7 point 4).
+    #[cfg(feature = "mcp")]
+    McpParamHeadersTooLarge,
+    /// The JSON-RPC method is removed, undefined or a client-to-server
+    /// notification (ADR 0009, section 7 points 1 to 3).
+    #[cfg(feature = "mcp")]
+    McpMethodNotFound,
 }
 
 impl ReasonCode {
@@ -83,6 +112,18 @@ impl ReasonCode {
         Self::AliasUnavailable,
     ];
 
+    /// Every MCP refusal code (milestone 17, ADR 0009 section 7).
+    #[cfg(feature = "mcp")]
+    pub const MCP: [Self; 7] = [
+        Self::McpNotAllowed,
+        Self::McpOriginNotAllowed,
+        Self::McpHttpMethodNotAllowed,
+        Self::McpInvalidHeader,
+        Self::McpUnsupportedProtocolVersion,
+        Self::McpParamHeadersTooLarge,
+        Self::McpMethodNotFound,
+    ];
+
     /// The stable snake_case string sent to clients.
     #[must_use]
     pub const fn as_str(self) -> &'static str {
@@ -107,6 +148,20 @@ impl ReasonCode {
             Self::CostNotEstimable => "cost_not_estimable",
             Self::InternalError => "internal_error",
             Self::AliasUnavailable => "alias_unavailable",
+            #[cfg(feature = "mcp")]
+            Self::McpNotAllowed => "mcp_not_allowed",
+            #[cfg(feature = "mcp")]
+            Self::McpOriginNotAllowed => "mcp_origin_not_allowed",
+            #[cfg(feature = "mcp")]
+            Self::McpHttpMethodNotAllowed => "mcp_http_method_not_allowed",
+            #[cfg(feature = "mcp")]
+            Self::McpInvalidHeader => "mcp_invalid_header",
+            #[cfg(feature = "mcp")]
+            Self::McpUnsupportedProtocolVersion => "mcp_unsupported_protocol_version",
+            #[cfg(feature = "mcp")]
+            Self::McpParamHeadersTooLarge => "mcp_param_headers_too_large",
+            #[cfg(feature = "mcp")]
+            Self::McpMethodNotFound => "mcp_method_not_found",
         }
     }
 }
@@ -175,5 +230,46 @@ mod tests {
     fn the_header_name_is_x_garmr_reason() {
         assert_eq!(REASON_HEADER.as_str(), "x-garmr-reason");
         assert_eq!(ReasonCode::GatewayBusy.to_string(), "gateway_busy");
+    }
+
+    #[cfg(feature = "mcp")]
+    #[test]
+    fn the_mcp_codes_are_the_frozen_strings() {
+        // Assert: Product's final ruling on #102 (ADR 0009 section 7); never renamed.
+        let strings: Vec<_> = ReasonCode::MCP.iter().map(|code| code.as_str()).collect();
+        assert_eq!(
+            strings,
+            [
+                "mcp_not_allowed",
+                "mcp_origin_not_allowed",
+                "mcp_http_method_not_allowed",
+                "mcp_invalid_header",
+                "mcp_unsupported_protocol_version",
+                "mcp_param_headers_too_large",
+                "mcp_method_not_found",
+            ]
+        );
+    }
+
+    #[cfg(feature = "mcp")]
+    #[test]
+    fn every_core_and_mcp_code_is_unique_snake_case_ascii() {
+        // Act
+        let strings: Vec<_> = ReasonCode::ALL
+            .iter()
+            .chain(ReasonCode::MCP.iter())
+            .map(|code| code.as_str())
+            .collect();
+
+        // Assert
+        let unique: HashSet<_> = strings.iter().collect();
+        assert_eq!(unique.len(), strings.len(), "{strings:?}");
+        for code in strings {
+            assert!(
+                !code.is_empty() && code.bytes().all(|b| b.is_ascii_lowercase() || b == b'_'),
+                "{code:?}"
+            );
+            assert!(!code.starts_with('_') && !code.ends_with('_'), "{code:?}");
+        }
     }
 }
