@@ -28,3 +28,6 @@ application_default_credentials.json
 
 # Python wheels (tools such as zizmor installed by hand): never commit one
 *.whl
+
+# Python bytecode: the audit and stub tests run Python, which writes it
+__pycache__/
