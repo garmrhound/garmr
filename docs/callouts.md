@@ -40,18 +40,21 @@ Each entry declares the most it may receive with `data_classification`: `metadat
 |---|---|---|
 | `version` | `metadata` | Always `garmr-callout/v1`. |
 | `slot` | `metadata` | Where in the request the callout runs. `policy` in 5c. |
-| `request_id` | `metadata` | Garmr's ID for the request: the client's `x-request-id`, and the ledger's `request_id`. |
+| `request_id` | `metadata` | Garmr's ID for the request: the `x-garmr-request-id` header the client gets, and the ledger's `request_id`. |
 | `estimate` | `metadata` | `true` when the call comes from `POST /garmr/v1/estimate/*`. Nothing will be sent upstream, so a callout that counts requests can skip it. |
 | `kind` | `metadata` | `model_call`. Milestone 17 adds `tool_call`. |
 | `endpoint` | `metadata` | `messages` (`POST /v1/messages`) or `chat_completions` (`POST /v1/chat/completions`). |
 | `provider` | `metadata` | The slug of the provider the request routes to. |
 | `model` | `metadata` | The model the request routes to. For an alias, its first target. |
-| `alias` | `metadata` | The `[aliases]` name the client sent, or `null`. |
+| `alias` | `metadata` | The `[aliases]` name the client sent, or `null`. `alias` and `alias_targets` are both `null` or both set. |
 | `alias_targets` | `metadata` | For an alias, every target (`provider`, `model`) Garmr may send the request to, in order, or `null`. When one fails before its first byte, Garmr tries the next without calling you again, so your decision covers them all: deny if any target is one you'd refuse. |
 | `cost_estimate_usd` | `metadata` | The admission estimate in dollars, six decimal places, as a string. `null` when no price book prices the model (a forwarded unpriced model); a model priced at $0 is `"0.000000"`. |
 | `identity` | `identity` | `org`, `team` and `member` slugs and the key's label. Needs `read_identity`. |
 | `messages` | `content` | The message text, as `{"role", "text"}` entries: the text parts of every message, with Anthropic's top-level `system` prompt first as role `system`. Not sent: images, files, audio, tool definitions, tool results (`tool_result` blocks, and OpenAI's `"tool"` and `"function"` messages), `tool_use` blocks, thinking blocks, and tool call arguments (milestone 17's `read_tool_arguments`). Roles are `"system"`, `"developer"` (OpenAI's), `"user"` or `"assistant"`; Garmr refuses a request with any other role before calling you. Needs `read_prompt`. |
+| `messages_omitted` | `content` | Sent with `messages`: how many parts and messages were left out of them. See the warning below. Needs `read_prompt`. |
 <!-- request-fields:end -->
+
+**What `messages` can't show you.** The client decides what it marks as a tool result, an image or a tool call, and Garmr leaves those out of `messages`, but the model still reads them. A client can put text in a fake tool result that your callout never sees. If your policy must judge everything the model reads, deny when `messages_omitted` is above 0.
 
 ## What your service answers
 
@@ -75,7 +78,7 @@ An answer is **valid** only if it is HTTP `200`, at most 16 KiB, and exactly one
 
 1. **Not HTTP `200`, or more than 16 KiB, or no answer at all** (a timeout, a connection error) is a failure, whatever the body says. Garmr reads no further.
 2. **A valid answer** is followed: allow lets the request go on to the next callout and then the budgets, and deny refuses it.
-3. **A JSON object in which any copy of `decision` is `"deny"` is always a denial,** even when the rest of it is wrong: a missing reason, a reason that breaks the pattern, `invalid_reason`, a field the schema doesn't name, or a repeated key (`{"decision": "deny", "decision": "allow"}` is a denial, not an allow). Garmr refuses the request, sends `callout_reason: "invalid_reason"` in place of your code, logs it and counts it. A malformed denial never lets a request through, whatever `on_failure` says.
+3. **A JSON object in which any copy of `decision` is `"deny"` is always a denial,** even when the rest of it is wrong: a missing reason, a reason that breaks the pattern, `invalid_reason`, a field the schema doesn't name, a body that stops being valid JSON after that `decision` (bad UTF-8, a lone surrogate, trailing data), or a repeated key (`{"decision": "deny", "decision": "allow"}` is a denial, not an allow). Garmr refuses the request, sends `callout_reason: "invalid_reason"` in place of your code, logs it and counts it. A malformed denial never lets a request through, whatever `on_failure` says.
 4. **Anything else is a failure:** a body that isn't a JSON object, a missing or misspelt `decision`, an allow with an extra field, or an allow with a repeated key. The entry's `on_failure` decides what happens. `deny` (the default) refuses with a retryable `503`, reason `callout_unavailable`. `skip` lets the request go on, counts the skip, and flags its ledger entry `callout_skipped`.
 
 So a typo never reads as allow. `{"decison": "deny"}` is a failure (rule 4), and `{"decision": "allow", "reason": "ok"}` is a failure too, never an allow.

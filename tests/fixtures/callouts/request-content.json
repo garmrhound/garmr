@@ -34,5 +34,6 @@
       "role": "user",
       "text": "What is a callout?"
     }
-  ]
+  ],
+  "messages_omitted": 0
 }

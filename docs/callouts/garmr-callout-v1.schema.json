@@ -34,6 +34,28 @@
         "cost_estimate_usd"
       ],
       "additionalProperties": true,
+      "anyOf": [
+        {
+          "properties": {
+            "alias": {
+              "type": "null"
+            },
+            "alias_targets": {
+              "type": "null"
+            }
+          }
+        },
+        {
+          "properties": {
+            "alias": {
+              "type": "string"
+            },
+            "alias_targets": {
+              "type": "array"
+            }
+          }
+        }
+      ],
       "properties": {
         "version": {
           "description": "Always garmr-callout/v1. A new format comes as v2, sent only to entries that ask for it.",
@@ -48,7 +70,7 @@
           "x-garmr-class": "metadata"
         },
         "request_id": {
-          "description": "Garmr's ID for the request, the same as the x-request-id header the client gets and the ledger's request_id.",
+          "description": "Garmr's ID for the request, the same as the x-garmr-request-id header the client gets and the ledger's request_id.",
           "type": "string",
           "pattern": "^req_garmr_[0-9a-f]{32}$",
           "x-garmr-class": "metadata"
@@ -183,6 +205,12 @@
               }
             }
           },
+          "x-garmr-class": "content"
+        },
+        "messages_omitted": {
+          "description": "Sent with messages: how many parts and messages were left out of them (images, files, audio, tool calls, tool results, thinking, tool and function messages). The client chooses what it marks as a tool result, so a policy that must see everything the model reads can deny when this is above 0.",
+          "type": "integer",
+          "minimum": 0,
           "x-garmr-class": "content"
         }
       }
