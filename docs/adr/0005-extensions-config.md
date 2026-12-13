@@ -22,7 +22,7 @@ Two lessons shape the draft. Both come from Envoy's `ext_proc`, checked against 
 | Kind | What the operator runs | Promise |
 |---|---|---|
 | **Callout** | A small service in any language. Garmr sends it one HTTP/JSON request, in the `garmr-callout/v1` format, and gets one answer back. | Stable. Upgrades never break a `v1` service. A new format comes as `v2`, alongside it. |
-| **Linked extension** | A slot implemented in Rust through the `garmr-extension` SDK crate, in the operator's own build of Garmr. | Unstable until 1.0, and said openly. |
+| **Linked extension** | A slot implemented in Rust through the `garmr-extension` SDK crate, in the operator's own build of Garmr. | Unstable until 1.0, and said openly. Planned for milestone 18, after milestone 17 (moved there 2026-12-13); until then callouts are the only supported way to add code. |
 
 WebAssembly is not planned.
 
