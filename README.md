@@ -172,7 +172,7 @@ read -rs ANTHROPIC_API_KEY && export ANTHROPIC_API_KEY
 ./target/release/garmr
 ```
 
-At startup Garmr makes one dev key (org, team, member and key all named `dev`) with a $5 daily hard cap, and prints the key once to **stderr**, never to the JSON log on stdout. Container runtimes (`docker logs`, Kubernetes pod logs) keep stderr with stdout, so anyone who can read the container's logs can read that key: beyond a local trial, set `GARMR_DEV_KEY` yourself. `GARMR_DEV_KEY` pins a key instead (it must have `garmr keygen`'s shape), and `GARMR_DEV_DAILY_USD` changes the cap (`0` refuses everything, free models included; a positive cap never stops a model priced at $0). To load your own orgs, keys and budgets into memory instead, set `GARMR_SEED_FILE` to a seed file and `GARMR_ALLOW_EPHEMERAL=1`. A config file without a database also needs `GARMR_ALLOW_EPHEMERAL=1`, so a deployment that lost its `DATABASE_URL` never starts in memory by accident.
+At startup Garmr makes one dev key (org, team, member and key all named `dev`) with a $5 daily hard cap, and prints the key once to **stderr**, never to the JSON log on stdout. Container runtimes (`docker logs`, Kubernetes pod logs) keep stderr with stdout, so anyone who can read the container's logs can read that key: beyond a local trial, set `GARMR_DEV_KEY` yourself. `GARMR_DEV_KEY` pins a key instead (it must have `garmr keygen`'s shape), and `GARMR_DEV_DAILY_USD` changes the cap (`0` refuses everything, free models included; a model priced at $0 never uses up a positive cap, but is refused once other spending has reached it). To load your own orgs, keys and budgets into memory instead, set `GARMR_SEED_FILE` to a seed file and `GARMR_ALLOW_EPHEMERAL=1`. A config file without a database also needs `GARMR_ALLOW_EPHEMERAL=1`, so a deployment that lost its `DATABASE_URL` never starts in memory by accident.
 
 What ephemeral mode can't do:
 
@@ -502,6 +502,7 @@ Re-prioritised 2026-11-15 after persona reviews; the full table is in the PRD.
 15. Deployment and scale-out: optional separate gateway and admin images, multi-region and data-residency guidance
 16. Back-pricing forwarded usage recorded at $0 (`unpriced`) once its model has a price
 17. MCP gateway
+18. An extension SDK for Rust (`garmr-extension`), unstable until 1.0; until then, callouts (milestone 5) are how you add your own code
 
 Parked: semantic caching, prompt management, ID-JAG, A2A proxying, and the CLI beyond `init`, `check`, `version` and `callout test`.
 
