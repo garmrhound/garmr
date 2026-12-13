@@ -80,6 +80,24 @@ const WRITER_ACQUIRE_TIMEOUT: Duration = Duration::from_secs(2);
 /// answer went through ([`PgStore::lookup_pool`]).
 const LOOKUP_CONNECTIONS: u32 = 2;
 
+/// Connections a durable gateway holds besides its main pool and the admin
+/// API's: the writer's and the commit lookup's pools, and the one-connection
+/// pools of the spend resync, the hold reaper, the change listener, and the
+/// decision store's writer and expiry (`docs/operations.md`, "Count Postgres
+/// connections").
+const OWN_POOL_CONNECTIONS: u32 = WRITER_CONNECTIONS + LOOKUP_CONNECTIONS + 5;
+
+/// The most Postgres connections one durable gateway opens: its main pool
+/// of `pool` (`database.max_connections`), its own small pools, and the
+/// admin API's when it is served. What [`crate::accept::open_files_at_caps`]
+/// counts for the database.
+#[must_use]
+pub const fn connections_at_most(pool: u32, admin: bool) -> u32 {
+    let admin = if admin { ADMIN_CONNECTIONS } else { 0 };
+    pool.saturating_add(OWN_POOL_CONNECTIONS)
+        .saturating_add(admin)
+}
+
 /// How big the pool is, and how long to wait for a connection.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PoolSettings {
