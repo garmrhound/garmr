@@ -33,6 +33,14 @@
         "alias_targets",
         "cost_estimate_usd"
       ],
+      "dependentRequired": {
+        "messages": [
+          "messages_omitted"
+        ],
+        "messages_omitted": [
+          "messages"
+        ]
+      },
       "additionalProperties": true,
       "anyOf": [
         {
