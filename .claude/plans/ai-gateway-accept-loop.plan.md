@@ -32,7 +32,7 @@ Decided: PRD, Order of work, ruling 1 (PR #76, 2026-12-12), and the 13 December 
 From the parts 1 to 3 review (2026-12-13):
 
 - LOW: `server.max_connections` is checked against 65,536, not the process's file-descriptor limit; warn in `garmr check` and at startup when three listeners' caps plus the Postgres pools exceed the soft `RLIMIT_NOFILE`. Not blocking.
-- LOW: a `408` from the body deadline is not tested for exactly one usage record (`tests/it/body_deadline.rs` drops the sink), and nothing runs the body deadline through `accept::serve` with hyper's `Incoming`. Add both before the PR opens if a run has room; otherwise milestone 7.
+- LOW, done (branch `m05a-accept-loop-lows`): a `408` from the body deadline is now tested for exactly one usage record, sent nowhere, holding nothing and not uncertain, on both routes (`tests/it/body_deadline.rs`), and `through_the_accept_loop_a_stalled_body_is_a_408_and_one_record` runs the body deadline through `accept::serve` with hyper's `Incoming` off a real socket (headers and half a declared body, then nothing).
 - LOW: the admission task is a detached `tokio::spawn` that owns the recorder; a request still in admission at the drain limit can record after the flush starts (up to the commit wait plus the lookup). Pre-existing; record-after-flush is logged for replay, not lost silently.
 - LOW: the accept-error log is not throttled during a sustained `EMFILE` (one line a second).
 
@@ -40,4 +40,4 @@ From the second opinion on #95 (Gemini, at eb01965; Dan's response 2026-12-13):
 
 - MEDIUM, fixed: the operations page suggested probing the metrics listener's port, which serves only `/metrics` (404 on `/healthz` and `/readyz`). It now says only the gateway's listener serves the probes, and to keep the proxy's connections below `server.max_connections` so slots stay free for them.
 - LOW, fixed: the drain-timeout warning counted connections that had already finished; it now reaps them first.
-- LOW: no test stops `serve` while it waits for a slot at the cap (the `biased` select handles it). Add with the other accept tests in milestone 7, or before merge if Rosa asks.
+- LOW, done (branch `m05a-accept-loop-lows`): `on_stop_while_waiting_for_a_slot_at_the_cap_serve_returns` stops `serve` while the loop is parked on the slot, with a second connection in the backlog; it returns within 2 s and closes the idle connection. With the stop branch removed from the slot's `select!`, the test fails.
