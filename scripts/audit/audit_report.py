@@ -402,11 +402,12 @@ def render(header, lines, previous):
         *acceptance(kinds),
     ]
     if others:
-        parts.insert(
-            parts.index("#### Acceptance") - 1,
+        at = parts.index("#### Acceptance")
+        parts[at:at] = [
             f"Also measured, not tabled here: {', '.join(others)} (Gateway Audit Part Two; "
-            "its lines are in the results file).\n",
-        )
+            "its lines are in the results file).",
+            "",
+        ]
     if previous is not None:
         agreed, notes, under, loose = compare_lines(previous, lines)
         parts.append(

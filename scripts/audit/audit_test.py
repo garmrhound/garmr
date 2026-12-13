@@ -500,10 +500,23 @@ class AnyTargetEndToEndTest(unittest.TestCase):
         self.assertFalse([line for line in self.lines if line["kind"] == "ledger"])
 
     def test_the_report_tables_garmr_alone_and_names_the_others(self):
-        text, met = render(self.header, self.lines, None)
-        self.assertIn("Also measured, not tabled here: fake", text)
+        text, _ = render(self.header, self.lines, None)
+        self.assertIn("\n\nAlso measured, not tabled here: fake (", text)
+        self.assertIn(").\n\n#### Acceptance", text)
+        self.assertNotIn("\n\n\n", text)
         self.assertNotIn("| cache-heavy |", text)
-        self.assertTrue(met, "another target's lines never decide Garmr's criteria")
+
+    def test_another_targets_failing_lines_never_decide_garmrs_criteria(self):
+        failing = [{**line, "failed": line["requests"], "admitted": 0, "refused": 0}
+                   if line["kind"] in ("burst", "steady") else line for line in self.lines]
+        failing.append({"target": "fake", "scenario": "cache-heavy", "strategy": "strict",
+                        "kind": "ledger", "admitted": 1, "settles": 0, "unsettled_holds": 1,
+                        "mismatched_counters": 3})
+        _, met = render(self.header, failing, None)
+        _, garmr_met = render(self.header, [{**line, "target": "garmr"} for line in failing],
+                              None)
+        self.assertTrue(met)
+        self.assertFalse(garmr_met, "the same lines as Garmr's do fail")
 
 
 class TargetAwareCompareTest(unittest.TestCase):
