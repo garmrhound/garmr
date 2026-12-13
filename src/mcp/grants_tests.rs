@@ -1,11 +1,31 @@
 use super::*;
 
-/// Simple stub matcher for unit tests: exact equality, `/`-ended prefix
-/// matching, and fixed-prefix template overlap (before the first `{`).
+/// Simple stub matcher for unit tests: rejects dot segments (`..`), encoded
+/// slashes (`%2f`/`%2F`) and double-encoding (`%25`), matches exact equality
+/// and `/`-ended prefixes, and checks fixed-prefix template overlap (before the
+/// first `{`).
 struct StubResourceMatcher;
 
+impl StubResourceMatcher {
+    fn has_forbidden_encoding(value: &str) -> bool {
+        let lower = value.to_ascii_lowercase();
+        value.is_empty() || lower.contains("..") || lower.contains("%2f") || lower.contains("%25")
+    }
+}
+
 impl ResourceMatcher for StubResourceMatcher {
+    fn is_admissible_uri(&self, uri: &str) -> bool {
+        !Self::has_forbidden_encoding(uri)
+    }
+
+    fn is_admissible_template(&self, template: &str) -> bool {
+        !Self::has_forbidden_encoding(template)
+    }
+
     fn matches(&self, grant: &str, uri: &str) -> bool {
+        if !self.is_admissible_uri(uri) {
+            return false;
+        }
         if grant.ends_with('/') {
             uri.starts_with(grant)
         } else {
@@ -14,6 +34,9 @@ impl ResourceMatcher for StubResourceMatcher {
     }
 
     fn matches_template(&self, grant: &str, template: &str) -> bool {
+        if !self.is_admissible_template(template) {
+            return false;
+        }
         let fixed = match template.find('{') {
             Some(idx) => &template[..idx],
             None => template,
@@ -942,7 +965,16 @@ fn allowed_decision_records_matched_grants() {
     assert_eq!(
         decision,
         Decision::Allowed {
-            matched_grants: vec![org_grant, team_grant],
+            matched_grants: vec![
+                MatchedGrant {
+                    principal_index: 0,
+                    grant: org_grant,
+                },
+                MatchedGrant {
+                    principal_index: 0,
+                    grant: team_grant,
+                },
+            ],
         }
     );
 }
@@ -961,6 +993,469 @@ fn empty_target_name_is_denied_even_with_wildcard() {
         &McpRequest::ToolsCall {
             server: "files".into(),
             name: String::new(),
+        },
+        &matcher(),
+    );
+
+    // Assert
+    assert!(decision.is_denied());
+}
+
+#[test]
+fn resource_template_denied_when_levels_match_through_disjoint_grants() {
+    // Arrange: org allows file:///d/a/ and file:///x; team allows file:///d/b/
+    // and file:///x. No concrete URI under file:///d/{n} is allowed by both.
+    let grants = PrincipalGrants::from_grants([
+        Grant::mcp(
+            PrincipalLevel::Org,
+            McpTarget::resource("s", "file:///d/a/"),
+        ),
+        Grant::mcp(PrincipalLevel::Org, McpTarget::resource("s", "file:///x")),
+        Grant::mcp(
+            PrincipalLevel::Team,
+            McpTarget::resource("s", "file:///d/b/"),
+        ),
+        Grant::mcp(PrincipalLevel::Team, McpTarget::resource("s", "file:///x")),
+    ]);
+
+    // Act
+    let listed = filter_resource_templates(&grants, "s", ["file:///d/{n}"], |t| t, &matcher());
+    let completion = decide(
+        &grants,
+        &McpRequest::CompletionComplete {
+            server: "s".into(),
+            target: CompletionTarget::ResourceTemplate("file:///d/{n}".into()),
+        },
+        &matcher(),
+    );
+
+    // Assert
+    assert!(listed.is_empty(), "disjoint template must not be listed");
+    assert!(
+        completion.is_denied(),
+        "disjoint template completion must be denied"
+    );
+}
+
+#[test]
+fn resource_template_allowed_when_narrowed_prefix_is_effective() {
+    // Arrange
+    let grants = PrincipalGrants::from_grants([
+        Grant::mcp(PrincipalLevel::Org, McpTarget::resource("s", "file:///d/")),
+        Grant::mcp(
+            PrincipalLevel::Team,
+            McpTarget::resource("s", "file:///d/a/"),
+        ),
+    ]);
+
+    // Act
+    let listed = filter_resource_templates(
+        &grants,
+        "s",
+        ["file:///d/{n}", "file:///d/a/{n}", "file:///d/b/{n}"],
+        |t| t,
+        &matcher(),
+    );
+    let allowed = decide(
+        &grants,
+        &McpRequest::CompletionComplete {
+            server: "s".into(),
+            target: CompletionTarget::ResourceTemplate("file:///d/{n}".into()),
+        },
+        &matcher(),
+    );
+    let denied = decide(
+        &grants,
+        &McpRequest::CompletionComplete {
+            server: "s".into(),
+            target: CompletionTarget::ResourceTemplate("file:///d/b/{n}".into()),
+        },
+        &matcher(),
+    );
+
+    // Assert
+    assert_eq!(listed, vec!["file:///d/{n}", "file:///d/a/{n}"]);
+    assert!(allowed.is_allowed());
+    assert!(denied.is_denied());
+}
+
+#[test]
+fn wildcards_still_refuse_inadmissible_resource_uris_and_templates() {
+    // Arrange: both server:* and resource:* must still enforce URI/template
+    // admissibility (ADR 0009 section 3).
+    let server_star = PrincipalGrants::from_grants([Grant::mcp(
+        PrincipalLevel::Org,
+        McpTarget::server_all("docs"),
+    )]);
+    let resource_star = PrincipalGrants::from_grants([Grant::mcp(
+        PrincipalLevel::Org,
+        McpTarget::kind_all("docs", TargetKind::Resource),
+    )]);
+    let bad_uris = [
+        "file:///docs/../secrets",
+        "file:///docs/..%2fsecrets",
+        "file:///docs/%252e%252e/secrets",
+    ];
+    let bad_templates = [
+        "file:///docs/../{name}",
+        "file:///docs/%2f/{name}",
+        "file:///docs/%252f/{name}",
+    ];
+
+    for grants in [&server_star, &resource_star] {
+        for uri in bad_uris {
+            // Act & Assert
+            let read = decide(
+                grants,
+                &McpRequest::ResourcesRead {
+                    server: "docs".into(),
+                    uri: uri.into(),
+                },
+                &matcher(),
+            );
+            let complete = decide(
+                grants,
+                &McpRequest::CompletionComplete {
+                    server: "docs".into(),
+                    target: CompletionTarget::Resource(uri.into()),
+                },
+                &matcher(),
+            );
+            assert!(read.is_denied(), "wildcard must refuse {uri}");
+            assert!(complete.is_denied(), "wildcard must refuse {uri}");
+        }
+
+        for template in bad_templates {
+            let complete = decide(
+                grants,
+                &McpRequest::CompletionComplete {
+                    server: "docs".into(),
+                    target: CompletionTarget::ResourceTemplate(template.into()),
+                },
+                &matcher(),
+            );
+            assert!(complete.is_denied(), "wildcard must refuse {template}");
+        }
+
+        let listed_uris = filter_resources(
+            grants,
+            "docs",
+            ["file:///docs/ok.md", "file:///docs/../secrets"],
+            |u| u,
+            &matcher(),
+        );
+        let listed_templates = filter_resource_templates(
+            grants,
+            "docs",
+            ["file:///docs/{name}", "file:///docs/../{name}"],
+            |t| t,
+            &matcher(),
+        );
+        assert_eq!(listed_uris, vec!["file:///docs/ok.md"]);
+        assert_eq!(listed_templates, vec!["file:///docs/{name}"]);
+    }
+}
+
+#[test]
+fn server_discover_records_server_wildcard_grant_when_covering() {
+    // Arrange
+    let org_star =
+        Grant::mcp(PrincipalLevel::Org, McpTarget::server_all("files")).with_id("org-star");
+    let org_tool = Grant::mcp(
+        PrincipalLevel::Org,
+        McpTarget::kind_all("files", TargetKind::Tool),
+    )
+    .with_id("org-tool-star");
+    let team_star =
+        Grant::mcp(PrincipalLevel::Team, McpTarget::server_all("files")).with_id("team-star");
+    let grants = PrincipalGrants::from_grants([org_tool, org_star.clone(), team_star.clone()]);
+
+    // Act
+    let decision = decide(
+        &grants,
+        &McpRequest::ServerDiscover {
+            server: "files".into(),
+        },
+        &matcher(),
+    );
+
+    // Assert
+    assert_eq!(
+        decision,
+        Decision::Allowed {
+            matched_grants: vec![
+                MatchedGrant {
+                    principal_index: 0,
+                    grant: org_star,
+                },
+                MatchedGrant {
+                    principal_index: 0,
+                    grant: team_star,
+                },
+            ],
+        }
+    );
+}
+
+#[test]
+fn delegation_chain_records_principal_index_on_matched_grants() {
+    // Arrange
+    let person_grant =
+        Grant::mcp(PrincipalLevel::Org, McpTarget::tool("files", "read")).with_id("person-read");
+    let agent_grant =
+        Grant::mcp(PrincipalLevel::Org, McpTarget::server_all("files")).with_id("agent-all");
+    let chain = PrincipalChain::from_principals([
+        PrincipalGrants::from_grants([person_grant.clone()]),
+        PrincipalGrants::from_grants([agent_grant.clone()]),
+    ]);
+
+    // Act
+    let decision = chain.decide(
+        &McpRequest::ToolsCall {
+            server: "files".into(),
+            name: "read".into(),
+        },
+        &matcher(),
+    );
+
+    // Assert
+    assert_eq!(
+        decision,
+        Decision::Allowed {
+            matched_grants: vec![
+                MatchedGrant {
+                    principal_index: 0,
+                    grant: person_grant,
+                },
+                MatchedGrant {
+                    principal_index: 1,
+                    grant: agent_grant,
+                },
+            ],
+        }
+    );
+}
+
+#[test]
+fn team_entry_of_another_kind_narrows_tools_to_nothing() {
+    // Arrange
+    let grants = PrincipalGrants::from_grants([
+        Grant::mcp(PrincipalLevel::Org, McpTarget::server_all("files")),
+        Grant::mcp(
+            PrincipalLevel::Team,
+            McpTarget::prompt("files", "summarise"),
+        ),
+    ]);
+
+    // Act
+    let tool_call = decide(
+        &grants,
+        &McpRequest::ToolsCall {
+            server: "files".into(),
+            name: "read".into(),
+        },
+        &matcher(),
+    );
+    let listed_tools = filter_tools(&grants, "files", ["read", "write"], |t| t);
+    let prompt_get = decide(
+        &grants,
+        &McpRequest::PromptsGet {
+            server: "files".into(),
+            name: "summarise".into(),
+        },
+        &matcher(),
+    );
+
+    // Assert
+    assert!(tool_call.is_denied());
+    assert!(listed_tools.is_empty());
+    assert!(prompt_get.is_allowed());
+}
+
+#[test]
+fn team_server_wildcard_never_widens_org_tool_grant() {
+    // Arrange
+    let grants = PrincipalGrants::from_grants([
+        Grant::mcp(PrincipalLevel::Org, McpTarget::tool("files", "read")),
+        Grant::mcp(PrincipalLevel::Team, McpTarget::server_all("files")),
+    ]);
+
+    // Act
+    let read = decide(
+        &grants,
+        &McpRequest::ToolsCall {
+            server: "files".into(),
+            name: "read".into(),
+        },
+        &matcher(),
+    );
+    let write = decide(
+        &grants,
+        &McpRequest::ToolsCall {
+            server: "files".into(),
+            name: "write".into(),
+        },
+        &matcher(),
+    );
+    let resource = decide(
+        &grants,
+        &McpRequest::ResourcesRead {
+            server: "files".into(),
+            uri: "file:///docs/a.md".into(),
+        },
+        &matcher(),
+    );
+
+    // Assert
+    assert!(read.is_allowed());
+    assert!(write.is_denied());
+    assert!(resource.is_denied());
+}
+
+#[test]
+fn client_sent_star_name_is_not_treated_as_wildcard() {
+    // Arrange
+    let grants = PrincipalGrants::from_grants([Grant::mcp(
+        PrincipalLevel::Org,
+        McpTarget::tool("files", "read"),
+    )]);
+
+    // Act
+    let decision = decide(
+        &grants,
+        &McpRequest::ToolsCall {
+            server: "files".into(),
+            name: "*".into(),
+        },
+        &matcher(),
+    );
+
+    // Assert
+    assert!(decision.is_denied());
+}
+
+#[test]
+fn org_prefix_with_team_exact_lists_only_exact_resource() {
+    // Arrange
+    let grants = PrincipalGrants::from_grants([
+        Grant::mcp(
+            PrincipalLevel::Org,
+            McpTarget::resource("docs", "file:///docs/"),
+        ),
+        Grant::mcp(
+            PrincipalLevel::Team,
+            McpTarget::resource("docs", "file:///docs/a.md"),
+        ),
+    ]);
+
+    // Act
+    let listed = filter_resources(
+        &grants,
+        "docs",
+        [
+            "file:///docs/a.md",
+            "file:///docs/b.md",
+            "file:///other/a.md",
+        ],
+        |u| u,
+        &matcher(),
+    );
+
+    // Assert
+    assert_eq!(listed, vec!["file:///docs/a.md"]);
+}
+
+#[test]
+fn chain_principal_with_team_grant_and_no_org_grant_denies_everything() {
+    // Arrange
+    let person = PrincipalGrants::from_grants([Grant::mcp(
+        PrincipalLevel::Org,
+        McpTarget::server_all("files"),
+    )]);
+    let agent = PrincipalGrants::from_grants([Grant::mcp(
+        PrincipalLevel::Team,
+        McpTarget::server_all("files"),
+    )]);
+    let chain = PrincipalChain::from_principals([person, agent]);
+
+    // Act
+    let call = chain.decide(
+        &McpRequest::ToolsCall {
+            server: "files".into(),
+            name: "read".into(),
+        },
+        &matcher(),
+    );
+    let discover = chain.decide(
+        &McpRequest::ServerDiscover {
+            server: "files".into(),
+        },
+        &matcher(),
+    );
+
+    // Assert
+    assert!(call.is_denied());
+    assert!(discover.is_denied());
+}
+
+#[test]
+fn server_tool_and_prompt_names_compare_case_sensitively() {
+    // Arrange
+    let grants = PrincipalGrants::from_grants([
+        Grant::mcp(PrincipalLevel::Org, McpTarget::tool("files", "read")),
+        Grant::mcp(PrincipalLevel::Org, McpTarget::prompt("files", "summarise")),
+    ]);
+
+    // Act
+    let wrong_server_case = decide(
+        &grants,
+        &McpRequest::ToolsCall {
+            server: "Files".into(),
+            name: "read".into(),
+        },
+        &matcher(),
+    );
+    let wrong_tool_case = decide(
+        &grants,
+        &McpRequest::ToolsCall {
+            server: "files".into(),
+            name: "Read".into(),
+        },
+        &matcher(),
+    );
+    let wrong_prompt_case = decide(
+        &grants,
+        &McpRequest::PromptsGet {
+            server: "files".into(),
+            name: "Summarise".into(),
+        },
+        &matcher(),
+    );
+
+    // Assert
+    assert!(wrong_server_case.is_denied());
+    assert!(wrong_tool_case.is_denied());
+    assert!(wrong_prompt_case.is_denied());
+}
+
+#[test]
+fn mcp_target_is_valid_rejects_malformed_shapes_and_star_server_is_denied() {
+    // Arrange & Assert: McpTarget::is_valid
+    assert!(McpTarget::server_all("files").is_valid());
+    assert!(McpTarget::tool("files", "read").is_valid());
+    assert!(!McpTarget::server_all("*").is_valid());
+    assert!(!McpTarget::new("", TargetKind::Tool, "read").is_valid());
+    assert!(!McpTarget::new("files", TargetKind::Tool, "").is_valid());
+    assert!(!McpTarget::new("files", TargetKind::All, "read").is_valid());
+
+    // Act: even if a star-server grant is constructed directly, it cannot match.
+    let grants =
+        PrincipalGrants::from_grants([Grant::mcp(PrincipalLevel::Org, McpTarget::server_all("*"))]);
+    let decision = decide(
+        &grants,
+        &McpRequest::ToolsCall {
+            server: "*".into(),
+            name: "read".into(),
         },
         &matcher(),
     );

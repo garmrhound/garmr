@@ -5,6 +5,10 @@
 //! [`ResourceMatcher`] so allowlist semantics stay decoupled from URI parsing
 //! and normalisation.
 //!
+//! Server slugs, tool names and prompt names are compared case-sensitively
+//! (exact byte equality). Endpoints must never case-fold server slugs, tool
+//! names or prompt names before calling [`decide`] or the list filters.
+//!
 //! # Shape for milestone 6a
 //!
 //! ADR 0009 section 5 requires one allowlist data model shared between LLM
@@ -13,17 +17,22 @@
 //! - [`Target`] is `#[non_exhaustive]` and currently holds [`Target::Mcp`];
 //!   milestone 6a adds a `Model(...)` variant without introducing a second
 //!   allowlist system.
+//! - Bucketing and missing-ceiling behaviour belong to each target family's
+//!   scope rather than to the evaluator: MCP servers deny by default when
+//!   [`PrincipalLevel::Org`] has no entry, whereas milestone 6a's model scope
+//!   can allow all when no org allowlist exists while reusing the same
+//!   evaluator.
 //! - [`PrincipalLevel`] is `#[non_exhaustive]` and currently holds
 //!   [`PrincipalLevel::Org`], [`PrincipalLevel::Team`],
 //!   [`PrincipalLevel::Member`] and [`PrincipalLevel::Key`]. Every level is
 //!   evaluated as the union of its own entries, and levels with at least one
-//!   entry for the server are intersected under the `Org` ceiling. Milestone
-//!   6a adds `IdpGroup` (all of a caller's groups unioned into that one level)
-//!   and `Agent` without changing the evaluation algorithm.
+//!   entry in the target's scope are intersected. Milestone 6a adds `IdpGroup`
+//!   (all of a caller's groups unioned into that one level) and `Agent` without
+//!   changing the evaluation algorithm.
 //! - [`PrincipalChain`] evaluates the intersection across a person and every
 //!   verified agent in an RFC 8693 `act` delegation chain (ADR 0009 section 3).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 #[cfg(test)]
 #[path = "grants_tests.rs"]
@@ -80,6 +89,8 @@ impl TargetKind {
 /// - Otherwise `name` is an exact tool or prompt name, or (for `Resource`) an
 ///   exact normalised URI or `/`-ended normalised prefix matched through
 ///   [`ResourceMatcher`].
+///
+/// Server slugs, tool names and prompt names are compared case-sensitively.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct McpTarget {
     pub server: String,
@@ -89,6 +100,12 @@ pub struct McpTarget {
 
 impl McpTarget {
     /// Constructs a target from its parts.
+    ///
+    /// Malformed targets (such as server `"*"`, empty server or name, or
+    /// `TargetKind::All` with a name other than `"*"`) never match at
+    /// evaluation time and silently narrow a server to nothing at lower levels;
+    /// callers accepting grants from seed files or the admin API must validate
+    /// them with [`Self::is_valid`] at ingress.
     #[must_use]
     pub fn new(server: impl Into<String>, kind: TargetKind, name: impl Into<String>) -> Self {
         Self {
@@ -96,6 +113,17 @@ impl McpTarget {
             kind,
             name: name.into(),
         }
+    }
+
+    /// Returns `true` when this target is well-formed for storage and
+    /// evaluation: non-empty server slug other than `"*"`, non-empty name, and
+    /// `name == "*"` whenever `kind == TargetKind::All`.
+    #[must_use]
+    pub fn is_valid(&self) -> bool {
+        !self.server.is_empty()
+            && self.server != "*"
+            && !self.name.is_empty()
+            && (self.kind != TargetKind::All || self.name == "*")
     }
 
     /// Wildcard covering every kind and name on `server` (`server:*`).
@@ -338,15 +366,29 @@ impl PrincipalChain {
 }
 
 /// Matches a resource grant (exact normalised URI or `/`-ended normalised
-/// prefix) against a requested URI or a resource template.
+/// prefix) against a requested URI or a resource template, and checks whether a
+/// requested URI or template is admissible.
 ///
 /// Implemented by the URI module (`src/mcp/uri.rs`) using RFC 3986
 /// normalisation and traversal refusals; stubbed in unit tests so allowlist
 /// evaluation can be tested independently.
 ///
-/// Callers are expected to reject malformed or traversal URIs before
-/// authorising against wildcard grants (`resource:*` or `server:*`).
+/// The evaluator calls [`Self::is_admissible_uri`] and
+/// [`Self::is_admissible_template`] on every resource and template check —
+/// including wildcard grants (`resource:*` and `server:*`) — so ADR 0009
+/// section 3's dot-segment, encoded-slash and double-encoding refusals cannot
+/// be bypassed by wildcards.
 pub trait ResourceMatcher {
+    /// Returns `true` if `uri` is a well-formed, admissible resource URI
+    /// (passes RFC 3986 parsing and contains no dot segments, encoded slashes
+    /// or double-encoding).
+    fn is_admissible_uri(&self, uri: &str) -> bool;
+
+    /// Returns `true` if `template` is a well-formed, admissible URI template
+    /// (its literal segments contain no dot segments, encoded slashes or
+    /// double-encoding).
+    fn is_admissible_template(&self, template: &str) -> bool;
+
     /// Returns `true` if `grant` allows reading `uri`.
     fn matches(&self, grant: &str, uri: &str) -> bool;
 
@@ -430,13 +472,23 @@ impl McpRequest {
     }
 }
 
+/// A grant that satisfied an allowed decision, paired with the 0-based index of
+/// the principal in the [`PrincipalChain`] it came from (`0` for
+/// single-principal [`decide`]).
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct MatchedGrant {
+    pub principal_index: usize,
+    pub grant: Grant,
+}
+
 /// Result of evaluating an MCP request against a principal's grants or a
 /// delegation chain.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Decision {
     Allowed {
-        /// The grants that satisfied the request, for decision records.
-        matched_grants: Vec<Grant>,
+        /// The grants that satisfied the request, with each grant's principal
+        /// index in the chain, for decision records.
+        matched_grants: Vec<MatchedGrant>,
     },
     Denied {
         /// Always [`MCP_NOT_ALLOWED`] (`"mcp_not_allowed"`).
@@ -533,19 +585,71 @@ pub fn filter_prompts<T>(
     filter_prompts_for(std::iter::once(grants), server, items, name_of)
 }
 
-type LevelBucket<'a> = Vec<(&'a Grant, &'a McpTarget)>;
+/// The bucket key and missing-ceiling policy for a target family.
+///
+/// Milestone 6a adds a `Models` scope returning [`CeilingAbsent::AllowAll`] so
+/// `Target::Model` reuses [`active_levels`] and [`evaluate_target`] without
+/// introducing a second evaluator.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TargetScope<'a> {
+    McpServer(&'a str),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CeilingAbsent {
+    /// An org with no entry in this scope denies everything (MCP).
+    DenyAll,
+    /// An org with no entry in this scope imposes no org ceiling (milestone 6a
+    /// models: existing deployments allow all models when no allowlist exists).
+    #[allow(dead_code)]
+    AllowAll,
+}
+
+impl TargetScope<'_> {
+    const fn ceiling_absent_means(self) -> CeilingAbsent {
+        match self {
+            Self::McpServer(_) => CeilingAbsent::DenyAll,
+        }
+    }
+
+    fn is_valid(self) -> bool {
+        match self {
+            Self::McpServer(server) => !server.is_empty() && server != "*",
+        }
+    }
+}
+
+impl Target {
+    fn scope(&self) -> TargetScope<'_> {
+        match self {
+            Self::Mcp(mcp) => TargetScope::McpServer(&mcp.server),
+        }
+    }
+}
+
+struct LevelBucket<'a> {
+    principal_index: usize,
+    grants: Vec<&'a Grant>,
+}
 
 #[derive(Clone, Copy)]
 enum CheckTarget<'a> {
     Tool(&'a str),
     Resource(&'a str),
-    ResourceTemplate(&'a str),
     Prompt(&'a str),
 }
 
 struct NeverMatchResources;
 
 impl ResourceMatcher for NeverMatchResources {
+    fn is_admissible_uri(&self, _uri: &str) -> bool {
+        false
+    }
+
+    fn is_admissible_template(&self, _template: &str) -> bool {
+        false
+    }
+
     fn matches(&self, _grant: &str, _uri: &str) -> bool {
         false
     }
@@ -556,35 +660,45 @@ impl ResourceMatcher for NeverMatchResources {
 }
 
 fn active_levels_for_principal<'a>(
+    principal_index: usize,
     principal: &'a PrincipalGrants,
-    server: &str,
+    scope: TargetScope<'_>,
 ) -> Option<Vec<LevelBucket<'a>>> {
-    let mut by_level: BTreeMap<PrincipalLevel, LevelBucket<'a>> = BTreeMap::new();
+    let mut by_level: BTreeMap<PrincipalLevel, Vec<&'a Grant>> = BTreeMap::new();
     for grant in &principal.entries {
-        if let Target::Mcp(ref mcp) = grant.target
-            && mcp.server == server
-        {
-            by_level.entry(grant.level).or_default().push((grant, mcp));
+        if grant.target.scope() == scope {
+            by_level.entry(grant.level).or_default().push(grant);
         }
     }
     if !by_level.contains_key(&PrincipalLevel::Org) {
-        return None;
+        match scope.ceiling_absent_means() {
+            CeilingAbsent::DenyAll => return None,
+            CeilingAbsent::AllowAll => {}
+        }
     }
-    Some(by_level.into_values().collect())
+    Some(
+        by_level
+            .into_values()
+            .map(|grants| LevelBucket {
+                principal_index,
+                grants,
+            })
+            .collect(),
+    )
 }
 
 fn active_levels<'a>(
     principals: impl IntoIterator<Item = &'a PrincipalGrants>,
-    server: &str,
+    scope: TargetScope<'_>,
 ) -> Option<Vec<LevelBucket<'a>>> {
-    if server.is_empty() {
+    if !scope.is_valid() {
         return None;
     }
     let mut count = 0usize;
     let mut all_levels = Vec::new();
-    for principal in principals {
+    for (principal_index, principal) in principals.into_iter().enumerate() {
         count += 1;
-        let levels = active_levels_for_principal(principal, server)?;
+        let levels = active_levels_for_principal(principal_index, principal, scope)?;
         all_levels.extend(levels);
     }
     if count == 0 {
@@ -593,38 +707,48 @@ fn active_levels<'a>(
     Some(all_levels)
 }
 
-fn is_wildcard_for_kind(mcp: &McpTarget, kind: TargetKind) -> bool {
-    (mcp.kind == TargetKind::All && mcp.name == "*") || (mcp.kind == kind && mcp.name == "*")
+fn is_server_wildcard(target: &Target) -> bool {
+    match target {
+        Target::Mcp(mcp) => mcp.kind == TargetKind::All && mcp.name == "*",
+    }
 }
 
-fn target_matches(mcp: &McpTarget, check: CheckTarget<'_>, matcher: &dyn ResourceMatcher) -> bool {
-    let empty_input = match check {
-        CheckTarget::Tool(s)
-        | CheckTarget::Resource(s)
-        | CheckTarget::ResourceTemplate(s)
-        | CheckTarget::Prompt(s) => s.is_empty(),
+fn is_wildcard_for_kind(target: &Target, kind: TargetKind) -> bool {
+    match target {
+        Target::Mcp(mcp) => {
+            (mcp.kind == TargetKind::All && mcp.name == "*")
+                || (mcp.kind == kind && mcp.name == "*")
+        }
+    }
+}
+
+fn target_matches(target: &Target, check: CheckTarget<'_>, matcher: &dyn ResourceMatcher) -> bool {
+    let admissible = match check {
+        CheckTarget::Tool(s) | CheckTarget::Prompt(s) => !s.is_empty(),
+        CheckTarget::Resource(uri) => !uri.is_empty() && matcher.is_admissible_uri(uri),
     };
-    if empty_input {
+    if !admissible {
         return false;
     }
 
-    if mcp.kind == TargetKind::All {
-        return mcp.name == "*";
-    }
+    match target {
+        Target::Mcp(mcp) => {
+            if mcp.kind == TargetKind::All {
+                return mcp.name == "*";
+            }
 
-    match check {
-        CheckTarget::Tool(name) => {
-            mcp.kind == TargetKind::Tool && (mcp.name == "*" || mcp.name == name)
-        }
-        CheckTarget::Prompt(name) => {
-            mcp.kind == TargetKind::Prompt && (mcp.name == "*" || mcp.name == name)
-        }
-        CheckTarget::Resource(uri) => {
-            mcp.kind == TargetKind::Resource && (mcp.name == "*" || matcher.matches(&mcp.name, uri))
-        }
-        CheckTarget::ResourceTemplate(template) => {
-            mcp.kind == TargetKind::Resource
-                && (mcp.name == "*" || matcher.matches_template(&mcp.name, template))
+            match check {
+                CheckTarget::Tool(name) => {
+                    mcp.kind == TargetKind::Tool && (mcp.name == "*" || mcp.name == name)
+                }
+                CheckTarget::Prompt(name) => {
+                    mcp.kind == TargetKind::Prompt && (mcp.name == "*" || mcp.name == name)
+                }
+                CheckTarget::Resource(uri) => {
+                    mcp.kind == TargetKind::Resource
+                        && (mcp.name == "*" || matcher.matches(&mcp.name, uri))
+                }
+            }
         }
     }
 }
@@ -633,13 +757,16 @@ fn evaluate_target(
     levels: &[LevelBucket<'_>],
     check: CheckTarget<'_>,
     matcher: &dyn ResourceMatcher,
-) -> Option<Vec<Grant>> {
+) -> Option<Vec<MatchedGrant>> {
     let mut matched = Vec::new();
     for bucket in levels {
         let mut bucket_matched = false;
-        for (grant, mcp) in bucket {
-            if target_matches(mcp, check, matcher) {
-                matched.push((*grant).clone());
+        for grant in &bucket.grants {
+            if target_matches(&grant.target, check, matcher) {
+                matched.push(MatchedGrant {
+                    principal_index: bucket.principal_index,
+                    grant: (*grant).clone(),
+                });
                 bucket_matched = true;
             }
         }
@@ -650,30 +777,104 @@ fn evaluate_target(
     Some(matched)
 }
 
+fn find_all_matching_buckets(
+    levels: &[LevelBucket<'_>],
+    predicate: impl Fn(&Target) -> bool,
+) -> Option<Vec<MatchedGrant>> {
+    let mut matched = Vec::new();
+    for bucket in levels {
+        let mut bucket_matched = false;
+        for grant in &bucket.grants {
+            if predicate(&grant.target) {
+                matched.push(MatchedGrant {
+                    principal_index: bucket.principal_index,
+                    grant: (*grant).clone(),
+                });
+                bucket_matched = true;
+            }
+        }
+        if !bucket_matched {
+            return None;
+        }
+    }
+    Some(matched)
+}
+
+enum EffectiveResources<'a> {
+    /// Every active level holds `server:*` or `resource:*`.
+    AllWildcard(Vec<MatchedGrant>),
+    /// Concrete resource grant strings allowed by every active level, paired
+    /// with the grants that satisfied them.
+    Concrete(Vec<(&'a str, Vec<MatchedGrant>)>),
+}
+
+/// Computes the effective resource grants across `levels`.
+///
+/// Used for both `completion/complete` on a `ResourceTemplate` and
+/// `filter_resource_templates` so that a template is allowed only when some
+/// single effective grant (allowed by every active level) can be expanded by
+/// the template — never when distinct levels match the template through
+/// disjoint grants.
+fn effective_resources<'a>(
+    levels: &[LevelBucket<'a>],
+    matcher: &dyn ResourceMatcher,
+) -> EffectiveResources<'a> {
+    if let Some(wildcard_matched) =
+        find_all_matching_buckets(levels, |t| is_wildcard_for_kind(t, TargetKind::Resource))
+    {
+        return EffectiveResources::AllWildcard(wildcard_matched);
+    }
+
+    let mut seen: BTreeSet<&'a str> = BTreeSet::new();
+    let mut effective = Vec::new();
+    for bucket in levels {
+        for grant in &bucket.grants {
+            let Target::Mcp(ref mcp) = grant.target;
+            if mcp.kind != TargetKind::Resource
+                || mcp.name == "*"
+                || mcp.name.is_empty()
+                || !seen.insert(mcp.name.as_str())
+            {
+                continue;
+            }
+            if let Some(matched) =
+                evaluate_target(levels, CheckTarget::Resource(&mcp.name), matcher)
+            {
+                effective.push((mcp.name.as_str(), matched));
+            }
+        }
+    }
+    EffectiveResources::Concrete(effective)
+}
+
+fn evaluate_resource_template(
+    effective: &EffectiveResources<'_>,
+    template: &str,
+    matcher: &dyn ResourceMatcher,
+) -> Option<Vec<MatchedGrant>> {
+    if template.is_empty() || !matcher.is_admissible_template(template) {
+        return None;
+    }
+    match effective {
+        EffectiveResources::AllWildcard(matched) => Some(matched.clone()),
+        EffectiveResources::Concrete(grants) => grants
+            .iter()
+            .find(|(uri_or_prefix, _)| matcher.matches_template(uri_or_prefix, template))
+            .map(|(_, matched)| matched.clone()),
+    }
+}
+
 /// Checks whether at least one concrete target of `kind` is allowed by every
 /// active level in `levels`.
 fn find_effective_grant_for_kind(
     levels: &[LevelBucket<'_>],
     kind: TargetKind,
     matcher: &dyn ResourceMatcher,
-) -> Option<Vec<Grant>> {
+) -> Option<Vec<MatchedGrant>> {
     // Fast path: every active level holds a wildcard for `kind`.
-    let mut wildcard_matched = Vec::new();
-    let mut all_wildcard = true;
-    for bucket in levels {
-        let mut bucket_has_wildcard = false;
-        for (grant, mcp) in bucket {
-            if is_wildcard_for_kind(mcp, kind) {
-                wildcard_matched.push((*grant).clone());
-                bucket_has_wildcard = true;
-            }
-        }
-        if !bucket_has_wildcard {
-            all_wildcard = false;
-            break;
-        }
-    }
-    if all_wildcard {
+    if let Some(wildcard_matched) =
+        find_all_matching_buckets(levels, |t| is_wildcard_for_kind(t, kind))
+    {
         return Some(wildcard_matched);
     }
 
@@ -682,7 +883,8 @@ fn find_effective_grant_for_kind(
     // ordered along any matching URI, a non-empty intersection exists iff at
     // least one concrete grant string in some level is allowed by every level.
     for bucket in levels {
-        for (_, mcp) in bucket {
+        for grant in &bucket.grants {
+            let Target::Mcp(ref mcp) = grant.target;
             if mcp.kind != kind || mcp.name == "*" || mcp.name.is_empty() {
                 continue;
             }
@@ -703,7 +905,13 @@ fn find_effective_grant_for_kind(
 fn find_any_effective_grant(
     levels: &[LevelBucket<'_>],
     matcher: &dyn ResourceMatcher,
-) -> Option<Vec<Grant>> {
+) -> Option<Vec<MatchedGrant>> {
+    // Prefer `server:*` when every active level holds it, so decision records
+    // for `server/discover` and list methods name the server wildcard that
+    // covered the server rather than an arbitrary first kind.
+    if let Some(server_wildcards) = find_all_matching_buckets(levels, is_server_wildcard) {
+        return Some(server_wildcards);
+    }
     for kind in [TargetKind::Tool, TargetKind::Resource, TargetKind::Prompt] {
         if let Some(matched) = find_effective_grant_for_kind(levels, kind, matcher) {
             return Some(matched);
@@ -739,7 +947,7 @@ fn decide_for<'a>(
     }
 
     let server = request.server();
-    let Some(levels) = active_levels(principals, server) else {
+    let Some(levels) = active_levels(principals, TargetScope::McpServer(server)) else {
         return deny_for_request(request);
     };
 
@@ -761,11 +969,8 @@ fn decide_for<'a>(
                 evaluate_target(&levels, CheckTarget::Resource(uri), matcher)
             }
             CompletionTarget::ResourceTemplate(template) => {
-                if find_effective_grant_for_kind(&levels, TargetKind::Resource, matcher).is_none() {
-                    None
-                } else {
-                    evaluate_target(&levels, CheckTarget::ResourceTemplate(template), matcher)
-                }
+                let effective = effective_resources(&levels, matcher);
+                evaluate_resource_template(&effective, template, matcher)
             }
         },
         McpRequest::ServerDiscover { .. }
@@ -820,7 +1025,7 @@ fn filter_tools_for<'a, T>(
     items: impl IntoIterator<Item = T>,
     name_of: impl Fn(&T) -> &str,
 ) -> Vec<T> {
-    let Some(levels) = active_levels(principals, server) else {
+    let Some(levels) = active_levels(principals, TargetScope::McpServer(server)) else {
         return Vec::new();
     };
     items
@@ -843,7 +1048,7 @@ fn filter_resources_for<'a, T>(
     uri_of: impl Fn(&T) -> &str,
     matcher: &dyn ResourceMatcher,
 ) -> Vec<T> {
-    let Some(levels) = active_levels(principals, server) else {
+    let Some(levels) = active_levels(principals, TargetScope::McpServer(server)) else {
         return Vec::new();
     };
     items
@@ -861,22 +1066,13 @@ fn filter_resource_templates_for<'a, T>(
     template_of: impl Fn(&T) -> &str,
     matcher: &dyn ResourceMatcher,
 ) -> Vec<T> {
-    let Some(levels) = active_levels(principals, server) else {
+    let Some(levels) = active_levels(principals, TargetScope::McpServer(server)) else {
         return Vec::new();
     };
-    if find_effective_grant_for_kind(&levels, TargetKind::Resource, matcher).is_none() {
-        return Vec::new();
-    }
+    let effective = effective_resources(&levels, matcher);
     items
         .into_iter()
-        .filter(|item| {
-            evaluate_target(
-                &levels,
-                CheckTarget::ResourceTemplate(template_of(item)),
-                matcher,
-            )
-            .is_some()
-        })
+        .filter(|item| evaluate_resource_template(&effective, template_of(item), matcher).is_some())
         .collect()
 }
 
@@ -886,7 +1082,7 @@ fn filter_prompts_for<'a, T>(
     items: impl IntoIterator<Item = T>,
     name_of: impl Fn(&T) -> &str,
 ) -> Vec<T> {
-    let Some(levels) = active_levels(principals, server) else {
+    let Some(levels) = active_levels(principals, TargetScope::McpServer(server)) else {
         return Vec::new();
     };
     items
