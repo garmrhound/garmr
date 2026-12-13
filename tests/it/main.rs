@@ -23,6 +23,7 @@ mod budget_admission;
 mod budget_headers;
 mod budget_pg;
 mod build_stamp;
+mod callout_contract;
 mod chat_alias;
 mod chat_completions;
 mod chat_metrics;

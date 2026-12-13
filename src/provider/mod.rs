@@ -19,7 +19,7 @@ use serde::Deserialize;
 
 pub use registry::{Candidate, Provider, Providers, ProvidersError, Routed};
 pub(crate) use upstream::has_query_or_fragment;
-pub use upstream::{Upstream, UpstreamInitError, is_cleartext_remote};
+pub use upstream::{Upstream, UpstreamInitError, is_cleartext_remote, is_loopback};
 
 use crate::{config::Secret, model_name::NameMatch};
 
