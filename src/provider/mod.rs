@@ -9,7 +9,7 @@
 
 pub mod anthropic;
 mod headers;
-mod json;
+pub(crate) mod json;
 pub mod openai;
 mod registry;
 mod sse;
