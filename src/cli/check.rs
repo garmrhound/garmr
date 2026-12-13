@@ -48,6 +48,27 @@ pub struct CheckReport {
     pub providers: Vec<ProviderRow>,
     pub routes: Vec<RouteRow>,
     pub warnings: Vec<String>,
+    /// About how many open files the caps could need
+    /// ([`open_files_at_caps`]); [`run`] compares it with this process's
+    /// soft limit, which `check` itself never reads, so its report doesn't
+    /// depend on the shell it runs in. Not printed.
+    pub open_files_at_caps: u64,
+}
+
+/// About how many open files `config`'s listeners, provider connections and
+/// Postgres pools could need at their caps ([`crate::accept::open_files_at_caps`]):
+/// what `garmr check` and startup compare with the soft `RLIMIT_NOFILE`.
+#[must_use]
+pub fn open_files_at_caps(config: &Config) -> u64 {
+    let other_listeners = if config.single_port {
+        0
+    } else {
+        u64::from(config.admin.is_some()) + u64::from(config.metrics.is_some())
+    };
+    let database = config.database().map_or(0, |database| {
+        crate::store::connections_at_most(database.max_connections, config.admin.is_some())
+    });
+    crate::accept::open_files_at_caps(&config.listener_limits, other_listeners, database)
 }
 
 /// One provider: never its URL or key.
@@ -143,6 +164,7 @@ pub fn check(
         providers: providers.iter().map(provider_row).collect(),
         routes: routes(&providers),
         warnings,
+        open_files_at_caps: open_files_at_caps(&loaded),
     })
 }
 
@@ -450,7 +472,13 @@ fn indent(text: &str) -> String {
 /// and exit 1.
 pub fn run(config: Option<&Path>) -> ExitCode {
     match check(config, |name| std::env::var(name).ok(), probe_default_file) {
-        Ok(report) => crate::cli::print_stdout(&report.to_string()),
+        Ok(mut report) => {
+            report.warnings.extend(crate::accept::open_files_warning(
+                report.open_files_at_caps,
+                crate::accept::soft_open_file_limit(),
+            ));
+            crate::cli::print_stdout(&report.to_string())
+        }
         Err(error) => {
             eprintln!("garmr check: {error:#}");
             ExitCode::FAILURE

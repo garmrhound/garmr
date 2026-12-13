@@ -73,6 +73,63 @@ pub const BODY_DEADLINE: Duration = Duration::from_secs(60);
 /// doesn't spin.
 const ACCEPT_ERROR_PAUSE: Duration = Duration::from_secs(1);
 
+/// Open files a gateway needs besides its sockets: standard streams, the
+/// runtime's event queue, the resolver, config and secret files, logs.
+/// Generous, since the count it pads is an estimate.
+pub const OTHER_OPEN_FILES: u64 = 64;
+
+/// About how many open files the process needs with every listener at its
+/// cap: per gateway connection two (the client's socket and, while its
+/// request is sent, the provider's), per admin or metrics connection one,
+/// each listening socket, `database_connections` (the most the store opens,
+/// [`crate::store::connections_at_most`]), and [`OTHER_OPEN_FILES`].
+/// `other_listeners`: the admin and metrics listeners of their own (none in
+/// single-port mode, where they share the gateway's cap).
+#[must_use]
+pub fn open_files_at_caps(limits: &Limits, other_listeners: u64, database_connections: u32) -> u64 {
+    let cap = u64::try_from(limits.max_connections.max(1)).unwrap_or(u64::MAX);
+    cap.saturating_mul(other_listeners.saturating_add(2))
+        .saturating_add(other_listeners.saturating_add(1))
+        .saturating_add(u64::from(database_connections))
+        .saturating_add(OTHER_OPEN_FILES)
+}
+
+/// This process's soft limit on open files (`RLIMIT_NOFILE`), read from
+/// `/proc/self/limits`; `None` where there is no such file (not Linux), it
+/// can't be read, or the limit is unlimited.
+#[must_use]
+pub fn soft_open_file_limit() -> Option<u64> {
+    std::fs::read_to_string("/proc/self/limits")
+        .ok()
+        .and_then(|limits| soft_open_files(&limits))
+}
+
+/// The soft limit in `/proc/<pid>/limits`' "Max open files" row.
+fn soft_open_files(limits: &str) -> Option<u64> {
+    let row = limits
+        .lines()
+        .find(|line| line.starts_with("Max open files"))?;
+    row.split_whitespace().nth(3)?.parse().ok()
+}
+
+/// The warning `garmr check` and startup give when the caps could need
+/// more open files than the soft limit allows; `None` when they fit or the
+/// limit is unknown. Past the limit, accepting fails (`EMFILE`, logged once
+/// a second) and so do new provider and database connections.
+#[must_use]
+pub fn open_files_warning(needed: u64, soft_limit: Option<u64>) -> Option<String> {
+    let soft_limit = soft_limit?;
+    (needed > soft_limit).then(|| {
+        format!(
+            "at their connection caps the listeners, provider connections and Postgres pools \
+             may need about {needed} open files, above this process's soft limit of \
+             {soft_limit} (RLIMIT_NOFILE): past it new connections fail; raise the limit \
+             (ulimit -n, LimitNOFILE= under systemd, --ulimit nofile= in Docker) or lower \
+             server.max_connections"
+        )
+    })
+}
+
 /// One listener's limits.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Limits {
@@ -647,6 +704,62 @@ mod tests {
             matches!(dropped.try_recv(), Ok(())),
             "the request's future was dropped before serve returned"
         );
+    }
+
+    #[test]
+    fn the_open_files_at_the_caps_count_two_per_gateway_connection() {
+        // Arrange
+        let limits = limits(HEADER_READ_TIMEOUT, 512);
+
+        // Act
+        let gateway_only = open_files_at_caps(&limits, 0, 0);
+        let with_both = open_files_at_caps(&limits, 2, 30);
+
+        // Assert
+        assert_eq!(gateway_only, 2 * 512 + 1 + OTHER_OPEN_FILES);
+        assert_eq!(with_both, 4 * 512 + 3 + 30 + OTHER_OPEN_FILES);
+    }
+
+    #[test]
+    fn the_soft_open_file_limit_is_read_from_the_limits_table() {
+        // Arrange
+        let table = "Limit                     Soft Limit           Hard Limit           Units     \n\
+                     Max processes             63704                63704                processes \n\
+                     Max open files            1024                 524288               files     \n";
+        let unlimited =
+            "Max open files            unlimited            unlimited            files     \n";
+
+        // Act / Assert
+        assert_eq!(soft_open_files(table), Some(1024));
+        assert_eq!(soft_open_files(unlimited), None);
+        assert_eq!(soft_open_files("no such row"), None);
+    }
+
+    #[test]
+    fn the_default_caps_warn_under_a_soft_limit_of_1024_only() {
+        // Arrange: the defaults, durable with admin and metrics listeners of
+        // their own and the default database pool of 16.
+        let needed = open_files_at_caps(
+            &Limits::default(),
+            2,
+            crate::store::connections_at_most(16, true),
+        );
+
+        // Act
+        let at_1024 = open_files_warning(needed, Some(1024));
+        let at_a_million = open_files_warning(needed, Some(1_048_576));
+        let unknown = open_files_warning(needed, None);
+
+        // Assert
+        let warning = at_1024.expect("the defaults exceed 1024");
+        assert!(
+            warning.contains(&format!("about {needed} open files")),
+            "{warning}"
+        );
+        assert!(warning.contains("soft limit of 1024"), "{warning}");
+        assert!(warning.contains("server.max_connections"), "{warning}");
+        assert_eq!(at_a_million, None);
+        assert_eq!(unknown, None);
     }
 
     #[test]

@@ -31,7 +31,7 @@ Decided: PRD, Order of work, ruling 1 (PR #76, 2026-12-12), and the 13 December 
 
 From the parts 1 to 3 review (2026-12-13):
 
-- LOW: `server.max_connections` is checked against 65,536, not the process's file-descriptor limit; warn in `garmr check` and at startup when three listeners' caps plus the Postgres pools exceed the soft `RLIMIT_NOFILE`. Not blocking.
+- LOW, done (branch `m05a-accept-loop-fd-limit`): `garmr check` and startup warn when the caps could need more open files than the soft `RLIMIT_NOFILE` (`accept::open_files_at_caps`: two per gateway connection, client and provider; one per admin or metrics connection on a listener of its own; the store's connections, `store::connections_at_most`; and `accept::OTHER_OPEN_FILES`, 64), read from `/proc/self/limits` (Linux only; unknown or unlimited is no warning). `check` itself only counts (`CheckReport::open_files_at_caps`), so its report never depends on the shell; `run` and `main` compare. The defaults with both listeners of their own come to about 2,100, so a soft limit of 1,024 warns. `docs/operations.md`, "Mind the open-file limit".
 - LOW: a `408` from the body deadline is not tested for exactly one usage record (`tests/it/body_deadline.rs` drops the sink), and nothing runs the body deadline through `accept::serve` with hyper's `Incoming`. Add both before the PR opens if a run has room; otherwise milestone 7.
 - LOW: the admission task is a detached `tokio::spawn` that owns the recorder; a request still in admission at the drain limit can record after the flush starts (up to the commit wait plus the lookup). Pre-existing; record-after-flush is logged for replay, not lost silently.
 - LOW: the accept-error log is not throttled during a sustained `EMFILE` (one line a second).

@@ -135,6 +135,12 @@ async fn run() -> anyhow::Result<()> {
     );
     log_providers(&providers);
     log_prices(&providers);
+    if let Some(warning) = garmr::accept::open_files_warning(
+        cli::check::open_files_at_caps(&config),
+        garmr::accept::soft_open_file_limit(),
+    ) {
+        tracing::warn!("{warning}");
+    }
     match &config.store {
         StoreConfig::Durable(database) => run_durable(&config, database, providers).await,
         StoreConfig::Ephemeral => run_ephemeral(&config, providers).await,
