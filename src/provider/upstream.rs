@@ -118,13 +118,19 @@ pub(crate) fn has_query_or_fragment(url: &Url) -> bool {
 /// another machine.
 #[must_use]
 pub fn is_cleartext_remote(url: &Url) -> bool {
-    let is_loopback = match url.host() {
+    url.scheme() == "http" && !is_loopback(url)
+}
+
+/// True when `url`'s host is `localhost` or a loopback IP: traffic to it
+/// never leaves the machine.
+#[must_use]
+pub fn is_loopback(url: &Url) -> bool {
+    match url.host() {
         Some(Host::Domain(domain)) => domain.eq_ignore_ascii_case("localhost"),
         Some(Host::Ipv4(ip)) => ip.is_loopback(),
         Some(Host::Ipv6(ip)) => ip.is_loopback(),
         None => false,
-    };
-    url.scheme() == "http" && !is_loopback
+    }
 }
 
 #[cfg(test)]

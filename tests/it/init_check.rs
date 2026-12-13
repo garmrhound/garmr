@@ -373,6 +373,122 @@ fn with_block_uncommented_in(source: &str) -> String {
         .join("\n")
 }
 
+/// Two callouts: one signed and remote, one unsigned beyond loopback with
+/// the opt-out. The URLs and the secret are recognisable, so the tests can
+/// show none of them is printed.
+const CALLOUTS: &str = r#"
+[[extensions]]
+name = "office-hours"
+slot = "policy"
+url = "https://policy.recognisable-host.example/tenant-token/check"
+timeout_ms = 50
+data_classification = "identity"
+capabilities = ["read_identity"]
+signing_secret_env = "OFFICE_HOURS_SIGNING_SECRET"
+
+[[extensions]]
+name = "model-ban"
+slot = "policy"
+url = "https://ban.recognisable-host.example/check"
+timeout_ms = 20
+on_failure = "skip"
+allow_unauthenticated = true
+"#;
+const SIGNING_SECRET: &str = "callout-signing-secret-0123456789abcdef";
+
+fn callout_env() -> [(&'static str, &'static str); 3] {
+    [
+        (ANTHROPIC_API_KEY_ENV, ANTHROPIC_KEY),
+        ("OFFICE_HOURS_SIGNING_SECRET", SIGNING_SECRET),
+        ("GARMR_ALLOW_EPHEMERAL", "1"),
+    ]
+}
+
+#[test]
+fn check_lists_each_callout_and_warns_about_an_unauthenticated_one_and_that_serve_refuses() {
+    // Arrange
+    let dir = scratch();
+    std::fs::write(dir.join("garmr.toml"), CALLOUTS).unwrap();
+
+    // Act
+    let output = garmr(&dir, &["check", "--config", "garmr.toml"], &callout_env());
+
+    // Assert
+    let report = text(&output.stdout);
+    assert!(output.status.success(), "{}", text(&output.stderr));
+    assert!(report.contains("\ncallouts\n"), "{report}");
+    let office = report
+        .lines()
+        .find(|line| line.trim_start().starts_with("office-hours"))
+        .unwrap_or_else(|| panic!("{report}"));
+    for column in [
+        "policy",
+        "identity",
+        "read_identity",
+        "deny",
+        "50 ms",
+        "signed",
+    ] {
+        assert!(office.contains(column), "{column}: {office}");
+    }
+    assert!(
+        report.contains(
+            "callout model-ban is beyond loopback and neither signs its calls nor presents a \
+             client certificate (allow_unauthenticated is set): anyone who can reach it can make \
+             calls that look like Garmr's"
+        ),
+        "{report}"
+    );
+    assert!(
+        report.contains("this check passes, but serve will not start with these callouts"),
+        "{report}"
+    );
+    assert!(report.contains("not called yet"), "{report}");
+    for part in ["recognisable-host", "tenant-token", SIGNING_SECRET] {
+        assert!(!report.contains(part), "{part}: {report}");
+    }
+}
+
+#[test]
+fn serve_refuses_to_start_with_callouts_until_the_policy_slot_is_wired() {
+    // Arrange
+    let dir = scratch();
+    std::fs::write(dir.join("garmr.toml"), CALLOUTS).unwrap();
+    let mut env = callout_env().to_vec();
+    env.push(("GARMR_CONFIG", "garmr.toml"));
+    env.push(("GARMR_LISTEN_ADDR", "127.0.0.1:0"));
+
+    // Act: a gateway that started would never exit, so bound the wait.
+    let mut child = Command::new(env!("CARGO_BIN_EXE_garmr"))
+        .arg("serve")
+        .current_dir(&dir)
+        .env_clear()
+        .envs(coverage::llvm_profile_file())
+        .envs(env.iter().copied())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+    while child.try_wait().unwrap().is_none() {
+        if std::time::Instant::now() > deadline {
+            child.kill().unwrap();
+            panic!("serve started with [[extensions]] instead of refusing");
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    let output = child.wait_with_output().unwrap();
+
+    // Assert
+    let logs = format!("{}{}", text(&output.stdout), text(&output.stderr));
+    assert!(!output.status.success(), "{logs}");
+    assert!(logs.contains("not called yet"), "{logs}");
+    assert!(!logs.contains("listening on"), "{logs}");
+    for part in ["recognisable-host", "tenant-token", SIGNING_SECRET] {
+        assert!(!logs.contains(part), "{part}: {logs}");
+    }
+}
+
 #[cfg(feature = "mcp")]
 #[test]
 fn check_lists_declared_mcp_servers_without_echoing_urls_or_secrets() {

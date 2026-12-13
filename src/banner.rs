@@ -55,6 +55,9 @@ pub struct Banner {
     pub decisions: Option<DecisionStorage>,
     /// Every listener's limits ([`crate::accept::describe`]).
     pub limits: String,
+    /// Each callout's summary ([`crate::config::extensions::describe`]), in
+    /// the order it runs; no line when there are none.
+    pub callouts: Vec<String>,
 }
 
 impl Banner {
@@ -88,6 +91,9 @@ impl Banner {
             line("decisions", &decisions.describe());
         }
         line("limits", &self.limits);
+        if !self.callouts.is_empty() {
+            line("callouts", &self.callouts.join("; "));
+        }
         line("providers", &self.providers_line());
         line(self.keys_label(), &self.keys_line());
         if let Some(admin) = self.admin_addr {
@@ -178,7 +184,27 @@ mod tests {
             two_zone_strict: None,
             decisions: None,
             limits: "HTTP/1.1 only; headers within 10 s".to_owned(),
+            callouts: Vec::new(),
         }
+    }
+
+    #[test]
+    fn a_banner_lists_the_callouts_only_when_there_are_some() {
+        // Arrange
+        let none = banner(StoreMode::Durable, KeySource::Database { keys: 1 });
+        let mut two = none.clone();
+        two.callouts = vec!["a (policy)".to_owned(), "b (policy)".to_owned()];
+
+        // Act
+        let none = none.render();
+        let two = two.render();
+
+        // Assert
+        assert!(!none.contains("callouts"), "{none}");
+        assert!(
+            two.contains("  callouts   a (policy); b (policy)\n"),
+            "{two}"
+        );
     }
 
     #[test]

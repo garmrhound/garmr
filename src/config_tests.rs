@@ -284,27 +284,27 @@ fn keys_in_the_config_file_get_a_pointer_to_the_seed_file() {
 }
 
 #[test]
-fn extensions_in_the_config_file_are_refused_as_planned_for_milestone_5() {
+fn an_extension_in_a_slot_5c_does_not_open_is_refused_naming_its_milestone() {
     let source = config_toml(
-        "[[extensions]]\nslot = \"guardrail\"\nurl = \"http://10.0.0.7:9000/secret-path\"\n\
-         timeout_ms = 50\non_failure = \"deny\"\ncapabilities = [\"read_prompt\"]\n",
+        "[[extensions]]\nname = \"pii\"\nslot = \"guardrail\"\n\
+         url = \"https://10.0.0.7:9000/secret-path\"\ntimeout_ms = 50\n\
+         capabilities = [\"read_prompt\"]\n",
     );
 
     let message = assert_invalid(&source);
 
-    assert!(message.contains("[[extensions]]"), "{message}");
-    assert!(message.contains("milestone 5"), "{message}");
-    assert!(message.contains("docs/adr/0005"), "{message}");
+    assert!(message.contains("extensions[0] (pii)"), "{message}");
+    assert!(message.contains("milestone 10"), "{message}");
     assert!(!message.contains("secret-path"), "{message}");
 }
 
 #[test]
-fn an_empty_extensions_table_is_refused_too() {
+fn an_empty_extensions_list_configures_no_callouts() {
     let source = format!("extensions = []\n{}", config_toml(""));
 
-    let message = assert_invalid(&source);
+    let config = Config::parse(&source, env_with_secrets).unwrap();
 
-    assert!(message.contains("milestone 5"), "{message}");
+    assert!(config.extensions.is_empty());
 }
 
 #[test]
