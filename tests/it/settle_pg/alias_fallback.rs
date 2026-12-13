@@ -22,8 +22,9 @@ use sqlx::PgPool;
 use time::UtcDateTime;
 
 use super::{
-    ALICE_KEY, BATCHED, HOLD_FOR, completed, conn, count, fresh_outage, hold_counters, identity,
-    loose, spent_on, tenant,
+    ALICE_KEY, BATCHED, HOLD_FOR, completed, conn, count,
+    far_zone::{claimed_zone, far, member_key, reserve_of},
+    fresh_outage, hold_counters, identity, loose, spent_on, tenant,
 };
 
 /// The alias's first target: dear.
@@ -348,4 +349,64 @@ async fn an_alias_that_fell_back_twice_settles_under_the_third_target_at_its_boo
         ]
     );
     assert_eq!(spent_on(&pool, &who, now).await, Some((cost, 52)));
+}
+
+#[sqlx::test]
+async fn a_far_zone_alias_that_fell_back_writes_its_hold_and_settle_under_the_answering_provider(
+    pool: PgPool,
+) {
+    // Arrange: an alias ticket admitted from memory in strict's far zone
+    // (Postgres held nothing for it), held at the dearest target, that
+    // fell back to the second. Its `reserve` is written with its settle,
+    // from the ticket after the fallback; the far zone's hold leaves
+    // memory only once that commits.
+    let mut conn = conn(&pool).await;
+    tenant(&mut conn, "acme", ALICE_KEY).await;
+    let gate = gate(&pool).await;
+    let who = identity(&pool, ALICE_KEY).await;
+    let now = UtcDateTime::now();
+    let base = admit_alias(&gate, &who, &RequestId::generate(), now).await;
+    let base_held = base.held.get();
+    let key = member_key(&who, now);
+    let zone = claimed_zone(key);
+    let id = RequestId::generate();
+    let ticket = far(&zone, key, &id, &base);
+    let used = chat_usage(40, 12);
+    let cost = at_second(&ticket, &used);
+    assert!(ticket.held.get() > cost, "held at the dearer first target");
+    let outage = fresh_outage();
+    outage
+        .attach_far_zone(Arc::clone(&zone))
+        .expect("one far zone");
+    let (sink, writer) = ledger(PgStore::from_pool(pool.clone()), 16, outage);
+
+    // Act
+    sink.record(answered_by_second(&who, &id, ticket.clone(), used));
+    drop(sink);
+    writer.finish(Duration::from_secs(5)).await;
+
+    // Assert: one reserve (the dearest hold, flagged far zone) and one
+    // settle, both under the provider that answered, at its book; the
+    // counters move by the final amount, not final − held; memory's hold
+    // is gone.
+    assert_eq!(
+        rows(&pool, &id).await,
+        vec![
+            ("reserve".into(), SECOND.into(), ticket.held.get()),
+            ("settle".into(), SECOND.into(), cost),
+        ]
+    );
+    let (amount, tokens, enforcement, flags) = reserve_of(&pool, &id).await;
+    assert_eq!(
+        (amount, enforcement.as_str(), flags),
+        (
+            ticket.held.get(),
+            "strict",
+            vec![garmr::store::FAR_ZONE_FLAG.to_owned()]
+        )
+    );
+    assert_eq!(tokens, i64::try_from(ticket.held_tokens).expect("tokens"));
+    let (micros, _) = spent_on(&pool, &who, now).await.expect("counter");
+    assert_eq!(micros, base_held + cost);
+    assert_eq!(zone.held(key), garmr::store::Held::default());
 }

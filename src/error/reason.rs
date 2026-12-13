@@ -53,11 +53,14 @@ pub enum ReasonCode {
     CostNotEstimable,
     /// Anything else that went wrong inside the gateway.
     InternalError,
+    /// A model alias's provider failed before the first byte: a pinned
+    /// alias's one, or every target of one with several (ADR 0006).
+    AliasUnavailable,
 }
 
 impl ReasonCode {
     /// Every code, in the order `docs/clients.md` lists them.
-    pub const ALL: [Self; 19] = [
+    pub const ALL: [Self; 20] = [
         Self::MissingApiKey,
         Self::InvalidApiKey,
         Self::UnknownRoute,
@@ -77,6 +80,7 @@ impl ReasonCode {
         Self::ProviderNotPriced,
         Self::CostNotEstimable,
         Self::InternalError,
+        Self::AliasUnavailable,
     ];
 
     /// The stable snake_case string sent to clients.
@@ -102,6 +106,7 @@ impl ReasonCode {
             Self::ProviderNotPriced => "provider_not_priced",
             Self::CostNotEstimable => "cost_not_estimable",
             Self::InternalError => "internal_error",
+            Self::AliasUnavailable => "alias_unavailable",
         }
     }
 }
@@ -161,6 +166,7 @@ mod tests {
                 "provider_not_priced",
                 "cost_not_estimable",
                 "internal_error",
+                "alias_unavailable",
             ]
         );
     }
