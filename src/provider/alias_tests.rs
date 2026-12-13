@@ -178,3 +178,50 @@ fn providers_without_aliases_have_none() {
     assert_eq!(providers.alias_names().count(), 0);
     assert!(providers.alias("chat").is_none());
 }
+
+#[test]
+fn every_target_of_a_self_hosted_provider_is_rewritten_to_its_listed_maximum() {
+    // Arrange: Ollama listed by its full name and by a name it resolves,
+    // with and without a `default_model` (whose 1024 must never stand in
+    // for the listed model's 8192). The plan asked for `garmr check` to
+    // refuse a later target whose rewrite can't be made; this pins that no
+    // such target can load, since every target is a listed model.
+    for forward in [false, true] {
+        let providers = load(
+            forward,
+            "[aliases]\nchat = [\"openai:gpt-6-luna\", \"ollama:llama3.1\", \
+             \"ollama:llama3.1:latest\"]\n",
+        )
+        .unwrap();
+
+        for target in providers.alias("chat").unwrap() {
+            // Act: the request as the route aims it at this target, with
+            // no cap of the client's.
+            let body = format!(
+                "{{\"model\":\"{}\",\"messages\":[{{\"role\":\"user\",\"content\":\"hi\"}}]}}",
+                target.model
+            );
+            let facts = crate::provider::openai::facts::ChatFacts::parse(body.as_bytes()).unwrap();
+            let rewrite = crate::provider::openai::rewrite::ChatRewrite::for_provider(
+                &facts,
+                target.provider,
+            );
+
+            // Assert
+            let rewrite = rewrite.unwrap_or_else(|e| panic!("{}: {e}", target.model));
+            let sent: serde_json::Value =
+                serde_json::from_slice(&rewrite.apply_now(&bytes::Bytes::from(body)).unwrap())
+                    .unwrap();
+            let expected = if target.provider.is_config_priced() {
+                serde_json::json!(8192)
+            } else {
+                serde_json::Value::Null
+            };
+            assert_eq!(
+                sent["max_tokens"], expected,
+                "{} (forward {forward})",
+                target.model
+            );
+        }
+    }
+}
