@@ -22,8 +22,8 @@ use crate::{
     alias::Deprecation,
     config::{
         CONFIG_PATH_ENV, Config, ConfigError, ConfigLocation, DATABASE_URL_ENV,
-        DEPRECATED_CONFIG_PATH_ENV, DatabaseConfig, DecisionStorage, StoreConfig,
-        probe_default_file,
+        DEPRECATED_CONFIG_PATH_ENV, DatabaseConfig, DecisionStorage, ExtensionConfig, StoreConfig,
+        extensions::NOT_CALLED_YET, probe_default_file,
     },
     control::dev::{self, EphemeralSource},
     provider::{Provider, Providers, WireFormat},
@@ -47,6 +47,8 @@ pub struct CheckReport {
     pub limits: String,
     pub providers: Vec<ProviderRow>,
     pub routes: Vec<RouteRow>,
+    /// Each `[[extensions]]` entry, in the order it runs.
+    pub callouts: Vec<CalloutRow>,
     #[cfg(feature = "mcp")]
     pub mcp_servers: Vec<McpServerRow>,
     pub warnings: Vec<String>,
@@ -71,6 +73,40 @@ pub fn open_files_at_caps(config: &Config) -> u64 {
         crate::store::connections_at_most(database.max_connections, config.admin.is_some())
     });
     crate::accept::open_files_at_caps(&config.listener_limits, other_listeners, database)
+}
+
+/// One callout: never its URL, paths or secret.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CalloutRow {
+    pub name: String,
+    pub slot: &'static str,
+    /// The `data_classification`: the most it may receive.
+    pub class: &'static str,
+    /// The granted capabilities, space-separated, or `none`.
+    pub capabilities: String,
+    pub on_failure: &'static str,
+    pub timeout_ms: u128,
+    /// `signed`, `mtls`, both, or `none`.
+    pub auth: &'static str,
+}
+
+impl CalloutRow {
+    fn of(callout: &ExtensionConfig) -> Self {
+        let capabilities = callout.capabilities.names();
+        Self {
+            name: callout.name.clone(),
+            slot: callout.slot.as_str(),
+            class: callout.data_classification.as_str(),
+            capabilities: if capabilities.is_empty() {
+                "none".to_owned()
+            } else {
+                capabilities.join(" ")
+            },
+            on_failure: callout.on_failure.as_str(),
+            timeout_ms: callout.timeout.as_millis(),
+            auth: callout.authentication(),
+        }
+    }
 }
 
 /// One declared MCP server: never its URL or credential.
@@ -145,6 +181,7 @@ pub fn check(
             ));
         }
     }
+    warnings.extend(callout_warnings(&loaded.extensions));
     if location.deprecated_variable {
         warnings.push(format!(
             "{DEPRECATED_CONFIG_PATH_ENV} is deprecated: set {CONFIG_PATH_ENV} instead"
@@ -188,11 +225,33 @@ pub fn check(
         limits: crate::accept::describe(&loaded.listener_limits, loaded.body_deadline),
         providers: providers.iter().map(provider_row).collect(),
         routes: routes(&providers),
+        callouts: loaded.extensions.iter().map(CalloutRow::of).collect(),
         #[cfg(feature = "mcp")]
         mcp_servers: mcp_servers.iter().map(mcp_server_row).collect(),
         warnings,
         open_files_at_caps: open_files_at_caps(&loaded),
     })
+}
+
+/// Each callout accepted without authentication beyond loopback, then,
+/// while the `policy` slot isn't wired, that `serve` refuses them.
+fn callout_warnings(callouts: &[ExtensionConfig]) -> Vec<String> {
+    let mut warnings: Vec<String> = callouts
+        .iter()
+        .filter(|callout| callout.is_unauthenticated_remote())
+        .map(|callout| {
+            format!(
+                "callout {} is beyond loopback and neither signs its calls nor presents a client \
+                 certificate (allow_unauthenticated is set): anyone who can reach it can make \
+                 calls that look like Garmr's",
+                callout.name
+            )
+        })
+        .collect();
+    if !callouts.is_empty() {
+        warnings.push(format!("serve: {NOT_CALLED_YET}"));
+    }
+    warnings
 }
 
 /// What `check` reports of the store: its mode, where keys come from, and the
@@ -459,6 +518,31 @@ impl fmt::Display for CheckReport {
                 ]
             });
             let header = ["ENDPOINT", "MODEL", "PROVIDER", "PRICES"].map(str::to_owned);
+            f.write_str(&indent(&table(&with_header(header, rows))))?;
+        }
+        if !self.callouts.is_empty() {
+            writeln!(f, "\ncallouts")?;
+            let rows = self.callouts.iter().map(|row| {
+                [
+                    row.name.clone(),
+                    row.slot.to_owned(),
+                    row.class.to_owned(),
+                    row.capabilities.clone(),
+                    row.on_failure.to_owned(),
+                    format!("{} ms", row.timeout_ms),
+                    row.auth.to_owned(),
+                ]
+            });
+            let header = [
+                "NAME",
+                "SLOT",
+                "CLASS",
+                "CAPABILITIES",
+                "ON_FAILURE",
+                "TIMEOUT",
+                "AUTH",
+            ]
+            .map(str::to_owned);
             f.write_str(&indent(&table(&with_header(header, rows))))?;
         }
         #[cfg(feature = "mcp")]
