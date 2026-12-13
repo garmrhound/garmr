@@ -131,6 +131,9 @@ jobs:
       # The release build, without the test-only `failpoints` feature that
       # the tests' dev-dependency turns on above.
       - run: cargo clippy --lib --bins --locked -- -D warnings
+      # Milestone 17's feature, off by default: its code and tests build
+      # only with it, so they are linted here too (the next job runs them).
+      - run: cargo clippy --all-targets --locked --features mcp -- -D warnings
 
   # Every test but the overshoot load scenarios (the next job runs those),
   # under coverage, run by nextest (parallel across the test binaries), so
@@ -236,6 +239,54 @@ jobs:
       # Builds only this test binary (and the crate it tests).
       - name: cargo nextest run --test overshoot
         run: cargo nextest run --locked --no-fail-fast --test overshoot
+
+  # Every test but the overshoot scenarios again, with milestone 17's `mcp`
+  # feature on (.claude/plans/ai-gateway-m17-mcp.plan.md). Its tests compile
+  # only with the feature, so without this job a change elsewhere could break
+  # them unseen. Not under coverage: the coverage job measures the default
+  # build, the one that ships. The same Postgres as coverage. Folded back
+  # into coverage when the feature turns on by default.
+  mcp:
+    name: mcp feature tests
+    needs: changes
+    if: needs.changes.outputs.rust == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    services:
+      postgres:
+        # Keep equal to compose.yaml's postgres image.
+        image: postgres:17-alpine@sha256:f9cf3e1f0066f0eb0c48707d864f0ac5941e9ff454a072077d97a4d278d07d73
+        env:
+          POSTGRES_USER: garmr
+          POSTGRES_PASSWORD: garmr-dev-only
+          POSTGRES_DB: garmr
+        ports:
+          - 127.0.0.1:5432:5432
+        options: >-
+          --health-cmd "pg_isready -U garmr -d garmr"
+          --health-interval 2s
+          --health-timeout 3s
+          --health-retries 15
+    env:
+      DATABASE_URL: postgres://garmr:garmr-dev-only@127.0.0.1:5432/garmr
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install the toolchain
+        run: rustup toolchain install stable --profile minimal --component "$RUST_COMPONENTS"
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          key: mcp
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - name: Install cargo-nextest
+        uses: taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83 # v2.90.11
+        with:
+          tool: cargo-nextest@0.9.152
+      - name: cargo nextest run --features mcp
+        run: cargo nextest run --locked --no-fail-fast --features mcp -E 'not binary(overshoot)'
 
   deny:
     name: cargo deny
@@ -384,7 +435,7 @@ jobs:
   ci:
     name: CI
     if: always()
-    needs: [changes, fmt, clippy, coverage, overshoot, deny, msrv, docs-scans, diagrams, first-run]
+    needs: [changes, fmt, clippy, coverage, overshoot, mcp, deny, msrv, docs-scans, diagrams, first-run]
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     permissions: {}
