@@ -1,0 +1,14 @@
+//! Callouts (milestone 5c): operator code run as an HTTP service, called
+//! once per request in the `garmr-callout/v1` format
+//! (`docs/callouts.md`, ADR 0005). Task 3 builds the client in parts;
+//! nothing here is wired into requests yet.
+//!
+//! - [`projection`]: the request body Garmr sends, built field by field
+//!   from what Garmr already holds and filtered by the entry's grants.
+
+pub mod projection;
+
+pub use projection::{
+    Endpoint, Grants, MAX_PROJECTION_BYTES, MessageText, Projection, ProjectionTooLarge,
+    RequestView, Role, Target,
+};
