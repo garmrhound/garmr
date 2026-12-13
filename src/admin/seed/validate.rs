@@ -1,15 +1,24 @@
 //! Checks every reference and value in a seed before anything is written.
 
+#[cfg(feature = "mcp")]
+use std::collections::HashMap;
 use std::{collections::HashSet, path::Path};
 
 use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 
+#[cfg(feature = "mcp")]
+use super::raw::{McpGrantKind, McpGrantScope, RawMcpGrant};
 use super::{
     SeedError,
     raw::{
         RawBudget, RawDeveloper, RawKey, RawMembership, RawOrg, RawPolicy, RawPriceOverride,
         RawRates, RawSeed, RawTeam,
     },
+};
+#[cfg(feature = "mcp")]
+use crate::mcp::{
+    grants::{McpTarget, TargetKind},
+    uri::ResourceGrant,
 };
 use crate::{
     admin::{BudgetLimit, LimitError, NewDeveloper, Scope},
@@ -27,6 +36,14 @@ const NEEDS_A_MEMBER: &str = "needs a member";
 /// The entry a refusal about the whole file is reported against.
 const WHOLE_SEED: &str = "seed";
 
+#[cfg(not(feature = "mcp"))]
+const MCP_GRANTS_DISABLED: &str = "[[mcp_grants]] requires the `mcp` Cargo feature, which is \
+     not enabled in this build. Rebuild with `--features mcp` or remove the [[mcp_grants]] \
+     entries";
+
+#[cfg(feature = "mcp")]
+const MAX_GRANT_NAME_CHARS: usize = 2048;
+
 /// A seed whose references and values have all been checked.
 #[derive(Debug)]
 pub struct Seed {
@@ -38,6 +55,8 @@ pub struct Seed {
     pub(super) budgets: Vec<BudgetEntry>,
     pub(super) policies: Vec<PolicyEntry>,
     pub(super) price_overrides: Vec<OverrideEntry>,
+    #[cfg(feature = "mcp")]
+    pub(super) mcp_grants: Vec<McpGrantEntry>,
     deprecations: Vec<Deprecation>,
 }
 
@@ -131,6 +150,28 @@ pub(super) struct OverrideEntry {
     pub(super) effective_from: Option<OffsetDateTime>,
 }
 
+#[cfg(feature = "mcp")]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub(super) enum GrantPrincipalRef {
+    Org,
+    Team(String),
+    Member(String),
+    Key {
+        team: String,
+        developer: String,
+        label: String,
+    },
+}
+
+#[cfg(feature = "mcp")]
+#[derive(Debug, PartialEq, Eq)]
+pub(super) struct McpGrantEntry {
+    pub(super) entry: String,
+    pub(super) org: String,
+    pub(super) principal: GrantPrincipalRef,
+    pub(super) target: McpTarget,
+}
+
 pub(super) fn invalid(entry: &str, problem: impl Into<String>) -> SeedError {
     SeedError::Invalid {
         entry: shown(entry),
@@ -174,6 +215,8 @@ pub(super) struct Known {
     pub(super) teams: HashSet<(String, String)>,
     pub(super) developers: HashSet<(String, String)>,
     pub(super) memberships: HashSet<(String, String, String)>,
+    #[cfg(feature = "mcp")]
+    pub(super) keys: HashMap<(String, String, String, String), usize>,
 }
 
 impl Known {
@@ -221,6 +264,41 @@ impl Known {
             ))
         }
     }
+
+    #[cfg(feature = "mcp")]
+    fn key(
+        &self,
+        entry: &str,
+        org: &str,
+        team: &str,
+        dev: &str,
+        label: &str,
+    ) -> Result<(), SeedError> {
+        let count = self
+            .keys
+            .get(&(
+                org.to_owned(),
+                team.to_owned(),
+                dev.to_owned(),
+                label.to_owned(),
+            ))
+            .copied()
+            .unwrap_or(0);
+        match count {
+            0 => Err(invalid(
+                entry,
+                format!("key \"{label}\" is not in membership \"{team}/{dev}\""),
+            )),
+            1 => Ok(()),
+            _ => Err(invalid(
+                entry,
+                format!(
+                    "key \"{label}\" is ambiguous: more than one key in \"{team}/{dev}\" has that \
+                     label"
+                ),
+            )),
+        }
+    }
 }
 
 impl Seed {
@@ -247,6 +325,10 @@ impl Seed {
     pub fn parse(source: &str) -> Result<Self, SeedError> {
         let raw: RawSeed =
             toml::from_str(source).map_err(|error| SeedError::parse(source, &error))?;
+        #[cfg(not(feature = "mcp"))]
+        if raw.mcp_grants.is_some() {
+            return Err(invalid(WHOLE_SEED, MCP_GRANTS_DISABLED));
+        }
         let mut spellings = Spellings::default();
         let mut known = Known::default();
         let orgs = validate_orgs(&mut known, raw.orgs)?;
@@ -260,6 +342,18 @@ impl Seed {
         let keys = each(raw.keys, |index, key| {
             validate_key(&known, &mut hashes, &mut spellings, index, key)
         })?;
+        #[cfg(feature = "mcp")]
+        for key in &keys {
+            *known
+                .keys
+                .entry((
+                    key.org.clone(),
+                    key.team.clone(),
+                    key.developer.clone(),
+                    key.label.clone(),
+                ))
+                .or_insert(0) += 1;
+        }
         let budgets = each(raw.budgets, |index, budget| {
             validate_budget(&known, &mut spellings, index, budget)
         })?;
@@ -269,6 +363,13 @@ impl Seed {
         let price_overrides = each(raw.price_overrides, |index, entry| {
             validate_override(&known, index, entry)
         })?;
+        #[cfg(feature = "mcp")]
+        let mcp_grants = {
+            let mut seen = HashSet::new();
+            each(raw.mcp_grants, |index, grant| {
+                validate_mcp_grant(&known, &mut seen, index, grant)
+            })?
+        };
         let deprecations = spellings
             .finish()
             .map_err(|rename| invalid(WHOLE_SEED, rename.both))?;
@@ -281,6 +382,8 @@ impl Seed {
             budgets,
             policies,
             price_overrides,
+            #[cfg(feature = "mcp")]
+            mcp_grants,
             deprecations,
         })
     }
@@ -699,6 +802,153 @@ pub(super) fn parse_datetime(
             entry,
             "effective_from needs a date, time and UTC offset, such as 2026-11-01T00:00:00Z",
         )
+    })
+}
+
+#[cfg(feature = "mcp")]
+fn mcp_grant_label(
+    index: usize,
+    org: &str,
+    team: Option<&str>,
+    member: Option<&str>,
+    key: Option<&str>,
+    scope: McpGrantScope,
+) -> String {
+    let target = [Some(org), team, member, key]
+        .into_iter()
+        .flatten()
+        .collect::<Vec<_>>()
+        .join("/");
+    format!("mcp_grants[{index}] ({target} {})", scope.as_str())
+}
+
+#[cfg(feature = "mcp")]
+fn mcp_grant_principal(
+    known: &Known,
+    entry: &str,
+    org: &str,
+    scope: McpGrantScope,
+    team: Option<String>,
+    member: Option<String>,
+    key: Option<String>,
+) -> Result<GrantPrincipalRef, SeedError> {
+    match (scope, team, member, key) {
+        (McpGrantScope::Org, None, None, None) => Ok(GrantPrincipalRef::Org),
+        (McpGrantScope::Org, _, _, _) => {
+            Err(invalid(entry, "an org grant takes no team, member or key"))
+        }
+        (McpGrantScope::Team, Some(team), None, None) => {
+            known.team(entry, org, &team)?;
+            Ok(GrantPrincipalRef::Team(team))
+        }
+        (McpGrantScope::Team, _, _, _) => Err(invalid(
+            entry,
+            "a team grant needs a team and no member or key",
+        )),
+        (McpGrantScope::Member, None, Some(developer), None) => {
+            known.developer(entry, org, &developer)?;
+            Ok(GrantPrincipalRef::Member(developer))
+        }
+        (McpGrantScope::Member, _, _, _) => Err(invalid(
+            entry,
+            "a member grant needs a member and no team or key",
+        )),
+        (McpGrantScope::Key, Some(team), Some(developer), Some(label)) => {
+            known.membership(entry, org, &team, &developer)?;
+            known.key(entry, org, &team, &developer, &label)?;
+            Ok(GrantPrincipalRef::Key {
+                team,
+                developer,
+                label,
+            })
+        }
+        (McpGrantScope::Key, _, _, _) => {
+            Err(invalid(entry, "a key grant needs a team, member and key"))
+        }
+    }
+}
+
+#[cfg(feature = "mcp")]
+type SeenMcpGrant = (String, GrantPrincipalRef, McpTarget);
+
+#[cfg(feature = "mcp")]
+fn validate_mcp_grant(
+    known: &Known,
+    seen: &mut HashSet<SeenMcpGrant>,
+    index: usize,
+    raw: RawMcpGrant,
+) -> Result<McpGrantEntry, SeedError> {
+    let entry = mcp_grant_label(
+        index,
+        &raw.org,
+        raw.team.as_deref(),
+        raw.member.as_deref(),
+        raw.key.as_deref(),
+        raw.scope,
+    );
+    known.org(&entry, &raw.org)?;
+    let principal = mcp_grant_principal(
+        known, &entry, &raw.org, raw.scope, raw.team, raw.member, raw.key,
+    )?;
+
+    if !crate::provider::is_valid(&raw.server) {
+        return Err(invalid(
+            &entry,
+            "server must be 1–63 lowercase letters, digits and inner hyphens",
+        ));
+    }
+    if matches!(raw.server.as_str(), "other" | "none") {
+        return Err(invalid(&entry, "server slug is reserved"));
+    }
+
+    let name_len = raw.name.chars().count();
+    if name_len == 0 || name_len > MAX_GRANT_NAME_CHARS || raw.name.trim() != raw.name {
+        return Err(invalid(
+            &entry,
+            "name must be 1–2048 characters with no leading or trailing whitespace",
+        ));
+    }
+
+    let kind = match raw.kind {
+        McpGrantKind::All => TargetKind::All,
+        McpGrantKind::Tool => TargetKind::Tool,
+        McpGrantKind::Resource => TargetKind::Resource,
+        McpGrantKind::Prompt => TargetKind::Prompt,
+    };
+    if kind == TargetKind::All && raw.name != "*" {
+        return Err(invalid(&entry, "kind \"all\" requires name = \"*\""));
+    }
+    if matches!(kind, TargetKind::Tool | TargetKind::Prompt)
+        && raw.name.bytes().any(|byte| byte.is_ascii_control())
+    {
+        return Err(invalid(&entry, "name must not contain control characters"));
+    }
+    let name = if kind == TargetKind::Resource && raw.name != "*" {
+        let normalised = ResourceGrant::parse(&raw.name)
+            .map_err(|error| invalid(&entry, format!("name: {error}")))?
+            .normalised()
+            .to_owned();
+        if normalised.chars().count() > MAX_GRANT_NAME_CHARS {
+            return Err(invalid(
+                &entry,
+                "name must be 1–2048 characters with no leading or trailing whitespace",
+            ));
+        }
+        normalised
+    } else {
+        raw.name
+    };
+    let target = McpTarget::new(raw.server, kind, name);
+    if !target.is_valid() {
+        return Err(invalid(&entry, "malformed MCP allowlist target"));
+    }
+    let dedup = (raw.org.clone(), principal.clone(), target.clone());
+    unique(seen.insert(dedup), &entry, "the grant")?;
+    Ok(McpGrantEntry {
+        entry,
+        org: raw.org,
+        principal,
+        target,
     })
 }
 

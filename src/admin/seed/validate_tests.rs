@@ -671,7 +671,7 @@ fn a_misspelled_name_is_offered_only_current_spellings() {
         (
             "[[memberz]]\n".to_owned(),
             "expected one of `orgs`, `teams`, `members`, `memberships`, `keys`, `budgets`, \
-             `policies`, `price_overrides`",
+             `policies`, `price_overrides`, `mcp_grants`",
         ),
         (
             membership("membr = \"a\""),
@@ -714,5 +714,346 @@ fn the_example_seed_file_uses_no_old_name_and_gives_no_notice() {
     assert_eq!(seed.deprecations(), []);
     for old in ["developer", "on_unknown_model", "charge_reservation"] {
         assert!(!text.contains(old), "{old}");
+    }
+}
+
+#[cfg(not(feature = "mcp"))]
+#[test]
+fn mcp_grants_are_refused_without_the_mcp_feature_and_never_echo_uris() {
+    // Arrange
+    let source = format!(
+        "{ORG}
+[[mcp_grants]]
+org = \"acme\"
+scope = \"org\"
+server = \"files\"
+kind = \"resource\"
+name = \"file:///docs/secret-uri-token\"
+"
+    );
+
+    // Act
+    let error = Seed::parse(&source).expect_err("must fail without mcp feature");
+
+    // Assert
+    let shown = format!("{error} {error:?}");
+    assert!(shown.contains("--features mcp"), "{shown}");
+    assert!(!shown.contains("secret-uri-token"), "{shown}");
+}
+
+#[cfg(feature = "mcp")]
+mod mcp_grants_validation {
+    use super::*;
+    use crate::{
+        mcp::grants::{McpTarget, Target, TargetKind},
+        pricing::{Catalog, Catalogs},
+    };
+    use std::sync::Arc;
+    use time::macros::utc_datetime;
+
+    const TENANT_WITH_KEY: &str = r#"
+[[orgs]]
+slug = "acme"
+name = "Acme"
+
+[[teams]]
+org = "acme"
+slug = "payments"
+name = "Payments"
+
+[[members]]
+org = "acme"
+slug = "alice"
+display_name = "Alice"
+
+[[memberships]]
+org = "acme"
+team = "payments"
+member = "alice"
+
+[[keys]]
+org = "acme"
+team = "payments"
+member = "alice"
+label = "laptop"
+key_sha256 = "aa00000000000000000000000000000000000000000000000000000000000000"
+"#;
+
+    #[test]
+    fn mcp_grants_parse_across_all_four_scopes_and_normalise_resource_uris() {
+        // Arrange
+        let source = format!(
+            "{TENANT_WITH_KEY}
+[[mcp_grants]]
+org = \"acme\"
+scope = \"org\"
+server = \"files\"
+kind = \"all\"
+name = \"*\"
+
+[[mcp_grants]]
+org = \"acme\"
+scope = \"team\"
+team = \"payments\"
+server = \"files\"
+kind = \"tool\"
+name = \"read\"
+
+[[mcp_grants]]
+org = \"acme\"
+scope = \"member\"
+member = \"alice\"
+server = \"files\"
+kind = \"resource\"
+name = \"x://Host/a%7Eb\"
+
+[[mcp_grants]]
+org = \"acme\"
+scope = \"member\"
+member = \"alice\"
+server = \"files\"
+kind = \"resource\"
+name = \"*\"
+
+[[mcp_grants]]
+org = \"acme\"
+scope = \"key\"
+team = \"payments\"
+member = \"alice\"
+key = \"laptop\"
+server = \"files\"
+kind = \"prompt\"
+name = \"summarise\"
+"
+        );
+
+        // Act
+        let seed = Seed::parse(&source).expect("valid mcp_grants");
+        let catalog = Arc::new(Catalog::built_in().expect("catalog"));
+        let snapshot = seed
+            .snapshot(&Catalogs::new([catalog]), utc_datetime!(2026-11-15 12:00))
+            .expect("snapshot");
+        let hash: [u8; 32] =
+            hex::decode("aa00000000000000000000000000000000000000000000000000000000000000")
+                .unwrap()
+                .try_into()
+                .unwrap();
+        let alice = snapshot
+            .lookup(&hash, time::OffsetDateTime::now_utc())
+            .expect("alice");
+        let grants = snapshot.grants_for(&alice);
+
+        // Assert
+        assert_eq!(grants.entries().len(), 5);
+        assert!(
+            grants
+                .entries()
+                .iter()
+                .any(|g| g.target == Target::Mcp(McpTarget::server_all("files")))
+        );
+        assert!(
+            grants
+                .entries()
+                .iter()
+                .any(|g| g.target == Target::Mcp(McpTarget::tool("files", "read")))
+        );
+        assert!(
+            grants
+                .entries()
+                .iter()
+                .any(|g| g.target == Target::Mcp(McpTarget::resource("files", "x://host/a~b")))
+        );
+        assert!(
+            grants.entries().iter().any(
+                |g| g.target == Target::Mcp(McpTarget::kind_all("files", TargetKind::Resource))
+            )
+        );
+        assert!(
+            grants
+                .entries()
+                .iter()
+                .any(|g| g.target == Target::Mcp(McpTarget::prompt("files", "summarise")))
+        );
+    }
+
+    #[test]
+    fn mcp_grants_reject_broken_references_scope_mismatches_and_ambiguous_keys() {
+        // Arrange
+        let dup_keys = format!(
+            "{TENANT_WITH_KEY}
+[[keys]]
+org = \"acme\"
+team = \"payments\"
+member = \"alice\"
+label = \"laptop\"
+key_sha256 = \"bb00000000000000000000000000000000000000000000000000000000000000\"
+
+[[mcp_grants]]
+org = \"acme\"
+scope = \"key\"
+team = \"payments\"
+member = \"alice\"
+key = \"laptop\"
+server = \"files\"
+kind = \"tool\"
+name = \"read\"
+"
+        );
+        let cases = [
+            (
+                format!(
+                    "{TENANT_WITH_KEY}\n[[mcp_grants]]\norg = \"nope\"\nscope = \"org\"\nserver = \"files\"\nkind = \"all\"\nname = \"*\"\n"
+                ),
+                "org \"nope\" is not in the seed",
+            ),
+            (
+                format!(
+                    "{TENANT_WITH_KEY}\n[[mcp_grants]]\norg = \"acme\"\nscope = \"org\"\nteam = \"payments\"\nserver = \"files\"\nkind = \"all\"\nname = \"*\"\n"
+                ),
+                "an org grant takes no team, member or key",
+            ),
+            (
+                format!(
+                    "{TENANT_WITH_KEY}\n[[mcp_grants]]\norg = \"acme\"\nscope = \"team\"\nserver = \"files\"\nkind = \"all\"\nname = \"*\"\n"
+                ),
+                "a team grant needs a team and no member or key",
+            ),
+            (
+                format!(
+                    "{TENANT_WITH_KEY}\n[[mcp_grants]]\norg = \"acme\"\nscope = \"member\"\nteam = \"payments\"\nmember = \"alice\"\nserver = \"files\"\nkind = \"all\"\nname = \"*\"\n"
+                ),
+                "a member grant needs a member and no team or key",
+            ),
+            (
+                format!(
+                    "{TENANT_WITH_KEY}\n[[mcp_grants]]\norg = \"acme\"\nscope = \"key\"\nteam = \"payments\"\nmember = \"alice\"\nserver = \"files\"\nkind = \"all\"\nname = \"*\"\n"
+                ),
+                "a key grant needs a team, member and key",
+            ),
+            (
+                format!(
+                    "{TENANT_WITH_KEY}\n[[mcp_grants]]\norg = \"acme\"\nscope = \"key\"\nteam = \"payments\"\nmember = \"alice\"\nkey = \"missing\"\nserver = \"files\"\nkind = \"all\"\nname = \"*\"\n"
+                ),
+                "key \"missing\" is not in membership \"payments/alice\"",
+            ),
+            (dup_keys, "key \"laptop\" is ambiguous"),
+        ];
+
+        for (source, expected) in cases {
+            // Act
+            let message = problem(&source);
+
+            // Assert
+            assert!(
+                message.contains(expected),
+                "expected `{expected}` in `{message}`"
+            );
+        }
+    }
+
+    #[test]
+    fn mcp_grants_reject_invalid_targets_and_uris_without_echoing_them() {
+        // Arrange
+        let cases = [
+            (
+                "server = \"Bad_Slug\"\nkind = \"tool\"\nname = \"read\"",
+                "server must be 1–63 lowercase letters, digits and inner hyphens",
+                "Bad_Slug",
+            ),
+            (
+                "server = \"other\"\nkind = \"tool\"\nname = \"read\"",
+                "server slug is reserved",
+                "",
+            ),
+            (
+                "server = \"files\"\nkind = \"all\"\nname = \"secret-tool-name\"",
+                "kind \"all\" requires name = \"*\"",
+                "secret-tool-name",
+            ),
+            (
+                "server = \"files\"\nkind = \"tool\"\nname = \" padded-secret \"",
+                "name must be 1–2048 characters with no leading or trailing whitespace",
+                "padded-secret",
+            ),
+            (
+                "server = \"files\"\nkind = \"tool\"\nname = \"read\\nsecret-tool\"",
+                "name must not contain control characters",
+                "secret-tool",
+            ),
+            (
+                "server = \"files\"\nkind = \"prompt\"\nname = \"sum\\tsecret-prompt\"",
+                "name must not contain control characters",
+                "secret-prompt",
+            ),
+            (
+                "server = \"files\"\nkind = \"resource\"\nname = \"file:///docs/../secret-path\"",
+                "name: resource URI contains a dot segment",
+                "secret-path",
+            ),
+            (
+                "server = \"files\"\nkind = \"resource\"\nname = \"file:///docs/%2Fsecret-slash\"",
+                "name: resource URI contains an encoded slash",
+                "secret-slash",
+            ),
+            (
+                "server = \"files\"\nkind = \"resource\"\nname = \"x://\"",
+                "name: resource URI is unreadable or invalid",
+                "x://",
+            ),
+        ];
+
+        for (fields, expected, must_not_echo) in cases {
+            let source = format!(
+                "{TENANT_WITH_KEY}\n[[mcp_grants]]\norg = \"acme\"\nscope = \"org\"\n{fields}\n"
+            );
+
+            // Act
+            let error = Seed::parse(&source).expect_err("must fail");
+            let shown = format!("{error} {error:?}");
+
+            // Assert
+            assert!(
+                shown.contains(expected),
+                "expected `{expected}` in `{shown}`"
+            );
+            if !must_not_echo.is_empty() {
+                assert!(
+                    !shown.contains(must_not_echo),
+                    "leaked `{must_not_echo}` in `{shown}`"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn duplicate_mcp_grants_including_normalised_resource_uris_are_refused() {
+        // Arrange: second entry normalises to the same URI as the first.
+        let source = format!(
+            "{TENANT_WITH_KEY}
+[[mcp_grants]]
+org = \"acme\"
+scope = \"org\"
+server = \"files\"
+kind = \"resource\"
+name = \"x://host/a~b\"
+
+[[mcp_grants]]
+org = \"acme\"
+scope = \"org\"
+server = \"files\"
+kind = \"resource\"
+name = \"x://Host/a%7Eb\"
+"
+        );
+
+        // Act
+        let message = problem(&source);
+
+        // Assert
+        assert!(
+            message.contains("the grant appears twice in the seed"),
+            "{message}"
+        );
+        assert!(!message.contains("a%7Eb"), "{message}");
     }
 }
