@@ -36,7 +36,7 @@ sys.path.insert(0, str(HERE))
 
 import audit  # noqa: E402
 from audit import calibration_body, calibration_measure, send_like_an_sdk, tally  # noqa: E402
-from audit_report import compare_lines, load, render  # noqa: E402
+from audit_report import DOC_END, DOC_START, AuditError, compare_lines, load, render  # noqa: E402
 from audit_targets import (  # noqa: E402
     FORMATS,
     GARMR_REFUSAL_STATUSES,
@@ -258,8 +258,14 @@ class CalibrationTest(unittest.TestCase):
         self.assertTrue(met)
 
     def test_a_report_without_calibration_lines_has_no_calibration_table(self):
-        text, _ = render({}, [], None)
+        ledger = {"scenario": "cache-heavy", "strategy": "strict", "kind": "ledger",
+                  "admitted": 1, "settles": 1, "unsettled_holds": 0, "mismatched_counters": 0}
+        text, _ = render({}, [ledger], None)
         self.assertNotIn("Calibration", text)
+
+    def test_a_results_file_with_no_lines_at_all_is_refused(self):
+        with self.assertRaisesRegex(AuditError, "no Garmr measurement lines"):
+            render({}, [], None)
 
     def test_two_runs_whose_calibration_differs_disagree(self):
         before = ({}, [calibration_line()])
@@ -499,12 +505,29 @@ class AnyTargetEndToEndTest(unittest.TestCase):
     def test_a_target_without_a_ledger_writes_no_ledger_line(self):
         self.assertFalse([line for line in self.lines if line["kind"] == "ledger"])
 
+    def as_garmr(self, lines):
+        return [{**line, "target": "garmr"} for line in lines]
+
+    def test_the_report_refuses_a_results_file_with_no_garmr_lines(self):
+        with self.assertRaisesRegex(AuditError, "no Garmr measurement lines"):
+            render(self.header, self.lines, None)
+
+    def test_report_never_touches_the_doc_for_a_results_file_with_no_garmr_lines(self):
+        doc = self.out / "audit.md"
+        original = f"before\n{DOC_START}\n\nold results\n\n{DOC_END}\nafter\n"
+        doc.write_text(original, encoding="utf-8")
+        with contextlib.redirect_stdout(io.StringIO()), \
+                contextlib.redirect_stderr(io.StringIO()) as err:
+            status = audit.main(["report", str(self.out / "results.jsonl"), "--doc", str(doc)])
+        self.assertEqual(status, 1)
+        self.assertIn("no Garmr measurement lines", err.getvalue())
+        self.assertEqual(doc.read_text(encoding="utf-8"), original)
+
     def test_the_report_tables_garmr_alone_and_names_the_others(self):
-        text, _ = render(self.header, self.lines, None)
+        text, _ = render(self.header, self.as_garmr(self.lines) + self.lines, None)
         self.assertIn("\n\nAlso measured, not tabled here: fake (", text)
         self.assertIn(").\n\n#### Acceptance", text)
         self.assertNotIn("\n\n\n", text)
-        self.assertNotIn("| cache-heavy |", text)
 
     def test_another_targets_failing_lines_never_decide_garmrs_criteria(self):
         failing = [{**line, "failed": line["requests"], "admitted": 0, "refused": 0}
@@ -512,9 +535,8 @@ class AnyTargetEndToEndTest(unittest.TestCase):
         failing.append({"target": "fake", "scenario": "cache-heavy", "strategy": "strict",
                         "kind": "ledger", "admitted": 1, "settles": 0, "unsettled_holds": 1,
                         "mismatched_counters": 3})
-        _, met = render(self.header, failing, None)
-        _, garmr_met = render(self.header, [{**line, "target": "garmr"} for line in failing],
-                              None)
+        _, met = render(self.header, self.as_garmr(self.lines) + failing, None)
+        _, garmr_met = render(self.header, self.as_garmr(failing), None)
         self.assertTrue(met)
         self.assertFalse(garmr_met, "the same lines as Garmr's do fail")
 

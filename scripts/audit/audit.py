@@ -72,6 +72,7 @@ from audit_report import (  # noqa: E402
     AuditError,
     check_doc,
     compare_lines,
+    garmr_lines,
     load,
     render,
     write_doc,
@@ -524,9 +525,10 @@ def say(text):
 
 
 def report(args):
+    header, lines = load(args.results)
+    garmr_lines(lines)  # before --doc is read, so a refused file never reaches it
     if args.doc:
         check_doc(args.doc)
-    header, lines = load(args.results)
     previous = load(args.previous) if args.previous else None
     text, met = render(header, lines, previous)
     print(text)

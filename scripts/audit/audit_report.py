@@ -367,13 +367,29 @@ def target_of(line):
     return line.get("target", GARMR)
 
 
+def garmr_lines(lines):
+    """Garmr's measurement lines. A results file with none (a run of other
+    targets alone) has nothing to say about Garmr: refused, so no report
+    reads as Garmr's criteria met over empty tables, and docs/audit.md's
+    published results are never replaced by it."""
+    found = [line for line in lines if target_of(line) == GARMR]
+    if not found:
+        others = ", ".join(sorted({target_of(line) for line in lines})) or "none"
+        raise AuditError(
+            f"the results file has no Garmr measurement lines (targets: {others}): "
+            "nothing to report against Garmr's criteria"
+        )
+    return found
+
+
 def render(header, lines, previous):
     """The results block, and whether every criterion was met: Garmr's lines
     only. Other targets' lines (Gateway Audit Part Two) stay in the results
     file, named below, until Part Two's own tables; they never decide
-    whether Garmr met its criteria."""
+    whether Garmr met its criteria. A file with no Garmr lines is refused
+    (`garmr_lines`)."""
     others = sorted({target_of(line) for line in lines} - {GARMR})
-    lines = [line for line in lines if target_of(line) == GARMR]
+    lines = garmr_lines(lines)
     if previous is not None:
         previous = (previous[0], [line for line in previous[1] if target_of(line) == GARMR])
     kinds = by_kind(lines)
