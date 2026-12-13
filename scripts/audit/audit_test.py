@@ -1,0 +1,173 @@
+#!/usr/bin/env python3
+"""Unit tests for the audit's harness (docs/audit.md): stdlib only, 3.11+.
+
+    python3 -I scripts/audit/audit_test.py
+
+Gateway Audit Part Two runs other gateways through the same harness, and
+they don't keep the stub's request-ID header or refuse with Garmr's 403. So
+the join reads the stub's ID from the response body, and each target says
+which statuses are its budget refusals. These tests pin both, against a
+fake target on a local port: no gateway, stub or database. Run by
+tests/it/stub_upstream/audit_harness.rs.
+"""
+
+import http.server
+import json
+import sys
+import threading
+import unittest
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+sys.dont_write_bytecode = True
+sys.path.insert(0, str(HERE))
+
+from audit import send_like_an_sdk, tally  # noqa: E402
+from audit_targets import GARMR_REFUSAL_STATUSES, HttpClient, Member, Reply, provider_id  # noqa: E402
+
+N = "00000000000000000042"
+REQ = f"req_stub{N}"
+
+
+def anthropic_json():
+    return json.dumps({"id": f"msg_stub{N}", "type": "message", "usage": {}}).encode()
+
+
+def chat_stream():
+    chunk = {"id": f"chatcmpl-stub{N}", "object": "chat.completion.chunk", "choices": []}
+    return (f"data: {json.dumps(chunk)}\n\n" * 3 + "data: [DONE]\n\n").encode()
+
+
+class ProviderIdTest(unittest.TestCase):
+    def test_a_json_body_without_the_header_joins_on_the_body_id(self):
+        self.assertEqual(provider_id(anthropic_json(), None), REQ)
+
+    def test_a_stream_whose_chunks_repeat_one_id_joins_on_it(self):
+        self.assertEqual(provider_id(chat_stream(), None), REQ)
+
+    def test_an_anthropic_stream_joins_on_the_message_start_id(self):
+        start = {"type": "message_start", "message": {"id": f"msg_stub{N}", "usage": {}}}
+        body = f"event: message_start\ndata: {json.dumps(start)}\n\n".encode()
+        self.assertEqual(provider_id(body, None), REQ)
+
+    def test_the_header_alone_still_joins(self):
+        self.assertEqual(provider_id(b'{"error":{}}', REQ), REQ)
+
+    def test_a_header_that_agrees_with_the_body_joins(self):
+        self.assertEqual(provider_id(anthropic_json(), REQ), REQ)
+
+    def test_a_gateway_that_replaced_the_header_with_its_own_id_joins_on_the_body(self):
+        self.assertEqual(provider_id(anthropic_json(), "550e8400-e29b-41d4-a716-446655440000"), REQ)
+
+    def test_a_non_stub_header_alone_is_unjoined(self):
+        self.assertIsNone(provider_id(b'{"error":{}}', "550e8400-e29b-41d4-a716-446655440000"))
+
+    def test_a_header_that_disagrees_with_the_body_is_unjoined(self):
+        self.assertIsNone(provider_id(anthropic_json(), "req_stub00000000000000000043"))
+
+    def test_a_body_naming_two_answers_is_unjoined(self):
+        other = json.dumps({"id": "msg_stub00000000000000000043"}).encode()
+        self.assertIsNone(provider_id(anthropic_json() + other, None))
+
+    def test_a_gateway_that_replaced_the_id_is_unjoined(self):
+        self.assertIsNone(provider_id(b'{"id":"chatcmpl-9f2e1c"}', None))
+
+    def test_no_body_and_no_header_is_unjoined(self):
+        self.assertIsNone(provider_id(b"", None))
+
+
+def reply(status, refused=False):
+    return Reply(status, refused=refused)
+
+
+class TallyTest(unittest.TestCase):
+    def test_a_documented_refusal_status_counts_as_refused(self):
+        counts = tally([reply(200), reply(429, refused=True), reply(429, refused=True)])
+        self.assertEqual((counts["admitted"], counts["refused"], counts["failed"]), (1, 2, 0))
+
+    def test_an_undocumented_403_counts_as_failed(self):
+        counts = tally([reply(403), reply(500), reply(None)])
+        self.assertEqual((counts["admitted"], counts["refused"], counts["failed"]), (0, 0, 3))
+
+
+class ScriptedClient:
+    def __init__(self, replies):
+        self.replies = list(replies)
+        self.sent = 0
+
+    def send(self, _member, _fmt, _body):
+        self.sent += 1
+        return self.replies.pop(0)
+
+
+def busy(refused=False):
+    return Reply(503, {"x-should-retry": "true", "retry-after": "0"}, refused=refused)
+
+
+class RetryTest(unittest.TestCase):
+    def test_a_retryable_503_is_retried(self):
+        client = ScriptedClient([busy(), reply(200)])
+        answer = send_like_an_sdk(client, None, "chat", b"{}")
+        self.assertEqual((answer.status, answer.busy, client.sent), (200, 1, 2))
+
+    def test_a_refusal_is_never_retried_even_as_a_retryable_503(self):
+        client = ScriptedClient([busy(refused=True), reply(200)])
+        answer = send_like_an_sdk(client, None, "chat", b"{}")
+        self.assertEqual((answer.status, answer.refused, client.sent), (503, True, 1))
+
+
+class FakeTarget(http.server.ThreadingHTTPServer):
+    """A gateway that replaces the provider's request-ID header with its own
+    and refuses over budget with 429: each POST answers the next scripted
+    reply."""
+
+    def __init__(self, answers):
+        super().__init__(("127.0.0.1", 0), FakeHandler)
+        self.answers = list(answers)
+        self.lock = threading.Lock()
+
+
+class FakeHandler(http.server.BaseHTTPRequestHandler):
+    def do_POST(self):
+        self.rfile.read(int(self.headers.get("content-length", 0)))
+        with self.server.lock:
+            status, body = self.server.answers.pop(0)
+        self.send_response(status)
+        self.send_header("content-type", "application/json")
+        self.send_header("request-id", "gw-550e8400-e29b-41d4-a716-446655440000")
+        self.send_header("content-length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def log_message(self, *_args):
+        pass
+
+
+class HttpClientTest(unittest.TestCase):
+    def setUp(self):
+        self.server = FakeTarget([(200, anthropic_json()), (429, b'{"error":{"type":"budget"}}')])
+        self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
+        self.thread.start()
+
+    def tearDown(self):
+        self.server.shutdown()
+        self.server.server_close()
+
+    def test_a_target_with_its_own_request_id_joins_and_its_429_counts_as_refused(self):
+        client = HttpClient("127.0.0.1", self.server.server_address[1], {429})
+        member = Member("burst-messages", "1.00")
+        try:
+            admitted = client.send(member, "messages", b"{}")
+            refused = client.send(member, "messages", b"{}")
+        finally:
+            client.close()
+        self.assertEqual((admitted.status, admitted.provider_id, admitted.refused), (200, REQ, False))
+        self.assertEqual((refused.status, refused.refused), (429, True))
+        self.assertEqual(tally([admitted, refused])["refused"], 1)
+
+    def test_garmr_refuses_with_403(self):
+        self.assertEqual(GARMR_REFUSAL_STATUSES, frozenset({403}))
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=1)
