@@ -155,8 +155,9 @@ pub fn spawn_stub(log: &Path, extra_args: &[&str]) -> (Running, u16) {
     (running, port)
 }
 
-/// A port nothing listens on right now. The gateway binds it a moment
-/// later: a tiny race, acceptable in a test.
+/// A port nothing listens on right now, for a listener bound a moment
+/// later: a tiny race. The gateway's own port is 0 instead (see
+/// [`wait_ready`]), since that is the one requests go to.
 pub fn free_port() -> u16 {
     TcpListener::bind("127.0.0.1:0")
         .and_then(|listener| listener.local_addr())
@@ -177,13 +178,14 @@ pub fn database_url(database: &str) -> String {
 
 /// A config with `anthropic` and `openai` (on its built-in catalog), both
 /// pointing at the stub, and Postgres with `seed`.
-pub fn write_config(dir: &Path, stub_port: u16, gateway_port: u16, seed: &str) -> PathBuf {
+/// The gateway listens on port 0: [`wait_ready`] reads the port it bound.
+pub fn write_config(dir: &Path, stub_port: u16, seed: &str) -> PathBuf {
     let seed_path = dir.join("seed.toml");
     std::fs::write(&seed_path, seed).expect("seed written");
     let config = format!(
         r#"
 [server]
-listen_addr = "127.0.0.1:{gateway_port}"
+listen_addr = "127.0.0.1:0"
 
 [[providers]]
 slug = "anthropic"
@@ -239,15 +241,31 @@ pub fn spawn_gateway_with(
     Running::new(child)
 }
 
-/// Waits until `GET /healthz` answers 200, or panics with the gateway log.
-pub async fn wait_healthy(client: &reqwest::Client, port: u16, log: &Path) {
-    let url = format!("http://127.0.0.1:{port}/healthz");
+/// The port the gateway logging to `log` bound, read from its startup
+/// banner (it prints the bound address only once it is ready), then
+/// checked with `GET /healthz`. Configs give the gateway port 0, so the
+/// system picks a port nobody else holds: a port chosen in advance could be
+/// taken by another test's gateway in between, and this test's requests
+/// would then reach that gateway (and fail its key check with a 401).
+/// Panics with the log if the banner or the health check doesn't come.
+pub async fn wait_ready(client: &reqwest::Client, log: &Path) -> u16 {
     let deadline = Instant::now() + STARTUP_TIMEOUT;
+    let port = loop {
+        let text = std::fs::read_to_string(log).unwrap_or_default();
+        if let Some(port) = banner_port(&text) {
+            break port;
+        }
+        if Instant::now() >= deadline {
+            panic!("the gateway printed no banner; its log:\n{text}");
+        }
+        tokio::time::sleep(POLL).await;
+    };
+    let url = format!("http://127.0.0.1:{port}/healthz");
     while Instant::now() < deadline {
         if let Ok(response) = client.get(&url).send().await
             && response.status().is_success()
         {
-            return;
+            return port;
         }
         tokio::time::sleep(POLL).await;
     }
@@ -255,9 +273,32 @@ pub async fn wait_healthy(client: &reqwest::Client, port: u16, log: &Path) {
     panic!("the gateway did not become healthy; its log:\n{log}");
 }
 
+/// The port in the banner's first line, `garmr <version> listening on
+/// http://127.0.0.1:<port>`.
+fn banner_port(log: &str) -> Option<u16> {
+    log.lines().find_map(|line| {
+        let (_, address) = line.split_once(" listening on http://127.0.0.1:")?;
+        address.trim().parse().ok()
+    })
+}
+
 /// A fresh directory under the system temp dir.
 pub fn scratch_dir() -> PathBuf {
     let dir = std::env::temp_dir().join(format!("garmr-stub-test-{}", uuid::Uuid::new_v4()));
     std::fs::create_dir_all(&dir).expect("scratch dir");
     dir
+}
+
+#[cfg(test)]
+mod tests {
+    use super::banner_port;
+
+    #[test]
+    fn the_banner_port_is_read_from_its_first_line_among_log_lines() {
+        let log = "{\"level\":\"INFO\",\"fields\":{\"message\":\"config file loaded\"}}\n\
+                   garmr 0.1.0 listening on http://127.0.0.1:41234\n  store      durable\n";
+
+        assert_eq!(banner_port(log), Some(41234));
+        assert_eq!(banner_port("no banner yet\n"), None);
+    }
 }
