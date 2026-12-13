@@ -10,7 +10,7 @@
 
 use std::path::Path;
 
-use garmr::accept::{BODY_DEADLINE, HEADER_READ_TIMEOUT, MAX_CONNECTIONS};
+use garmr::accept::{BODY_DEADLINE, HEADER_READ_TIMEOUT, MAX_CONNECTIONS, WRITE_STALL_TIMEOUT};
 
 const README: &str = "README.md";
 const SECURITY: &str = "SECURITY.md";
@@ -28,9 +28,10 @@ const EXPECTATION: [&str; 5] = [
     "per client",
 ];
 /// The `[server]` keys that set the limits.
-const KEYS: [&str; 3] = [
+const KEYS: [&str; 4] = [
     "header_read_timeout_ms",
     "max_connections",
+    "write_stall_timeout_ms",
     "body_deadline_ms",
 ];
 /// Every page that once listed the gaps the accept loop closed.
@@ -57,10 +58,11 @@ const CLOSED_GAPS: [&str; 9] = [
 ];
 
 /// The code's defaults, as the pages write them.
-fn defaults() -> [String; 3] {
+fn defaults() -> [String; 4] {
     [
         format!("{} s", HEADER_READ_TIMEOUT.as_secs()),
         MAX_CONNECTIONS.to_string(),
+        format!("{} s", WRITE_STALL_TIMEOUT.as_secs()),
         format!("{} s", BODY_DEADLINE.as_secs()),
     ]
 }

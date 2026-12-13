@@ -387,6 +387,7 @@ struct FileServer {
     single_port: Option<bool>,
     header_read_timeout_ms: Option<u64>,
     max_connections: Option<u64>,
+    write_stall_timeout_ms: Option<u64>,
     body_deadline_ms: Option<u64>,
 }
 
@@ -915,6 +916,8 @@ fn timeouts(
 const HEADER_READ_TIMEOUT_MS: std::ops::RangeInclusive<u64> = 1_000..=300_000;
 /// `server.max_connections`'s range, per listener.
 const MAX_CONNECTIONS: std::ops::RangeInclusive<u64> = 1..=65_536;
+/// `server.write_stall_timeout_ms`'s range: a second to five minutes.
+const WRITE_STALL_TIMEOUT_MS: std::ops::RangeInclusive<u64> = 1_000..=300_000;
 /// `server.body_deadline_ms`'s range: a second to an hour.
 const BODY_DEADLINE_MS: std::ops::RangeInclusive<u64> = 1_000..=3_600_000;
 
@@ -939,6 +942,13 @@ fn server_limits(
             .unwrap_or(defaults.max_connections as u64),
         MAX_CONNECTIONS,
     )?;
+    let write_stall_timeout = in_range(
+        "server.write_stall_timeout_ms",
+        server
+            .and_then(|server| server.write_stall_timeout_ms)
+            .unwrap_or_else(|| millis(defaults.write_stall_timeout)),
+        WRITE_STALL_TIMEOUT_MS,
+    )?;
     let body_deadline = in_range(
         "server.body_deadline_ms",
         server
@@ -950,6 +960,7 @@ fn server_limits(
         header_read_timeout: Duration::from_millis(header_read_timeout),
         // In range, so it fits any usize Garmr builds for.
         max_connections: usize::try_from(max_connections).unwrap_or(usize::MAX),
+        write_stall_timeout: Duration::from_millis(write_stall_timeout),
         ..defaults
     };
     Ok((limits, Duration::from_millis(body_deadline)))

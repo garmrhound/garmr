@@ -715,6 +715,7 @@ fn the_report_states_the_listener_limits_from_server() {
     assert_eq!(
         default_report.limits,
         "HTTP/1.1 only; headers within 10 s; at most 512 connections per listener; \
+         a response unread for 30 s closes its connection; \
          request bodies within 60 s on the gateway's routes"
     );
     assert!(

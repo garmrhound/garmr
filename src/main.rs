@@ -763,7 +763,10 @@ async fn serve_until_stopped(
             );
             readiness.mark_draining();
             let _ = stop.send(true);
-            let result = match tokio::time::timeout_at(clock.drain_ends(), &mut servers).await {
+            // Each accept loop aborts what is still open at its own drain
+            // limit, a moment after `drain_ends`; wait for that, so the
+            // aborted requests' records are written before the flush.
+            let result = match tokio::time::timeout_at(clock.servers_end(), &mut servers).await {
                 Ok(result) => result.context("error during shutdown"),
                 Err(_) => {
                     tracing::warn!("drain timed out, closing remaining connections");

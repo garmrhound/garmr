@@ -12,6 +12,11 @@
 //!   starts it whenever the connection waits for a request's head, so it
 //!   bounds both a client that trickles its headers and an idle keep-alive
 //!   connection between requests. A connection that runs out of it is closed.
+//! - **A write stall timeout** ([`Limits::write_stall_timeout`]). A write
+//!   to the client that makes no progress for this long closes the
+//!   connection ([`stall`]), so a client that stops reading its responses
+//!   (pipelining requests it never reads, or leaving a stream unread) can't
+//!   hold a slot: hyper's header timer never runs while a response is stuck.
 //! - **A cap on open connections** ([`Limits::max_connections`]). The loop
 //!   takes a slot before it accepts, so past the cap new connections wait in
 //!   the kernel's backlog, unanswered, until one closes; nothing already
@@ -38,6 +43,8 @@ use hyper_util::{
 use tokio::{net::TcpListener, sync::Semaphore, task::JoinSet};
 use tower::ServiceExt;
 
+mod stall;
+
 /// How long a connection may take to send a request's headers, and how long
 /// it may sit idle between requests. Go's guidance for `ReadHeaderTimeout`
 /// and nginx's `client_header_timeout` are in this range; a client on a slow
@@ -49,6 +56,12 @@ pub const HEADER_READ_TIMEOUT: Duration = Duration::from_secs(10);
 /// connections can hold, well inside a default `ulimit -n` of 1024 plus
 /// the upstream and database connections.
 pub const MAX_CONNECTIONS: usize = 512;
+
+/// How long a write to the client may make no progress before the
+/// connection is closed: a client that reads nothing for this long has
+/// stopped reading. Long enough for a congested link or a paused client
+/// process; a slow but steady reader resets it with every write.
+pub const WRITE_STALL_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// How long the gateway's routes may take to receive a request's whole
 /// body, from its headers (`server.body_deadline_ms`). A 32 MB body, the
@@ -67,6 +80,8 @@ pub struct Limits {
     pub header_read_timeout: Duration,
     /// See [`MAX_CONNECTIONS`]. At least 1.
     pub max_connections: usize,
+    /// See [`WRITE_STALL_TIMEOUT`].
+    pub write_stall_timeout: Duration,
     /// From `stop` to aborting the connections still open.
     pub drain_limit: Duration,
 }
@@ -76,6 +91,7 @@ impl Default for Limits {
         Self {
             header_read_timeout: HEADER_READ_TIMEOUT,
             max_connections: MAX_CONNECTIONS,
+            write_stall_timeout: WRITE_STALL_TIMEOUT,
             drain_limit: crate::shutdown::DRAIN_LIMIT,
         }
     }
@@ -86,10 +102,11 @@ impl Default for Limits {
 #[must_use]
 pub fn describe(limits: &Limits, body_deadline: Duration) -> String {
     format!(
-        "HTTP/1.1 only; headers within {}; at most {} connections per listener; request \
-         bodies within {} on the gateway's routes",
+        "HTTP/1.1 only; headers within {}; at most {} connections per listener; a response \
+         unread for {} closes its connection; request bodies within {} on the gateway's routes",
         human(limits.header_read_timeout),
         limits.max_connections,
+        human(limits.write_stall_timeout),
         human(body_deadline),
     )
 }
@@ -142,8 +159,12 @@ pub async fn serve(
                 Err(error) if is_connection_error(&error) => continue,
                 Err(error) => {
                     tracing::error!(%error, "failed to accept a connection");
-                    tokio::time::sleep(ACCEPT_ERROR_PAUSE).await;
-                    continue;
+                    // The pause gives way to `stop`, so shutdown never waits it out.
+                    tokio::select! {
+                        biased;
+                        () = &mut stop => break,
+                        () = tokio::time::sleep(ACCEPT_ERROR_PAUSE) => continue,
+                    }
                 }
             },
         };
@@ -157,7 +178,10 @@ pub async fn serve(
             request.extensions_mut().insert(ConnectInfo(peer));
             app.clone().oneshot(request)
         });
-        let connection = graceful.watch(builder.serve_connection(TokioIo::new(stream), service));
+        let connection = graceful.watch(builder.serve_connection(
+            TokioIo::new(stall::StallGuard::new(stream, limits.write_stall_timeout)),
+            service,
+        ));
         connections.spawn(async move {
             if let Err(error) = connection.await {
                 // A header timeout, a refused HTTP/2 preface, a client that
@@ -280,6 +304,7 @@ mod tests {
             Limits {
                 header_read_timeout: Duration::from_secs(10),
                 max_connections: 512,
+                write_stall_timeout: Duration::from_secs(30),
                 drain_limit: Duration::from_secs(6),
             },
             "the README, SECURITY.md and docs/operations.md state these"
@@ -292,6 +317,7 @@ mod tests {
         let custom = Limits {
             header_read_timeout: Duration::from_millis(2_500),
             max_connections: 64,
+            write_stall_timeout: Duration::from_millis(1_500),
             ..Limits::default()
         };
 
@@ -303,11 +329,13 @@ mod tests {
         assert_eq!(
             default,
             "HTTP/1.1 only; headers within 10 s; at most 512 connections per listener; \
+             a response unread for 30 s closes its connection; \
              request bodies within 60 s on the gateway's routes"
         );
         assert_eq!(
             custom,
             "HTTP/1.1 only; headers within 2500 ms; at most 64 connections per listener; \
+             a response unread for 1500 ms closes its connection; \
              request bodies within 120 s on the gateway's routes"
         );
     }
@@ -479,6 +507,44 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_client_that_never_reads_its_responses_loses_its_slot() {
+        // Arrange: a cap of one, and a client with a small receive buffer
+        // that pipelines requests and never reads an answer, so the server's
+        // writes stall and hyper's header timer (30 s here) never starts.
+        let stall = Limits {
+            header_read_timeout: Duration::from_secs(30),
+            max_connections: 1,
+            write_stall_timeout: Duration::from_millis(300),
+            ..Limits::default()
+        };
+        let server = Server::start(hello(), stall).await;
+        let socket = tokio::net::TcpSocket::new_v4().unwrap();
+        socket.set_recv_buffer_size(1024).unwrap();
+        let mut silent = socket.connect(server.addr).await.unwrap();
+        let pipelined = REQUEST.repeat(50_000);
+        let writer = tokio::spawn(async move {
+            // The server stops reading once its writes stall, so this
+            // blocks, then fails when the connection is closed.
+            let _ = silent.write_all(&pipelined).await;
+            silent
+        });
+
+        // Act
+        let mut next = TcpStream::connect(server.addr).await.unwrap();
+        next.write_all(REQUEST).await.unwrap();
+        let answered = read_response(&mut next, Duration::from_secs(5)).await;
+
+        // Assert
+        assert!(
+            answered
+                .expect("the next client is served once the silent one is closed")
+                .starts_with("HTTP/1.1 200"),
+            "a 200"
+        );
+        writer.abort();
+    }
+
+    #[tokio::test]
     async fn on_stop_a_request_in_hand_finishes_and_the_listener_closes() {
         // Arrange: a handler that takes 300 ms.
         let app = Router::new().route(
@@ -544,7 +610,7 @@ mod tests {
                 let _ = self.0.take().map(|tell| tell.send(()));
             }
         }
-        let (tell, dropped) = oneshot::channel::<()>();
+        let (tell, mut dropped) = oneshot::channel::<()>();
         let tell = Arc::new(std::sync::Mutex::new(Some(tell)));
         let app = Router::new().route(
             "/",
@@ -575,7 +641,7 @@ mod tests {
         assert!(finished.is_ok(), "serve returns at the drain limit");
         assert!(started.elapsed() >= Duration::from_millis(200));
         assert!(
-            timeout(Duration::from_secs(1), dropped).await.is_ok(),
+            matches!(dropped.try_recv(), Ok(())),
             "the request's future was dropped before serve returned"
         );
     }
