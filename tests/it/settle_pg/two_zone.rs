@@ -4,14 +4,21 @@
 //! the far zone whenever its claims can't be trusted.
 //!
 //! Each test drives the resync by hand (`SpendResync::pass`), so its timing
-//! is the test's.
+//! is the test's. The interval is wide enough that a slow runner (CI's
+//! instrumented coverage job) finishes a pass's upkeep, which must end two
+//! intervals after the pass began, and admits while the pass is fresh
+//! (three intervals): at 100 ms both failed there once.
 
 use garmr::store::{SpendResync, TwoZone};
 use sqlx::postgres::PgPoolOptions;
 
 use super::*;
 
-const INTERVAL: Duration = Duration::from_millis(100);
+const INTERVAL: Duration = Duration::from_millis(400);
+
+/// An interval no test outlasts: for a test that something must not happen
+/// within two intervals, however slow the runner.
+const NEVER: Duration = Duration::from_secs(600);
 
 /// One gateway with a far zone, on `pool`.
 struct Gateway {
@@ -144,8 +151,10 @@ async fn strict_admits_from_memory_within_its_claim_once_the_far_zone_opens(pool
 
 #[sqlx::test]
 async fn a_new_gateway_admits_nothing_from_memory_for_two_intervals(pool: PgPool) {
-    // Arrange
-    let gw = gateway(&pool).await;
+    // Arrange: an interval no runner outlasts, so the second pass is
+    // sooner than two intervals after the first, however slow the runner.
+    acme(&pool).await;
+    let gw = gateway_every(&pool, pool.clone(), NEVER).await;
     gw.pass().await;
     gw.admit().await;
 
