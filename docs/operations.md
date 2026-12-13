@@ -77,7 +77,7 @@ sequenceDiagram
     participant PG as Postgres
     participant N as network
     participant U as Upstream
-    participant S as axum server
+    participant S as accept loops
 
     M->>M: parse args (no args = serve)
     M->>L: log_filter(RUST_LOG) + force usage=info
@@ -117,8 +117,8 @@ sequenceDiagram
     end
     M->>M: info "admin API listening", "metrics listening", "gateway listening" with the key count
     M->>M: mark ready: /readyz will answer 200
-    M->>M: the banner on stderr (mode, the addresses bound, providers, where the keys came from)
-    M->>S: serve build_app(state), build_admin_app(admin state) and<br/>build_metrics_app(metrics state), with peer addresses
+    M->>M: the banner on stderr (mode, the addresses bound, the listener limits,<br/>providers, where the keys came from)
+    M->>S: serve build_app(state), build_admin_app(admin state) and<br/>build_metrics_app(metrics state), with peer addresses, each through<br/>accept::serve: HTTP/1.1 only, [server] header_read_timeout_ms,<br/>max_connections and write_stall_timeout_ms per listener, body_deadline_ms on the gateway's routes
 ```
 
 **The banner.** Once the listeners are bound and the gateway is ready, just before it serves, Garmr prints a few lines to **stderr**, outside the JSON log on stdout:
@@ -126,6 +126,7 @@ sequenceDiagram
 ```text
 garmr 0.1.0 listening on http://0.0.0.0:8080
   store      ephemeral: keys, budgets and spend are in memory and lost on restart (set DATABASE_URL to keep them)
+  limits     HTTP/1.1 only; headers within 10 s; at most 512 connections per listener; a response unread for 30 s closes its connection; request bodies within 60 s on the gateway's routes
   providers  anthropic (anthropic_messages)
   dev key    printed above, on stderr, once (set GARMR_DEV_KEY to pin one across restarts)
   probes     /healthz (alive), /readyz (ready for traffic)
@@ -133,7 +134,7 @@ garmr 0.1.0 listening on http://0.0.0.0:8080
 
 In durable mode the store line says `durable` and the keys line counts the keys loaded from Postgres; the admin and metrics addresses follow when they are configured. Every address is the one bound, so a port `0` shows the port the system chose. It never shows a key, a provider's URL or the database URL.
 
-**Liveness and readiness.** `/healthz` answers `200 ok` while the process serves. `/readyz` answers `200 ready` once the key snapshot has loaded and every listener is bound, and `503 draining` from the shutdown signal on. The binary binds its listeners only after the snapshot (and in durable mode the spend counters) have loaded, and marks itself ready before it serves, so while it starts a probe gets a refused connection, not `503 starting`: probes treat both as not ready. `503 starting` answers only from a router built with a readiness flag not yet marked (tests, embedders). Draining is visible only on connections already open: at the signal every listener stops accepting, so a new probe connection is refused while open keep-alive connections, a load balancer's included, read `503 draining` and their in-flight requests finish. Behind a load balancer that needs time to see a failing probe, delay the signal (in Kubernetes, a `preStop` sleep of a few seconds) so it stops routing first. A Postgres outage doesn't make a gateway unready: it keeps serving the keys it last loaded, and admission follows `on_store_unavailable`.
+**Liveness and readiness.** `/healthz` answers `200 ok` while the process serves. `/readyz` answers `200 ready` once the key snapshot has loaded and every listener is bound, and `503 draining` from the shutdown signal on. The binary binds its listeners only after the snapshot (and in durable mode the spend counters) have loaded, and marks itself ready before it serves, so while it starts a probe gets a refused connection, not `503 starting`: probes treat both as not ready. `503 starting` answers only from a router built with a readiness flag not yet marked (tests, embedders). Draining is visible only on connections already open: at the signal every listener stops accepting, so a new probe connection is refused while open keep-alive connections, a load balancer's included, read `503 draining` and their in-flight requests finish. Behind a load balancer that needs time to see a failing probe, delay the signal (in Kubernetes, a `preStop` sleep of a few seconds) so it stops routing first. Probes share the listener's connections: once `server.max_connections` are open (idle keep-alive connections count), a new probe connection waits in the backlog like any other and may time out, so give probes a timeout above `header_read_timeout_ms` (an idle keep-alive connection frees its slot within that), and cap the proxy's connections to Garmr below `server.max_connections`, so a few slots stay free for probes. Only the gateway's listener serves `/healthz` and `/readyz`: the admin and metrics listeners answer `404` there. A Postgres outage doesn't make a gateway unready: it keeps serving the keys it last loaded, and admission follows `on_store_unavailable`.
 
 Exit codes: `0` after a clean shutdown, `1` for startup or server errors, `64` for bad command-line usage.
 
@@ -186,13 +187,13 @@ sequenceDiagram
     autonumber
     participant O as Orchestrator
     participant M as main
-    participant S as axum servers<br/>(gateway, admin API, metrics)
+    participant S as accept loops<br/>(gateway, admin API, metrics)
     participant R as in-flight requests
     participant Sink as UsageSink
 
     O->>M: SIGTERM (docker stop, Kubernetes)<br/>or Ctrl-C
     M->>M: info "shutdown signal received, draining"<br/>/readyz answers 503 draining
-    M->>S: every server stops accepting new connections
+    M->>S: every listener closes: new connections are refused,<br/>each open one finishes the request in hand and closes
     par drain (up to 6 s)
         R-->>R: streams keep flowing to clients
         R->>Sink: each finishing request writes its record
@@ -200,8 +201,9 @@ sequenceDiagram
     alt all requests done within 6 s
         S-->>M: all servers finished
     else 6 s elapsed
-        M->>M: warn "drain timed out"
-        M->>M: streams still open keep running until the process exits<br/>(their connections are not aborted)
+        M->>M: warn "drain timed out, closing remaining connections"
+        S->>R: the connections still open are aborted
+        R->>Sink: each cut request writes its record, as for a client<br/>that left, before the flush begins
     end
     M->>Sink: write queued settlements until 9 s after the signal,<br/>starting none in its last half second, cutting any still running<br/>(and, mid-outage, wait for Postgres to come back and the buffer to replay)
     alt some still queued or buffered, or a stream recorded after the flush began
@@ -219,7 +221,7 @@ Verified with the container (Docker Desktop 29.7.2):
 | Stop during a 16 s stream, `docker stop -t 15` (measured before settlement, with an 8 s drain; now 6 s, then the flush, all within 9 s) | Garmr drained for exactly 8 s, logged "drain timed out", wrote the record (`truncated`, `client_gone`, 25 input tokens) and exited 0. |
 | Same, plain `docker stop` | Docker Desktop sent SIGKILL after about **3 s**, not Docker's documented 10 s default. Exit code 137, and **no record**. |
 
-**Set the stop grace period explicitly**, to 10 s or more. Shutdown has one deadline, 9 s from the signal: the drain takes at most 6 s, so the flush always keeps at least 3 s, and every write still running a quarter of a second before the deadline is cut short. A settlement still unwritten then, or cut short, is logged with its replay fields and counted as lost, as it would be under the `SIGKILL` that follows (one cut short may in fact have committed: replaying it is harmless, since the ledger keeps one entry per request).
+**Set the stop grace period explicitly**, to 10 s or more. Shutdown has one deadline, 9 s from the signal: the drain takes at most 6 s, and Garmr waits up to a quarter of a second more for the connections cut then to write their records, so the flush always keeps at least 2.75 s, and every write still running a quarter of a second before the deadline is cut short. A settlement still unwritten then, or cut short, is logged with its replay fields and counted as lost, as it would be under the `SIGKILL` that follows (one cut short may in fact have committed: replaying it is harmless, since the ledger keeps one entry per request).
 - `docker run --stop-timeout 10` (or `docker stop -t 10`);
 - `stop_grace_period: 10s` in Compose;
 - `terminationGracePeriodSeconds` in Kubernetes (its default of 30 s is fine).
@@ -261,7 +263,7 @@ Garmr runs on Cloud SQL for PostgreSQL (15 or later) with no code change, throug
   The URL holds no secret. `%40` is the `@` in the service account's database user name. `sslmode=disable` is right here: the proxy encrypts the link to Cloud SQL, and Garmr takes a loopback address as it is (see [database TLS](#database-tls)). Port 6432 keeps clear of a local Postgres on 5432.
 - **Create the database as the service account** (`CREATE DATABASE garmr`), so it owns the tables the migrations make.
 - **Keep the key file out of the repo** (`.gitignore` refuses common key-file names) and readable only by you (`chmod 600`). A service-account key never expires: delete it in the console when you are done.
-- **Mind `max_connections`.** Garmr opens up to `database.max_connections` plus 11 connections per instance, plus 2 more with decision storage on (the count is under "Count Postgres connections" below). Small Cloud SQL tiers have low limits, and `database.max_connections` can go down to 4.
+- **Mind `database.max_connections`.** Garmr opens up to `database.max_connections` plus 11 connections per instance, plus 2 more with decision storage on (the count is under "Count Postgres connections" below). Small Cloud SQL tiers have low limits, and `database.max_connections` can go down to 4.
 
 ## Deployment topology
 
@@ -306,7 +308,19 @@ Points to know:
 - **Behind a load balancer, the logged peer IP is the balancer's.** `X-Forwarded-For` is deliberately ignored.
 - Garmr has **no rate limiting yet**, and a key passed in the environment is visible through `docker inspect`. [Limitations](limitations.md) covers both.
 
-The proxy in front does more than terminate TLS. Garmr has no header-read timeout on any listener, no total deadline on reading a request body on the gateway's (the admin API gives each request 10 s, body included, and handles 8 at once) and no cap on connections, and every listener also accepts cleartext HTTP/2 under hyper's default settings (see the [README's "Not there yet" list](../README.md#not-there-yet-know-these-before-deploying)). Have the proxy or load balancer enforce header and body timeouts and limit connections, and let only it reach Garmr's ports. An accept loop of Garmr's own is planned before 1.0.
+Garmr has no TLS, so the reverse proxy or load balancer in front terminates TLS, and it does more than that. Every listener runs Garmr's own accept loop: HTTP/1.1 only (cleartext HTTP/2 is refused), a header-read timeout of 10 s, which also closes a keep-alive connection idle that long, at most 512 open connections, past which new ones wait in the listen backlog, and a connection closed once a write to its client makes no progress for 30 s, so a client that stops reading its responses can't keep its slot. On the gateway's routes a request's whole body must arrive within 60 s of its headers (`408`, reason `request_timeout`, and nothing is sent upstream); the admin API gives each request 10 s, body included, and handles 8 at once. These are per listener, not per client (see the [README's "Not there yet" list](../README.md#not-there-yet-know-these-before-deploying)), so have the proxy or load balancer limit connections per client, and let only it reach Garmr's ports.
+
+The limits are `[server]` keys, each refused out of range; `garmr check` and the startup banner's `limits` line show them:
+
+```toml
+[server]
+header_read_timeout_ms = 10000   # 1 s to 5 min; headers, and idle keep-alive
+max_connections = 512            # 1 to 65,536, per listener
+write_stall_timeout_ms = 30000   # 1 s to 5 min; a client reading nothing
+body_deadline_ms = 60000         # 1 s to 1 h; the gateway's routes only
+```
+
+**Keep the proxy's idle connections shorter than `header_read_timeout_ms`.** Garmr closes a keep-alive connection that sits idle that long. A proxy that keeps idle connections to Garmr open longer can send a request on one just as Garmr closes it and get a connection error instead of an answer. Set the proxy's idle timeout for its connections to Garmr below 10 s (in nginx, `keepalive_timeout` in the `upstream` block), or raise `header_read_timeout_ms` above the proxy's (which also gives a client that slow to send its headers that long: the one key sets both). A request whose body takes longer than 60 s to upload (a 32 MB body over a link slower than about 4 Mbit/s) needs a larger `body_deadline_ms`.
 
 ## Decision records
 

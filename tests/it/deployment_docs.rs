@@ -1,26 +1,71 @@
-//! Garmr has no header-read timeout, no total deadline on reading a request
-//! body and no cap on connections, and its listeners accept cleartext HTTP/2
-//! (milestone 4b, H2). Three pages say so, and the same thing: the README's
-//! "Not there yet" list, SECURITY.md (what is out of scope, and why) and the
+//! Garmr's own accept loop limits every listener (a header-read timeout,
+//! HTTP/1.1 only, a connection cap) and gives the gateway's routes a body
+//! deadline, but per listener, not per client, and with no TLS (the accept
+//! loop's plan). Three pages say so, and the same thing: the README's "Not
+//! there yet" list, SECURITY.md (what is out of scope, and why) and the
 //! operations page, which links the README bullet. This keeps them saying it,
-//! and keeps the link pointing at a heading that exists.
+//! with the defaults the code has, keeps the link pointing at a heading that
+//! exists, and keeps every page from still saying the gaps the accept loop
+//! closed.
 
 use std::path::Path;
+
+use garmr::accept::{BODY_DEADLINE, HEADER_READ_TIMEOUT, MAX_CONNECTIONS, WRITE_STALL_TIMEOUT};
 
 const README: &str = "README.md";
 const SECURITY: &str = "SECURITY.md";
 const OPERATIONS: &str = "docs/operations.md";
+const EXAMPLE_CONFIG: &str = "config/gateway.example.toml";
 const NOT_THERE_YET_HEADING: &str = "### Not there yet (know these before deploying)";
 /// The anchor GitHub makes from [`NOT_THERE_YET_HEADING`].
 const NOT_THERE_YET_ANCHOR: &str = "not-there-yet-know-these-before-deploying";
 /// What the deployment expectation must say, in any wording around it.
 const EXPECTATION: [&str; 5] = [
-    "header-read timeout",
+    "HTTP/1.1",
     "HTTP/2",
     "reverse proxy",
     "terminates TLS",
-    "limits connections",
+    "per client",
 ];
+/// The `[server]` keys that set the limits.
+const KEYS: [&str; 4] = [
+    "header_read_timeout_ms",
+    "max_connections",
+    "write_stall_timeout_ms",
+    "body_deadline_ms",
+];
+/// Every page that once listed the gaps the accept loop closed.
+const PAGES: [&str; 7] = [
+    README,
+    SECURITY,
+    OPERATIONS,
+    "docs/limitations.md",
+    "docs/architecture.md",
+    "docs/platforms.md",
+    "CONTRIBUTING.md",
+];
+/// What those pages said before the accept loop, lower-cased.
+const CLOSED_GAPS: [&str; 9] = [
+    "no header-read timeout",
+    "no header-read or body timeout",
+    "no gateway body deadline",
+    "no total deadline on reading a request body",
+    "no cap on connections",
+    "no connection cap",
+    "cleartext http/2 is accepted",
+    "accept cleartext http/2",
+    "accepts cleartext http/2",
+];
+
+/// The code's defaults, as the pages write them.
+fn defaults() -> [String; 4] {
+    [
+        format!("{} s", HEADER_READ_TIMEOUT.as_secs()),
+        MAX_CONNECTIONS.to_string(),
+        format!("{} s", WRITE_STALL_TIMEOUT.as_secs()),
+        format!("{} s", BODY_DEADLINE.as_secs()),
+    ]
+}
 
 fn read(path: &str) -> String {
     let root = Path::new(env!("CARGO_MANIFEST_DIR"));
@@ -59,7 +104,7 @@ fn anchor(heading: &str) -> String {
         .collect()
 }
 
-/// The README's list entry that mentions the missing header-read timeout.
+/// The README's list entry about the listener limits.
 fn readme_bullet(readme: &str) -> String {
     let bullets = section(readme, NOT_THERE_YET_HEADING);
     let bullet: Vec<&str> = bullets
@@ -70,20 +115,23 @@ fn readme_bullet(readme: &str) -> String {
     assert_eq!(
         bullet.len(),
         1,
-        "{README}: expected one bullet under {NOT_THERE_YET_HEADING:?} about the header-read timeout"
+        "{README}: expected one bullet under {NOT_THERE_YET_HEADING:?} about the listener limits"
     );
     bullet[0].to_owned()
 }
 
-fn missing(text: &str) -> Vec<&'static str> {
+/// The expectation's phrases and the code's defaults that `text` lacks.
+fn missing(text: &str) -> Vec<String> {
     EXPECTATION
         .into_iter()
-        .filter(|phrase| !text.contains(phrase))
+        .map(str::to_owned)
+        .chain(defaults())
+        .filter(|phrase| !text.contains(phrase.as_str()))
         .collect()
 }
 
 #[test]
-fn the_readme_lists_the_missing_timeouts_the_connection_cap_and_http2() {
+fn the_readme_states_the_listener_limits_their_keys_and_what_is_left_to_the_proxy() {
     // Arrange
     let readme = read(README);
 
@@ -91,13 +139,8 @@ fn the_readme_lists_the_missing_timeouts_the_connection_cap_and_http2() {
     let bullet = readme_bullet(&readme);
 
     // Assert
-    assert_eq!(missing(&bullet), Vec::<&str>::new(), "{README}'s bullet");
-    for phrase in [
-        "request body",
-        "cap on connections",
-        "cleartext HTTP/2",
-        "before 1.0",
-    ] {
+    assert_eq!(missing(&bullet), Vec::<String>::new(), "{README}'s bullet");
+    for phrase in KEYS.into_iter().chain(["request_timeout", "408", "no TLS"]) {
         assert!(
             bullet.contains(phrase),
             "{README}'s bullet lacks {phrase:?}"
@@ -117,7 +160,7 @@ fn security_md_says_the_same_expectation_in_its_scope() {
     // Assert
     assert_eq!(
         lacking,
-        Vec::<&str>::new(),
+        Vec::<String>::new(),
         "{SECURITY}'s out-of-scope list"
     );
 }
@@ -143,20 +186,57 @@ fn the_operations_page_links_the_readme_bullet_at_a_heading_that_exists() {
     );
     let paragraph = topology
         .split("\n\n")
-        .chain(topology.split('\n'))
         .find(|text| text.contains(&link) && text.contains("header-read timeout"));
     assert!(
         paragraph.is_some(),
         "{OPERATIONS}'s deployment topology section lacks a paragraph about the header-read \
          timeout that links {link}"
     );
+    assert_eq!(
+        missing(&topology),
+        Vec::<String>::new(),
+        "{OPERATIONS}'s topology"
+    );
+}
+
+#[test]
+fn the_operations_page_and_the_example_config_name_every_server_key() {
+    // Arrange
+    let topology = section(&read(OPERATIONS), "## Deployment topology").join("\n");
+    let example = read(EXAMPLE_CONFIG);
+
+    for key in KEYS {
+        // Act + Assert
+        assert!(
+            topology.contains(key),
+            "{OPERATIONS}'s topology lacks {key}"
+        );
+        assert!(example.contains(key), "{EXAMPLE_CONFIG} lacks {key}");
+    }
+}
+
+#[test]
+fn no_page_still_says_the_gaps_the_accept_loop_closed() {
+    for page in PAGES {
+        // Arrange
+        let text = read(page).to_lowercase();
+
+        // Act
+        let stale: Vec<&str> = CLOSED_GAPS
+            .into_iter()
+            .filter(|phrase| text.contains(phrase))
+            .collect();
+
+        // Assert
+        assert_eq!(stale, Vec::<&str>::new(), "{page} still says these");
+    }
 }
 
 /// The admin API gives every request 10 s, body included (and 8 at once), so
-/// the missing body deadline is the gateway listener's. The three pages must
+/// the body deadline is the gateway listener's. The three pages must
 /// not say it of every listener.
 #[test]
-fn the_missing_body_deadline_is_scoped_to_the_gateway_listener_in_every_page() {
+fn the_body_deadline_is_scoped_to_the_gateway_listener_in_every_page() {
     // Arrange
     let readme = readme_bullet(&read(README));
     let security = section(&read(SECURITY), "## What's out of scope").join("\n");

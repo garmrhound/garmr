@@ -75,6 +75,7 @@ fn type_and_code(error: &GatewayError) -> (&'static str, Option<&'static str>) {
         GatewayError::NotFound => (INVALID_REQUEST, Some("unknown_url")),
         GatewayError::ModelNotFound => (INVALID_REQUEST, Some("model_not_found")),
         GatewayError::PayloadTooLarge => (INVALID_REQUEST, Some("request_too_large")),
+        GatewayError::RequestTimeout => (INVALID_REQUEST, Some("request_timeout")),
         GatewayError::BudgetExhausted { .. } => ("insufficient_quota", Some("insufficient_quota")),
         GatewayError::ModelNotPriced | GatewayError::ProviderNotPriced => {
             (INVALID_REQUEST, Some("model_not_priced"))
