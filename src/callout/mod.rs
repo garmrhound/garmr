@@ -7,11 +7,14 @@
 //!   from what Garmr already holds and filtered by the entry's grants.
 //! - [`answer`]: how an answer is read (allow, deny, a malformed denial,
 //!   or a failure), held to the published fixtures.
+//! - [`client`]: one entry's HTTP client: the call, its timeout and the
+//!   bounded read.
 //! - [`signing`]: the `garmr-signature` header.
 //! - [`messages`]: the message text a `read_prompt` entry receives, read
 //!   from the client's body in either format.
 
 pub mod answer;
+pub mod client;
 pub mod messages;
 pub mod projection;
 pub mod signing;

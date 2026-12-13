@@ -52,6 +52,12 @@ pub enum Failure {
     NotAnObject,
     /// Rule 4: an object that is neither a valid answer nor a denial.
     Invalid,
+    /// Rule 1: no answer within the entry's `timeout_ms`.
+    TimedOut,
+    /// Rule 1: no connection, or it failed before the answer was read.
+    Unreachable,
+    /// The call's signature could not be built, so it was not sent.
+    Signing,
 }
 
 /// A callout's own reason code: `^[a-z0-9_]{1,64}$`, never the reserved one.
