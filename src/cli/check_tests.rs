@@ -310,6 +310,49 @@ fn the_report_counts_the_open_files_the_caps_could_need() {
 }
 
 #[test]
+fn a_durable_report_counts_the_stores_connections_with_and_without_admin() {
+    // Arrange: the same listener caps, a pool of 10, then [admin] on its own
+    // listener, which adds that listener and the admin API's pool.
+    let token = "t".repeat(32);
+    let durable_env = || {
+        env(&[
+            (DATABASE_URL_ENV, DATABASE_URL),
+            (crate::config::ADMIN_TOKEN_ENV, token.as_str()),
+        ])
+    };
+    let no_admin = file("[server]\nmax_connections = 100\n[database]\nmax_connections = 10\n");
+    let with_admin = file(
+        "[server]\nmax_connections = 100\n[database]\nmax_connections = 10\n\
+         [admin]\nlisten_addr = \"127.0.0.1:8081\"\n",
+    );
+
+    // Act
+    let no_admin_report = check(Some(&no_admin), durable_env(), no_default_file).unwrap();
+    let admin_report = check(Some(&with_admin), durable_env(), no_default_file).unwrap();
+
+    // Assert
+    let other = crate::accept::OTHER_OPEN_FILES;
+    let listeners_no_admin = 2 * 100 + 1;
+    let listeners_admin = 3 * 100 + 2;
+    assert_eq!(
+        no_admin_report.open_files_at_caps,
+        listeners_no_admin + u64::from(crate::store::connections_at_most(10, false)) + other
+    );
+    assert_eq!(
+        admin_report.open_files_at_caps,
+        listeners_admin + u64::from(crate::store::connections_at_most(10, true)) + other
+    );
+    assert!(
+        crate::store::connections_at_most(10, true) > crate::store::connections_at_most(10, false),
+        "[admin] adds the admin API's pool"
+    );
+    assert!(
+        crate::store::connections_at_most(10, false) > 10,
+        "the store's own pools count beside the gateway's"
+    );
+}
+
+#[test]
 fn no_file_and_no_keys_is_valid_ephemeral_with_no_routes() {
     // Act
     let report = check(None, env(&[]), no_default_file).unwrap();

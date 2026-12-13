@@ -681,6 +681,88 @@ paths:
             application/json:
               schema: { $ref: '#/components/schemas/AdminKey' }
         default: { $ref: '#/components/responses/Error' }
+  /admin/v1/mcp/servers:
+    get:
+      x-garmr-feature: mcp
+      operationId: listMcpServers
+      summary: List declared MCP servers (slug, gateway path, prices and trusted flag; never credentials or base URLs)
+      responses:
+        '200':
+          description: Declared MCP servers in configuration order
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/McpServerList' }
+        default: { $ref: '#/components/responses/Error' }
+  /admin/v1/mcp/grants:
+    get:
+      x-garmr-feature: mcp
+      operationId: listMcpGrants
+      summary: List MCP allowlist grants, active only by default
+      parameters:
+        - name: org_id
+          in: query
+          description: Filter to grants in this org.
+          schema: { type: string, format: uuid }
+        - name: principal_level
+          in: query
+          description: Filter to grants at this principal level.
+          schema: { $ref: '#/components/schemas/McpPrincipalLevel' }
+        - name: server
+          in: query
+          description: Filter to grants targeting this MCP server slug.
+          schema: { type: string }
+        - name: include_revoked
+          in: query
+          description: Include revoked grants when true (default false).
+          schema: { type: boolean, default: false }
+        - $ref: '#/components/parameters/AfterId'
+        - $ref: '#/components/parameters/Limit'
+      responses:
+        '200':
+          description: One page of MCP allowlist grants
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/McpGrantList' }
+        default: { $ref: '#/components/responses/Error' }
+    post:
+      x-garmr-feature: mcp
+      operationId: createMcpGrant
+      summary: Create an MCP allowlist grant for an org, team, member or key
+      description: |
+        Validates the server slug and target shape; resource URI patterns other
+        than `*` are validated and normalised by RFC 3986 section 6.2.2 before
+        storage. Writes one audit row (`allowlist_grant.create`) in the same
+        transaction.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/NewMcpGrant' }
+      responses:
+        '201':
+          description: The new MCP allowlist grant
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/McpGrant' }
+        default: { $ref: '#/components/responses/Error' }
+  /admin/v1/mcp/grants/{id}:
+    delete:
+      x-garmr-feature: mcp
+      operationId: revokeMcpGrant
+      summary: Revoke an active MCP allowlist grant for good
+      parameters:
+        - name: id
+          in: path
+          required: true
+          description: The grant's id (a UUID).
+          schema: { type: string, format: uuid }
+      responses:
+        '200':
+          description: The revoked MCP allowlist grant
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/McpGrant' }
+        default: { $ref: '#/components/responses/Error' }
 components:
   securitySchemes:
     adminToken:
@@ -1398,3 +1480,88 @@ components:
       properties:
         data: { type: array, items: { $ref: '#/components/schemas/AuditEntry' } }
         next_after: { type: [integer, 'null'], format: int64 }
+    McpToolPrice:
+      type: object
+      required: [per_call_micros, per_call_usd]
+      properties:
+        per_call_micros: { type: integer, format: int64 }
+        per_call_usd: { type: string }
+    McpServerPrices:
+      type: object
+      required: [per_call_micros, per_call_usd, tools]
+      properties:
+        per_call_micros: { type: [integer, 'null'], format: int64 }
+        per_call_usd: { type: [string, 'null'] }
+        tools:
+          type: object
+          additionalProperties: { $ref: '#/components/schemas/McpToolPrice' }
+    McpServer:
+      type: object
+      required: [slug, path, trusted, prices]
+      properties:
+        slug: { type: string }
+        path: { type: string }
+        trusted: { type: boolean }
+        prices: { $ref: '#/components/schemas/McpServerPrices' }
+    McpServerList:
+      type: object
+      required: [data]
+      properties:
+        data: { type: array, items: { $ref: '#/components/schemas/McpServer' } }
+    McpPrincipalLevel:
+      type: string
+      enum: [org, team, member, key]
+    McpTargetKind:
+      type: string
+      enum: [all, tool, resource, prompt]
+    NewMcpGrant:
+      type: object
+      additionalProperties: false
+      required: [org_id, principal_level, server, kind, name]
+      properties:
+        org_id: { type: string, format: uuid }
+        principal_level: { $ref: '#/components/schemas/McpPrincipalLevel' }
+        team_id: { type: [string, 'null'], format: uuid }
+        member_id: { type: [string, 'null'], format: uuid }
+        key_id: { type: [string, 'null'], format: uuid }
+        server: { type: string }
+        kind: { $ref: '#/components/schemas/McpTargetKind' }
+        name: { type: string }
+    McpGrant:
+      type: object
+      required:
+        - id
+        - org_id
+        - principal_level
+        - team_id
+        - member_id
+        - membership_id
+        - key_id
+        - server
+        - kind
+        - name
+        - created_at
+        - created_by
+        - revoked_at
+        - revoked_by
+      properties:
+        id: { type: string, format: uuid }
+        org_id: { type: string, format: uuid }
+        principal_level: { $ref: '#/components/schemas/McpPrincipalLevel' }
+        team_id: { type: [string, 'null'], format: uuid }
+        member_id: { type: [string, 'null'], format: uuid }
+        membership_id: { type: [string, 'null'], format: uuid }
+        key_id: { type: [string, 'null'], format: uuid }
+        server: { type: string }
+        kind: { $ref: '#/components/schemas/McpTargetKind' }
+        name: { type: string }
+        created_at: { type: string, format: date-time }
+        created_by: { type: string }
+        revoked_at: { type: [string, 'null'], format: date-time }
+        revoked_by: { type: [string, 'null'] }
+    McpGrantList:
+      type: object
+      required: [data, next_after]
+      properties:
+        data: { type: array, items: { $ref: '#/components/schemas/McpGrant' } }
+        next_after: { $ref: '#/components/schemas/UuidCursor' }

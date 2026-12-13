@@ -36,6 +36,8 @@ mod directory;
 mod keys;
 mod limits;
 pub mod lookup;
+#[cfg(feature = "mcp")]
+pub mod mcp_grants;
 mod model;
 pub mod queries;
 mod scope;
@@ -100,6 +102,8 @@ pub enum EntityKind {
     Policy,
     PriceOverride,
     AdminKey,
+    #[cfg(feature = "mcp")]
+    AllowlistGrant,
 }
 
 impl EntityKind {
@@ -116,6 +120,8 @@ impl EntityKind {
             Self::Policy => "policy",
             Self::PriceOverride => "price_override",
             Self::AdminKey => "admin_key",
+            #[cfg(feature = "mcp")]
+            Self::AllowlistGrant => "allowlist_grant",
         }
     }
 
@@ -123,7 +129,7 @@ impl EntityKind {
     /// of [`Self::as_str`].
     #[must_use]
     pub fn from_stored(value: &str) -> Option<Self> {
-        [
+        let all: &[Self] = &[
             Self::Org,
             Self::Team,
             Self::Developer,
@@ -133,9 +139,10 @@ impl EntityKind {
             Self::Policy,
             Self::PriceOverride,
             Self::AdminKey,
-        ]
-        .into_iter()
-        .find(|kind| kind.as_str() == value)
+            #[cfg(feature = "mcp")]
+            Self::AllowlistGrant,
+        ];
+        all.iter().copied().find(|kind| kind.as_str() == value)
     }
 
     /// The name users see, in error text and the audit log's output: the
@@ -152,6 +159,8 @@ impl EntityKind {
             | Self::Policy
             | Self::PriceOverride
             | Self::AdminKey => self.as_str(),
+            #[cfg(feature = "mcp")]
+            Self::AllowlistGrant => self.as_str(),
         }
     }
 }
@@ -236,7 +245,7 @@ impl From<sqlx::Error> for AdminError {
 mod tests {
     use super::*;
 
-    const ALL_KINDS: [EntityKind; 9] = [
+    const ALL_KINDS: &[EntityKind] = &[
         EntityKind::Org,
         EntityKind::Team,
         EntityKind::Developer,
@@ -246,24 +255,27 @@ mod tests {
         EntityKind::Policy,
         EntityKind::PriceOverride,
         EntityKind::AdminKey,
+        #[cfg(feature = "mcp")]
+        EntityKind::AllowlistGrant,
     ];
 
     #[test]
     fn entity_kinds_use_the_audit_spelling() {
-        assert_eq!(
-            ALL_KINDS.map(EntityKind::as_str),
-            [
-                "org",
-                "team",
-                "developer",
-                "membership",
-                "key",
-                "budget",
-                "policy",
-                "price_override",
-                "admin_key"
-            ]
-        );
+        let actual: Vec<&str> = ALL_KINDS.iter().map(|kind| kind.as_str()).collect();
+        let expected: &[&str] = &[
+            "org",
+            "team",
+            "developer",
+            "membership",
+            "key",
+            "budget",
+            "policy",
+            "price_override",
+            "admin_key",
+            #[cfg(feature = "mcp")]
+            "allowlist_grant",
+        ];
+        assert_eq!(actual, expected);
         assert_eq!(EntityKind::Key.to_string(), "key");
     }
 
@@ -279,7 +291,7 @@ mod tests {
 
     #[test]
     fn every_kind_is_shown_as_it_is_stored_except_the_developer() {
-        for kind in ALL_KINDS {
+        for &kind in ALL_KINDS {
             // Assert
             if kind != EntityKind::Developer {
                 assert_eq!(kind.label(), kind.as_str());
@@ -290,7 +302,7 @@ mod tests {
 
     #[test]
     fn a_stored_kind_reads_back_and_a_label_does_not() {
-        for kind in ALL_KINDS {
+        for &kind in ALL_KINDS {
             // Assert
             assert_eq!(EntityKind::from_stored(kind.as_str()), Some(kind));
         }
