@@ -393,6 +393,7 @@ fn mcp_server_config_debug_hides_credentials_and_url_userinfo() {
         base_url: Url::parse("https://user:pass@mcp.internal/search").unwrap(),
         credential: Some(Secret::new("top-secret-bearer")),
         trusted: false,
+        allowed_origins: Vec::new(),
         connect_timeout: Duration::from_secs(10),
         read_timeout: Duration::from_secs(600),
     };
@@ -428,4 +429,87 @@ fn invalid_mcp_server_timeouts_are_refused() {
         assert_invalid(&inverted)
             .contains("connect_timeout_secs must not exceed read_timeout_secs")
     );
+}
+
+#[test]
+fn allowed_origins_defaults_to_empty_and_normalises_valid_origins() {
+    // Arrange
+    let source = config_toml(&format!(
+        "{}{}",
+        server("search", "https://mcp.example.internal/search", ""),
+        server(
+            "files",
+            "https://mcp.example.internal/files",
+            "allowed_origins = [\"https://App.Example:443\", \"http://localhost:3000\"]",
+        ),
+    ));
+
+    // Act
+    let config = Config::parse(&source, env_with_secrets).unwrap();
+
+    // Assert
+    assert!(config.mcp_servers[0].allowed_origins.is_empty());
+    assert_eq!(
+        config.mcp_servers[1].allowed_origins,
+        vec![
+            "https://app.example".to_owned(),
+            "http://localhost:3000".to_owned(),
+        ]
+    );
+}
+
+#[test]
+fn invalid_allowed_origins_are_refused_without_echoing_the_value() {
+    let cases = [
+        ("", "empty"),
+        ("*", "*"),
+        ("null", "null"),
+        ("ftp://app.internal", "app.internal"),
+        ("ws://app.internal:8080", "app.internal"),
+        ("https://app.internal/path", "app.internal"),
+        ("https://app.internal/", "app.internal"),
+        ("https://app.internal?token=secret-tok", "secret-tok"),
+        ("https://app.internal#secret-frag", "secret-frag"),
+        ("https://user:secret-pw@app.internal", "secret-pw"),
+    ];
+
+    for (raw_origin, forbidden) in cases {
+        // Arrange
+        let source = config_toml(&server(
+            "search",
+            "https://mcp.example.internal/search",
+            &format!("allowed_origins = [\"{raw_origin}\"]"),
+        ));
+
+        // Act
+        let error = assert_invalid(&source);
+
+        // Assert
+        assert!(error.contains("allowed_origins"), "{raw_origin}: {error}");
+        if forbidden != "empty" {
+            assert!(
+                !error.contains(forbidden),
+                "echoed {forbidden} for {raw_origin}: {error}"
+            );
+        }
+    }
+}
+
+#[test]
+fn duplicate_allowed_origins_are_refused_without_echoing_the_origin() {
+    // Arrange
+    let source = config_toml(&server(
+        "search",
+        "https://mcp.example.internal/search",
+        "allowed_origins = [\"https://App.Example:443\", \"https://app.example\"]",
+    ));
+
+    // Act
+    let error = assert_invalid(&source);
+
+    // Assert
+    assert!(error.contains("allowed_origins"), "{error}");
+    assert!(error.contains("listed more than once"), "{error}");
+    assert!(!error.contains("app.example"), "{error}");
+    assert!(!error.contains("App.Example"), "{error}");
 }

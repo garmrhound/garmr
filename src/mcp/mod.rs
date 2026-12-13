@@ -10,21 +10,13 @@ use url::Url;
 
 use crate::{
     config::{McpServerConfig, Secret},
-    metrics::{OTHER, UNROUTED},
-    provider::{self, has_query_or_fragment, is_cleartext_remote},
+    provider::is_cleartext_remote,
 };
-
-/// Slugs reserved for metric overflow / unrouted labels.
-const RESERVED_SLUGS: [&str; 2] = [OTHER, UNROUTED];
 
 /// Why a declared MCP server registry could not be built. Never echoes a URL
 /// or credential.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum McpServersError {
-    #[error("invalid MCP server: {problem}")]
-    Invalid { problem: &'static str },
-    #[error("MCP server `{slug}`: {problem}")]
-    InvalidServer { slug: String, problem: &'static str },
     #[error("MCP server `{slug}` is declared more than once")]
     Duplicate { slug: String },
 }
@@ -37,49 +29,22 @@ pub struct McpServer {
     base_url: Url,
     credential: Option<Secret>,
     trusted: bool,
+    allowed_origins: Vec<String>,
     connect_timeout: Duration,
     read_timeout: Duration,
 }
 
 impl McpServer {
-    fn from_config(config: &McpServerConfig) -> Result<Self, McpServersError> {
-        if !provider::is_valid(&config.slug) {
-            return Err(McpServersError::Invalid {
-                problem: "slug is not a valid server name",
-            });
-        }
-        if RESERVED_SLUGS.contains(&config.slug.as_str()) {
-            return Err(McpServersError::InvalidServer {
-                slug: config.slug.clone(),
-                problem: "slug is reserved for metrics labels",
-            });
-        }
-        if !matches!(config.base_url.scheme(), "http" | "https") {
-            return Err(McpServersError::InvalidServer {
-                slug: config.slug.clone(),
-                problem: "base_url must use http or https",
-            });
-        }
-        if !config.base_url.username().is_empty() || config.base_url.password().is_some() {
-            return Err(McpServersError::InvalidServer {
-                slug: config.slug.clone(),
-                problem: "base_url cannot carry a user name or password",
-            });
-        }
-        if has_query_or_fragment(&config.base_url) {
-            return Err(McpServersError::InvalidServer {
-                slug: config.slug.clone(),
-                problem: "base_url cannot carry a query or fragment",
-            });
-        }
-        Ok(Self {
+    fn from_config(config: &McpServerConfig) -> Self {
+        Self {
             slug: config.slug.clone(),
             base_url: config.base_url.clone(),
             credential: config.credential.clone(),
             trusted: config.trusted,
+            allowed_origins: config.allowed_origins.clone(),
             connect_timeout: config.connect_timeout,
             read_timeout: config.read_timeout,
-        })
+        }
     }
 
     #[must_use]
@@ -105,6 +70,11 @@ impl McpServer {
     #[must_use]
     pub const fn is_trusted(&self) -> bool {
         self.trusted
+    }
+
+    #[must_use]
+    pub fn allowed_origins(&self) -> &[String] {
+        &self.allowed_origins
     }
 
     #[must_use]
@@ -135,6 +105,7 @@ impl fmt::Debug for McpServer {
             .field("base_url", &shown.as_str())
             .field("credential", &self.credential)
             .field("trusted", &self.trusted)
+            .field("allowed_origins", &self.allowed_origins)
             .field("connect_timeout", &self.connect_timeout)
             .field("read_timeout", &self.read_timeout)
             .finish()
@@ -152,13 +123,12 @@ impl McpServers {
     /// Builds the registry from validated [`McpServerConfig`] entries.
     ///
     /// # Errors
-    /// A server has an invalid or reserved slug, an unsafe base URL, or a
-    /// duplicate slug.
+    /// A server slug is declared more than once.
     pub fn from_config(configs: &[McpServerConfig]) -> Result<Self, McpServersError> {
         let mut servers = Vec::with_capacity(configs.len());
         let mut by_slug = HashMap::with_capacity(configs.len());
         for config in configs {
-            let server = McpServer::from_config(config)?;
+            let server = McpServer::from_config(config);
             let index = servers.len();
             if by_slug.insert(server.slug.clone(), index).is_some() {
                 return Err(McpServersError::Duplicate { slug: server.slug });
@@ -200,6 +170,7 @@ mod tests {
             base_url: Url::parse(base_url).unwrap(),
             credential: Some(Secret::new("mcp-registry-secret")),
             trusted,
+            allowed_origins: Vec::new(),
             connect_timeout: Duration::from_secs(10),
             read_timeout: Duration::from_secs(600),
         }
@@ -208,9 +179,11 @@ mod tests {
     #[test]
     fn registry_builds_and_looks_up_servers_in_config_order() {
         // Arrange
+        let mut files_cfg = server_config("files", "http://127.0.0.1:9001/mcp", true);
+        files_cfg.allowed_origins = vec!["https://app.example".to_owned()];
         let configs = vec![
             server_config("search", "https://search.internal/mcp", false),
-            server_config("files", "http://127.0.0.1:9001/mcp", true),
+            files_cfg,
         ];
 
         // Act
@@ -221,61 +194,29 @@ mod tests {
         assert!(!registry.is_empty());
         let slugs: Vec<&str> = registry.iter().map(McpServer::slug).collect();
         assert_eq!(slugs, vec!["search", "files"]);
+        let search = registry.get("search").unwrap();
+        assert!(search.allowed_origins().is_empty());
         let files = registry.get("files").unwrap();
         assert!(files.is_trusted());
         assert!(files.has_credential());
         assert!(!files.is_cleartext_remote());
+        assert_eq!(files.allowed_origins(), &["https://app.example"]);
         assert!(registry.get("missing").is_none());
     }
 
     #[test]
-    fn registry_refuses_duplicate_invalid_and_reserved_slugs() {
+    fn registry_refuses_duplicate_slugs() {
         // Arrange
         let dup = vec![
             server_config("search", "https://a.internal/mcp", false),
             server_config("search", "https://b.internal/mcp", false),
         ];
-        let invalid = vec![server_config("BadSlug", "https://a.internal/mcp", false)];
-        let reserved = vec![server_config("other", "https://a.internal/mcp", false)];
 
         // Act + Assert
         assert!(matches!(
             McpServers::from_config(&dup),
             Err(McpServersError::Duplicate { slug }) if slug == "search"
         ));
-        assert!(matches!(
-            McpServers::from_config(&invalid),
-            Err(McpServersError::Invalid { .. })
-        ));
-        assert!(matches!(
-            McpServers::from_config(&reserved),
-            Err(McpServersError::InvalidServer { slug, .. }) if slug == "other"
-        ));
-    }
-
-    #[test]
-    fn registry_refuses_url_userinfo_and_query_strings() {
-        // Arrange
-        let with_userinfo = vec![server_config(
-            "search",
-            "https://alice:s3cr3t-pw@search.internal/mcp",
-            false,
-        )];
-        let with_query = vec![server_config(
-            "search",
-            "https://search.internal/mcp?token=s3cr3t-tok",
-            false,
-        )];
-
-        // Act + Assert
-        let err_userinfo = McpServers::from_config(&with_userinfo)
-            .unwrap_err()
-            .to_string();
-        let err_query = McpServers::from_config(&with_query)
-            .unwrap_err()
-            .to_string();
-        assert!(!err_userinfo.contains("s3cr3t-pw"), "{err_userinfo}");
-        assert!(!err_query.contains("s3cr3t-tok"), "{err_query}");
     }
 
     #[test]
