@@ -242,6 +242,7 @@ Every error Garmr writes, on any route and in either shape, names its cause twic
 - `reason` is one of the codes below. Codes are stable: one is never renamed or reused for another cause, and new causes get new codes. Branch on `reason`, not on `message`.
 - `request_id` is the same as the `x-garmr-request-id` header. Quote it to your admin: every log line for the request carries it.
 - `resets_at` appears on budget refusals only. It is the start, in UTC (RFC 3339), of the next period of the budget that refused: the next midnight for a daily budget, the next Monday for a weekly one, the first of the next month for a monthly one. Under strict enforcement a smaller request may fit before then. A budget an admin raises takes effect sooner.
+- `callout` and `callout_reason` appear on the three `callout_*` refusals only: the name the operator gave the check in its config, and (on a denial) the check's own code. Both come from the operator, never from your request.
 - Nothing in the object or the message comes from your request.
 
 | `reason` | Status | What it means | What to do next |
@@ -266,6 +267,9 @@ Every error Garmr writes, on any route and in either shape, names its cause twic
 | `cost_not_estimable` | 500 | The request's cost can't be estimated (a catalog problem). | Tell your admin. Retrying fails the same way. |
 | `internal_error` | 500 | Something else went wrong inside Garmr. | Retry once. If it persists, tell your admin, with the `request_id`. |
 | `alias_unavailable` | 503 | The model is an alias, and its last target (a pinned alias's only one) couldn't be reached or answered `429` or a `5xx` before answering anything else. Nothing was charged. | Retry after `retry-after` (the provider's, else 1 s). If it persists, tell your admin. |
+| `callout_denied` | 403 | A policy check the operator runs (a callout) denied the request. `error.garmr.callout` names the check, and `error.garmr.callout_reason` is its code (`invalid_reason` when the check's answer was malformed). | Don't retry unchanged. Ask your admin what the check and its code mean. |
+| `callout_unavailable` | 503 | A policy check the operator runs (a callout) couldn't give an answer, and the operator set it to refuse when that happens. `error.garmr.callout` names it. | Retry after `retry-after` (1 s). If it persists, tell your admin. |
+| `callout_request_too_large` | 413 | Your request's text is over the 1 MiB a policy check (a callout) may be sent. `error.garmr.callout` names the check. | Send less text. Retrying it unchanged fails the same way. |
 
 A hosted provider's own error (OpenAI's, Anthropic's) is passed through as the provider sent it, so it has no `garmr` object and no `x-garmr-reason` header. That absence tells you the error came from the provider, not from Garmr.
 

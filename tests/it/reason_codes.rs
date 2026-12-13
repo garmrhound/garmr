@@ -41,7 +41,8 @@ async fn rendered(error: GatewayError, shape: ErrorShape, id: &RequestId) -> (He
 
 /// The checks every reason gets in `shape`: the header and `garmr.reason`
 /// name it, `garmr.request_id` is the request's, the message is the
-/// variant's static text, and only a budget refusal says when it resets.
+/// variant's static text, only a budget refusal says when it resets, and
+/// only the callout refusals name a callout.
 async fn assert_reason(make: fn() -> GatewayError, shape: ErrorShape, reason: &str) {
     // Arrange
     let id = RequestId::generate();
@@ -58,10 +59,11 @@ async fn assert_reason(make: fn() -> GatewayError, shape: ErrorShape, reason: &s
     assert_eq!(body["error"]["message"], message.as_str(), "{body}");
     let mut keys: Vec<_> = garmr.as_object().unwrap().keys().cloned().collect();
     keys.sort_unstable();
-    let expected: &[&str] = if reason == "budget_exhausted" {
-        &["reason", "request_id", "resets_at"]
-    } else {
-        &["reason", "request_id"]
+    let expected: &[&str] = match reason {
+        "budget_exhausted" => &["reason", "request_id", "resets_at"],
+        "callout_denied" => &["callout", "callout_reason", "reason", "request_id"],
+        "callout_unavailable" | "callout_request_too_large" => &["callout", "reason", "request_id"],
+        _ => &["reason", "request_id"],
     };
     assert_eq!(keys, expected, "{body}");
     match shape {
@@ -130,6 +132,16 @@ reason_tests! {
     cost_not_estimable: || AdmitError::Unpriceable.into() => "cost_not_estimable";
     internal_error: || GatewayError::Internal => "internal_error";
     alias_unavailable: || GatewayError::AliasUnavailable => "alias_unavailable";
+    callout_denied: || GatewayError::CalloutDenied {
+        callout: "office-hours".into(),
+        reason: "outside_office_hours".into(),
+    } => "callout_denied";
+    callout_unavailable: || GatewayError::CalloutUnavailable {
+        callout: "office-hours".into(),
+    } => "callout_unavailable";
+    callout_request_too_large: || GatewayError::CalloutRequestTooLarge {
+        callout: "office-hours".into(),
+    } => "callout_request_too_large";
 }
 
 fn messages() -> Request<Body> {
