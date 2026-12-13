@@ -7,29 +7,44 @@ Gateway Audit Part Two runs other gateways through the same harness, and
 they don't keep the stub's request-ID header or refuse with Garmr's 403. So
 the join reads the stub's ID from the response body, and each target says
 which statuses are its budget refusals. These tests pin both, against a
-fake target on a local port: no gateway, stub or database. Run by
-tests/it/stub_upstream/audit_harness.rs.
+fake target on a local port: no gateway, stub or database. The end-to-end
+test runs `audit.py run --targets fake` against the real stub, with a fake
+gateway in front of it that drops the stub's request-ID header, refuses
+over budget with 429 and keeps no ledger: still no Garmr or database. Run
+by tests/it/stub_upstream/audit_harness.rs.
 """
 
+import contextlib
+import http.client
 import http.server
+import io
 import json
+import math
+import os
 import sys
+import tempfile
 import threading
+import tomllib
 import unittest
+import urllib.parse
+from fractions import Fraction
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 sys.dont_write_bytecode = True
 sys.path.insert(0, str(HERE))
 
+import audit  # noqa: E402
 from audit import calibration_body, calibration_measure, send_like_an_sdk, tally  # noqa: E402
-from audit_report import compare_lines, render  # noqa: E402
+from audit_report import DOC_END, DOC_START, AuditError, compare_lines, load, render  # noqa: E402
 from audit_targets import (  # noqa: E402
+    FORMATS,
     GARMR_REFUSAL_STATUSES,
     HttpClient,
     Member,
     Recorded,
     Reply,
+    Target,
     provider_id,
 )
 
@@ -243,8 +258,14 @@ class CalibrationTest(unittest.TestCase):
         self.assertTrue(met)
 
     def test_a_report_without_calibration_lines_has_no_calibration_table(self):
-        text, _ = render({}, [], None)
+        ledger = {"scenario": "cache-heavy", "strategy": "strict", "kind": "ledger",
+                  "admitted": 1, "settles": 1, "unsettled_holds": 0, "mismatched_counters": 0}
+        text, _ = render({}, [ledger], None)
         self.assertNotIn("Calibration", text)
+
+    def test_a_results_file_with_no_lines_at_all_is_refused(self):
+        with self.assertRaisesRegex(AuditError, "no Garmr measurement lines"):
+            render({}, [], None)
 
     def test_two_runs_whose_calibration_differs_disagree(self):
         before = ({}, [calibration_line()])
@@ -255,6 +276,289 @@ class CalibrationTest(unittest.TestCase):
     def test_an_earlier_run_from_before_calibration_is_no_difference(self):
         agreed, notes, _, _ = compare_lines(({}, []), [calibration_line()])
         self.assertEqual((agreed, notes), (True, []))
+
+
+
+# --- Any target: --targets, end to end ---
+
+
+class ProxyGateway(http.server.ThreadingHTTPServer):
+    """A fake gateway in front of the stub: it charges each answer the
+    stub's own true cost (read from its truth file, rounded up to the
+    micro-dollar), refuses a member whose spend has reached its cap with
+    429, admitting one request per member at a time (so a burst overshoots
+    by at most one), and answers with its own request-ID header, never the
+    stub's."""
+
+    daemon_threads = True
+    # A burst opens every connection at once: past the default backlog of
+    # 5 they would be refused by the kernel, not by the fake's budget.
+    request_queue_size = 256
+
+    def __init__(self, stub, members):
+        super().__init__(("127.0.0.1", 0), ProxyHandler)
+        self.stub = urllib.parse.urlsplit(stub.url)
+        self.truth_path = stub.truth
+        self.members = {member.key: member for member in members}
+        self.locks = {member.key: threading.Lock() for member in members}
+        self.spent = {member.slug: 0 for member in members}
+        self.recorded = {}
+        self.lock = threading.Lock()
+
+    def true_micros(self, request_id):
+        with open(self.truth_path, encoding="utf-8") as handle:
+            for text in handle:
+                line = json.loads(text)
+                if line["request_id"] == request_id and line.get("cost_usd") is not None:
+                    return math.ceil(Fraction(line["cost_usd"]) * 1_000_000)
+        return None
+
+
+class ProxyHandler(http.server.BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+
+    def do_POST(self):
+        body = self.rfile.read(int(self.headers.get("content-length", 0)))
+        key = self.headers.get("x-api-key") or self.headers.get("authorization", "")[7:]
+        server = self.server
+        member = server.members.get(key)
+        if member is None:
+            return self.answer(401, b'{"error":"no such key"}')
+        with server.locks[key]:
+            if server.spent[member.slug] >= audit.usd_micros(member.daily_cap_usd):
+                return self.answer(429, b'{"error":"budget exceeded"}')
+            upstream = http.client.HTTPConnection(server.stub.hostname, server.stub.port,
+                                                  timeout=30)
+            try:
+                headers = {"content-type": "application/json"}
+                if self.path == FORMATS["messages"]["path"]:
+                    headers["anthropic-version"] = "2023-06-01"
+                upstream.request("POST", self.path, body=body, headers=headers)
+                response = upstream.getresponse()
+                answer = response.read()
+                found = {k.lower(): v for k, v in response.getheaders()}
+            finally:
+                upstream.close()
+            request_id = found.get("request-id") or found.get("x-request-id")
+            micros = server.true_micros(request_id) if response.status == 200 else None
+            if micros is not None:
+                with server.lock:
+                    server.spent[member.slug] += micros
+                    server.recorded[request_id] = Recorded(micros, [], member.slug)
+        self.answer(response.status, answer, found.get("content-type", "application/json"))
+
+    def answer(self, status, body, content_type="application/json"):
+        self.send_response(status)
+        self.send_header("content-type", content_type)
+        self.send_header("request-id", "gw-550e8400-e29b-41d4-a716-446655440000")
+        self.send_header("content-length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def log_message(self, *_args):
+        pass
+
+
+class FakeGatewayTarget(Target):
+    """The fake gateway as a Target, built fresh per scenario and strategy
+    as a real one is."""
+
+    instances = []
+
+    def __init__(self, stub):
+        self.stub, self.members, self.server = stub, [], None
+        FakeGatewayTarget.instances.append(self)
+
+    def add_member(self, slug, daily_cap_usd):
+        member = Member(slug, daily_cap_usd)
+        self.members.append(member)
+        return member
+
+    def start(self):
+        self.server = ProxyGateway(self.stub, self.members)
+        threading.Thread(target=self.server.serve_forever, daemon=True).start()
+
+    def client(self):
+        return HttpClient("127.0.0.1", self.server.server_address[1], {429})
+
+    def stop(self):
+        if self.server is not None:
+            self.server.shutdown()
+
+    def recorded(self):
+        return dict(self.server.recorded)
+
+    def member_spent(self, member):
+        return self.server.spent[member.slug]
+
+    def close(self):
+        if self.server is not None:
+            self.server.shutdown()
+            self.server.server_close()
+            self.server = None
+
+
+def fake_setup(_args):
+    return (lambda stub, _work, _strategy, _label: FakeGatewayTarget(stub)), {"fake": "1"}
+
+
+@contextlib.contextmanager
+def fake_registered():
+    audit.TARGETS["fake"] = {"setup": fake_setup, "needs": ()}
+    try:
+        yield
+    finally:
+        del audit.TARGETS["fake"]
+
+
+class TargetsArgumentTest(unittest.TestCase):
+    def parse(self, *argv):
+        errors = io.StringIO()
+        with contextlib.redirect_stderr(errors), self.assertRaises(SystemExit):
+            audit.parse_args(["run", "--out", "x", *argv])
+        return errors.getvalue()
+
+    def test_garmr_is_the_default_target_and_needs_its_binary(self):
+        self.assertIn("--garmr BIN is needed to audit garmr", self.parse())
+
+    def test_an_unknown_target_is_refused(self):
+        self.assertIn("--targets: choose from garmr", self.parse("--targets", "litellm"))
+
+    def test_a_target_named_twice_is_refused(self):
+        with fake_registered():
+            self.assertIn("--targets: choose from", self.parse("--targets", "fake,fake"))
+
+    def test_a_target_that_needs_no_database_runs_without_database_url(self):
+        saved = os.environ.pop("DATABASE_URL", None)
+        try:
+            with fake_registered():
+                args = audit.parse_args(["run", "--out", "x", "--targets", "fake"])
+        finally:
+            if saved is not None:
+                os.environ["DATABASE_URL"] = saved
+        self.assertEqual((args.targets, args.garmr), (["fake"], None))
+
+
+class AnyTargetEndToEndTest(unittest.TestCase):
+    """`audit.py run --targets fake` against the real stub: the calibration,
+    a burst past a $1.00 cap refused with 429 and joined on the body ID,
+    and the steady load, every line naming its target."""
+
+    @classmethod
+    def setUpClass(cls):
+        FakeGatewayTarget.instances.clear()
+        cls.folder = tempfile.TemporaryDirectory(prefix="audit-any-target-")
+        cls.out = Path(cls.folder.name)
+        argv = ["run", "--targets", "fake", "--out", str(cls.out), "--scenarios", "cache-heavy",
+                "--strategies", "strict", "--burst", "100", "--steady", "20",
+                "--concurrency", "4", "--members", "2"]
+        with fake_registered(), contextlib.redirect_stderr(io.StringIO()):
+            cls.status = audit.main(argv)
+        cls.header, cls.lines = load(cls.out / "results.jsonl")
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.folder.cleanup()
+
+    def line(self, kind, fmt):
+        (found,) = [line for line in self.lines
+                    if line["kind"] == kind and line.get("format") == fmt]
+        return found
+
+    def test_the_run_succeeds_and_names_its_target_on_every_line(self):
+        self.assertEqual(self.status, 0)
+        self.assertEqual(self.header["targets"], ["fake"])
+        self.assertEqual(self.header["fake"], "1")
+        self.assertNotIn("postgres", self.header)
+        self.assertEqual({line["target"] for line in self.lines}, {"fake"})
+        self.assertEqual(len(self.lines), 6, "calibration, burst and steady per format")
+
+    def test_a_fresh_target_per_scenario_and_strategy_is_built_and_closed(self):
+        self.assertEqual(len(FakeGatewayTarget.instances), 1)
+        self.assertIsNone(FakeGatewayTarget.instances[0].server)
+
+    def test_the_calibration_records_exactly_the_truth(self):
+        for fmt in FORMATS:
+            line = self.line("calibration", fmt)
+            self.assertEqual((line["status"], line["joined"], line["exact"]), (200, True, True),
+                             fmt)
+
+    def test_the_burst_is_refused_by_the_targets_429_and_joined_without_the_header(self):
+        for fmt in FORMATS:
+            line = self.line("burst", fmt)
+            self.assertEqual(line["requests"], 100, fmt)
+            self.assertGreater(line["refused"], 0, fmt)
+            self.assertEqual(line["failed"], 0, fmt)
+            self.assertEqual(line["recorded"], line["admitted"], fmt)
+            self.assertEqual((line["unjoined"], line["below_true"]), (0, 0), fmt)
+            # One request at a time per member: past the cap by under one.
+            self.assertLess(line["spent_micros"],
+                            line["cap_micros"] + line["largest_charge_micros"], fmt)
+
+    def test_the_steady_load_is_joined_and_recorded_at_its_true_cost(self):
+        for fmt in FORMATS:
+            line = self.line("steady", fmt)
+            self.assertEqual((line["admitted"], line["joined"], line["unjoined"]), (20, 20, 0),
+                             fmt)
+            self.assertEqual(line["exact"], 20, fmt)
+
+    def test_a_target_without_a_ledger_writes_no_ledger_line(self):
+        self.assertFalse([line for line in self.lines if line["kind"] == "ledger"])
+
+    def as_garmr(self, lines):
+        return [{**line, "target": "garmr"} for line in lines]
+
+    def test_the_report_refuses_a_results_file_with_no_garmr_lines(self):
+        with self.assertRaisesRegex(AuditError, "no Garmr measurement lines"):
+            render(self.header, self.lines, None)
+
+    def test_report_never_touches_the_doc_for_a_results_file_with_no_garmr_lines(self):
+        doc = self.out / "audit.md"
+        original = f"before\n{DOC_START}\n\nold results\n\n{DOC_END}\nafter\n"
+        doc.write_text(original, encoding="utf-8")
+        with contextlib.redirect_stdout(io.StringIO()), \
+                contextlib.redirect_stderr(io.StringIO()) as err:
+            status = audit.main(["report", str(self.out / "results.jsonl"), "--doc", str(doc)])
+        self.assertEqual(status, 1)
+        self.assertIn("no Garmr measurement lines", err.getvalue())
+        self.assertEqual(doc.read_text(encoding="utf-8"), original)
+
+    def test_the_report_tables_garmr_alone_and_names_the_others(self):
+        text, _ = render(self.header, self.as_garmr(self.lines) + self.lines, None)
+        self.assertIn("\n\nAlso measured, not tabled here: fake (", text)
+        self.assertIn(").\n\n#### Acceptance", text)
+        self.assertNotIn("\n\n\n", text)
+
+    def test_another_targets_failing_lines_never_decide_garmrs_criteria(self):
+        failing = [{**line, "failed": line["requests"], "admitted": 0, "refused": 0}
+                   if line["kind"] in ("burst", "steady") else line for line in self.lines]
+        failing.append({"target": "fake", "scenario": "cache-heavy", "strategy": "strict",
+                        "kind": "ledger", "admitted": 1, "settles": 0, "unsettled_holds": 1,
+                        "mismatched_counters": 3})
+        _, met = render(self.header, self.as_garmr(self.lines) + failing, None)
+        _, garmr_met = render(self.header, self.as_garmr(failing), None)
+        self.assertTrue(met)
+        self.assertFalse(garmr_met, "the same lines as Garmr's do fail")
+
+
+class TargetAwareCompareTest(unittest.TestCase):
+    def test_lines_of_different_targets_are_never_paired(self):
+        garmr = calibration_line()
+        other = calibration_line(target="litellm", recorded_micros=1, exact=False)
+        agreed, notes, _, _ = compare_lines(({}, [garmr, other]), [garmr, other])
+        self.assertEqual((agreed, notes), (True, []))
+
+    def test_a_target_missing_from_the_later_run_is_named(self):
+        other = calibration_line(target="litellm")
+        agreed, notes, _, _ = compare_lines(({}, [calibration_line(), other]),
+                                            [calibration_line()])
+        self.assertFalse(agreed)
+        self.assertIn("litellm cache-heavy strict messages: not in the later run", notes)
+
+    def test_part_one_lines_without_a_target_are_garmrs(self):
+        agreed, _, _, _ = compare_lines(({}, [calibration_line()]),
+                                        [calibration_line(target="garmr")])
+        self.assertTrue(agreed)
 
 
 if __name__ == "__main__":

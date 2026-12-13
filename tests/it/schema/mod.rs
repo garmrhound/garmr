@@ -11,6 +11,7 @@ mod claims;
 mod control;
 mod decisions;
 mod fixtures;
+mod grants;
 mod heartbeats;
 mod ledger;
 mod notify;

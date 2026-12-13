@@ -605,6 +605,39 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn on_stop_while_waiting_for_a_slot_at_the_cap_serve_returns() {
+        // Arrange: a cap of one, held by an idle keep-alive connection, and a
+        // second connection waiting in the backlog, so the loop is parked on
+        // the slot, not on `accept`.
+        let mut server = Server::start(hello(), limits(Duration::from_secs(30), 1)).await;
+        let mut first = TcpStream::connect(server.addr).await.unwrap();
+        first.write_all(REQUEST).await.unwrap();
+        read_response(&mut first, Duration::from_secs(5))
+            .await
+            .expect("the first connection is served");
+        let mut second = TcpStream::connect(server.addr).await.unwrap();
+        second.write_all(REQUEST).await.unwrap();
+        let while_capped = read_response(&mut second, Duration::from_millis(200)).await;
+
+        // Act
+        server.stop();
+        let finished = timeout(Duration::from_secs(2), &mut server.task).await;
+
+        // Assert
+        assert!(while_capped.is_none(), "answered past the cap");
+        assert!(
+            finished.is_ok(),
+            "serve returns on stop while waiting for a slot, well inside the drain limit"
+        );
+        assert!(
+            read_to_close(&mut first, Duration::from_secs(5))
+                .await
+                .is_some(),
+            "the idle connection is closed"
+        );
+    }
+
+    #[tokio::test]
     async fn at_the_drain_limit_a_request_still_open_is_aborted() {
         // Arrange: a handler that never finishes, and tells when it is dropped.
         struct Dropped(Option<oneshot::Sender<()>>);
