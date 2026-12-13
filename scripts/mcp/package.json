@@ -1,0 +1,11 @@
+{
+  "name": "garmr-mcp-fixture-recorder",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Local MCP 2026-07-28 loopback servers and fixture recorder for Garmr integration tests",
+  "dependencies": {
+    "@modelcontextprotocol/core": "2.5.0",
+    "@modelcontextprotocol/server": "2.5.0"
+  }
+}

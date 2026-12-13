@@ -1,0 +1,57 @@
+{
+  "sdk": "@modelcontextprotocol/server",
+  "sdk_version": "2.5.0",
+  "revision": "2026-07-28",
+  "recorded_at": "2026-12-13T01:40:46.104Z",
+  "recorder": "scripts/mcp/record-fixtures.sh",
+  "server": "search",
+  "description": "tools/call answered over Streamable HTTP text/event-stream",
+  "scrubbed": [],
+  "request": {
+    "method": "POST",
+    "path": "/mcp",
+    "headers": {
+      "accept": "text/event-stream",
+      "content-type": "application/json",
+      "mcp-method": "tools/call",
+      "mcp-name": "web",
+      "mcp-protocol-version": "2026-07-28"
+    },
+    "body": {
+      "jsonrpc": "2.0",
+      "id": 122,
+      "method": "tools/call",
+      "params": {
+        "name": "web",
+        "arguments": {
+          "query": "sse-stream"
+        },
+        "_meta": {
+          "io.modelcontextprotocol/protocolVersion": "2026-07-28",
+          "io.modelcontextprotocol/clientCapabilities": {
+            "elicitation": {
+              "form": {}
+            }
+          },
+          "io.modelcontextprotocol/clientInfo": {
+            "name": "garmr-fixture-recorder",
+            "version": "0.1.0"
+          },
+          "traceparent": "00-0e6d1aacca35e04008dddc58d5dfcf72-5b99e3b8ea983db8-01"
+        }
+      }
+    }
+  },
+  "response": {
+    "status": 200,
+    "headers": {
+      "cache-control": "no-cache, no-transform",
+      "connection": "keep-alive",
+      "content-type": "text/event-stream",
+      "date": "Sun, 13 Dec 2026 01:40:46 GMT",
+      "transfer-encoding": "chunked",
+      "x-accel-buffering": "no"
+    },
+    "body": "event: message\ndata: {\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"Search result for: sse-stream\"}],\"isError\":false,\"resultType\":\"complete\",\"_meta\":{\"io.modelcontextprotocol/serverInfo\":{\"name\":\"local-mcp-search\",\"version\":\"0.1.0\"}}},\"jsonrpc\":\"2.0\",\"id\":122}\n\n"
+  }
+}

@@ -1,11 +1,14 @@
-//! Recorded MCP revision 2026-07-28 exchanges under `tests/fixtures/mcp/`.
+//! Recorded MCP revision 2026-07-28 exchanges under `tests/it/mcp/fixtures/`.
 //!
-//! Each fixture is an HTTP request/response pair recorded against a local
-//! MCP 2026-07-28 Streamable HTTP server. The tests below pin the fixture
-//! inventory, wire envelopes, header rules, and absence of credentials.
+//! Each fixture is an HTTP request/response pair recorded over loopback against
+//! locally run servers built on the pinned official TypeScript MCP SDK
+//! (`@modelcontextprotocol/server` 2.5.0) via `scripts/mcp/record-fixtures.sh`.
+//! The tests below pin the fixture inventory, provenance headers, real wire
+//! framing headers, fresh trace/request IDs, JSON-RPC envelopes, header/body
+//! agreement, and absence of credentials.
 
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     fs,
     path::{Path, PathBuf},
 };
@@ -14,8 +17,12 @@ use serde::Deserialize;
 use serde_json::Value;
 
 pub(crate) const PROTOCOL_VERSION: &str = "2026-07-28";
+pub(crate) const EXPECTED_SDK: &str = "@modelcontextprotocol/server";
+pub(crate) const EXPECTED_SDK_VERSION: &str = "2.5.0";
+pub(crate) const EXPECTED_RECORDER: &str = "scripts/mcp/record-fixtures.sh";
+const W3C_EXAMPLE_TRACE_ID: &str = "4bf92f3577b34da6a3ce929d0e0e4736";
 
-/// Every recorded MCP fixture file expected under `tests/fixtures/mcp/`.
+/// Every recorded MCP fixture file expected under `tests/it/mcp/fixtures/`.
 pub(crate) const EXPECTED_FIXTURES: &[&str] = &[
     "server_discover.json",
     "tools_list_search.json",
@@ -43,10 +50,14 @@ pub(crate) const EXPECTED_FIXTURES: &[&str] = &[
 
 #[derive(Debug, Deserialize)]
 pub(crate) struct RecordedExchange {
-    pub(crate) protocol_version: String,
-    pub(crate) recorded_against: String,
+    pub(crate) sdk: String,
+    pub(crate) sdk_version: String,
+    pub(crate) revision: String,
+    pub(crate) recorded_at: String,
+    pub(crate) recorder: String,
     pub(crate) server: String,
     pub(crate) description: String,
+    pub(crate) scrubbed: Vec<String>,
     pub(crate) request: RecordedRequest,
     pub(crate) response: RecordedResponse,
 }
@@ -69,8 +80,9 @@ pub(crate) struct RecordedResponse {
 pub(crate) fn fixtures_dir() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("tests")
-        .join("fixtures")
+        .join("it")
         .join("mcp")
+        .join("fixtures")
 }
 
 pub(crate) fn load(name: &str) -> RecordedExchange {
@@ -133,28 +145,60 @@ fn every_expected_fixture_exists_and_matches_directory_inventory() {
 }
 
 #[test]
-fn every_fixture_uses_jsonrpc_2_0_and_contains_no_real_credentials() {
-    // Arrange & Act
-    for name in EXPECTED_FIXTURES {
-        let exchange = load(name);
+fn every_fixture_has_sdk_provenance_real_wire_headers_fresh_ids_and_no_credentials() {
+    // Arrange
+    let recorder_path = Path::new(env!("CARGO_MANIFEST_DIR")).join(EXPECTED_RECORDER);
+    assert!(
+        recorder_path.is_file(),
+        "committed recorder script missing at {}",
+        recorder_path.display()
+    );
+    let mut seen_traceparents = BTreeSet::new();
+    let mut seen_rpc_ids = BTreeSet::new();
+    let forbidden_markers = ["Bearer ", "x-api-key", "sk-garmr-", "access_token="];
 
-        // Assert
+    // Act & Assert
+    for name in EXPECTED_FIXTURES {
+        let raw = fs::read_to_string(fixtures_dir().join(name))
+            .unwrap_or_else(|error| panic!("read {name}: {error}"));
+        for marker in forbidden_markers {
+            assert!(
+                !raw.contains(marker),
+                "{name}: fixture must not contain credential marker `{marker}`"
+            );
+        }
+
+        let exchange: RecordedExchange =
+            serde_json::from_str(&raw).unwrap_or_else(|error| panic!("parse {name}: {error}"));
+
+        assert_eq!(exchange.sdk, EXPECTED_SDK, "{name}: unexpected sdk");
         assert_eq!(
-            exchange.protocol_version, PROTOCOL_VERSION,
-            "{name}: unexpected protocol_version"
+            exchange.sdk_version, EXPECTED_SDK_VERSION,
+            "{name}: unexpected sdk_version"
+        );
+        assert_eq!(
+            exchange.revision, PROTOCOL_VERSION,
+            "{name}: unexpected revision"
         );
         assert!(
-            !exchange.recorded_against.is_empty(),
-            "{name}: recorded_against must name the local server"
+            !exchange.recorded_at.is_empty(),
+            "{name}: recorded_at must be set"
         );
-        assert!(
-            !exchange.server.is_empty(),
-            "{name}: server slug must not be empty"
+        assert_eq!(
+            exchange.recorder, EXPECTED_RECORDER,
+            "{name}: unexpected recorder path"
         );
+        assert!(!exchange.server.is_empty(), "{name}: server slug empty");
         assert!(
             !exchange.description.is_empty(),
-            "{name}: description must not be empty"
+            "{name}: description empty"
         );
+        assert!(
+            exchange.scrubbed.is_empty(),
+            "{name}: unexpected scrubbed fields: {:?}",
+            exchange.scrubbed
+        );
+
         assert_eq!(
             exchange.request.method, "POST",
             "{name}: Streamable HTTP MCP requests use POST"
@@ -172,11 +216,75 @@ fn every_fixture_uses_jsonrpc_2_0_and_contains_no_real_credentials() {
             exchange.request.header("authorization").is_none(),
             "{name}: recorded fixtures must not carry an Authorization header"
         );
+
+        let req_id = exchange
+            .request
+            .body
+            .get("id")
+            .and_then(Value::as_i64)
+            .unwrap_or_else(|| panic!("{name}: missing numeric JSON-RPC id"));
+        assert!(
+            seen_rpc_ids.insert(req_id),
+            "{name}: duplicate JSON-RPC id {req_id}"
+        );
+
+        if let Some(tp) = exchange
+            .request
+            .body
+            .pointer("/params/_meta/traceparent")
+            .and_then(Value::as_str)
+        {
+            assert!(
+                !tp.contains(W3C_EXAMPLE_TRACE_ID),
+                "{name}: traceparent must not reuse the W3C specification example"
+            );
+            assert!(
+                seen_traceparents.insert(tp.to_owned()),
+                "{name}: duplicate traceparent {tp}"
+            );
+        }
+
+        // Real wire framing headers from the HTTP server.
+        assert!(
+            exchange.response.header("date").is_some(),
+            "{name}: response missing real HTTP `date` header"
+        );
+        assert!(
+            exchange.response.header("content-type").is_some(),
+            "{name}: response missing `content-type` header"
+        );
+        assert!(
+            exchange.response.header("content-length").is_some()
+                || exchange.response.header("transfer-encoding").is_some(),
+            "{name}: response missing `content-length` or `transfer-encoding`"
+        );
+
+        // JSON responses must carry JSON-RPC 2.0 and matching id.
+        if exchange
+            .response
+            .header("content-type")
+            .is_some_and(|ct| ct.starts_with("application/json"))
+        {
+            assert_eq!(
+                exchange
+                    .response
+                    .body
+                    .get("jsonrpc")
+                    .and_then(Value::as_str),
+                Some("2.0"),
+                "{name}: JSON response must be JSON-RPC 2.0"
+            );
+            assert_eq!(
+                exchange.response.body.get("id").and_then(Value::as_i64),
+                Some(req_id),
+                "{name}: JSON response id must match request id"
+            );
+        }
     }
 }
 
 #[test]
-fn valid_2026_07_28_requests_mirror_method_and_target_headers() {
+fn valid_2026_07_28_requests_mirror_method_target_and_param_headers() {
     // Arrange: fixtures that represent valid 2026-07-28 requests (not the negative header/version fixtures).
     let negative = [
         "tools_call_header_mismatch.json",
@@ -235,6 +343,24 @@ fn valid_2026_07_28_requests_mirror_method_and_target_headers() {
             }
             _ => {}
         }
+
+        for (header_name, header_val) in &exchange.request.headers {
+            if let Some(param_name) = header_name.to_ascii_lowercase().strip_prefix("mcp-param-") {
+                let arg_val = exchange
+                    .request
+                    .body
+                    .pointer(&format!("/params/arguments/{param_name}"))
+                    .and_then(Value::as_str)
+                    .unwrap_or_else(|| {
+                        panic!("{name}: Mcp-Param-{param_name} has no matching argument")
+                    });
+                assert_eq!(
+                    header_val.as_str(),
+                    arg_val,
+                    "{name}: Mcp-Param-{param_name} must equal params.arguments.{param_name}"
+                );
+            }
+        }
     }
 }
 
@@ -261,7 +387,7 @@ fn recorded_responses_cover_required_2026_07_28_wire_shapes() {
         discover
             .response
             .body
-            .pointer("/result/protocolVersions")
+            .pointer("/result/supportedVersions")
             .and_then(Value::as_array)
             .is_some_and(|v| v.iter().any(|s| s.as_str() == Some(PROTOCOL_VERSION)))
     );
@@ -328,7 +454,7 @@ fn recorded_responses_cover_required_2026_07_28_wire_shapes() {
             .body
             .pointer("/result/requestState")
             .and_then(Value::as_str)
-            .is_some()
+            .is_some_and(|s| s.starts_with("v1."))
     );
     assert!(
         input_req
@@ -391,13 +517,30 @@ fn recorded_responses_cover_required_2026_07_28_wire_shapes() {
         Some(-32020)
     );
 
-    // Assert: 2025-11-25 and removed ping
+    // Assert: 2025-11-25 (-32022 UnsupportedProtocolVersion) and removed ping (404 -32601)
     assert_eq!(
         old_rev.request.header("mcp-protocol-version"),
         Some("2025-11-25")
     );
     assert!(old_rev.request.header("mcp-session-id").is_some());
+    assert_eq!(old_rev.response.status, 400);
+    assert_eq!(
+        old_rev
+            .response
+            .body
+            .pointer("/error/code")
+            .and_then(Value::as_i64),
+        Some(-32022)
+    );
     assert_eq!(ping.request.rpc_method(), Some("ping"));
+    assert_eq!(ping.response.status, 404);
+    assert_eq!(
+        ping.response
+            .body
+            .pointer("/error/code")
+            .and_then(Value::as_i64),
+        Some(-32601)
+    );
 
     // Assert: Streamable HTTP SSE response
     assert_eq!(sse.response.status, 200);

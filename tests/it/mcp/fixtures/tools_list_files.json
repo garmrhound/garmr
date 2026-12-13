@@ -1,25 +1,38 @@
 {
-  "protocol_version": "2026-07-28",
-  "recorded_against": "local-mcp-2026-07-28-files",
+  "sdk": "@modelcontextprotocol/server",
+  "sdk_version": "2.5.0",
+  "revision": "2026-07-28",
+  "recorded_at": "2026-12-13T01:40:46.065Z",
+  "recorder": "scripts/mcp/record-fixtures.sh",
   "server": "files",
   "description": "tools/list on files server including a tool with x-mcp-header parameter mirroring",
+  "scrubbed": [],
   "request": {
     "method": "POST",
     "path": "/mcp",
     "headers": {
       "accept": "application/json, text/event-stream",
       "content-type": "application/json",
-      "mcp-protocol-version": "2026-07-28",
-      "mcp-method": "tools/list"
+      "mcp-method": "tools/list",
+      "mcp-protocol-version": "2026-07-28"
     },
     "body": {
       "jsonrpc": "2.0",
-      "id": 3,
+      "id": 103,
       "method": "tools/list",
       "params": {
         "_meta": {
           "io.modelcontextprotocol/protocolVersion": "2026-07-28",
-          "traceparent": "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01"
+          "io.modelcontextprotocol/clientCapabilities": {
+            "elicitation": {
+              "form": {}
+            }
+          },
+          "io.modelcontextprotocol/clientInfo": {
+            "name": "garmr-fixture-recorder",
+            "version": "0.1.0"
+          },
+          "traceparent": "00-91eafb909792a31c3aca2db034060e4e-920662769d687194-01"
         }
       }
     }
@@ -27,11 +40,13 @@
   "response": {
     "status": 200,
     "headers": {
-      "content-type": "application/json"
+      "connection": "keep-alive",
+      "content-length": "1215",
+      "content-type": "application/json",
+      "date": "Sun, 13 Dec 2026 01:40:46 GMT",
+      "keep-alive": "timeout=5"
     },
     "body": {
-      "jsonrpc": "2.0",
-      "id": 3,
       "result": {
         "tools": [
           {
@@ -39,6 +54,7 @@
             "description": "Read a file",
             "inputSchema": {
               "type": "object",
+              "$schema": "https://json-schema.org/draft/2020-12/schema",
               "properties": {
                 "path": {
                   "type": "string"
@@ -54,6 +70,7 @@
             "description": "Write a file",
             "inputSchema": {
               "type": "object",
+              "$schema": "https://json-schema.org/draft/2020-12/schema",
               "properties": {
                 "path": {
                   "type": "string"
@@ -73,6 +90,7 @@
             "description": "Delete a file",
             "inputSchema": {
               "type": "object",
+              "$schema": "https://json-schema.org/draft/2020-12/schema",
               "properties": {
                 "path": {
                   "type": "string"
@@ -88,6 +106,7 @@
             "description": "List directory entries",
             "inputSchema": {
               "type": "object",
+              "$schema": "https://json-schema.org/draft/2020-12/schema",
               "properties": {
                 "path": {
                   "type": "string"
@@ -103,7 +122,7 @@
               "properties": {
                 "path": {
                   "type": "string",
-                  "x-mcp-header": "Mcp-Param-path"
+                  "x-mcp-header": "path"
                 }
               },
               "required": [
@@ -112,9 +131,18 @@
             }
           }
         ],
+        "resultType": "complete",
         "ttlMs": 60000,
-        "cacheScope": "public"
-      }
+        "cacheScope": "public",
+        "_meta": {
+          "io.modelcontextprotocol/serverInfo": {
+            "name": "local-mcp-files",
+            "version": "0.1.0"
+          }
+        }
+      },
+      "jsonrpc": "2.0",
+      "id": 103
     }
   }
 }

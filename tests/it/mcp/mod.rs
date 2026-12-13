@@ -5,3 +5,4 @@
 
 pub(crate) mod fixtures;
 mod scenarios;
+mod upstream;
