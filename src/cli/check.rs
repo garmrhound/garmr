@@ -165,6 +165,12 @@ pub fn check(
     #[cfg(feature = "mcp")]
     let mcp_servers = crate::mcp::McpServers::from_config(&loaded.mcp_servers)
         .context("cannot set up the MCP servers")?;
+    // Each callout's TLS files are read as `serve` will read them, so a
+    // wrong path fails here rather than at startup.
+    for callout in &loaded.extensions {
+        crate::callout::client::CalloutClient::from_config(callout)
+            .with_context(|| format!("cannot set up callout {}", callout.name))?;
+    }
     let StoreSummary {
         mode: store,
         keys,

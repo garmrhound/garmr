@@ -58,6 +58,10 @@ http-body-util = "0.1.5"
 tokio = { version = "1.54.1", features = ["macros", "rt-multi-thread", "test-util"] }
 tower = "0.5.3"
 wiremock = "0.6.5"
+# A TLS server that asks for a client certificate, for the callout client's
+# mTLS tests (5c task 3); both already in the tree through reqwest.
+rustls = { version = "0.23.46", default-features = false, features = ["aws_lc_rs", "std"] }
+tokio-rustls = { version = "0.26.6", default-features = false, features = ["aws_lc_rs"] }
 # Holds the callout fixtures and docs to `docs/callouts/garmr-callout-v1.schema.json`
 # (milestone 5c). Default features off: no HTTP or file reference resolver.
 jsonschema = { version = "0.66.0", default-features = false }
