@@ -2,6 +2,7 @@
 //! (or files they name) for secrets.
 
 use std::{
+    collections::HashMap,
     fmt,
     io::Read,
     net::{IpAddr, Ipv4Addr, SocketAddr},
@@ -13,6 +14,8 @@ use serde::Deserialize;
 use url::Url;
 
 use self::database::{FileDatabase, validate_database};
+#[cfg(feature = "mcp")]
+pub use self::mcp_servers::McpServerConfig;
 pub use self::{
     database::{DatabaseConfig, DecisionStorage},
     providers::{ModelConfig, ProviderConfig},
@@ -28,6 +31,8 @@ mod database;
 mod database_tls;
 pub use aliases::{AliasConfig, AliasTarget, MAX_ALIAS_TARGETS};
 pub(crate) use database::MIN_TWO_ZONE_RESYNC_INTERVAL_MS;
+#[cfg(feature = "mcp")]
+mod mcp_servers;
 mod providers;
 
 /// Names the config file.
@@ -89,6 +94,11 @@ const KEYS_MOVED: &str = "[[keys]] is no longer read from the gateway config: ke
 const EXTENSIONS_PLANNED: &str = "[[extensions]] is not read yet: extensions are planned for \
      milestone 5 (the draft config shape is in docs/adr/0005-extensions-config.md). Remove the \
      [[extensions]] entries to start";
+
+#[cfg(not(feature = "mcp"))]
+const MCP_SERVERS_DISABLED: &str = "[[mcp_servers]] requires the `mcp` Cargo feature, which is \
+     not enabled in this build. Rebuild with `--features mcp` or remove the [[mcp_servers]] \
+     entries to start";
 
 /// Underlying causes are exposed via `source()`, not repeated in the message,
 /// so printing the chain with `{:#}` shows each cause once.
@@ -154,6 +164,9 @@ pub struct Config {
     /// `[aliases]`: names clients send on `/v1/chat/completions`, each
     /// tried at its targets in order, sorted by name.
     pub aliases: Vec<AliasConfig>,
+    /// Declared remote MCP servers (`[[mcp_servers]]`), in file order.
+    #[cfg(feature = "mcp")]
+    pub mcp_servers: Vec<McpServerConfig>,
     pub store: StoreConfig,
     pub budget: BudgetConfig,
     /// The admin API; `None` when the file has no `[admin]` section.
@@ -378,6 +391,13 @@ struct FileConfig {
     /// Only so a config written from the ADR 0005 draft gets a pointer to
     /// milestone 5 instead of "unknown field". Never read.
     extensions: Option<toml::Value>,
+    /// Only so a build without `--features mcp` gives a pointer to the `mcp`
+    /// Cargo feature instead of "unknown field". Never read.
+    #[cfg(not(feature = "mcp"))]
+    mcp_servers: Option<toml::Value>,
+    #[cfg(feature = "mcp")]
+    #[serde(default)]
+    mcp_servers: Vec<mcp_servers::FileMcpServer>,
 }
 
 #[derive(Deserialize)]
@@ -466,14 +486,31 @@ impl Config {
         if file.extensions.is_some() {
             return Err(ConfigError::Invalid(EXTENSIONS_PLANNED.to_string()));
         }
+        #[cfg(not(feature = "mcp"))]
+        if file.mcp_servers.is_some() {
+            return Err(ConfigError::Invalid(MCP_SERVERS_DISABLED.to_string()));
+        }
         let mut spellings = Spellings::default();
         // Only the table: `ANTHROPIC_API_KEY` alone and an `anthropic`
         // `[[providers]]` entry are the current way, and never warn.
         if file.upstream.is_some() {
             spellings.saw(UPSTREAM_TABLE, true);
         }
-        let (upstream, providers) = providers::validate(file.upstream, file.providers, &env)?;
+        let mut key_owners = HashMap::new();
+        let (upstream, providers) =
+            providers::validate(file.upstream, file.providers, &env, &mut key_owners)?;
         let aliases = aliases::validate(file.aliases, &providers)?;
+        #[cfg(feature = "mcp")]
+        let mcp_servers = {
+            let mut provider_slugs: std::collections::HashSet<&str> = providers
+                .iter()
+                .map(|provider| provider.slug.as_str())
+                .collect();
+            if upstream.is_some() {
+                provider_slugs.insert(crate::provider::ANTHROPIC);
+            }
+            mcp_servers::validate(file.mcp_servers, &provider_slugs, &mut key_owners, &env)?
+        };
         let single_port = file
             .server
             .as_ref()
@@ -521,6 +558,8 @@ impl Config {
             upstream,
             providers,
             aliases,
+            #[cfg(feature = "mcp")]
+            mcp_servers,
             store,
             budget,
             admin,

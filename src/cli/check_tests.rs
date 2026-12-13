@@ -855,3 +855,70 @@ fn a_valid_alias_passes_the_check() {
         "alias: ollama:llama3.1:latest, then ollama:qwen3:8b"
     );
 }
+
+#[cfg(feature = "mcp")]
+#[test]
+fn check_lists_declared_mcp_servers_without_printing_base_urls_or_secrets() {
+    // Arrange
+    const MCP_SECRET: &str = "mcp-super-secret-value-42";
+    let path = file(&format!(
+        "{TWO_PROVIDERS}\n\
+         [[mcp_servers]]\n\
+         slug = \"search\"\n\
+         base_url = \"https://mcp-search.internal/v1\"\n\
+         credential_env = \"SEARCH_MCP_TOKEN\"\n\
+         trusted = true\n\n\
+         [[mcp_servers]]\n\
+         slug = \"files\"\n\
+         base_url = \"http://mcp-files.internal:8080/mcp\"\n\
+         allow_cleartext = true\n"
+    ));
+    let mut vars = secrets();
+    vars.push(("SEARCH_MCP_TOKEN", MCP_SECRET));
+
+    // Act
+    let report = check(Some(&path), env(&vars), no_default_file).unwrap();
+    let text = report.to_string();
+
+    // Assert: output lists slug, trusted flag, and credential presence.
+    assert_eq!(
+        report.mcp_servers,
+        vec![
+            McpServerRow {
+                slug: "search".to_owned(),
+                trusted: true,
+                credential: "configured",
+            },
+            McpServerRow {
+                slug: "files".to_owned(),
+                trusted: false,
+                credential: "none",
+            },
+        ]
+    );
+    assert!(text.contains("mcp servers"), "{text}");
+    assert!(text.contains("search"), "{text}");
+    assert!(text.contains("files"), "{text}");
+    assert!(text.contains("true"), "{text}");
+    assert!(text.contains("false"), "{text}");
+    assert!(text.contains("configured"), "{text}");
+    // Assert: output NEVER contains any base URL or secret value.
+    for forbidden in [
+        MCP_SECRET,
+        "https://mcp-search.internal/v1",
+        "mcp-search.internal",
+        "http://mcp-files.internal:8080/mcp",
+        "mcp-files.internal",
+    ] {
+        assert!(!text.contains(forbidden), "printed {forbidden}:\n{text}");
+    }
+    // Assert: cleartext remote MCP server emits a warning without echoing its URL.
+    assert!(
+        report
+            .warnings
+            .iter()
+            .any(|warning| warning.contains("files") && warning.contains("plain http")),
+        "{:?}",
+        report.warnings
+    );
+}
