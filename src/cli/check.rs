@@ -169,7 +169,13 @@ pub fn check(
         mode: store,
         keys,
         notices: seed_notices,
-    } = store_and_keys(&loaded, &providers, &env)?;
+    } = store_and_keys(
+        &loaded,
+        &providers,
+        #[cfg(feature = "mcp")]
+        &mcp_servers,
+        &env,
+    )?;
     let mut warnings = provider_warnings(&providers);
     #[cfg(feature = "mcp")]
     for server in mcp_servers.iter() {
@@ -269,17 +275,30 @@ struct StoreSummary {
 fn store_and_keys(
     config: &Config,
     providers: &Providers,
+    #[cfg(feature = "mcp")] mcp_servers: &crate::mcp::McpServers,
     env: &impl Fn(&str) -> Option<String>,
 ) -> anyhow::Result<StoreSummary> {
     match &config.store {
-        StoreConfig::Durable(database) => durable_store(database, config.admin.is_some(), env),
-        StoreConfig::Ephemeral => ephemeral_store(providers, env),
+        StoreConfig::Durable(database) => durable_store(
+            database,
+            config.admin.is_some(),
+            #[cfg(feature = "mcp")]
+            mcp_servers,
+            env,
+        ),
+        StoreConfig::Ephemeral => ephemeral_store(
+            providers,
+            #[cfg(feature = "mcp")]
+            mcp_servers,
+            env,
+        ),
     }
 }
 
 fn durable_store(
     database: &DatabaseConfig,
     admin: bool,
+    #[cfg(feature = "mcp")] mcp_servers: &crate::mcp::McpServers,
     env: &impl Fn(&str) -> Option<String>,
 ) -> anyhow::Result<StoreSummary> {
     dev::refuse_in_durable_mode(env).context("invalid configuration")?;
@@ -299,6 +318,8 @@ fn durable_store(
         });
     };
     let seed = Seed::load(path).context("invalid seed file")?;
+    #[cfg(feature = "mcp")]
+    check_seed_mcp_grants(&seed, mcp_servers)?;
     Ok(StoreSummary {
         mode,
         keys: format!(
@@ -311,6 +332,7 @@ fn durable_store(
 
 fn ephemeral_store(
     providers: &Providers,
+    #[cfg(feature = "mcp")] mcp_servers: &crate::mcp::McpServers,
     env: &impl Fn(&str) -> Option<String>,
 ) -> anyhow::Result<StoreSummary> {
     let mode = "ephemeral: in memory, lost on restart".to_owned();
@@ -331,6 +353,8 @@ fn ephemeral_store(
         }),
         EphemeralSource::Seed(path) => {
             let seed = Seed::load(&path).context("invalid seed file")?;
+            #[cfg(feature = "mcp")]
+            check_seed_mcp_grants(&seed, mcp_servers)?;
             let snapshot = seed
                 .snapshot(&providers.catalogs(), UtcDateTime::now())
                 .context("invalid seed file")?;
@@ -346,6 +370,19 @@ fn ephemeral_store(
             })
         }
     }
+}
+
+#[cfg(feature = "mcp")]
+fn check_seed_mcp_grants(seed: &Seed, mcp_servers: &crate::mcp::McpServers) -> anyhow::Result<()> {
+    for (entry, server) in seed.mcp_grant_servers() {
+        if mcp_servers.get(server).is_none() {
+            anyhow::bail!(
+                "invalid seed file: {entry}: MCP server \"{server}\" is not declared in \
+                 [[mcp_servers]]"
+            );
+        }
+    }
+    Ok(())
 }
 
 fn provider_row(provider: &Provider) -> ProviderRow {

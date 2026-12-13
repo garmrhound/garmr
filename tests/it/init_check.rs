@@ -488,3 +488,187 @@ fn serve_refuses_to_start_with_callouts_until_the_policy_slot_is_wired() {
         assert!(!logs.contains(part), "{part}: {logs}");
     }
 }
+
+#[cfg(feature = "mcp")]
+#[test]
+fn check_lists_declared_mcp_servers_without_echoing_urls_or_secrets() {
+    // Arrange
+    const MCP_SECRET: &str = "mcp-cli-secret-value-42";
+    let dir = scratch();
+    std::fs::write(
+        dir.join("garmr.toml"),
+        "[[mcp_servers]]\n\
+         slug = \"search\"\n\
+         base_url = \"https://mcp-search.internal/v1\"\n\
+         credential_env = \"SEARCH_MCP_TOKEN\"\n\
+         trusted = true\n\n\
+         [[mcp_servers]]\n\
+         slug = \"files\"\n\
+         base_url = \"http://127.0.0.1:9091/mcp\"\n",
+    )
+    .unwrap();
+    let env = [
+        (DATABASE_URL_ENV, DATABASE_URL),
+        ("SEARCH_MCP_TOKEN", MCP_SECRET),
+    ];
+
+    // Act
+    let output = garmr(&dir, &["check", "--config", "garmr.toml"], &env);
+
+    // Assert
+    let stdout = text(&output.stdout);
+    assert!(output.status.success(), "{}", text(&output.stderr));
+    assert!(stdout.contains("\nmcp servers\n"), "{stdout}");
+    assert!(stdout.contains("SLUG"), "{stdout}");
+    assert!(stdout.contains("TRUSTED"), "{stdout}");
+    assert!(stdout.contains("CREDENTIAL"), "{stdout}");
+    assert!(stdout.contains("search"), "{stdout}");
+    assert!(stdout.contains("true"), "{stdout}");
+    assert!(stdout.contains("configured"), "{stdout}");
+    assert!(stdout.contains("files"), "{stdout}");
+    assert!(stdout.contains("false"), "{stdout}");
+    assert!(stdout.contains("none"), "{stdout}");
+    for forbidden in [
+        MCP_SECRET,
+        DATABASE_URL,
+        "mcp-search.internal",
+        "https://mcp-search.internal/v1",
+        "127.0.0.1:9091",
+    ] {
+        assert!(!stdout.contains(forbidden), "echoed {forbidden}:\n{stdout}");
+    }
+}
+
+#[cfg(feature = "mcp")]
+#[test]
+fn check_exits_1_when_seed_mcp_grant_references_undeclared_server() {
+    // Arrange
+    const MCP_SECRET: &str = "mcp-cli-secret-value-99";
+    const RESOURCE_URI: &str = "https://docs.internal/private/secret-doc";
+    let dir = scratch();
+    let seed_path = dir.join("seed.toml");
+    std::fs::write(
+        &seed_path,
+        format!(
+            "[[orgs]]\n\
+             slug = \"acme\"\n\
+             name = \"Acme\"\n\n\
+             [[mcp_grants]]\n\
+             org = \"acme\"\n\
+             scope = \"org\"\n\
+             server = \"undeclared-srv\"\n\
+             kind = \"resource\"\n\
+             name = \"{RESOURCE_URI}\"\n"
+        ),
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join("garmr.toml"),
+        format!(
+            "[database]\n\
+             seed_file = {:?}\n\n\
+             [[mcp_servers]]\n\
+             slug = \"search\"\n\
+             base_url = \"https://mcp-search.internal/v1\"\n\
+             credential_env = \"SEARCH_MCP_TOKEN\"\n",
+            seed_path.to_str().unwrap()
+        ),
+    )
+    .unwrap();
+    let env = [
+        (DATABASE_URL_ENV, DATABASE_URL),
+        ("SEARCH_MCP_TOKEN", MCP_SECRET),
+    ];
+
+    // Act
+    let output = garmr(&dir, &["check", "--config", "garmr.toml"], &env);
+
+    // Assert
+    let stderr = text(&output.stderr);
+    assert_eq!(output.status.code(), Some(1));
+    assert!(output.stdout.is_empty(), "{}", text(&output.stdout));
+    assert!(stderr.contains("undeclared-srv"), "{stderr}");
+    assert!(stderr.contains("[[mcp_servers]]"), "{stderr}");
+    for forbidden in [
+        MCP_SECRET,
+        DATABASE_URL,
+        "mcp-search.internal",
+        RESOURCE_URI,
+        "secret-doc",
+    ] {
+        assert!(!stderr.contains(forbidden), "echoed {forbidden}:\n{stderr}");
+    }
+}
+
+#[cfg(feature = "mcp")]
+#[test]
+fn check_passes_when_seed_mcp_grant_references_declared_server() {
+    // Arrange
+    let dir = scratch();
+    let seed_path = dir.join("seed.toml");
+    std::fs::write(
+        &seed_path,
+        "[[orgs]]\n\
+         slug = \"acme\"\n\
+         name = \"Acme\"\n\n\
+         [[mcp_grants]]\n\
+         org = \"acme\"\n\
+         scope = \"org\"\n\
+         server = \"search\"\n\
+         kind = \"tool\"\n\
+         name = \"query\"\n",
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join("garmr.toml"),
+        format!(
+            "[database]\n\
+             seed_file = {:?}\n\n\
+             [[mcp_servers]]\n\
+             slug = \"search\"\n\
+             base_url = \"https://mcp-search.internal/v1\"\n",
+            seed_path.to_str().unwrap()
+        ),
+    )
+    .unwrap();
+    let env = [(DATABASE_URL_ENV, DATABASE_URL)];
+
+    // Act
+    let output = garmr(&dir, &["check", "--config", "garmr.toml"], &env);
+
+    // Assert
+    assert!(output.status.success(), "{}", text(&output.stderr));
+    assert!(
+        text(&output.stdout).starts_with("configuration is valid\n"),
+        "{}",
+        text(&output.stdout)
+    );
+}
+
+#[cfg(not(feature = "mcp"))]
+#[test]
+fn check_refuses_mcp_servers_when_built_without_mcp_feature() {
+    // Arrange
+    let dir = scratch();
+    std::fs::write(
+        dir.join("garmr.toml"),
+        "[[mcp_servers]]\n\
+         slug = \"search\"\n\
+         base_url = \"https://mcp-search.internal/v1\"\n",
+    )
+    .unwrap();
+
+    // Act
+    let output = garmr(
+        &dir,
+        &["check", "--config", "garmr.toml"],
+        &[(DATABASE_URL_ENV, DATABASE_URL)],
+    );
+
+    // Assert
+    let stderr = text(&output.stderr);
+    assert_eq!(output.status.code(), Some(1));
+    assert!(output.stdout.is_empty());
+    assert!(stderr.contains("--features mcp"), "{stderr}");
+    assert!(!stderr.contains("mcp-search.internal"), "{stderr}");
+}

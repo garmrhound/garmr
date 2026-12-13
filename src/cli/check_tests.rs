@@ -995,3 +995,145 @@ fn check_lists_declared_mcp_servers_without_printing_base_urls_or_secrets() {
         report.warnings
     );
 }
+
+#[cfg(feature = "mcp")]
+fn mcp_seed(server: &str, resource_uri: &str) -> String {
+    format!(
+        "[[orgs]]\n\
+         slug = \"acme\"\n\
+         name = \"Acme\"\n\n\
+         [[mcp_grants]]\n\
+         org = \"acme\"\n\
+         scope = \"org\"\n\
+         server = \"{server}\"\n\
+         kind = \"resource\"\n\
+         name = \"{resource_uri}\"\n"
+    )
+}
+
+#[cfg(feature = "mcp")]
+#[test]
+fn a_durable_seed_mcp_grant_for_an_undeclared_server_is_refused_without_echoing_secrets_or_uris() {
+    // Arrange
+    const MCP_SECRET: &str = "mcp-durable-secret-99";
+    const RESOURCE_URI: &str = "https://docs.internal/private/roadmap-secret";
+    let seed_path = file(&mcp_seed("ghost-mcp", RESOURCE_URI));
+    let config_path = file(&format!(
+        "{TWO_PROVIDERS}\n\
+         [database]\n\
+         seed_file = {:?}\n\n\
+         [[mcp_servers]]\n\
+         slug = \"search\"\n\
+         base_url = \"https://mcp-search.internal/v1\"\n\
+         credential_env = \"SEARCH_MCP_TOKEN\"\n",
+        seed_path.to_str().unwrap()
+    ));
+    let mut vars = secrets();
+    vars.push(("SEARCH_MCP_TOKEN", MCP_SECRET));
+
+    // Act
+    let error = check(Some(&config_path), env(&vars), no_default_file).unwrap_err();
+
+    // Assert
+    let message = format!("{error:#}");
+    assert!(message.contains("ghost-mcp"), "{message}");
+    assert!(message.contains("[[mcp_servers]]"), "{message}");
+    for forbidden in [
+        MCP_SECRET,
+        "mcp-search.internal",
+        RESOURCE_URI,
+        "roadmap-secret",
+        DATABASE_URL,
+    ] {
+        assert!(
+            !message.contains(forbidden),
+            "echoed {forbidden}: {message}"
+        );
+    }
+}
+
+#[cfg(feature = "mcp")]
+#[test]
+fn an_ephemeral_seed_mcp_grant_for_an_undeclared_server_is_refused_without_echoing_secrets_or_uris()
+{
+    // Arrange
+    const MCP_SECRET: &str = "mcp-ephemeral-secret-88";
+    const RESOURCE_URI: &str = "https://docs.internal/private/ephemeral-uri";
+    let seed_path = file(&mcp_seed("missing-srv", RESOURCE_URI));
+    let config_path = file(
+        "[[mcp_servers]]\n\
+         slug = \"search\"\n\
+         base_url = \"https://mcp-search.internal/v1\"\n\
+         credential_env = \"SEARCH_MCP_TOKEN\"\n",
+    );
+    let vars = [
+        ("GARMR_SEED_FILE", seed_path.to_str().unwrap()),
+        (ALLOW_EPHEMERAL_ENV, "1"),
+        ("SEARCH_MCP_TOKEN", MCP_SECRET),
+    ];
+
+    // Act
+    let error = check(Some(&config_path), env(&vars), no_default_file).unwrap_err();
+
+    // Assert
+    let message = format!("{error:#}");
+    assert!(message.contains("missing-srv"), "{message}");
+    assert!(message.contains("[[mcp_servers]]"), "{message}");
+    for forbidden in [
+        MCP_SECRET,
+        "mcp-search.internal",
+        RESOURCE_URI,
+        "ephemeral-uri",
+    ] {
+        assert!(
+            !message.contains(forbidden),
+            "echoed {forbidden}: {message}"
+        );
+    }
+}
+
+#[cfg(feature = "mcp")]
+#[test]
+fn a_seed_mcp_grant_for_a_declared_server_passes_check_in_durable_and_ephemeral_modes() {
+    // Arrange
+    const MCP_SECRET: &str = "mcp-declared-secret-77";
+    let seed_path = file(&mcp_seed("search", "https://docs.internal/public/guide"));
+    let durable_config = file(&format!(
+        "{TWO_PROVIDERS}\n\
+         [database]\n\
+         seed_file = {:?}\n\n\
+         [[mcp_servers]]\n\
+         slug = \"search\"\n\
+         base_url = \"https://mcp-search.internal/v1\"\n\
+         credential_env = \"SEARCH_MCP_TOKEN\"\n",
+        seed_path.to_str().unwrap()
+    ));
+    let ephemeral_config = file(
+        "[[mcp_servers]]\n\
+         slug = \"search\"\n\
+         base_url = \"https://mcp-search.internal/v1\"\n\
+         credential_env = \"SEARCH_MCP_TOKEN\"\n",
+    );
+    let mut durable_vars = secrets();
+    durable_vars.push(("SEARCH_MCP_TOKEN", MCP_SECRET));
+    let ephemeral_vars = [
+        ("GARMR_SEED_FILE", seed_path.to_str().unwrap()),
+        (ALLOW_EPHEMERAL_ENV, "1"),
+        ("SEARCH_MCP_TOKEN", MCP_SECRET),
+    ];
+
+    // Act
+    let durable = check(Some(&durable_config), env(&durable_vars), no_default_file).unwrap();
+    let ephemeral = check(
+        Some(&ephemeral_config),
+        env(&ephemeral_vars),
+        no_default_file,
+    )
+    .unwrap();
+
+    // Assert
+    assert_eq!(durable.mcp_servers.len(), 1);
+    assert_eq!(durable.mcp_servers[0].slug, "search");
+    assert_eq!(ephemeral.mcp_servers.len(), 1);
+    assert_eq!(ephemeral.mcp_servers[0].slug, "search");
+}
