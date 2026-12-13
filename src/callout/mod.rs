@@ -5,7 +5,10 @@
 //!
 //! - [`projection`]: the request body Garmr sends, built field by field
 //!   from what Garmr already holds and filtered by the entry's grants.
+//! - [`messages`]: the message text a `read_prompt` entry receives, read
+//!   from the client's body in either format.
 
+pub mod messages;
 pub mod projection;
 
 pub use projection::{

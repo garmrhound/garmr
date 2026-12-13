@@ -65,8 +65,9 @@ pub struct RequestView<'a> {
     pub cost_estimate: Option<Micros>,
 }
 
-/// Who wrote a message part. A closed set: a request with any other role
-/// is refused before the callout is called (task 3, part 2).
+/// Who wrote a message part. Tool results are never sent, so there is no
+/// tool role; a request with an unknown role is refused before the callout
+/// is called ([`super::messages`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Role {
@@ -74,7 +75,6 @@ pub enum Role {
     Developer,
     User,
     Assistant,
-    Tool,
 }
 
 /// One text part of the request's messages.
