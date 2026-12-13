@@ -29,17 +29,20 @@ fn view() -> RequestView<'static> {
     }
 }
 
-fn messages() -> Vec<MessageText> {
-    vec![
-        MessageText {
-            role: Role::System,
-            text: "You answer in one sentence.".to_owned(),
-        },
-        MessageText {
-            role: Role::User,
-            text: "What is a callout?".to_owned(),
-        },
-    ]
+fn messages() -> Messages {
+    Messages {
+        omitted: 0,
+        parts: vec![
+            MessageText {
+                role: Role::System,
+                text: "You answer in one sentence.".to_owned(),
+            },
+            MessageText {
+                role: Role::User,
+                text: "What is a callout?".to_owned(),
+            },
+        ],
+    }
 }
 
 fn json(projection: &Projection<'_>) -> Value {
@@ -151,7 +154,7 @@ fn an_unpriced_model_sends_a_null_estimate_and_an_estimate_call_says_so() {
     let sent = json(&Projection::policy(
         &view,
         &identity,
-        &[],
+        &Messages::default(),
         Grants::default(),
     ));
 
@@ -215,22 +218,31 @@ fn a_projection_over_the_cap_is_refused_and_one_at_it_is_sent() {
         identity: false,
         prompt: true,
     };
-    let empty = [MessageText {
-        role: Role::User,
-        text: String::new(),
-    }];
+    let empty = Messages {
+        parts: vec![MessageText {
+            role: Role::User,
+            text: String::new(),
+        }],
+        omitted: 0,
+    };
     let base = Projection::policy(&view, &identity, &empty, grants)
         .to_bytes()
         .expect("small")
         .len();
-    let at_cap = [MessageText {
-        role: Role::User,
-        text: "a".repeat(MAX_PROJECTION_BYTES - base),
-    }];
-    let over_cap = [MessageText {
-        role: Role::User,
-        text: "a".repeat(MAX_PROJECTION_BYTES - base + 1),
-    }];
+    let at_cap = Messages {
+        parts: vec![MessageText {
+            role: Role::User,
+            text: "a".repeat(MAX_PROJECTION_BYTES - base),
+        }],
+        omitted: 0,
+    };
+    let over_cap = Messages {
+        parts: vec![MessageText {
+            role: Role::User,
+            text: "a".repeat(MAX_PROJECTION_BYTES - base + 1),
+        }],
+        omitted: 0,
+    };
 
     // Act
     let at = Projection::policy(&view, &identity, &at_cap, grants).to_bytes();
@@ -246,10 +258,13 @@ fn without_read_prompt_messages_are_never_sent_however_large() {
     // Arrange: the text alone would pass the cap, but it isn't granted.
     let view = view();
     let identity = identity();
-    let huge = [MessageText {
-        role: Role::User,
-        text: "a".repeat(MAX_PROJECTION_BYTES * 2),
-    }];
+    let huge = Messages {
+        parts: vec![MessageText {
+            role: Role::User,
+            text: "a".repeat(MAX_PROJECTION_BYTES * 2),
+        }],
+        omitted: 0,
+    };
 
     // Act
     let bytes = Projection::policy(&view, &identity, &huge, Grants::default()).to_bytes();

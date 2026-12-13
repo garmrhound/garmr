@@ -6,7 +6,8 @@
 //!
 //! Like a provider's client: no redirects (a `3xx` is a status failure),
 //! no proxy, and no header sent but `content-type`, `user-agent`, the
-//! signature and the transport's own (`host`, `content-length`, `accept`). Errors never carry the URL or the secret. mTLS comes in a
+//! signature and the transport's own (`host`, `content-length`,
+//! `accept`). Errors never carry the URL or the secret. mTLS comes in a
 //! later part.
 
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -27,13 +28,24 @@ const USER_AGENT: &str = concat!("garmr/", env!("CARGO_PKG_VERSION"));
 #[error("the callout client could not be built")]
 pub struct ClientInitError;
 
-/// One entry's client, built once at load.
-#[derive(Debug, Clone)]
+/// One entry's client, built once at load. Its `Debug` shows only the
+/// URL's host: a path or query can carry a token.
+#[derive(Clone)]
 pub struct CalloutClient {
     client: reqwest::Client,
     url: Url,
     timeout: Duration,
     secret: Option<Secret>,
+}
+
+impl std::fmt::Debug for CalloutClient {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CalloutClient")
+            .field("host", &self.url.host_str())
+            .field("timeout", &self.timeout)
+            .field("signed", &self.secret.is_some())
+            .finish_non_exhaustive()
+    }
 }
 
 impl CalloutClient {

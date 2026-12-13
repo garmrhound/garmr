@@ -77,6 +77,14 @@ pub enum Role {
     Assistant,
 }
 
+/// The message text a `read_prompt` entry receives, and how many parts
+/// and messages were left out of it (`messages_omitted`).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Messages {
+    pub parts: Vec<MessageText>,
+    pub omitted: u64,
+}
+
 /// One text part of the request's messages.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct MessageText {
@@ -110,6 +118,8 @@ pub struct Projection<'a> {
     identity: Option<IdentityView<'a>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     messages: Option<&'a [MessageText]>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    messages_omitted: Option<u64>,
 }
 
 /// The projection would be over [`MAX_PROJECTION_BYTES`].
@@ -130,7 +140,7 @@ impl<'a> Projection<'a> {
     pub fn policy(
         view: &'a RequestView<'a>,
         identity: &'a Identity,
-        messages: &'a [MessageText],
+        messages: &'a Messages,
         grants: Grants,
     ) -> Self {
         Self {
@@ -151,7 +161,8 @@ impl<'a> Projection<'a> {
                 member: &identity.developer,
                 key: &identity.key_label,
             }),
-            messages: grants.prompt.then_some(messages),
+            messages: grants.prompt.then_some(messages.parts.as_slice()),
+            messages_omitted: grants.prompt.then_some(messages.omitted),
         }
     }
 

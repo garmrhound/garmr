@@ -20,6 +20,6 @@ pub mod projection;
 pub mod signing;
 
 pub use projection::{
-    Endpoint, Grants, MAX_PROJECTION_BYTES, MessageText, Projection, ProjectionTooLarge,
+    Endpoint, Grants, MAX_PROJECTION_BYTES, MessageText, Messages, Projection, ProjectionTooLarge,
     RequestView, Role, Target,
 };

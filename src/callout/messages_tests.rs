@@ -31,6 +31,8 @@ fn an_anthropic_body_sends_its_system_prompt_first_then_text_blocks_only() {
 
     // Act
     let messages = from_messages_body(body).unwrap();
+    let omitted = messages.omitted;
+    let messages = messages.parts;
 
     // Assert
     assert_eq!(
@@ -42,6 +44,7 @@ fn an_anthropic_body_sends_its_system_prompt_first_then_text_blocks_only() {
             text(Role::User, "Thanks."),
         ]
     );
+    assert_eq!(omitted, 4, "image, tool_result, thinking and tool_use");
 }
 
 #[test]
@@ -51,12 +54,15 @@ fn an_anthropic_system_prompt_may_be_a_plain_string() {
 
     // Act
     let messages = from_messages_body(body).unwrap();
+    let omitted = messages.omitted;
+    let messages = messages.parts;
 
     // Assert
     assert_eq!(
         messages,
         [text(Role::System, "Be brief."), text(Role::User, "Hi")]
     );
+    assert_eq!(omitted, 0);
 }
 
 #[test]
@@ -82,6 +88,8 @@ fn a_chat_body_sends_text_parts_and_leaves_out_tool_results_and_calls() {
 
     // Act
     let messages = from_chat_body(body).unwrap();
+    let omitted = messages.omitted;
+    let messages = messages.parts;
 
     // Assert
     assert_eq!(
@@ -92,6 +100,10 @@ fn a_chat_body_sends_text_parts_and_leaves_out_tool_results_and_calls() {
             text(Role::User, "What is in this picture?"),
             text(Role::Assistant, "A cat."),
         ]
+    );
+    assert_eq!(
+        omitted, 5,
+        "image_url, input_audio, one tool call, a tool and a function message"
     );
 }
 
@@ -109,7 +121,11 @@ fn nothing_but_text_reaches_the_projection_from_either_format() {
 
     // Act
     let from_anthropic = from_messages_body(anthropic).unwrap();
+    assert_eq!(from_anthropic.omitted, 2);
+    let from_anthropic = from_anthropic.parts;
     let from_chat = from_chat_body(chat).unwrap();
+    assert_eq!(from_chat.omitted, 2);
+    let from_chat = from_chat.parts;
 
     // Assert
     assert!(from_anthropic.is_empty(), "{from_anthropic:?}");
@@ -134,10 +150,10 @@ fn an_unknown_role_refuses_rather_than_dropping_a_message() {
 fn an_escaped_role_is_read_as_the_role_it_spells() {
     // Arrange: JSON escapes can't smuggle a role past the match, or make a
     // known one refused.
-    let chat = br#"{"messages": [{"role": "user", "content": "hi"}]}"#;
+    let chat = br#"{"messages": [{"role": "us\u0065r", "content": "hi"}]}"#;
 
     // Act
-    let messages = from_chat_body(chat).unwrap();
+    let messages = from_chat_body(chat).unwrap().parts;
 
     // Assert
     assert_eq!(messages, [text(Role::User, "hi")]);
@@ -187,7 +203,40 @@ fn a_message_with_no_content_sends_nothing_for_it() {
 
     // Act
     let messages = from_chat_body(body).unwrap();
+    let omitted = messages.omitted;
+    let messages = messages.parts;
 
     // Assert
     assert_eq!(messages, [text(Role::User, "hi")]);
+    assert_eq!(omitted, 0);
+}
+
+#[test]
+fn empty_text_parts_count_toward_the_cap() {
+    // Arrange: parts with no text still grow the projection.
+    let part = r#"{"type": "text", "text": ""}"#;
+    let parts = vec![part; MAX_PROJECTION_BYTES / PART_OVERHEAD + 1].join(",");
+    let body = format!(r#"{{"messages": [{{"role": "user", "content": [{parts}]}}]}}"#);
+
+    // Act and assert
+    assert_eq!(
+        from_chat_body(body.as_bytes()),
+        Err(MessagesError::TooLarge)
+    );
+}
+
+#[test]
+fn an_assistants_refusal_and_legacy_function_call_are_counted_not_sent() {
+    // Arrange
+    let body = br#"{"messages": [
+        {"role": "assistant", "content": null, "refusal": "I can't help with that.",
+         "function_call": {"name": "f", "arguments": "{}"}}
+    ]}"#;
+
+    // Act
+    let messages = from_chat_body(body).unwrap();
+
+    // Assert
+    assert!(messages.parts.is_empty());
+    assert_eq!(messages.omitted, 2);
 }

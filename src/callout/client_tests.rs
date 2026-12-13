@@ -242,3 +242,57 @@ async fn a_closed_port_is_unreachable() {
     // Assert
     assert_eq!(reading, Reading::Failure(Failure::Unreachable));
 }
+
+#[tokio::test]
+async fn a_body_that_drips_in_slowly_still_times_out_within_the_bound() {
+    // Arrange: headers at once, then one byte every 50 ms, for far longer
+    // than the entry's 200 ms.
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let (mut socket, _) = listener.accept().await.unwrap();
+        let mut request = [0_u8; 4096];
+        let _ = socket.read(&mut request).await;
+        let _ = socket
+            .write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 1000\r\n\r\n")
+            .await;
+        for _ in 0..1000 {
+            if socket.write_all(b" ").await.is_err() {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    });
+    let client = client(&format!("http://{address}/check"), 200, None);
+    let started = Instant::now();
+
+    // Act
+    let reading = client.call(b"{}".to_vec()).await;
+
+    // Assert
+    assert_eq!(reading, Reading::Failure(Failure::TimedOut));
+    assert!(
+        started.elapsed() < Duration::from_secs(1),
+        "{:?}",
+        started.elapsed()
+    );
+}
+
+#[test]
+fn debug_shows_the_host_but_never_the_path_query_or_secret() {
+    // Arrange
+    let client = client(
+        "https://policy.internal:8443/hooks/T0KEN?sig=abc123",
+        100,
+        Some(SECRET),
+    );
+
+    // Act
+    let shown = format!("{client:?}");
+
+    // Assert
+    assert!(shown.contains("policy.internal"), "{shown}");
+    for hidden in ["T0KEN", "abc123", SECRET] {
+        assert!(!shown.contains(hidden), "{shown}");
+    }
+}

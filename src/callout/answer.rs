@@ -13,11 +13,11 @@
 //! `serde_json::Value` would (`{"decision": "deny", "decision": "allow"}`
 //! must not read as an allow).
 
-use std::{borrow::Cow, fmt};
+use std::{borrow::Cow, cell::Cell, fmt};
 
 use serde::{
-    Deserialize, Deserializer,
-    de::{MapAccess, Visitor},
+    Deserializer,
+    de::{DeserializeSeed, MapAccess, Visitor},
 };
 use serde_json::value::RawValue;
 
@@ -72,28 +72,49 @@ fn is_reason(code: &str) -> bool {
 /// The top-level object's entries, in order, repeats kept.
 struct Entries<'a>(Vec<(Cow<'a, str>, &'a RawValue)>);
 
-impl<'de: 'a, 'a> Deserialize<'de> for Entries<'a> {
-    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        struct EntriesVisitor;
+/// Reads [`Entries`], noting in `saw_deny` the moment a `decision` reads
+/// as `"deny"`, so a body that goes wrong after that (bad UTF-8, a lone
+/// surrogate, trailing data) is still a denial (rule 3).
+struct EntriesSeed<'s> {
+    saw_deny: &'s Cell<bool>,
+}
 
-        impl<'de> Visitor<'de> for EntriesVisitor {
-            type Value = Entries<'de>;
+impl<'de, 's> DeserializeSeed<'de> for EntriesSeed<'s> {
+    type Value = Entries<'de>;
 
-            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-                f.write_str("a JSON object")
-            }
-
-            fn visit_map<M: MapAccess<'de>>(self, mut map: M) -> Result<Self::Value, M::Error> {
-                let mut entries = Vec::new();
-                while let Some(entry) = map.next_entry::<Cow<'de, str>, &'de RawValue>()? {
-                    entries.push(entry);
-                }
-                Ok(Entries(entries))
-            }
-        }
-
-        deserializer.deserialize_map(EntriesVisitor)
+    fn deserialize<D: Deserializer<'de>>(self, deserializer: D) -> Result<Self::Value, D::Error> {
+        deserializer.deserialize_map(self)
     }
+}
+
+impl<'de, 's> Visitor<'de> for EntriesSeed<'s> {
+    type Value = Entries<'de>;
+
+    fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("a JSON object")
+    }
+
+    fn visit_map<M: MapAccess<'de>>(self, mut map: M) -> Result<Self::Value, M::Error> {
+        let mut entries = Vec::new();
+        while let Some((key, value)) = map.next_entry::<Cow<'de, str>, &'de RawValue>()? {
+            if key == "decision" && string(value).as_deref() == Some("deny") {
+                self.saw_deny.set(true);
+            }
+            entries.push((key, value));
+        }
+        Ok(Entries(entries))
+    }
+}
+
+/// The body's top-level entries, or `None` when it isn't exactly one JSON
+/// object; `saw_deny` is set either way once a `"deny"` decision was read.
+fn entries<'a>(body: &'a [u8], saw_deny: &Cell<bool>) -> Option<Entries<'a>> {
+    let mut deserializer = serde_json::Deserializer::from_slice(body);
+    let entries = EntriesSeed { saw_deny }
+        .deserialize(&mut deserializer)
+        .ok()?;
+    deserializer.end().ok()?;
+    Some(entries)
 }
 
 /// A raw value that is a JSON string, decoded.
@@ -112,7 +133,15 @@ pub fn read(status: u16, body: &[u8]) -> Reading {
     if body.len() > MAX_ANSWER_BYTES {
         return Reading::Failure(Failure::TooLarge);
     }
-    let Ok(Entries(entries)) = serde_json::from_slice::<Entries<'_>>(body) else {
+    let saw_deny = Cell::new(false);
+    let Some(Entries(entries)) = self::entries(body, &saw_deny) else {
+        // Rule 3 before rule 4: a deny read before the body went wrong.
+        if saw_deny.get() {
+            return Reading::Deny {
+                reason: INVALID_REASON.to_owned(),
+                valid: false,
+            };
+        }
         return Reading::Failure(Failure::NotAnObject);
     };
     let decisions: Vec<Option<String>> = entries

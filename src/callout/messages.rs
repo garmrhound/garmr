@@ -20,7 +20,11 @@ use std::borrow::Cow;
 use serde::Deserialize;
 use serde_json::value::RawValue;
 
-use super::projection::{MAX_PROJECTION_BYTES, MessageText, Role};
+use super::projection::{MAX_PROJECTION_BYTES, MessageText, Messages, Role};
+
+/// What one part adds to the projection beyond its text: the role, the
+/// keys and the punctuation of `{"role":"assistant","text":""},`.
+const PART_OVERHEAD: usize = 32;
 
 /// Why a body's messages can't be sent to a callout.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -41,11 +45,26 @@ pub enum MessagesError {
 struct Collected {
     parts: Vec<MessageText>,
     bytes: usize,
+    omitted: u64,
 }
 
 impl Collected {
+    fn omit(&mut self) {
+        self.omitted = self.omitted.saturating_add(1);
+    }
+
+    fn done(self) -> Messages {
+        Messages {
+            parts: self.parts,
+            omitted: self.omitted,
+        }
+    }
+
     fn push(&mut self, role: Role, text: String) -> Result<(), MessagesError> {
-        self.bytes = self.bytes.saturating_add(text.len());
+        self.bytes = self
+            .bytes
+            .saturating_add(text.len())
+            .saturating_add(PART_OVERHEAD);
         if self.bytes > MAX_PROJECTION_BYTES {
             return Err(MessagesError::TooLarge);
         }
@@ -94,6 +113,8 @@ fn push_content(
                     let text: TextPart =
                         serde_json::from_str(part.get()).map_err(|_| MessagesError::Malformed)?;
                     collected.push(role, text.text)?;
+                } else {
+                    collected.omit();
                 }
             }
             Ok(())
@@ -122,11 +143,34 @@ struct Message<'a> {
     role: Cow<'a, str>,
     #[serde(borrow, default)]
     content: Option<Content<'a>>,
+    /// OpenAI's assistant tool calls, the legacy `function_call` and a
+    /// `refusal`: never sent, only counted as omitted.
+    #[serde(borrow, default)]
+    tool_calls: Option<&'a RawValue>,
+    #[serde(borrow, default)]
+    function_call: Option<&'a RawValue>,
+    #[serde(borrow, default)]
+    refusal: Option<&'a RawValue>,
+}
+
+impl Message<'_> {
+    /// How many parts beside `content` the message carries.
+    fn beside_content(&self) -> Result<u64, MessagesError> {
+        let calls = match self.tool_calls {
+            Some(calls) => serde_json::from_str::<Vec<&RawValue>>(calls.get())
+                .map_err(|_| MessagesError::Malformed)?
+                .len(),
+            None => 0,
+        };
+        let others =
+            usize::from(self.function_call.is_some()) + usize::from(self.refusal.is_some());
+        Ok(u64::try_from(calls + others).unwrap_or(u64::MAX))
+    }
 }
 
 /// The text of an Anthropic Messages body: `system` first, then the text
 /// blocks of each `user` and `assistant` message.
-pub fn from_messages_body(body: &[u8]) -> Result<Vec<MessageText>, MessagesError> {
+pub fn from_messages_body(body: &[u8]) -> Result<Messages, MessagesError> {
     let body: AnthropicBody<'_> =
         serde_json::from_slice(body).map_err(|_| MessagesError::Malformed)?;
     let mut collected = Collected::default();
@@ -143,15 +187,15 @@ pub fn from_messages_body(body: &[u8]) -> Result<Vec<MessageText>, MessagesError
             push_content(&mut collected, role, content)?;
         }
     }
-    Ok(collected.parts)
+    Ok(collected.done())
 }
 
 /// The text of an OpenAI Chat Completions body: the text parts of each
 /// `system`, `developer`, `user` and `assistant` message, in order. `tool`
 /// and `function` messages are tool results and are left out; an
-/// assistant's `tool_calls` and `refusal` are not content and are never
-/// read.
-pub fn from_chat_body(body: &[u8]) -> Result<Vec<MessageText>, MessagesError> {
+/// assistant's `tool_calls`, `function_call` and `refusal` are not
+/// content: never sent, each counted in `omitted`.
+pub fn from_chat_body(body: &[u8]) -> Result<Messages, MessagesError> {
     let body: ChatBody<'_> = serde_json::from_slice(body).map_err(|_| MessagesError::Malformed)?;
     let mut collected = Collected::default();
     for message in body.messages {
@@ -160,14 +204,20 @@ pub fn from_chat_body(body: &[u8]) -> Result<Vec<MessageText>, MessagesError> {
             "developer" => Role::Developer,
             "user" => Role::User,
             "assistant" => Role::Assistant,
-            "tool" | "function" => continue,
+            "tool" | "function" => {
+                collected.omit();
+                continue;
+            }
             _ => return Err(MessagesError::UnknownRole),
         };
+        for _ in 0..message.beside_content()? {
+            collected.omit();
+        }
         if let Some(content) = message.content {
             push_content(&mut collected, role, content)?;
         }
     }
-    Ok(collected.parts)
+    Ok(collected.done())
 }
 
 #[cfg(test)]

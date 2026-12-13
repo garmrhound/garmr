@@ -96,7 +96,17 @@ fn a_deny_answer_reads_the_same_with_its_keys_in_either_order_or_escaped() {
         expected
     );
     assert_eq!(
-        read(200, br#"{"decision": "deny", "reason": "banned_model"}"#),
+        read(
+            200,
+            br#"{"decision": "d\u0065ny", "reason": "banned_model"}"#
+        ),
+        expected
+    );
+    assert_eq!(
+        read(
+            200,
+            br#"{"d\u0065cision": "deny", "r\u0065ason": "banned_model"}"#
+        ),
         expected
     );
 }
@@ -180,5 +190,44 @@ fn an_allow_with_anything_else_is_a_failure_never_an_allow() {
             "{}: {reading:?}",
             String::from_utf8_lossy(body)
         );
+    }
+}
+
+#[test]
+fn a_deny_read_before_the_body_goes_wrong_is_still_a_denial() {
+    // Arrange: each body breaks after its deny, so a parse that gives up
+    // there must not turn the denial into a failure that `skip` admits.
+    let bodies: [&[u8]; 4] = [
+        b"{\"decision\": \"deny\", \"x\": \"\xff\"}",
+        br#"{"decision": "deny", "\ud800": 1}"#,
+        br#"{"decision": "deny"} trailing"#,
+        br#"{"decision": "deny", "reason": "x""#,
+    ];
+
+    for body in bodies {
+        // Act and assert
+        assert_eq!(
+            read(200, body),
+            Reading::Deny {
+                reason: INVALID_REASON.to_owned(),
+                valid: false
+            },
+            "{}",
+            String::from_utf8_lossy(body)
+        );
+    }
+}
+
+#[test]
+fn a_body_that_breaks_before_any_deny_is_a_failure() {
+    // Arrange
+    let bodies: [&[u8]; 2] = [
+        b"{\"x\": \"\xff\", \"decision\": \"deny\"}",
+        br#"{"decision": "allow"} trailing"#,
+    ];
+
+    for body in bodies {
+        // Act and assert
+        assert_eq!(read(200, body), Reading::Failure(Failure::NotAnObject));
     }
 }
