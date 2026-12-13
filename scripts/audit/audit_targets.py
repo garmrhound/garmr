@@ -10,6 +10,7 @@ import hashlib
 import http.client
 import json
 import os
+import re
 import secrets
 import select
 import signal
@@ -39,6 +40,16 @@ STUB_SHUTDOWN_SECONDS = 10
 POLL_SECONDS = 0.1
 # Lines of a process's log quoted when it fails to start.
 LOG_TAIL_LINES = 20
+# Garmr's budget refusal status (docs/clients.md). Each target declares its
+# own, from its docs (another gateway may use 429 or 400): a reply with one
+# of them counts as refused, never as failed, and is never retried.
+GARMR_REFUSAL_STATUSES = frozenset({403})
+# The stub numbers each answer N three ways: `msg_stubN` (Anthropic) or
+# `chatcmpl-stubN` (OpenAI Chat) as the body's `id`, and `req_stubN` as its
+# request-ID header and its truth file's key. A gateway may drop or replace
+# the header, so the join reads the body's ID first, in a JSON body or in
+# any event of a stream.
+STUB_BODY_ID = re.compile(rb'"id"\s*:\s*"(?:msg_stub|chatcmpl-stub)([0-9]{20})"')
 
 
 def log_tail(path):
@@ -49,12 +60,29 @@ def log_tail(path):
     return "\n".join(lines[-LOG_TAIL_LINES:]) or "(empty log)"
 
 
-class Reply:
-    """One attempt's answer."""
+def provider_id(body, header):
+    """The stub's request ID for one answer, the truth file's key: from the
+    body's stub ID, else from the request-ID header. None, so the request
+    counts as unjoined rather than joined to the wrong truth line, when the
+    body names two different answers, when the body and the header
+    disagree, or when neither names one."""
+    numbers = set(STUB_BODY_ID.findall(body or b""))
+    if len(numbers) > 1:
+        return None
+    from_body = f"req_stub{numbers.pop().decode()}" if numbers else None
+    if from_body is not None and header is not None and header != from_body:
+        return None
+    return from_body or header
 
-    def __init__(self, status, headers=None, error=None):
+
+class Reply:
+    """One attempt's answer. `refused` is set when the status is one the
+    target documents as a budget refusal."""
+
+    def __init__(self, status, headers=None, error=None, refused=False):
         headers = headers or {}
         self.status = status
+        self.refused = refused
         self.provider_id = headers.get("provider_id")
         self.should_retry = headers.get("x-should-retry") == "true"
         self.retry_after = headers.get("retry-after")
@@ -92,7 +120,11 @@ class Target:
 
     def client(self):
         """A sender for one thread: `.connect()`, then `.send(member, fmt,
-        body) -> Reply` on a kept-alive connection, then `.close()`."""
+        body) -> Reply` on a kept-alive connection, then `.close()`. Each
+        Reply's `refused` is set from the gateway's documented budget
+        refusal statuses (HttpClient's `refusal_statuses`), and its
+        `provider_id` from the stub's ID in the body (`provider_id`), so a
+        gateway need not pass the provider's request-ID header on."""
         raise NotImplementedError
 
     def stop(self):
@@ -119,10 +151,12 @@ class Target:
 
 
 class HttpClient:
-    """Keep-alive requests from one thread to a gateway at `host:port`."""
+    """Keep-alive requests from one thread to a gateway at `host:port`,
+    whose budget refusals answer one of `refusal_statuses`."""
 
-    def __init__(self, host, port):
+    def __init__(self, host, port, refusal_statuses=GARMR_REFUSAL_STATUSES):
         self.host, self.port = host, port
+        self.refusal_statuses = frozenset(refusal_statuses)
         self.connection = None
 
     def connect(self):
@@ -149,13 +183,13 @@ class HttpClient:
                 )
             self.connection.request("POST", spec["path"], body=body, headers=headers)
             response = self.connection.getresponse()
-            response.read()
+            answer = response.read()
         except (OSError, http.client.HTTPException) as error:
             self.close()
             return Reply(None, error=type(error).__name__)
         found = {name.lower(): value for name, value in response.getheaders()}
-        found["provider_id"] = found.get(spec["id"])
-        return Reply(response.status, found)
+        found["provider_id"] = provider_id(answer, found.get(spec["id"]))
+        return Reply(response.status, found, refused=response.status in self.refusal_statuses)
 
     def close(self):
         if self.connection is not None:
@@ -359,7 +393,7 @@ class GarmrTarget(Target):
         )
 
     def client(self):
-        return HttpClient("127.0.0.1", self.port)
+        return HttpClient("127.0.0.1", self.port, GARMR_REFUSAL_STATUSES)
 
     def stop(self):
         """SIGTERM: Garmr drains, then writes every queued settlement."""

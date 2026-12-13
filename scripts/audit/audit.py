@@ -132,11 +132,13 @@ def workload_bodies(scenarios, scenario, fmt, count):
 
 
 def send_like_an_sdk(client, member, fmt, body):
-    """One request, retried as the SDKs retry a 503 with x-should-retry."""
+    """One request, retried as the SDKs retry a 503 with x-should-retry. A
+    budget refusal is never retried, whatever its status says."""
     busy = 0
     while True:
         reply = client.send(member, fmt, body)
-        if not (reply.status == 503 and reply.should_retry and busy + 1 < SDK_ATTEMPTS):
+        retryable = reply.status == 503 and reply.should_retry and not reply.refused
+        if not (retryable and busy + 1 < SDK_ATTEMPTS):
             reply.busy = busy
             return reply
         busy += 1
@@ -220,12 +222,15 @@ def run_threads(function, arguments):
 
 
 def tally(replies):
-    statuses = [reply.status for reply in replies]
+    """Admitted is a 200; refused, a status the target documents as a budget
+    refusal (the Reply's `refused`); anything else failed."""
+    admitted = sum(reply.status == 200 for reply in replies)
+    refused = sum(reply.refused and reply.status != 200 for reply in replies)
     return {
         "requests": len(replies),
-        "admitted": statuses.count(200),
-        "refused": statuses.count(403),
-        "failed": sum(status not in (200, 403) for status in statuses),
+        "admitted": admitted,
+        "refused": refused,
+        "failed": len(replies) - admitted - refused,
         "busy_retried": sum(reply.busy for reply in replies),
     }
 
