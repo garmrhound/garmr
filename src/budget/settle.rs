@@ -33,6 +33,10 @@ use crate::{
 /// store was down.
 pub const DURING_OUTAGE_FLAG: &str = "during_outage";
 
+/// Ledger flag: a `policy` callout failed and its entry's
+/// `on_failure = "skip"` let the request go on (5c task 4). Set by the slot.
+pub const CALLOUT_SKIPPED_FLAG: &str = "callout_skipped";
+
 /// How a settled request ended, as stored in `ledger_entries.outcome`.
 /// One more value is written outside this type: `hold_expired`
 /// ([`crate::store::HOLD_EXPIRED`]), by the hold reaper, for a strict hold

@@ -50,6 +50,11 @@ pub enum Outcome {
     /// next target was tried (5a slice 5, part 3c). Nothing of it reached
     /// the client.
     FellBack,
+    /// Admit: a `policy` callout allowed the request (5c).
+    Allowed,
+    /// Admit: a `policy` callout failed and its entry says
+    /// `on_failure = "skip"`, so the request went on (5c).
+    Skipped,
 }
 
 impl Outcome {
@@ -66,6 +71,8 @@ impl Outcome {
             Self::Answered => "answered",
             Self::Failed => "failed",
             Self::FellBack => "fell_back",
+            Self::Allowed => "allowed",
+            Self::Skipped => "skipped",
         }
     }
 }
@@ -92,6 +99,10 @@ pub struct Decision<'a> {
     /// the request named one (its outcome is then `aliased`): the
     /// operator's own configured name, never request text.
     pub alias: Option<&'a str>,
+    /// The callout entry's configured `name`, on a callout's record (5c).
+    pub callout: Option<&'a str>,
+    /// The callout's own reason code (or `invalid_reason`), on a denial.
+    pub callout_reason: Option<&'a str>,
 }
 
 impl<'a> Decision<'a> {
@@ -105,6 +116,8 @@ impl<'a> Decision<'a> {
             reason: None,
             status: None,
             alias: None,
+            callout: None,
+            callout_reason: None,
         }
     }
 
@@ -118,6 +131,8 @@ impl<'a> Decision<'a> {
             reason: Some(reason),
             status: None,
             alias: None,
+            callout: None,
+            callout_reason: None,
         }
     }
 
@@ -145,6 +160,18 @@ impl<'a> Decision<'a> {
         Self { alias, ..self }
     }
 
+    /// The same record naming the callout entry that decided and, on a
+    /// denial, its code: the operator's name and the callout's bounded
+    /// code, never callout text.
+    #[must_use]
+    pub const fn for_callout(self, callout: &'a str, reason: Option<&'a str>) -> Self {
+        Self {
+            callout: Some(callout),
+            callout_reason: reason,
+            ..self
+        }
+    }
+
     /// Writes the record: one debug event, target [`DECISION_TARGET`], in
     /// the current span (the request's, which carries its ID), and the same
     /// record on the request's usage record, for the decision store.
@@ -164,6 +191,8 @@ impl<'a> Decision<'a> {
             reason = self.reason.map(ReasonCode::as_str),
             upstream_status = self.status,
             alias = self.alias,
+            callout = self.callout,
+            callout_reason = self.callout_reason,
             "decision"
         );
     }
@@ -178,6 +207,8 @@ impl<'a> Decision<'a> {
             reason: self.reason,
             status: self.status,
             alias: self.alias.map(str::to_owned),
+            callout: self.callout.map(str::to_owned),
+            callout_reason: self.callout_reason.map(str::to_owned),
             at: time::UtcDateTime::now(),
         }
     }
@@ -452,6 +483,31 @@ pub fn validate(modules: &[Module]) -> Result<(), ContextError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_callout_s_outcomes_are_allowed_refused_and_skipped() {
+        assert_eq!(Outcome::Allowed.as_str(), "allowed");
+        assert_eq!(Outcome::Skipped.as_str(), "skipped");
+        assert_eq!(Outcome::Refused.as_str(), "refused");
+    }
+
+    #[test]
+    fn a_callout_s_record_carries_the_entry_and_its_code_to_the_row() {
+        // Arrange
+        let decision = Decision::refused(Phase::Admit, Some("openai"), ReasonCode::CalloutDenied)
+            .for_callout("office-hours", Some("outside_office_hours"));
+
+        // Act
+        let row = decision.row();
+
+        // Assert
+        assert_eq!(row.phase, "admit");
+        assert_eq!(row.outcome, "refused");
+        assert_eq!(row.callout.as_deref(), Some("office-hours"));
+        assert_eq!(row.callout_reason.as_deref(), Some("outside_office_hours"));
+        let plain = Decision::passed(Phase::Admit, Outcome::Admitted, None).row();
+        assert!(plain.callout.is_none() && plain.callout_reason.is_none());
+    }
 
     #[test]
     fn the_built_in_modules_form_a_valid_context() {

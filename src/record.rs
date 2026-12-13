@@ -58,6 +58,10 @@ pub struct DecisionRow {
     pub status: Option<u16>,
     /// The `[aliases]` name the request used, on the route's row.
     pub alias: Option<String>,
+    /// The callout entry's configured `name`, on a callout's row (5c).
+    pub callout: Option<String>,
+    /// The callout's own reason code (or `invalid_reason`), on a denial.
+    pub callout_reason: Option<String>,
     /// When the phase decided.
     pub at: time::UtcDateTime,
 }
