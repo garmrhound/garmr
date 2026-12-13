@@ -439,6 +439,10 @@ fn check_lists_each_callout_and_warns_about_an_unauthenticated_one_and_that_serv
         ),
         "{report}"
     );
+    assert!(
+        report.contains("this check passes, but serve will not start with these callouts"),
+        "{report}"
+    );
     assert!(report.contains("not called yet"), "{report}");
     for part in ["recognisable-host", "tenant-token", SIGNING_SECRET] {
         assert!(!report.contains(part), "{part}: {report}");
