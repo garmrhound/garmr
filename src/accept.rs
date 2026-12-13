@@ -197,6 +197,9 @@ pub async fn serve(
         .await
         .is_err()
     {
+        // Forget the connections that finished during the drain, so the
+        // count is of those about to be aborted.
+        while connections.try_join_next().is_some() {}
         tracing::warn!(
             open = connections.len(),
             "drain timed out, closing remaining connections"
