@@ -47,7 +47,40 @@ pub struct CheckReport {
     pub limits: String,
     pub providers: Vec<ProviderRow>,
     pub routes: Vec<RouteRow>,
+    #[cfg(feature = "mcp")]
+    pub mcp_servers: Vec<McpServerRow>,
     pub warnings: Vec<String>,
+    /// About how many open files the caps could need
+    /// ([`open_files_at_caps`]); [`run`] compares it with this process's
+    /// soft limit, which `check` itself never reads, so its report doesn't
+    /// depend on the shell it runs in. Not printed.
+    pub open_files_at_caps: u64,
+}
+
+/// About how many open files `config`'s listeners, provider connections and
+/// Postgres pools could need at their caps ([`crate::accept::open_files_at_caps`]):
+/// what `garmr check` and startup compare with the soft `RLIMIT_NOFILE`.
+#[must_use]
+pub fn open_files_at_caps(config: &Config) -> u64 {
+    let other_listeners = if config.single_port {
+        0
+    } else {
+        u64::from(config.admin.is_some()) + u64::from(config.metrics.is_some())
+    };
+    let database = config.database().map_or(0, |database| {
+        crate::store::connections_at_most(database.max_connections, config.admin.is_some())
+    });
+    crate::accept::open_files_at_caps(&config.listener_limits, other_listeners, database)
+}
+
+/// One declared MCP server: never its URL or credential.
+#[cfg(feature = "mcp")]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct McpServerRow {
+    pub slug: String,
+    pub trusted: bool,
+    /// Whether an upstream credential is configured (`configured` or `none`).
+    pub credential: &'static str,
 }
 
 /// One provider: never its URL or key.
@@ -93,12 +126,25 @@ pub fn check(
     let providers = Providers::from_config(loaded.upstream.as_ref(), &loaded.providers)
         .and_then(|providers| providers.with_aliases(&loaded.aliases))
         .context("cannot set up the providers")?;
+    #[cfg(feature = "mcp")]
+    let mcp_servers = crate::mcp::McpServers::from_config(&loaded.mcp_servers)
+        .context("cannot set up the MCP servers")?;
     let StoreSummary {
         mode: store,
         keys,
         notices: seed_notices,
     } = store_and_keys(&loaded, &providers, &env)?;
     let mut warnings = provider_warnings(&providers);
+    #[cfg(feature = "mcp")]
+    for server in mcp_servers.iter() {
+        if server.is_cleartext_remote() {
+            warnings.push(format!(
+                "{} uses plain http to a non-local host: MCP traffic and any credential are \
+                 sent unencrypted",
+                server.slug()
+            ));
+        }
+    }
     if location.deprecated_variable {
         warnings.push(format!(
             "{DEPRECATED_CONFIG_PATH_ENV} is deprecated: set {CONFIG_PATH_ENV} instead"
@@ -142,7 +188,10 @@ pub fn check(
         limits: crate::accept::describe(&loaded.listener_limits, loaded.body_deadline),
         providers: providers.iter().map(provider_row).collect(),
         routes: routes(&providers),
+        #[cfg(feature = "mcp")]
+        mcp_servers: mcp_servers.iter().map(mcp_server_row).collect(),
         warnings,
+        open_files_at_caps: open_files_at_caps(&loaded),
     })
 }
 
@@ -253,6 +302,19 @@ fn provider_row(provider: &Provider) -> ProviderRow {
         format: provider.format().as_str(),
         key,
         prices,
+    }
+}
+
+#[cfg(feature = "mcp")]
+fn mcp_server_row(server: &crate::mcp::McpServer) -> McpServerRow {
+    McpServerRow {
+        slug: server.slug().to_owned(),
+        trusted: server.is_trusted(),
+        credential: if server.has_credential() {
+            "configured"
+        } else {
+            "none"
+        },
     }
 }
 
@@ -399,6 +461,19 @@ impl fmt::Display for CheckReport {
             let header = ["ENDPOINT", "MODEL", "PROVIDER", "PRICES"].map(str::to_owned);
             f.write_str(&indent(&table(&with_header(header, rows))))?;
         }
+        #[cfg(feature = "mcp")]
+        if !self.mcp_servers.is_empty() {
+            writeln!(f, "\nmcp servers")?;
+            let rows = self.mcp_servers.iter().map(|row| {
+                [
+                    row.slug.clone(),
+                    row.trusted.to_string(),
+                    row.credential.to_owned(),
+                ]
+            });
+            let header = ["SLUG", "TRUSTED", "CREDENTIAL"].map(str::to_owned);
+            f.write_str(&indent(&table(&with_header(header, rows))))?;
+        }
         if !self.warnings.is_empty() {
             writeln!(f, "\nwarnings")?;
             for warning in &self.warnings {
@@ -450,7 +525,13 @@ fn indent(text: &str) -> String {
 /// and exit 1.
 pub fn run(config: Option<&Path>) -> ExitCode {
     match check(config, |name| std::env::var(name).ok(), probe_default_file) {
-        Ok(report) => crate::cli::print_stdout(&report.to_string()),
+        Ok(mut report) => {
+            report.warnings.extend(crate::accept::open_files_warning(
+                report.open_files_at_caps,
+                crate::accept::soft_open_file_limit(),
+            ));
+            crate::cli::print_stdout(&report.to_string())
+        }
         Err(error) => {
             eprintln!("garmr check: {error:#}");
             ExitCode::FAILURE

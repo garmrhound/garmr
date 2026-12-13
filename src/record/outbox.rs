@@ -45,6 +45,9 @@ use super::{LogUsageSink, UsageRecord, UsageSink};
 pub enum RequestKind {
     /// A call to a model: `/v1/messages` or `/v1/chat/completions`.
     ModelCall,
+    /// A call to a declared MCP server (milestone 17, ADR 0009).
+    #[cfg(feature = "mcp")]
+    ToolCall,
 }
 
 impl RequestKind {
@@ -53,6 +56,8 @@ impl RequestKind {
     pub fn as_str(self) -> &'static str {
         match self {
             Self::ModelCall => "model_call",
+            #[cfg(feature = "mcp")]
+            Self::ToolCall => "tool_call",
         }
     }
 }
@@ -71,6 +76,16 @@ impl Completed {
     pub fn model_call(record: UsageRecord) -> Self {
         Self {
             kind: RequestKind::ModelCall,
+            record,
+        }
+    }
+
+    /// A finished MCP server request (milestone 17, ADR 0009).
+    #[cfg(feature = "mcp")]
+    #[must_use]
+    pub fn tool_call(record: UsageRecord) -> Self {
+        Self {
+            kind: RequestKind::ToolCall,
             record,
         }
     }

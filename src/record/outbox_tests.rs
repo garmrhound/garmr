@@ -184,6 +184,57 @@ fn a_panicking_consumer_is_logged_by_name_and_the_later_ones_still_run() {
     assert!(text.contains(r#""kind":"model_call""#), "{text}");
 }
 
+#[cfg(feature = "mcp")]
+#[test]
+fn a_tool_call_event_is_delivered_with_kind_tool_call() {
+    // Arrange
+    let (consumers, seen) = noting(&["metrics", "log", "money"]);
+    let outbox = Outbox::new(consumers);
+    let event = Completed::tool_call(record("req_tool"));
+
+    // Act
+    outbox.deliver(&event);
+
+    // Assert
+    assert_eq!(event.kind(), RequestKind::ToolCall);
+    assert_eq!(RequestKind::ToolCall.as_str(), "tool_call");
+    let seen = seen.lock().unwrap();
+    assert_eq!(seen.len(), 3);
+    assert_eq!(
+        seen.iter()
+            .map(|(name, id, kind)| (*name, id.as_str(), *kind))
+            .collect::<Vec<_>>(),
+        [
+            ("metrics", "req_tool", RequestKind::ToolCall),
+            ("log", "req_tool", RequestKind::ToolCall),
+            ("money", "req_tool", RequestKind::ToolCall),
+        ]
+    );
+}
+
+#[cfg(feature = "mcp")]
+#[test]
+fn log_usage_sink_logs_a_tool_call_with_kind_tool_call() {
+    // Arrange
+    let outbox = Outbox::new(vec![Arc::new(LogUsageSink)]);
+    let captured = Arc::new(Mutex::new(Vec::<u8>::new()));
+    let writer = Arc::clone(&captured);
+    let subscriber = tracing_subscriber::fmt()
+        .json()
+        .with_writer(move || Captured(Arc::clone(&writer)))
+        .finish();
+
+    // Act
+    tracing::subscriber::with_default(subscriber, || {
+        outbox.deliver(&Completed::tool_call(record("req_tool")));
+    });
+
+    // Assert
+    let text = String::from_utf8(captured.lock().unwrap().clone()).unwrap();
+    assert!(text.contains(r#""request_id":"req_tool""#), "{text}");
+    assert!(text.contains(r#""kind":"tool_call""#), "{text}");
+}
+
 /// Collects what a tracing subscriber writes.
 struct Captured(Arc<Mutex<Vec<u8>>>);
 
