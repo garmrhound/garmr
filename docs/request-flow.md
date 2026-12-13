@@ -50,10 +50,10 @@ sequenceDiagram
     H->>B: wrap upstream body, move Recorder into it
     loop each chunk, before any response exists (up to 8 MiB)
         AN-->>B: bytes
-        B->>B: meter.observe(chunk), keep the chunk
+        B->>B: keep the chunk (not parsed yet)
     end
     AN-->>B: end of body
-    B->>B: parse usage from buffered JSON
+    B->>B: Meter::finish_read: parse usage from the joined buffer, once
     B->>Rec: finish_body(report)
     Rec->>Rec: budget_spend(record), the settled cost
     Rec->>S: record(UsageRecord) — exactly once
@@ -337,9 +337,9 @@ sequenceDiagram
     H->>Rec: with_model(label), with_provider(slug)
     H->>H: ChatRewrite::for_provider (a config gap → 500, nothing held)
     H->>G: admit(provider = slug, chat estimate)
-    G-->>H: ticket + view (or 403 insufficient_quota / 503)<br/>forwarded and unpriced: tokens held, $0 (403 model_not_priced under block)
+    G-->>H: ticket + view (or 403 insufficient_quota / 503)<br/>forwarded and unpriced: tokens and the dearest-rate dollar estimate held (strict),<br/>settled at $0 (403 model_not_priced under block)
     H->>H: rewrite.apply(body): include_usage on streams,<br/>max_tokens for config-priced providers<br/>failure → 500 (the reserved raw-value key → 400),<br/>record not_sent: the hold is released
-    H->>P: POST {base_url}/chat/completions<br/>content-type, accept + the provider's Bearer key (or none)<br/>Content-Length of the rewritten body
+    H->>P: POST {base_url}/chat/completions<br/>content-type: application/json, the client's accept<br/>+ the provider's Bearer key (or none)<br/>Content-Length of the rewritten body
     P-->>H: 200 JSON or SSE + x-request-id
     H->>H: Meter::for_response(OpenAiChat): chat_summary or ChatSseParser<br/>a non-2xx from a self-hosted provider: body dropped unread,<br/>status kept, static upstream_error body (retry-after, x-ratelimit-* kept)
     H->>B: wrap the body, move the Recorder into it
@@ -347,7 +347,7 @@ sequenceDiagram
     B->>Rec: finish_body(report): usage, the usage chunk passed through
 ```
 
-A name in the config's `[aliases]` goes to its first target with `model` replaced by the target's, and from routing on is a request for that model: admitted, rewritten, recorded and settled as one (5a slice 5). An alias with several targets is held at the dearest of their reservations, each priced by its own provider's book, so the hold covers whichever answers (part 3b); if a target can't be reached, or answers 401, 403, 429 or a 5xx, before the first byte, the next target is tried under that same hold, with its own body rewrite, and the record, the cost headers and the settlement are the answering target's, its ledger `settle` naming that provider while a strict `reserve`, written at admission, names the first (part 3c; migration 0008). A target that times out after the request reached it is not retried, since it may have generated. A model no provider lists is a 404 unless one provider sets `unlisted_models = "forward"`; then it goes there, and if nothing prices it, it is held on tokens only and settles at its real tokens and $0, flagged `unpriced`. The rules, and how they compose with `on_unpriced_model`, are in [usage accounting](usage-accounting.md#forwarded-unlisted-models).
+A name in the config's `[aliases]` goes to its first target with `model` replaced by the target's, and from routing on is a request for that model: admitted, rewritten, recorded and settled as one (5a slice 5). An alias with several targets is held at the dearest of their reservations, each priced by its own provider's book, so the hold covers whichever answers (part 3b); if a target can't be reached, or answers 401, 403, 429 or a 5xx, before the first byte, the next target is tried under that same hold, with its own body rewrite, and the record, the cost headers and the settlement are the answering target's, its ledger `settle` naming that provider while a strict `reserve`, written at admission, names the first (part 3c; migration 0008). A target that times out after the request reached it is not retried, since it may have generated. A model no provider lists is a 404 unless one provider sets `unlisted_models = "forward"`; then it goes there, and if nothing prices it, it holds (under `strict`) its token estimate and its reservation at the dearest rates, then settles at its real tokens and $0, flagged `unpriced`, which releases the dollar hold. The rules, and how they compose with `on_unpriced_model`, are in [usage accounting](usage-accounting.md#forwarded-unlisted-models).
 
 ## Status codes at a glance
 

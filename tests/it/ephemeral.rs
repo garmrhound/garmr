@@ -698,3 +698,89 @@ async fn the_banner_shows_the_metrics_port_really_bound_not_the_configured_zero(
         "the bound port, not the configured 0: {stderr}"
     );
 }
+
+/// A listener that counts the connections made to it and answers none, so a
+/// request sent through it would fail.
+async fn counting_proxy() -> (String, Arc<std::sync::atomic::AtomicUsize>) {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("proxy binds");
+    let url = format!("http://{}", listener.local_addr().expect("address"));
+    let seen = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let counter = Arc::clone(&seen);
+    tokio::spawn(async move {
+        while let Ok((socket, _)) = listener.accept().await {
+            counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            drop(socket);
+        }
+    });
+    (url, seen)
+}
+
+#[tokio::test]
+async fn the_proxy_environment_variables_are_ignored_so_no_proxy_sees_the_operator_s_key() {
+    // Arrange: every proxy variable reqwest reads points at a listener that
+    // counts connections; the provider is a fake on loopback.
+    let upstream = anthropic(1).await;
+    let (proxy, seen) = counting_proxy().await;
+    let dir = empty_dir();
+    let file = dir.join("gateway.toml");
+    std::fs::write(
+        &file,
+        format!(
+            "[[providers]]\nslug = \"anthropic\"\nformat = \"anthropic_messages\"\n\
+             base_url = \"{}\"\napi_key_env = \"ANTHROPIC_API_KEY\"\ncatalog = \"anthropic\"\n",
+            upstream.uri()
+        ),
+    )
+    .expect("config");
+    let file = file.display().to_string();
+    let mut vars = vec![
+        ("GARMR_CONFIG", file.as_str()),
+        (ALLOW_EPHEMERAL_ENV, "1"),
+        (ANTHROPIC_API_KEY_ENV, ANTHROPIC_KEY),
+        (DEV_KEY_ENV, DEV_KEY),
+    ];
+    for name in [
+        "HTTP_PROXY",
+        "http_proxy",
+        "HTTPS_PROXY",
+        "https_proxy",
+        "ALL_PROXY",
+        "all_proxy",
+    ] {
+        vars.push((name, proxy.as_str()));
+    }
+    let mut gateway = Gateway::start(&vars);
+    gateway.ready().await;
+    let client = reqwest::Client::builder()
+        .no_proxy()
+        .build()
+        .expect("client");
+
+    // Act
+    let response = client
+        .post(gateway.url("/v1/messages"))
+        .header("x-api-key", DEV_KEY)
+        .header("anthropic-version", "2023-06-01")
+        .json(&json!({
+            "model": "claude-haiku-5-5",
+            "max_tokens": 1000,
+            "messages": [{"role": "user", "content": "hi"}],
+        }))
+        .send()
+        .await
+        .expect("response");
+    let status = response.status();
+    let body = response.text().await.unwrap_or_default();
+    let (_, stderr) = gateway.stop();
+
+    // Assert: the request reached the provider directly (the fake's
+    // `expect(1)` is checked when it drops) and the proxy saw nothing.
+    assert_eq!(status, reqwest::StatusCode::OK, "{body}\n{stderr}");
+    assert_eq!(
+        seen.load(std::sync::atomic::Ordering::SeqCst),
+        0,
+        "no connection reaches the proxy"
+    );
+}
