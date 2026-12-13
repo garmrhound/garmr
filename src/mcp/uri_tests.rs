@@ -474,3 +474,268 @@ fn template_with_refused_or_unreadable_fixed_prefix_is_dropped() {
     assert!(!matches_template(&grant, "file:///docs/%252e/{name}"));
     assert!(!matches_template(&grant, "file:///docs/%{hex}"));
 }
+
+// --- Review findings (Hugo, #101) ---
+
+#[test]
+fn dot_segments_with_path_parameters_are_refused() {
+    // Arrange
+    let refused = [
+        "file:///docs/..;/secrets",
+        "file:///docs/%2e%2e;x/secrets",
+        "file:///docs/.;/a.md",
+        "file:///docs/%2e;foo=bar/a.md",
+        "file:///docs/..%3b/secrets",
+        "file:///docs/%2E%2E%3Bx/secrets",
+        "file:///docs/..;x",
+    ];
+    let allowed = [
+        "file:///docs/a;v=1/b.md",
+        "file:///docs/...;v=1/b.md",
+        "file:///docs/;v=1/b.md",
+    ];
+
+    // Act + Assert
+    for raw in refused {
+        assert_eq!(
+            ResourceUri::parse(raw),
+            Err(UriError::DotSegment),
+            "expected DotSegment for {raw}"
+        );
+    }
+    for raw in allowed {
+        assert!(
+            ResourceUri::parse(raw).is_ok(),
+            "expected Ok for non-dot path parameter in {raw}"
+        );
+    }
+}
+
+#[test]
+fn empty_path_segments_are_refused() {
+    // Arrange
+    let refused = [
+        "file:///docs//etc/passwd",
+        "file:////etc/passwd",
+        "file:///docs//",
+        "https://example.com//etc/passwd",
+        "urn:docs//etc/passwd",
+    ];
+    let allowed = ["file:///docs/", "file:///", "https://example.com/"];
+
+    // Act + Assert
+    for raw in refused {
+        let err = ResourceUri::parse(raw).unwrap_err();
+        assert_eq!(
+            err,
+            UriError::EmptySegment,
+            "expected EmptySegment for {raw}"
+        );
+        assert_eq!(err.rule(), "empty_segment");
+    }
+    assert_eq!(
+        ResourceGrant::parse("file:///docs//"),
+        Err(UriError::EmptySegment)
+    );
+    for raw in allowed {
+        assert!(
+            ResourceUri::parse(raw).is_ok(),
+            "expected Ok for valid trailing or root slash in {raw}"
+        );
+    }
+}
+
+#[test]
+fn grant_with_slash_in_query_or_fragment_is_exact_not_prefix() {
+    // Arrange
+    let query_grant = ResourceGrant::parse("x://h/a?p=/").unwrap();
+    let frag_grant = ResourceGrant::parse("x://h/a#/").unwrap();
+
+    // Act
+    let query_exact = ResourceUri::parse("x://h/a?p=/").unwrap();
+    let query_other = ResourceUri::parse("x://h/a?p=/evil").unwrap();
+    let frag_exact = ResourceUri::parse("x://h/a#/").unwrap();
+    let frag_other = ResourceUri::parse("x://h/a#/evil").unwrap();
+
+    // Assert
+    assert!(!query_grant.is_prefix());
+    assert!(query_grant.matches(&query_exact));
+    assert!(!query_grant.matches(&query_other));
+    assert!(!frag_grant.is_prefix());
+    assert!(frag_grant.matches(&frag_exact));
+    assert!(!frag_grant.matches(&frag_other));
+}
+
+#[test]
+fn grant_without_authority_never_matches_uri_with_authority() {
+    // Arrange
+    let grant = ResourceGrant::parse("x:/").unwrap();
+    let with_authority = ResourceUri::parse("x://evil/a").unwrap();
+    let without_authority = ResourceUri::parse("x:/a").unwrap();
+
+    // Act + Assert
+    assert!(grant.is_prefix());
+    assert!(!grant.matches(&with_authority));
+    assert!(grant.matches(&without_authority));
+    assert!(!grant.matches_template("x://evil/{name}"));
+    assert!(grant.matches_template("x:/{name}"));
+}
+
+#[test]
+fn grant_with_empty_authority_and_empty_path_is_refused() {
+    // Arrange + Act + Assert
+    assert_eq!(ResourceGrant::parse("x://"), Err(UriError::Unreadable));
+    assert_eq!(ResourceGrant::parse("x:"), Err(UriError::Unreadable));
+}
+
+#[test]
+fn control_and_overlong_utf8_percent_encodings_are_refused() {
+    // Arrange
+    let cases = [
+        "file:///docs/..%00/secrets",
+        "file:///docs/a%0d%0ab",
+        "file:///docs/a%1fb",
+        "file:///docs/a%7fb",
+        "file:///docs/%c0%ae%c0%ae/secrets",
+        "file:///docs/%C0%AFsecrets",
+        "file:///docs/%C1%9Csecrets",
+        "file:///docs/a.md?q=%00",
+        "file:///docs/a.md#%C0%AE",
+    ];
+
+    // Act + Assert
+    for raw in cases {
+        let err = ResourceUri::parse(raw).unwrap_err();
+        assert_eq!(
+            err,
+            UriError::DisallowedEncoding,
+            "expected DisallowedEncoding for {raw}"
+        );
+        assert_eq!(err.rule(), "disallowed_encoding");
+    }
+}
+
+#[test]
+fn dot_segments_with_trailing_encoded_space_are_refused() {
+    // Arrange
+    let refused = [
+        "file:///docs/..%20/secrets",
+        "file:///docs/.%20/a.md",
+        "file:///docs/%2e%2e%20/secrets",
+        "file:///docs/..%20;x/secrets",
+    ];
+
+    // Act + Assert
+    for raw in refused {
+        assert_eq!(
+            ResourceUri::parse(raw),
+            Err(UriError::DotSegment),
+            "expected DotSegment for {raw}"
+        );
+    }
+    assert!(ResourceUri::parse("file:///docs/my%20doc.md").is_ok());
+    assert_eq!(
+        ResourceUri::parse("file:///docs/.. ./secrets"),
+        Err(UriError::Unreadable)
+    );
+}
+
+#[test]
+fn templates_with_leading_dot_before_variable_are_conservatively_dropped() {
+    // Arrange
+    let grant = ResourceGrant::parse("file:///docs/").unwrap();
+
+    // Act + Assert
+    assert!(!matches_template(&grant, "file:///docs/.{name}"));
+    assert!(!matches_template(&grant, "file:///docs/..{x}"));
+}
+
+#[test]
+fn uppercase_encoded_slash_in_path_is_refused() {
+    // Arrange + Act + Assert
+    assert_eq!(
+        ResourceUri::parse("file:///docs/..%2Fsecrets"),
+        Err(UriError::EncodedSlash)
+    );
+    assert_eq!(
+        ResourceUri::parse("file:///docs/a%2Fb"),
+        Err(UriError::EncodedSlash)
+    );
+}
+
+#[test]
+fn uppercase_encoded_dot_segment_is_refused() {
+    // Arrange + Act + Assert
+    assert_eq!(
+        ResourceUri::parse("file:///docs/%2E%2E/secrets"),
+        Err(UriError::DotSegment)
+    );
+    assert_eq!(
+        ResourceUri::parse("file:///docs/%2E/a.md"),
+        Err(UriError::DotSegment)
+    );
+}
+
+#[test]
+fn prefix_grant_does_not_match_different_host_port_userinfo_or_scheme() {
+    // Arrange
+    let grant = ResourceGrant::parse("https://alice@docs.example:8443/v1/").unwrap();
+    let matching = ResourceUri::parse("https://alice@docs.example:8443/v1/a.md").unwrap();
+    let non_matching = [
+        "https://alice@evil.example:8443/v1/a.md",
+        "https://alice@docs.example:9443/v1/a.md",
+        "https://alice@docs.example/v1/a.md",
+        "https://bob@docs.example:8443/v1/a.md",
+        "https://docs.example:8443/v1/a.md",
+        "http://alice@docs.example:8443/v1/a.md",
+    ];
+
+    // Act + Assert
+    assert!(grant.is_prefix());
+    assert!(grant.matches(&matching));
+    for raw in non_matching {
+        let uri = ResourceUri::parse(raw).unwrap();
+        assert!(!grant.matches(&uri), "grant must not match {raw}");
+    }
+}
+
+#[test]
+fn exact_grant_without_trailing_slash_does_not_match_sibling_prefix() {
+    // Arrange
+    let grant = ResourceGrant::parse("file:///docs").unwrap();
+    let exact = ResourceUri::parse("file:///docs").unwrap();
+    let sibling = ResourceUri::parse("file:///docs-secret/").unwrap();
+    let dir = ResourceUri::parse("file:///docs/").unwrap();
+    let child = ResourceUri::parse("file:///docs/a.md").unwrap();
+
+    // Act + Assert
+    assert!(!grant.is_prefix());
+    assert!(grant.matches(&exact));
+    assert!(!grant.matches(&sibling));
+    assert!(!grant.matches(&dir));
+    assert!(!grant.matches(&child));
+}
+
+#[test]
+fn no_error_variant_echoes_uri_input() {
+    // Arrange
+    let cases = [
+        ("/canary-secret-xyz", UriError::Unreadable),
+        ("file:///canary-secret-xyz/../a", UriError::DotSegment),
+        ("file:///canary-secret-xyz//a", UriError::EmptySegment),
+        ("file:///canary-secret-xyz/%2fa", UriError::EncodedSlash),
+        ("file:///canary-secret-xyz/%2541", UriError::DoubleEncoding),
+        (
+            "file:///canary-secret-xyz/%00",
+            UriError::DisallowedEncoding,
+        ),
+    ];
+
+    // Act + Assert
+    for (raw, expected) in cases {
+        let err = ResourceUri::parse(raw).unwrap_err();
+        assert_eq!(err, expected, "unexpected variant for {raw}");
+        assert!(!err.to_string().contains("canary"));
+        assert!(!format!("{err:?}").contains("canary"));
+    }
+}
