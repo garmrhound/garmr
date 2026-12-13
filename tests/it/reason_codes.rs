@@ -128,6 +128,7 @@ reason_tests! {
     provider_not_priced: || AdmitError::NoPriceBook.into() => "provider_not_priced";
     cost_not_estimable: || AdmitError::Unpriceable.into() => "cost_not_estimable";
     internal_error: || GatewayError::Internal => "internal_error";
+    alias_unavailable: || GatewayError::AliasUnavailable => "alias_unavailable";
 }
 
 fn messages() -> Request<Body> {
