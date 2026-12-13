@@ -5,9 +5,12 @@
 //!
 //! - [`projection`]: the request body Garmr sends, built field by field
 //!   from what Garmr already holds and filtered by the entry's grants.
+//! - [`answer`]: how an answer is read (allow, deny, a malformed denial,
+//!   or a failure), held to the published fixtures.
 //! - [`messages`]: the message text a `read_prompt` entry receives, read
 //!   from the client's body in either format.
 
+pub mod answer;
 pub mod messages;
 pub mod projection;
 
