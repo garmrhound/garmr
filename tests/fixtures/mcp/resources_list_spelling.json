@@ -1,0 +1,48 @@
+{
+  "protocol_version": "2026-07-28",
+  "recorded_against": "local-mcp-2026-07-28-spelling",
+  "server": "spelling",
+  "description": "resources/list naming x://Host/a%7Eb for exact-spelling preservation",
+  "request": {
+    "method": "POST",
+    "path": "/mcp",
+    "headers": {
+      "accept": "application/json, text/event-stream",
+      "content-type": "application/json",
+      "mcp-protocol-version": "2026-07-28",
+      "mcp-method": "resources/list"
+    },
+    "body": {
+      "jsonrpc": "2.0",
+      "id": 17,
+      "method": "resources/list",
+      "params": {
+        "_meta": {
+          "io.modelcontextprotocol/protocolVersion": "2026-07-28",
+          "traceparent": "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01"
+        }
+      }
+    }
+  },
+  "response": {
+    "status": 200,
+    "headers": {
+      "content-type": "application/json"
+    },
+    "body": {
+      "jsonrpc": "2.0",
+      "id": 17,
+      "result": {
+        "resources": [
+          {
+            "uri": "x://Host/a%7Eb",
+            "name": "exact-spelling-resource",
+            "mimeType": "text/plain"
+          }
+        ],
+        "ttlMs": 60000,
+        "cacheScope": "public"
+      }
+    }
+  }
+}

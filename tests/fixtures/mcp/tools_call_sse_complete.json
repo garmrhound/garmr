@@ -1,0 +1,40 @@
+{
+  "protocol_version": "2026-07-28",
+  "recorded_against": "local-mcp-2026-07-28-search",
+  "server": "search",
+  "description": "tools/call answered over Streamable HTTP text/event-stream",
+  "request": {
+    "method": "POST",
+    "path": "/mcp",
+    "headers": {
+      "accept": "text/event-stream",
+      "content-type": "application/json",
+      "mcp-protocol-version": "2026-07-28",
+      "mcp-method": "tools/call",
+      "mcp-name": "web"
+    },
+    "body": {
+      "jsonrpc": "2.0",
+      "id": 22,
+      "method": "tools/call",
+      "params": {
+        "name": "web",
+        "arguments": {
+          "query": "sse-stream"
+        },
+        "_meta": {
+          "io.modelcontextprotocol/protocolVersion": "2026-07-28",
+          "traceparent": "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01"
+        }
+      }
+    }
+  },
+  "response": {
+    "status": 200,
+    "headers": {
+      "cache-control": "no-cache",
+      "content-type": "text/event-stream"
+    },
+    "body": "event: message\ndata: {\"jsonrpc\":\"2.0\",\"id\":22,\"result\":{\"resultType\":\"complete\",\"isError\":false,\"content\":[{\"type\":\"text\",\"text\":\"Search result for: sse-stream\"}]}}\n\n"
+  }
+}

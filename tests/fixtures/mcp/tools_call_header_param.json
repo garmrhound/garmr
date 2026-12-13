@@ -1,0 +1,53 @@
+{
+  "protocol_version": "2026-07-28",
+  "recorded_against": "local-mcp-2026-07-28-files",
+  "server": "files",
+  "description": "tools/call mirroring argument path into Mcp-Param-path header",
+  "request": {
+    "method": "POST",
+    "path": "/mcp",
+    "headers": {
+      "accept": "application/json, text/event-stream",
+      "content-type": "application/json",
+      "mcp-protocol-version": "2026-07-28",
+      "mcp-method": "tools/call",
+      "mcp-name": "read_with_header",
+      "mcp-param-path": "/private/secret-arg-value.txt"
+    },
+    "body": {
+      "jsonrpc": "2.0",
+      "id": 9,
+      "method": "tools/call",
+      "params": {
+        "name": "read_with_header",
+        "arguments": {
+          "path": "/private/secret-arg-value.txt"
+        },
+        "_meta": {
+          "io.modelcontextprotocol/protocolVersion": "2026-07-28",
+          "traceparent": "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01"
+        }
+      }
+    }
+  },
+  "response": {
+    "status": 200,
+    "headers": {
+      "content-type": "application/json"
+    },
+    "body": {
+      "jsonrpc": "2.0",
+      "id": 9,
+      "result": {
+        "resultType": "complete",
+        "isError": false,
+        "content": [
+          {
+            "type": "text",
+            "text": "Contents of /private/secret-arg-value.txt"
+          }
+        ]
+      }
+    }
+  }
+}

@@ -1,0 +1,44 @@
+{
+  "protocol_version": "2026-07-28",
+  "recorded_against": "local-mcp-2026-07-28-files",
+  "server": "files",
+  "description": "2025-11-25 tools/call with Mcp-Session-Id refused naming 2026-07-28",
+  "request": {
+    "method": "POST",
+    "path": "/mcp",
+    "headers": {
+      "accept": "application/json, text/event-stream",
+      "content-type": "application/json",
+      "mcp-protocol-version": "2025-11-25",
+      "mcp-session-id": "session-legacy-001"
+    },
+    "body": {
+      "jsonrpc": "2.0",
+      "id": 12,
+      "method": "tools/call",
+      "params": {
+        "name": "read",
+        "arguments": {
+          "path": "/docs/a.md"
+        }
+      }
+    }
+  },
+  "response": {
+    "status": 400,
+    "headers": {
+      "content-type": "application/json"
+    },
+    "body": {
+      "jsonrpc": "2.0",
+      "id": 12,
+      "error": {
+        "code": -32600,
+        "message": "Unsupported MCP protocol revision 2025-11-25; supported revision is 2026-07-28",
+        "data": {
+          "supportedVersion": "2026-07-28"
+        }
+      }
+    }
+  }
+}
