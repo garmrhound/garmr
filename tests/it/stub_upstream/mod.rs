@@ -21,8 +21,8 @@ use std::time::{Duration, Instant};
 
 use garmr::keygen::GeneratedKey;
 use harness::{
-    database_url, free_port, python3_available, scratch_dir, spawn_gateway, spawn_stub,
-    wait_healthy, write_config,
+    database_url, free_port, python3_available, scratch_dir, spawn_gateway, spawn_stub, wait_ready,
+    write_config,
 };
 use serde_json::{Value, json};
 use sqlx::PgPool;
@@ -164,8 +164,7 @@ async fn durable_gateway_meters_the_stubs_usage_for_both_formats_streamed_and_no
     let dir = scratch_dir();
     let (stub, stub_port) = spawn_stub(&dir.join("stub.log"), &[]);
     let key = GeneratedKey::generate().expect("key");
-    let gateway_port = free_port();
-    let config = write_config(&dir, stub_port, gateway_port, &seed(&key));
+    let config = write_config(&dir, stub_port, &seed(&key));
     let database: String = sqlx::query_scalar("SELECT current_database()")
         .fetch_one(&pool)
         .await
@@ -173,7 +172,7 @@ async fn durable_gateway_meters_the_stubs_usage_for_both_formats_streamed_and_no
     let gateway_log = dir.join("gateway.log");
     let gateway = spawn_gateway(&config, &database_url(&database), &gateway_log);
     let client = reqwest::Client::new();
-    wait_healthy(&client, gateway_port, &gateway_log).await;
+    let gateway_port = wait_ready(&client, &gateway_log).await;
 
     // Act
     let readyz = client
@@ -250,9 +249,8 @@ async fn two_zone_strict_admits_from_memory_in_the_real_binary_and_says_so_on_me
     let dir = scratch_dir();
     let (stub, stub_port) = spawn_stub(&dir.join("stub.log"), &[]);
     let key = GeneratedKey::generate().expect("key");
-    let gateway_port = free_port();
     let metrics_port = free_port();
-    let config = write_config(&dir, stub_port, gateway_port, &seed(&key));
+    let config = write_config(&dir, stub_port, &seed(&key));
     let mut text = std::fs::read_to_string(&config).expect("config");
     text.push_str(&format!(
         "two_zone_strict = true\nspend_resync_interval_ms = 1000\n\n\
@@ -266,7 +264,7 @@ async fn two_zone_strict_admits_from_memory_in_the_real_binary_and_says_so_on_me
     let gateway_log = dir.join("gateway.log");
     let gateway = spawn_gateway(&config, &database_url(&database), &gateway_log);
     let client = reqwest::Client::new();
-    wait_healthy(&client, gateway_port, &gateway_log).await;
+    let gateway_port = wait_ready(&client, &gateway_log).await;
     let scrape = || async {
         client
             .get(format!("http://127.0.0.1:{metrics_port}/metrics"))
@@ -349,9 +347,8 @@ async fn with_two_zone_strict_off_the_real_binary_admits_nothing_from_memory(poo
     let dir = scratch_dir();
     let (stub, stub_port) = spawn_stub(&dir.join("stub.log"), &[]);
     let key = GeneratedKey::generate().expect("key");
-    let gateway_port = free_port();
     let metrics_port = free_port();
-    let config = write_config(&dir, stub_port, gateway_port, &seed(&key));
+    let config = write_config(&dir, stub_port, &seed(&key));
     let mut text = std::fs::read_to_string(&config).expect("config");
     text.push_str(&format!(
         "spend_resync_interval_ms = 1000\n\n\
@@ -365,7 +362,7 @@ async fn with_two_zone_strict_off_the_real_binary_admits_nothing_from_memory(poo
     let gateway_log = dir.join("gateway.log");
     let gateway = spawn_gateway(&config, &database_url(&database), &gateway_log);
     let client = reqwest::Client::new();
-    wait_healthy(&client, gateway_port, &gateway_log).await;
+    let gateway_port = wait_ready(&client, &gateway_log).await;
 
     // Act: requests for longer than the switch on needs to admit from
     // memory (two intervals to open, one more to claim).
