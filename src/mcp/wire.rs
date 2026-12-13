@@ -11,6 +11,12 @@ use serde::{
     de::{IgnoredAny, MapAccess, SeqAccess, Visitor},
 };
 
+use crate::provider::json::{Name, is_lookalike};
+
+const TOP_LEVEL_FIELDS: [&str; 4] = ["jsonrpc", "id", "method", "params"];
+const PARAMS_FIELDS: [&str; 3] = ["name", "uri", "ref"];
+const REF_FIELDS: [&str; 3] = ["type", "name", "uri"];
+
 /// The single MCP protocol revision Garmr serves.
 pub const SUPPORTED_PROTOCOL_VERSION: &str = "2026-07-28";
 
@@ -59,10 +65,12 @@ pub const JSONRPC_GARMR_REFUSED: i32 = -31000;
 const BASE64_SENTINEL_PREFIX: &str = "=?base64?";
 const BASE64_SENTINEL_SUFFIX: &str = "?=";
 
-/// JSON-RPC 2.0 request identifier (string or number).
+/// JSON-RPC 2.0 request identifier (string or integer number).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum JsonRpcId {
     String(String),
+    /// Integer JSON number (`i64` or `u64`); fractional and scientific-notation
+    /// numbers are refused so an echoed `id` always matches the one sent.
     Number(serde_json::Number),
 }
 
@@ -120,6 +128,15 @@ pub enum McpTarget {
     Prompt(String),
 }
 
+impl McpTarget {
+    fn header_name_value(&self) -> Option<&str> {
+        match self {
+            Self::Server => None,
+            Self::Tool(name) | Self::Resource(name) | Self::Prompt(name) => Some(name.as_str()),
+        }
+    }
+}
+
 /// Validated facts extracted from an MCP `2026-07-28` POST request.
 ///
 /// Argument values (`params.arguments`, `params.argument`, `Mcp-Param-*` values)
@@ -163,6 +180,7 @@ impl McpRequestFacts {
 pub enum HeaderMismatchKind {
     MissingMethod,
     MissingName,
+    UnexpectedName,
     MethodMismatch,
     NameMismatch,
     DuplicateHeader,
@@ -188,6 +206,7 @@ pub enum InvalidJsonRpcKind {
     InvalidParams,
     MissingTarget,
     DuplicateKey,
+    LookalikeKey,
 }
 
 /// Typed refusal produced by [`parse_request`].
@@ -266,7 +285,28 @@ impl WireRejection {
             Self::HttpMethodNotAllowed => "method not allowed: use POST",
             Self::MissingProtocolVersion => "missing required MCP-Protocol-Version header",
             Self::UnsupportedProtocolVersion => "unsupported MCP protocol version",
-            Self::HeaderMismatch(_) => "MCP header does not match request body",
+            Self::HeaderMismatch(HeaderMismatchKind::MissingMethod) => {
+                "missing required Mcp-Method header"
+            }
+            Self::HeaderMismatch(HeaderMismatchKind::MissingName) => {
+                "missing required Mcp-Name header"
+            }
+            Self::HeaderMismatch(HeaderMismatchKind::UnexpectedName) => {
+                "unexpected Mcp-Name header for this MCP method"
+            }
+            Self::HeaderMismatch(HeaderMismatchKind::MethodMismatch) => {
+                "Mcp-Method header does not match request body"
+            }
+            Self::HeaderMismatch(HeaderMismatchKind::NameMismatch) => {
+                "Mcp-Name header does not match request body"
+            }
+            Self::HeaderMismatch(HeaderMismatchKind::DuplicateHeader) => "duplicate MCP header",
+            Self::HeaderMismatch(HeaderMismatchKind::InvalidHeaderValue) => {
+                "invalid MCP header value"
+            }
+            Self::HeaderMismatch(HeaderMismatchKind::MalformedBase64) => {
+                "malformed Base64 MCP header value"
+            }
             Self::ParamHeaderLimitExceeded(ParamHeaderLimitKind::TooManyHeaders) => {
                 "too many Mcp-Param-* headers"
             }
@@ -280,18 +320,16 @@ impl WireRejection {
         }
     }
 
-    /// Proposed `x-garmr-reason` / `error.garmr.reason` string.
-    ///
-    /// Only `mcp_not_allowed` is frozen in ADR 0009; the remaining names are
-    /// proposed for Product approval before adding to `ReasonCode`.
+    /// Product-approved `x-garmr-reason` / `error.garmr.reason` string
+    /// (ADR 0009 section 7, point 3).
     #[must_use]
     pub const fn proposed_reason_code(self) -> &'static str {
         match self {
-            Self::OriginForbidden => "mcp_origin_forbidden",
+            Self::OriginForbidden => "mcp_origin_not_allowed",
             Self::HttpMethodNotAllowed => "mcp_http_method_not_allowed",
-            Self::MissingProtocolVersion | Self::HeaderMismatch(_) => "mcp_header_mismatch",
+            Self::MissingProtocolVersion | Self::HeaderMismatch(_) => "mcp_invalid_header",
             Self::UnsupportedProtocolVersion => "mcp_unsupported_protocol_version",
-            Self::ParamHeaderLimitExceeded(_) => "mcp_param_header_limit",
+            Self::ParamHeaderLimitExceeded(_) => "mcp_param_headers_too_large",
             Self::MalformedJson | Self::InvalidJsonRpc(_) => "invalid_request",
             Self::MethodNotAllowed => "mcp_not_allowed",
             Self::MethodNotFound => "mcp_method_not_found",
@@ -330,9 +368,7 @@ pub fn parse_request(
     check_protocol_version(headers)?;
     let param_header_count = check_param_headers(headers)?;
 
-    let header_method = single_decoded_header(headers, &HEADER_MCP_METHOD)?.ok_or(
-        WireRejection::HeaderMismatch(HeaderMismatchKind::MissingMethod),
-    )?;
+    let header_method = single_decoded_header(headers, &HEADER_MCP_METHOD)?;
     let header_name = single_decoded_header(headers, &HEADER_MCP_NAME)?;
 
     let parsed: ParsedBody =
@@ -351,10 +387,29 @@ pub fn parse_request(
         InvalidJsonRpcKind::MissingMethod,
     ))?;
 
-    if header_method.as_ref() != body_method.as_str() {
-        return Err(WireRejection::HeaderMismatch(
-            HeaderMismatchKind::MethodMismatch,
-        ));
+    match header_method.as_deref() {
+        Some(actual) if actual != body_method.as_str() => {
+            return Err(WireRejection::HeaderMismatch(
+                HeaderMismatchKind::MethodMismatch,
+            ));
+        }
+        None => {
+            // ADR 0009 section 7 point 2: any client notification (no `id` and
+            // not a defined request method) is refused 404 -32601 even without
+            // an `Mcp-Method` header.
+            if parsed.id.is_none()
+                && matches!(
+                    classify_method(&body_method),
+                    Err(WireRejection::MethodNotFound)
+                )
+            {
+                return Err(WireRejection::MethodNotFound);
+            }
+            return Err(WireRejection::HeaderMismatch(
+                HeaderMismatchKind::MissingMethod,
+            ));
+        }
+        Some(_) => {}
     }
 
     let mcp_method = classify_method(&body_method)?;
@@ -550,12 +605,12 @@ fn extract_and_check_target(
     params: Option<ParsedParams>,
     header_name: Option<&str>,
 ) -> Result<McpTarget, WireRejection> {
-    match method {
+    let target = match method {
         McpMethod::ServerDiscover
         | McpMethod::ToolsList
         | McpMethod::ResourcesList
         | McpMethod::ResourcesTemplatesList
-        | McpMethod::PromptsList => Ok(McpTarget::Server),
+        | McpMethod::PromptsList => McpTarget::Server,
         McpMethod::ToolsCall => {
             let name = params
                 .and_then(|p| p.name)
@@ -563,8 +618,7 @@ fn extract_and_check_target(
                 .ok_or(WireRejection::InvalidJsonRpc(
                     InvalidJsonRpcKind::MissingTarget,
                 ))?;
-            check_mcp_name(header_name, &name)?;
-            Ok(McpTarget::Tool(name))
+            McpTarget::Tool(name)
         }
         McpMethod::PromptsGet => {
             let name = params
@@ -573,15 +627,13 @@ fn extract_and_check_target(
                 .ok_or(WireRejection::InvalidJsonRpc(
                     InvalidJsonRpcKind::MissingTarget,
                 ))?;
-            check_mcp_name(header_name, &name)?;
-            Ok(McpTarget::Prompt(name))
+            McpTarget::Prompt(name)
         }
         McpMethod::ResourcesRead => {
             let uri = params.and_then(|p| p.uri).filter(|u| !u.is_empty()).ok_or(
                 WireRejection::InvalidJsonRpc(InvalidJsonRpcKind::MissingTarget),
             )?;
-            check_mcp_name(header_name, &uri)?;
-            Ok(McpTarget::Resource(uri))
+            McpTarget::Resource(uri)
         }
         McpMethod::CompletionComplete => {
             let reference =
@@ -595,20 +647,34 @@ fn extract_and_check_target(
                     let name = reference.name.filter(|n| !n.is_empty()).ok_or(
                         WireRejection::InvalidJsonRpc(InvalidJsonRpcKind::MissingTarget),
                     )?;
-                    Ok(McpTarget::Prompt(name))
+                    McpTarget::Prompt(name)
                 }
                 Some("ref/resource") => {
                     let uri = reference.uri.filter(|u| !u.is_empty()).ok_or(
                         WireRejection::InvalidJsonRpc(InvalidJsonRpcKind::MissingTarget),
                     )?;
-                    Ok(McpTarget::Resource(uri))
+                    McpTarget::Resource(uri)
                 }
-                _ => Err(WireRejection::InvalidJsonRpc(
-                    InvalidJsonRpcKind::MissingTarget,
-                )),
+                _ => {
+                    return Err(WireRejection::InvalidJsonRpc(
+                        InvalidJsonRpcKind::MissingTarget,
+                    ));
+                }
             }
         }
+    };
+
+    if method.requires_mcp_name() {
+        if let Some(expected) = target.header_name_value() {
+            check_mcp_name(header_name, expected)?;
+        }
+    } else if header_name.is_some() {
+        return Err(WireRejection::HeaderMismatch(
+            HeaderMismatchKind::UnexpectedName,
+        ));
     }
+
+    Ok(target)
 }
 
 fn check_mcp_name(header_name: Option<&str>, expected: &str) -> Result<(), WireRejection> {
@@ -780,9 +846,8 @@ impl<'de> Deserialize<'de> for MaybeId {
                 Ok(MaybeId::Valid(JsonRpcId::Number(v.into())))
             }
 
-            fn visit_f64<E>(self, v: f64) -> Result<Self::Value, E> {
-                Ok(serde_json::Number::from_f64(v)
-                    .map_or(MaybeId::Invalid, |n| MaybeId::Valid(JsonRpcId::Number(n))))
+            fn visit_f64<E>(self, _: f64) -> Result<Self::Value, E> {
+                Ok(MaybeId::Invalid)
             }
 
             fn visit_bool<E>(self, _: bool) -> Result<Self::Value, E> {
@@ -828,7 +893,7 @@ impl<'de> Deserialize<'de> for ParsedBody {
                 let mut seen_method = false;
                 let mut seen_params = false;
 
-                while let Some(key) = map.next_key::<Cow<'de, str>>()? {
+                while let Some(Name(key)) = map.next_key::<Name<'de>>()? {
                     match key.as_ref() {
                         "jsonrpc" => {
                             if seen_jsonrpc {
@@ -885,8 +950,14 @@ impl<'de> Deserialize<'de> for ParsedBody {
                             }
                             body.params = Some(params);
                         }
-                        _ => {
+                        other => {
                             let _ = map.next_value::<IgnoredAny>()?;
+                            if TOP_LEVEL_FIELDS
+                                .iter()
+                                .any(|field| is_lookalike(other, field))
+                            {
+                                body.record_error(InvalidJsonRpcKind::LookalikeKey);
+                            }
                         }
                     }
                 }
@@ -946,7 +1017,7 @@ impl<'de> Deserialize<'de> for ParsedParams {
                 let mut seen_uri = false;
                 let mut seen_ref = false;
 
-                while let Some(key) = map.next_key::<Cow<'de, str>>()? {
+                while let Some(Name(key)) = map.next_key::<Name<'de>>()? {
                     match key.as_ref() {
                         "name" => {
                             if seen_name {
@@ -990,9 +1061,13 @@ impl<'de> Deserialize<'de> for ParsedParams {
                             params.completion_ref = Some(reference);
                         }
                         // Explicitly drop `arguments`, `argument`, `_meta`, and any
-                        // unknown field without allocating or keeping their values.
-                        _ => {
+                        // unknown field without allocating or keeping their values;
+                        // refuse lookalikes of fields read at this level.
+                        other => {
                             let _ = map.next_value::<IgnoredAny>()?;
+                            if PARAMS_FIELDS.iter().any(|field| is_lookalike(other, field)) {
+                                params.record_error(InvalidJsonRpcKind::LookalikeKey);
+                            }
                         }
                     }
                 }
@@ -1070,7 +1145,7 @@ impl<'de> Deserialize<'de> for ParsedCompletionRef {
                 let mut seen_name = false;
                 let mut seen_uri = false;
 
-                while let Some(key) = map.next_key::<Cow<'de, str>>()? {
+                while let Some(Name(key)) = map.next_key::<Name<'de>>()? {
                     match key.as_ref() {
                         "type" => {
                             if seen_type {
@@ -1114,8 +1189,11 @@ impl<'de> Deserialize<'de> for ParsedCompletionRef {
                                 }
                             }
                         }
-                        _ => {
+                        other => {
                             let _ = map.next_value::<IgnoredAny>()?;
+                            if REF_FIELDS.iter().any(|field| is_lookalike(other, field)) {
+                                reference.record_error(InvalidJsonRpcKind::LookalikeKey);
+                            }
                         }
                     }
                 }

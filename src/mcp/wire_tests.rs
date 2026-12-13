@@ -895,3 +895,284 @@ fn rejects_completion_complete_with_missing_or_unknown_ref_type() {
         WireRejection::InvalidJsonRpc(InvalidJsonRpcKind::MissingTarget)
     );
 }
+
+// ---------------------------------------------------------------------------
+// Review fixes: lookalike keys, Product reason codes, notifications, ids,
+// unexpected Mcp-Name, and HeaderMismatch messages
+// ---------------------------------------------------------------------------
+
+#[test]
+fn rejects_lookalike_keys_at_top_level_params_and_ref() {
+    // Arrange: Hugo's two confused-deputy probes plus lookalikes for every
+    // field read at top-level, params, and completion ref levels.
+    let call_headers = headers_from(&[
+        ("mcp-protocol-version", "2026-07-28"),
+        ("mcp-method", "tools/call"),
+        ("mcp-name", "allowed_tool"),
+    ]);
+    let list_headers = headers_from(&[
+        ("mcp-protocol-version", "2026-07-28"),
+        ("mcp-method", "tools/list"),
+    ]);
+    let read_headers = headers_from(&[
+        ("mcp-protocol-version", "2026-07-28"),
+        ("mcp-method", "resources/read"),
+        ("mcp-name", "file:///docs/a.md"),
+    ]);
+    let complete_headers = headers_from(&[
+        ("mcp-protocol-version", "2026-07-28"),
+        ("mcp-method", "completion/complete"),
+    ]);
+
+    let cases: &[(&str, &HeaderMap, &[u8])] = &[
+        // Hugo probe 1: odd-case "Name" in params alongside "name"
+        (
+            "params.Name",
+            &call_headers,
+            br#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"allowed_tool","Name":"delete_all"}}"#,
+        ),
+        // Hugo probe 2: odd-case "Method" at top level alongside "method"
+        (
+            "top.Method",
+            &list_headers,
+            br#"{"jsonrpc":"2.0","id":1,"method":"tools/list","Method":"tools/call","params":{"name":"x"}}"#,
+        ),
+        // Other top-level fields: jsonrpc, id, params (including non-ASCII lookalike)
+        (
+            "top.Jsonrpc",
+            &list_headers,
+            br#"{"jsonrpc":"2.0","Jsonrpc":"1.0","id":1,"method":"tools/list"}"#,
+        ),
+        (
+            "top.ID",
+            &list_headers,
+            br#"{"jsonrpc":"2.0","id":1,"ID":2,"method":"tools/list"}"#,
+        ),
+        (
+            "top.Params",
+            &list_headers,
+            br#"{"jsonrpc":"2.0","id":1,"method":"tools/list","Params":{"name":"x"}}"#,
+        ),
+        (
+            "top.non_ascii_params",
+            &list_headers,
+            "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/list\",\"param\u{017F}\":{}}"
+                .as_bytes(),
+        ),
+        // Other params fields: uri, ref
+        (
+            "params.URI",
+            &read_headers,
+            br#"{"jsonrpc":"2.0","id":1,"method":"resources/read","params":{"uri":"file:///docs/a.md","URI":"file:///etc/passwd"}}"#,
+        ),
+        (
+            "params.Ref",
+            &complete_headers,
+            br#"{"jsonrpc":"2.0","id":1,"method":"completion/complete","params":{"ref":{"type":"ref/prompt","name":"summarise"},"Ref":{"type":"ref/prompt","name":"secret"}}}"#,
+        ),
+        // Completion ref fields: type, name, uri
+        (
+            "ref.Type",
+            &complete_headers,
+            br#"{"jsonrpc":"2.0","id":1,"method":"completion/complete","params":{"ref":{"type":"ref/prompt","Type":"ref/resource","name":"summarise"}}}"#,
+        ),
+        (
+            "ref.Name",
+            &complete_headers,
+            br#"{"jsonrpc":"2.0","id":1,"method":"completion/complete","params":{"ref":{"type":"ref/prompt","name":"summarise","Name":"secret"}}}"#,
+        ),
+        (
+            "ref.URI",
+            &complete_headers,
+            br#"{"jsonrpc":"2.0","id":1,"method":"completion/complete","params":{"ref":{"type":"ref/resource","uri":"file:///docs/a.md","URI":"file:///etc/passwd"}}}"#,
+        ),
+    ];
+
+    // Act + Assert
+    for &(label, headers, body) in cases {
+        let err = parse_request(&Method::POST, headers, body, &[])
+            .expect_err(&format!("lookalike {label} must be refused"));
+        assert_eq!(
+            err,
+            WireRejection::InvalidJsonRpc(InvalidJsonRpcKind::LookalikeKey),
+            "{label}: expected LookalikeKey, got {err:?}"
+        );
+        assert_eq!(err.http_status(), StatusCode::BAD_REQUEST, "{label}");
+        assert_eq!(err.jsonrpc_code(), -32600, "{label}");
+        assert_eq!(err.proposed_reason_code(), "invalid_request", "{label}");
+    }
+}
+
+#[test]
+fn proposed_reason_codes_match_product_ruling() {
+    // Arrange + Act + Assert: pin every Product-approved reason code.
+    assert_eq!(
+        WireRejection::MethodNotAllowed.proposed_reason_code(),
+        "mcp_not_allowed"
+    );
+    assert_eq!(
+        WireRejection::OriginForbidden.proposed_reason_code(),
+        "mcp_origin_not_allowed"
+    );
+    assert_eq!(
+        WireRejection::HttpMethodNotAllowed.proposed_reason_code(),
+        "mcp_http_method_not_allowed"
+    );
+    assert_eq!(
+        WireRejection::MissingProtocolVersion.proposed_reason_code(),
+        "mcp_invalid_header"
+    );
+    assert_eq!(
+        WireRejection::HeaderMismatch(HeaderMismatchKind::MethodMismatch).proposed_reason_code(),
+        "mcp_invalid_header"
+    );
+    assert_eq!(
+        WireRejection::UnsupportedProtocolVersion.proposed_reason_code(),
+        "mcp_unsupported_protocol_version"
+    );
+    assert_eq!(
+        WireRejection::ParamHeaderLimitExceeded(ParamHeaderLimitKind::TooManyHeaders)
+            .proposed_reason_code(),
+        "mcp_param_headers_too_large"
+    );
+    assert_eq!(
+        WireRejection::MethodNotFound.proposed_reason_code(),
+        "mcp_method_not_found"
+    );
+    assert_eq!(
+        WireRejection::MalformedJson.proposed_reason_code(),
+        "invalid_request"
+    );
+    assert_eq!(
+        WireRejection::InvalidJsonRpc(InvalidJsonRpcKind::InvalidId).proposed_reason_code(),
+        "invalid_request"
+    );
+}
+
+#[test]
+fn rejects_client_notification_without_mcp_method_header_as_404_minus_32601() {
+    // Arrange: ADR 0009 section 7 point 2 — any client notification is 404 -32601,
+    // even when no Mcp-Method header was sent.
+    let headers = headers_from(&[("mcp-protocol-version", "2026-07-28")]);
+    let body = br#"{"jsonrpc":"2.0","method":"notifications/cancelled"}"#;
+
+    // Act
+    let err = parse_request(&Method::POST, &headers, body, &[]).unwrap_err();
+
+    // Assert
+    assert_eq!(err, WireRejection::MethodNotFound);
+    assert_eq!(err.http_status(), StatusCode::NOT_FOUND);
+    assert_eq!(err.jsonrpc_code(), -32601);
+    assert_eq!(err.proposed_reason_code(), "mcp_method_not_found");
+}
+
+#[test]
+fn rejects_non_integer_numeric_ids() {
+    // Arrange: float and scientific-notation ids must be refused so an echoed id
+    // always equals the one sent; integer ids (positive, zero, negative) pass.
+    let headers = headers_from(&[
+        ("mcp-protocol-version", "2026-07-28"),
+        ("mcp-method", "tools/list"),
+    ]);
+
+    for bad_body in [
+        br#"{"jsonrpc":"2.0","id":1.5,"method":"tools/list"}"#.as_slice(),
+        br#"{"jsonrpc":"2.0","id":1e2,"method":"tools/list"}"#.as_slice(),
+        br#"{"jsonrpc":"2.0","id":1.0,"method":"tools/list"}"#.as_slice(),
+    ] {
+        // Act
+        let err = parse_request(&Method::POST, &headers, bad_body, &[]).unwrap_err();
+
+        // Assert
+        assert_eq!(
+            err,
+            WireRejection::InvalidJsonRpc(InvalidJsonRpcKind::InvalidId),
+            "body: {}",
+            String::from_utf8_lossy(bad_body)
+        );
+        assert_eq!(err.http_status(), StatusCode::BAD_REQUEST);
+        assert_eq!(err.jsonrpc_code(), -32600);
+    }
+
+    for ok_body in [
+        br#"{"jsonrpc":"2.0","id":0,"method":"tools/list"}"#.as_slice(),
+        br#"{"jsonrpc":"2.0","id":-7,"method":"tools/list"}"#.as_slice(),
+        br#"{"jsonrpc":"2.0","id":42,"method":"tools/list"}"#.as_slice(),
+    ] {
+        assert!(
+            parse_request(&Method::POST, &headers, ok_body, &[]).is_ok(),
+            "integer id should be accepted: {}",
+            String::from_utf8_lossy(ok_body)
+        );
+    }
+}
+
+#[test]
+fn rejects_mcp_name_on_methods_that_do_not_use_it() {
+    // Arrange: tools/list and completion/complete do not take Mcp-Name.
+    let list_headers = headers_from(&[
+        ("mcp-protocol-version", "2026-07-28"),
+        ("mcp-method", "tools/list"),
+        ("mcp-name", "unexpected"),
+    ]);
+    let list_body = br#"{"jsonrpc":"2.0","id":1,"method":"tools/list"}"#;
+
+    let complete_headers = headers_from(&[
+        ("mcp-protocol-version", "2026-07-28"),
+        ("mcp-method", "completion/complete"),
+        ("mcp-name", "summarise"),
+    ]);
+    let complete_body = br#"{
+        "jsonrpc": "2.0",
+        "id": 2,
+        "method": "completion/complete",
+        "params": {
+            "ref": { "type": "ref/prompt", "name": "summarise" },
+            "argument": { "name": "topic", "value": "x" }
+        }
+    }"#;
+
+    // Act + Assert
+    for (label, headers, body) in [
+        ("tools/list", &list_headers, list_body.as_slice()),
+        (
+            "completion/complete",
+            &complete_headers,
+            complete_body.as_slice(),
+        ),
+    ] {
+        let err = parse_request(&Method::POST, headers, body, &[]).unwrap_err();
+        assert_eq!(
+            err,
+            WireRejection::HeaderMismatch(HeaderMismatchKind::UnexpectedName),
+            "{label}: expected UnexpectedName, got {err:?}"
+        );
+        assert_eq!(err.http_status(), StatusCode::BAD_REQUEST, "{label}");
+        assert_eq!(err.jsonrpc_code(), -32020, "{label}");
+    }
+}
+
+#[test]
+fn header_mismatch_messages_distinguish_missing_and_duplicate_from_mismatch() {
+    // Arrange + Act + Assert
+    assert!(
+        !WireRejection::HeaderMismatch(HeaderMismatchKind::MissingMethod)
+            .message()
+            .contains("does not match")
+    );
+    assert!(
+        !WireRejection::HeaderMismatch(HeaderMismatchKind::MissingName)
+            .message()
+            .contains("does not match")
+    );
+    assert!(
+        !WireRejection::HeaderMismatch(HeaderMismatchKind::DuplicateHeader)
+            .message()
+            .contains("does not match")
+    );
+    assert!(
+        WireRejection::HeaderMismatch(HeaderMismatchKind::MethodMismatch)
+            .message()
+            .contains("does not match")
+    );
+}
