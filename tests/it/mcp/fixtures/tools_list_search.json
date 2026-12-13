@@ -1,0 +1,118 @@
+{
+  "sdk": "@modelcontextprotocol/server",
+  "sdk_version": "2.5.0",
+  "revision": "2026-07-28",
+  "recorded_at": "2026-12-13T01:40:46.053Z",
+  "recorder": "scripts/mcp/record-fixtures.sh",
+  "server": "search",
+  "description": "tools/list on search server with public cacheScope before gateway filtering",
+  "scrubbed": [],
+  "request": {
+    "method": "POST",
+    "path": "/mcp",
+    "headers": {
+      "accept": "application/json, text/event-stream",
+      "content-type": "application/json",
+      "mcp-method": "tools/list",
+      "mcp-protocol-version": "2026-07-28"
+    },
+    "body": {
+      "jsonrpc": "2.0",
+      "id": 102,
+      "method": "tools/list",
+      "params": {
+        "_meta": {
+          "io.modelcontextprotocol/protocolVersion": "2026-07-28",
+          "io.modelcontextprotocol/clientCapabilities": {
+            "elicitation": {
+              "form": {}
+            }
+          },
+          "io.modelcontextprotocol/clientInfo": {
+            "name": "garmr-fixture-recorder",
+            "version": "0.1.0"
+          },
+          "traceparent": "00-7dde0f96694dd8e3efca3cffe8066d68-e219795487a5090f-01"
+        }
+      }
+    }
+  },
+  "response": {
+    "status": 200,
+    "headers": {
+      "connection": "keep-alive",
+      "content-length": "854",
+      "content-type": "application/json",
+      "date": "Sun, 13 Dec 2026 01:40:46 GMT",
+      "keep-alive": "timeout=5"
+    },
+    "body": {
+      "result": {
+        "tools": [
+          {
+            "name": "web",
+            "description": "Search the public web",
+            "inputSchema": {
+              "type": "object",
+              "$schema": "https://json-schema.org/draft/2020-12/schema",
+              "properties": {
+                "query": {
+                  "type": "string"
+                },
+                "mode": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "query"
+              ]
+            }
+          },
+          {
+            "name": "news",
+            "description": "Search recent news",
+            "inputSchema": {
+              "type": "object",
+              "$schema": "https://json-schema.org/draft/2020-12/schema",
+              "properties": {
+                "query": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "query"
+              ]
+            }
+          },
+          {
+            "name": "internal_index",
+            "description": "Search private internal index",
+            "inputSchema": {
+              "type": "object",
+              "$schema": "https://json-schema.org/draft/2020-12/schema",
+              "properties": {
+                "query": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "query"
+              ]
+            }
+          }
+        ],
+        "resultType": "complete",
+        "ttlMs": 60000,
+        "cacheScope": "public",
+        "_meta": {
+          "io.modelcontextprotocol/serverInfo": {
+            "name": "local-mcp-search",
+            "version": "0.1.0"
+          }
+        }
+      },
+      "jsonrpc": "2.0",
+      "id": 102
+    }
+  }
+}

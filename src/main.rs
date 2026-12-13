@@ -7,7 +7,7 @@ use std::{
 
 use anyhow::Context;
 use garmr::{
-    AppState,
+    AppState, accept,
     admin::seed::{Seed, SeedOutcome},
     admin_api::{AdminState, build_admin_app},
     alias::warn_deprecated,
@@ -273,6 +273,7 @@ async fn run_durable(
         ),
         two_zone_strict: Some(two_zone.is_some()),
         decisions: Some(DecisionStorage::of(database, config.admin.is_some())),
+        limits: garmr::accept::describe(&config.listener_limits, config.body_deadline),
     };
 
     let (sink, writer) = ledger(
@@ -319,7 +320,11 @@ async fn run_durable(
     let readiness = Readiness::starting();
     let (gateway_app, admin_app, metrics_app) = place(
         config,
-        build_app(state.with_readiness(readiness.clone())),
+        build_app(
+            state
+                .with_readiness(readiness.clone())
+                .with_body_deadline(config.body_deadline),
+        ),
         admin_app,
         metrics_app,
     );
@@ -331,6 +336,7 @@ async fn run_durable(
         gateway_app,
         admin.zip(admin_app),
         metrics_bound.zip(metrics_app),
+        config.listener_limits,
         &readiness,
     )
     .await;
@@ -404,6 +410,7 @@ async fn run_ephemeral(config: &Config, providers: Arc<Providers>) -> anyhow::Re
         ),
         two_zone_strict: None,
         decisions: None,
+        limits: garmr::accept::describe(&config.listener_limits, config.body_deadline),
     };
 
     let sink = outbox(Arc::new(sink), metrics.as_ref(), &providers, None);
@@ -425,7 +432,11 @@ async fn run_ephemeral(config: &Config, providers: Arc<Providers>) -> anyhow::Re
     let readiness = Readiness::starting();
     let (gateway_app, _, metrics_app) = place(
         config,
-        build_app(state.with_readiness(readiness.clone())),
+        build_app(
+            state
+                .with_readiness(readiness.clone())
+                .with_body_deadline(config.body_deadline),
+        ),
         None,
         metrics_app,
     );
@@ -437,6 +448,7 @@ async fn run_ephemeral(config: &Config, providers: Arc<Providers>) -> anyhow::Re
         gateway_app,
         None,
         metrics_bound.zip(metrics_app),
+        config.listener_limits,
         &readiness,
     )
     .await
@@ -710,43 +722,34 @@ async fn serve_until_stopped(
     gateway: axum::Router,
     admin: Option<(TcpListener, axum::Router)>,
     metrics: Option<(TcpListener, axum::Router)>,
+    limits: accept::Limits,
     readiness: &Readiness,
 ) -> (ShutdownClock, anyhow::Result<()>) {
     let (stop, stopping) = watch::channel(false);
     let stopped = |mut stopping: watch::Receiver<bool>| async move {
         let _ = stopping.wait_for(|stop| *stop).await;
     };
-    let with_peers = |app: axum::Router| app.into_make_service_with_connect_info::<SocketAddr>();
-    let gateway = axum::serve(listener, with_peers(gateway))
-        .with_graceful_shutdown(stopped(stopping.clone()))
-        .into_future();
-    let admin = admin.map(|(listener, app)| {
-        axum::serve(listener, with_peers(app))
-            .with_graceful_shutdown(stopped(stopping.clone()))
-            .into_future()
-    });
-    let metrics = metrics.map(|(listener, app)| {
-        axum::serve(listener, with_peers(app))
-            .with_graceful_shutdown(stopped(stopping))
-            .into_future()
-    });
-    // If either server fails, the other is dropped with it and the error
-    // ends the process; otherwise both run until the signal.
+    let served = |listener: TcpListener, app: axum::Router, stopping: watch::Receiver<bool>| {
+        accept::serve(listener, app, limits, stopped(stopping))
+    };
+    let gateway = served(listener, gateway, stopping.clone());
+    let admin = admin.map(|(listener, app)| served(listener, app, stopping.clone()));
+    let metrics = metrics.map(|(listener, app)| served(listener, app, stopping));
+    // The accept loops never fail (an accept error is logged and retried);
+    // each returns once the signal has drained its connections.
     let mut servers = Box::pin(async move {
         let admin = async {
-            match admin {
-                Some(admin) => admin.await.context("admin server error"),
-                None => Ok(()),
+            if let Some(admin) = admin {
+                admin.await;
             }
         };
         let metrics = async {
-            match metrics {
-                Some(metrics) => metrics.await.context("metrics server error"),
-                None => Ok(()),
+            if let Some(metrics) = metrics {
+                metrics.await;
             }
         };
-        let gateway = async { gateway.await.context("server error") };
-        tokio::try_join!(gateway, admin, metrics).map(|_| ())
+        tokio::join!(gateway, admin, metrics);
+        anyhow::Ok(())
     });
 
     tokio::select! {
@@ -760,7 +763,10 @@ async fn serve_until_stopped(
             );
             readiness.mark_draining();
             let _ = stop.send(true);
-            let result = match tokio::time::timeout_at(clock.drain_ends(), &mut servers).await {
+            // Each accept loop aborts what is still open at its own drain
+            // limit, a moment after `drain_ends`; wait for that, so the
+            // aborted requests' records are written before the flush.
+            let result = match tokio::time::timeout_at(clock.servers_end(), &mut servers).await {
                 Ok(result) => result.context("error during shutdown"),
                 Err(_) => {
                     tracing::warn!("drain timed out, closing remaining connections");

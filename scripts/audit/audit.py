@@ -9,6 +9,9 @@
 
 `run` measures each scenario of scripts/audit/scenarios.toml, under each
 enforcement strategy, in each wire format:
+  - first, a calibration request: one unstreamed request from a member of
+    its own, whose recorded cost is checked against the stub's truth (a
+    mismatch is a pricing limit, reported apart from enforcement);
   - a burst: `--burst` requests at once from one member with a $1.00 daily
     cap, and how far the member's spend ends up past it, as the gateway
     counted it and as the stub's truth file has it;
@@ -122,6 +125,14 @@ def request_body(table, index, variants, step_bytes, fmt):
     return (head + text + tail).encode(), stream
 
 
+def calibration_body(scenarios, scenario, fmt):
+    """The calibration request: the workload's first body, never streamed,
+    so its answer always carries its usage (a JSON answer always does,
+    scenarios.toml) and its true cost is the stub's to state."""
+    table = {**scenarios[scenario][FORMATS[fmt]["wire"]], "stream": "never"}
+    return request_body(table, 0, scenarios["variants"], scenarios["step_bytes"], fmt)[0]
+
+
 def workload_bodies(scenarios, scenario, fmt, count):
     table = scenarios[scenario][FORMATS[fmt]["wire"]]
     variants, step = scenarios["variants"], scenarios["step_bytes"]
@@ -147,6 +158,19 @@ def send_like_an_sdk(client, member, fmt, body):
         except (TypeError, ValueError):
             wait = SDK_BACKOFF_SECONDS
         time.sleep(wait)
+
+
+def calibrate(target, member, fmt, body):
+    """One request on its own before the workloads, from a member of its
+    own: what the gateway records for it is checked against the truth, so a
+    price the gateway can't express shows as a pricing limit, apart from
+    enforcement."""
+    client = target.client()
+    client.connect()
+    try:
+        return [send_like_an_sdk(client, member, fmt, body)]
+    finally:
+        client.close()
 
 
 def burst(target, member, fmt, bodies):
@@ -249,6 +273,25 @@ def true_cost(line):
     return Fraction(line["cost_usd"]) * MICROS_PER_USD
 
 
+def calibration_measure(replies, recorded, truth):
+    """The calibration request's recorded cost against its true cost,
+    joined on the provider's request ID. Not joined (refused, failed, or
+    nothing recorded) is reported as such, never as exact."""
+    (reply,) = replies
+    found = reply.status == 200 and reply.provider_id in recorded and reply.provider_id in truth
+    line = {"status": reply.status, "joined": found}
+    if not found:
+        return {**line, "recorded_micros": None, "true_usd": None, "exact": False, "flags": []}
+    rec, cost = recorded[reply.provider_id], true_cost(truth[reply.provider_id])
+    return {
+        **line,
+        "recorded_micros": rec.micros,
+        "true_usd": exact(cost / MICROS_PER_USD),
+        "exact": rec.micros == cost,
+        "flags": sorted(rec.flags),
+    }
+
+
 def burst_measure(replies, member, spent, recorded, truth):
     """The member's spend as the gateway counted it, and as the truth file
     has it: every request the gateway charged the member for, joined to the
@@ -307,6 +350,9 @@ def run_strategy(args, scenarios, scenario, strategy, stub, make_target, out):
     work = out / f"work-{label}"
     work.mkdir(parents=True, exist_ok=True)
     target = make_target(stub.url, work, strategy, label)
+    calibrators = {
+        fmt: target.add_member(f"calibrate-{fmt}", STEADY_CAP_USD) for fmt in args.formats
+    }
     bursters = {fmt: target.add_member(f"burst-{fmt}", BURST_CAP_USD) for fmt in args.formats}
     steady_members = [
         target.add_member(f"steady-{n:02d}", STEADY_CAP_USD) for n in range(1, args.members + 1)
@@ -314,6 +360,11 @@ def run_strategy(args, scenarios, scenario, strategy, stub, make_target, out):
     replies = {}
     try:
         target.start()
+        for fmt in args.formats:
+            say(f"   {fmt}: calibration request")
+            replies[("calibration", fmt)] = calibrate(
+                target, calibrators[fmt], fmt, calibration_body(scenarios, scenario, fmt)
+            )
         for fmt in args.formats:
             say(f"   {fmt}: burst of {args.burst}")
             bodies = workload_bodies(scenarios, scenario, fmt, args.burst)
@@ -330,6 +381,8 @@ def run_strategy(args, scenarios, scenario, strategy, stub, make_target, out):
         lines = []
         for fmt in args.formats:
             base = {"scenario": scenario, "strategy": strategy, "format": fmt}
+            lines.append({**base, "kind": "calibration", **calibration_measure(
+                replies[("calibration", fmt)], recorded, truth)})
             spent = target.member_spent(bursters[fmt])
             lines.append({**base, "kind": "burst", **burst_measure(
                 replies[("burst", fmt)], bursters[fmt], spent, recorded, truth)})

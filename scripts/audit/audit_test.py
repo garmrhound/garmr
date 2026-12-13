@@ -22,8 +22,16 @@ HERE = Path(__file__).resolve().parent
 sys.dont_write_bytecode = True
 sys.path.insert(0, str(HERE))
 
-from audit import send_like_an_sdk, tally  # noqa: E402
-from audit_targets import GARMR_REFUSAL_STATUSES, HttpClient, Member, Reply, provider_id  # noqa: E402
+from audit import calibration_body, calibration_measure, send_like_an_sdk, tally  # noqa: E402
+from audit_report import compare_lines, render  # noqa: E402
+from audit_targets import (  # noqa: E402
+    GARMR_REFUSAL_STATUSES,
+    HttpClient,
+    Member,
+    Recorded,
+    Reply,
+    provider_id,
+)
 
 N = "00000000000000000042"
 REQ = f"req_stub{N}"
@@ -167,6 +175,86 @@ class HttpClientTest(unittest.TestCase):
 
     def test_garmr_refuses_with_403(self):
         self.assertEqual(GARMR_REFUSAL_STATUSES, frozenset({403}))
+
+
+# --- The calibration request ---
+
+SCENARIOS = {
+    "variants": 10,
+    "step_bytes": 400,
+    "always-streams": {
+        "anthropic_messages": {
+            "model": "claude-opus-5-5", "body_bytes": 2_000, "max_tokens": 100,
+            "stream": "always",
+        },
+        "openai_chat": {
+            "model": "gpt-6-astra", "body_bytes": 2_000, "max_tokens": 100, "stream": "always",
+        },
+    },
+}
+
+
+def answered(provider=REQ):
+    return Reply(200, {"provider_id": provider})
+
+
+def truth(cost_usd="0.0123"):
+    return {REQ: {"request_id": REQ, "cost_usd": cost_usd}}
+
+
+def calibration_line(**fields):
+    return {"scenario": "cache-heavy", "strategy": "strict", "format": "messages",
+            "kind": "calibration", "status": 200, "joined": True, "recorded_micros": 12_300,
+            "true_usd": "0.0123", "exact": True, "flags": [], **fields}
+
+
+class CalibrationTest(unittest.TestCase):
+    def test_the_calibration_body_never_streams_so_its_answer_carries_usage(self):
+        for fmt in ("messages", "chat"):
+            body = json.loads(calibration_body(SCENARIOS, "always-streams", fmt))
+            self.assertNotIn("stream", body, fmt)
+            self.assertEqual(len(calibration_body(SCENARIOS, "always-streams", fmt)), 2_000)
+
+    def test_a_request_recorded_at_its_true_cost_is_exact(self):
+        line = calibration_measure([answered()], {REQ: Recorded(12_300, [], "c")}, truth())
+        self.assertEqual(
+            (line["joined"], line["recorded_micros"], line["true_usd"], line["exact"]),
+            (True, 12_300, "123/10000", True),
+        )
+
+    def test_a_request_recorded_at_another_cost_is_not_exact(self):
+        line = calibration_measure([answered()], {REQ: Recorded(12_299, [], "c")}, truth())
+        self.assertEqual((line["joined"], line["exact"]), (True, False))
+
+    def test_a_refused_or_unrecorded_request_is_not_joined_and_never_exact(self):
+        refused = calibration_measure([Reply(429, refused=True)], {}, truth())
+        unrecorded = calibration_measure([answered()], {}, truth())
+        for line in (refused, unrecorded):
+            self.assertEqual((line["joined"], line["exact"], line["recorded_micros"]),
+                             (False, False, None))
+        self.assertEqual(refused["status"], 429)
+
+    def test_the_report_shows_calibration_but_never_counts_it_as_a_criterion(self):
+        text, met = render({}, [calibration_line(recorded_micros=12_299, exact=False)], None)
+        self.assertIn("#### Calibration", text)
+        self.assertIn("| cache-heavy | messages | strict | 200 | $0.012299 | $0.012300 | no |",
+                      text)
+        self.assertIn("0 of 1; not exact: cache-heavy messages strict", text)
+        self.assertTrue(met)
+
+    def test_a_report_without_calibration_lines_has_no_calibration_table(self):
+        text, _ = render({}, [], None)
+        self.assertNotIn("Calibration", text)
+
+    def test_two_runs_whose_calibration_differs_disagree(self):
+        before = ({}, [calibration_line()])
+        agreed, notes, _, _ = compare_lines(before, [calibration_line(recorded_micros=1, exact=False)])
+        self.assertFalse(agreed)
+        self.assertIn("cache-heavy strict messages calibration: exact True then False", notes)
+
+    def test_an_earlier_run_from_before_calibration_is_no_difference(self):
+        agreed, notes, _, _ = compare_lines(({}, []), [calibration_line()])
+        self.assertEqual((agreed, notes), (True, []))
 
 
 if __name__ == "__main__":

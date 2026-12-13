@@ -1,8 +1,8 @@
 //! The startup banner: a few lines for the person who just started Garmr,
 //! on stderr, apart from the JSON log on stdout. It says the store mode,
 //! where the gateway listens, which providers it routes to, where the keys
-//! came from (and where a generated dev key went), and, in ephemeral mode,
-//! that spend is lost on restart.
+//! came from (and where a generated dev key went), the listeners' limits,
+//! and, in ephemeral mode, that spend is lost on restart.
 //!
 //! It never holds a key, a provider's URL (which may carry credentials) or
 //! a database URL.
@@ -53,6 +53,8 @@ pub struct Banner {
     /// for `GET /admin/v1/requests/{id}`. `None` in ephemeral mode, which
     /// has no admin API.
     pub decisions: Option<DecisionStorage>,
+    /// Every listener's limits ([`crate::accept::describe`]).
+    pub limits: String,
 }
 
 impl Banner {
@@ -85,6 +87,7 @@ impl Banner {
         if let Some(decisions) = self.decisions {
             line("decisions", &decisions.describe());
         }
+        line("limits", &self.limits);
         line("providers", &self.providers_line());
         line(self.keys_label(), &self.keys_line());
         if let Some(admin) = self.admin_addr {
@@ -174,6 +177,22 @@ mod tests {
             metrics_addr: None,
             two_zone_strict: None,
             decisions: None,
+            limits: "HTTP/1.1 only; headers within 10 s".to_owned(),
+        }
+    }
+
+    #[test]
+    fn every_banner_states_the_listener_limits() {
+        // Act
+        let ephemeral = banner(StoreMode::Ephemeral, KeySource::DevGenerated).render();
+        let durable = banner(StoreMode::Durable, KeySource::Database { keys: 1 }).render();
+
+        // Assert
+        for text in [ephemeral, durable] {
+            assert!(
+                text.contains("limits     HTTP/1.1 only; headers within 10 s\n"),
+                "{text}"
+            );
         }
     }
 
