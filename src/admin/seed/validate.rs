@@ -395,6 +395,15 @@ impl Seed {
     pub fn deprecations(&self) -> &[Deprecation] {
         &self.deprecations
     }
+
+    /// Each `[[mcp_grants]]` entry label and its target MCP server slug, in
+    /// file order. Never exposes grant names or resource URIs.
+    #[cfg(feature = "mcp")]
+    pub fn mcp_grant_servers(&self) -> impl Iterator<Item = (&str, &str)> {
+        self.mcp_grants
+            .iter()
+            .map(|grant| (grant.entry.as_str(), grant.target.server.as_str()))
+    }
 }
 
 /// `check` applied to every entry, with its index in the file.
