@@ -456,4 +456,41 @@ mod tests {
             Some((BudgetScope::Team, Period::Daily))
         );
     }
+
+    /// A model priced at $0 holds a zero charge: it never uses up a cap,
+    /// but once other spending has reached the cap it is refused like any
+    /// other request (the limit is "reached", whatever the charge).
+    #[test]
+    fn a_zero_charge_fits_below_a_dollar_cap_and_is_refused_at_or_past_it() {
+        // Arrange: a $1 cap.
+        let cap = limit(BudgetScope::Developer, Period::Daily, Some(1), None);
+        let micros = |micros: i64| Spent { micros, tokens: 0 };
+
+        // Act
+        let below = Charge::NOTHING.exceeds(&cap, micros(999_999));
+        let at = Charge::NOTHING.exceeds(&cap, micros(1_000_000));
+        let past = Charge::NOTHING.exceeds(&cap, micros(1_000_001));
+
+        // Assert
+        assert!(!below, "a zero charge fits while the cap is not reached");
+        assert!(at, "a reached cap refuses a zero charge");
+        assert!(past, "a passed cap refuses a zero charge");
+    }
+
+    #[test]
+    fn a_zero_charge_fits_below_a_token_cap_and_is_refused_at_or_past_it() {
+        // Arrange: a 1,000-token cap.
+        let cap = limit(BudgetScope::Developer, Period::Daily, None, Some(1_000));
+        let tokens = |tokens: i64| Spent { micros: 0, tokens };
+
+        // Act
+        let below = Charge::NOTHING.exceeds(&cap, tokens(999));
+        let at = Charge::NOTHING.exceeds(&cap, tokens(1_000));
+        let past = Charge::NOTHING.exceeds(&cap, tokens(1_001));
+
+        // Assert
+        assert!(!below, "a zero charge fits while the cap is not reached");
+        assert!(at, "a reached cap refuses a zero charge");
+        assert!(past, "a passed cap refuses a zero charge");
+    }
 }
