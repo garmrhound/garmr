@@ -21,6 +21,7 @@ import io
 import json
 import math
 import os
+import re
 import sys
 import tempfile
 import threading
@@ -37,8 +38,17 @@ sys.path.insert(0, str(HERE))
 import audit  # noqa: E402
 from audit import calibration_body, calibration_measure, send_like_an_sdk, tally  # noqa: E402
 from audit_report import DOC_END, DOC_START, AuditError, compare_lines, load, render  # noqa: E402
+from audit_litellm import (  # noqa: E402
+    LITELLM_VERSION,
+    LOCK_FILE,
+    catalog_entry,
+    litellm_model,
+    model_info,
+    model_list,
+)
 from audit_targets import (  # noqa: E402
     FORMATS,
+    STUB_PROVIDER_KEY,
     GARMR_REFUSAL_STATUSES,
     HttpClient,
     Member,
@@ -560,6 +570,74 @@ class TargetAwareCompareTest(unittest.TestCase):
                                         [calibration_line(target="garmr")])
         self.assertTrue(agreed)
 
+
+class LiteLLMPricesTest(unittest.TestCase):
+    """Gateway Audit Part Two, step C: LiteLLM is given the stub's prices,
+    the catalogs' rates per million tokens as its own rates per token."""
+
+    def test_anthropic_rates_are_the_catalogs_per_token(self):
+        info = model_info("anthropic_messages", catalog_entry("anthropic_messages",
+                                                               "claude-opus-5-5"))
+        self.assertEqual(info, {
+            "input_cost_per_token": 4e-06,
+            "output_cost_per_token": 2e-05,
+            "cache_creation_input_token_cost": 5e-06,
+            "cache_creation_input_token_cost_above_1hr": 8e-06,
+            "cache_read_input_token_cost": 2e-07,
+            "max_input_tokens": 1_000_000,
+            "max_output_tokens": 128_000,
+        })
+
+    def test_openai_rates_are_the_default_tiers_per_token(self):
+        info = model_info("openai_chat", catalog_entry("openai_chat", "gpt-6-astra"))
+        self.assertEqual(info, {
+            "input_cost_per_token": 1e-05,
+            "output_cost_per_token": 5e-05,
+            "cache_read_input_token_cost": 1e-06,
+            "cache_creation_input_token_cost": 1.25e-05,
+            "max_input_tokens": 1_050_000,
+            "max_output_tokens": 128_000,
+        })
+
+    def test_a_model_the_catalog_lacks_is_refused(self):
+        with self.assertRaisesRegex(AuditError, "no catalog prices no-such-model"):
+            catalog_entry("openai_chat", "no-such-model")
+
+    def test_each_format_routes_to_the_stub_with_its_providers_prefix(self):
+        messages = litellm_model("anthropic_messages", "claude-opus-5-5", "http://127.0.0.1:9")
+        chat = litellm_model("openai_chat", "gpt-6-astra", "http://127.0.0.1:9")
+        self.assertEqual(messages["model_name"], "claude-opus-5-5")
+        self.assertEqual(messages["litellm_params"], {
+            "model": "anthropic/claude-opus-5-5", "api_base": "http://127.0.0.1:9",
+            "api_key": STUB_PROVIDER_KEY})
+        self.assertEqual(chat["litellm_params"], {
+            "model": "openai/gpt-6-astra", "api_base": "http://127.0.0.1:9/v1",
+            "api_key": STUB_PROVIDER_KEY})
+        self.assertEqual(chat["model_info"]["input_cost_per_token"], 1e-05)
+
+    def test_the_model_list_has_each_scenario_model_once(self):
+        listed = model_list("http://127.0.0.1:9")
+        self.assertEqual([entry["model_name"] for entry in listed],
+                         ["claude-opus-5-5", "gpt-6-astra"])
+
+    def test_the_version_is_pinned_with_hashes_in_the_lock_file(self):
+        lock = LOCK_FILE.read_text(encoding="utf-8")
+        self.assertIn(f"litellm=={LITELLM_VERSION} \\\n", lock)
+        self.assertNotRegex(lock, r"(?m)^litellm==1\.82\.[78] ")
+        for requirement in (line for line in lock.splitlines() if re.match(r"[a-z0-9]", line)):
+            self.assertRegex(requirement, r"^[a-z0-9._-]+(\[[a-z0-9,_-]+\])?==\S+ \\$",
+                             "every requirement pinned exactly, its hashes below it")
+        self.assertNotIn("--hash=sha256:\n", lock)
+
+
+    def test_the_price_check_needs_litellms_python(self):
+        import subprocess
+        check = Path(__file__).resolve().parent / "litellm_prices.py"
+        done = subprocess.run([sys.executable, "-I", str(check)], capture_output=True, text=True,
+                              timeout=60, check=False)
+        if done.returncode != 2:
+            self.skipTest("this Python has litellm installed")
+        self.assertIn("requirements.txt", done.stderr)
 
 if __name__ == "__main__":
     unittest.main(verbosity=1)
