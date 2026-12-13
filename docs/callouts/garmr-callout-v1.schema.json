@@ -158,7 +158,7 @@
           "x-garmr-class": "identity"
         },
         "messages": {
-          "description": "The request's message text: the text parts of every message, and Anthropic's top-level system prompt as role system, first. Nothing else: no images, files or audio, no tool definitions, no tool_use or tool_result blocks, no thinking blocks, and no tool call arguments (milestone 17's read_tool_arguments). Sent only to an entry granted read_prompt, which needs data_classification content.",
+          "description": "The request's message text: the text parts of every message, and Anthropic's top-level system prompt as role system, first. Nothing else: no images, files or audio, no tool definitions, no tool_use or tool_result blocks and no tool or function messages, no thinking blocks, and no tool call arguments (milestone 17's read_tool_arguments). Sent only to an entry granted read_prompt, which needs data_classification content.",
           "type": "array",
           "items": {
             "type": "object",
@@ -169,13 +169,12 @@
             "additionalProperties": true,
             "properties": {
               "role": {
-                "description": "Who wrote the part. Garmr sends only these roles; a request with any other role is refused before the callout is called.",
+                "description": "Who wrote the part. Garmr sends only these roles. Tool results (OpenAI's tool and function messages, Anthropic's tool_result blocks) are never sent; a request with any other role is refused before the callout is called.",
                 "enum": [
                   "system",
                   "developer",
                   "user",
-                  "assistant",
-                  "tool"
+                  "assistant"
                 ]
               },
               "text": {
