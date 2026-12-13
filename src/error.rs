@@ -611,4 +611,19 @@ mod tests {
             "the request's cost cannot be estimated"
         );
     }
+
+    #[cfg(feature = "mcp")]
+    #[test]
+    fn mcp_reason_codes_render_in_garmr_object_and_reason_header() {
+        for code in ReasonCode::MCP {
+            // Act
+            let object = garmr_object(code, None);
+            let header = reason_header(code);
+
+            // Assert
+            assert_eq!(object["reason"], code.as_str(), "{code:?}");
+            assert_eq!(header, code.as_str(), "{code:?}");
+            assert!(!code.as_str().is_empty(), "{code:?}");
+        }
+    }
 }

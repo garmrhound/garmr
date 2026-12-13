@@ -106,11 +106,16 @@ impl PgStore {
         }
         let rows: Vec<KeyRow> = sqlx::query_as(USABLE_KEYS).fetch_all(&mut *tx).await?;
         let rules = super::rules::load(&mut tx, &catalogs).await?;
+        #[cfg(feature = "mcp")]
+        let mcp_grants = super::mcp_grants::load(&mut tx).await?;
         tx.commit().await?;
         let keys = rows
             .into_iter()
             .map(KeyRecord::try_from)
             .collect::<Result<Vec<_>, _>>()?;
-        Ok(ControlSnapshot::new(keys).with_rules(rules))
+        let snapshot = ControlSnapshot::new(keys).with_rules(rules);
+        #[cfg(feature = "mcp")]
+        let snapshot = snapshot.with_mcp_grants(mcp_grants);
+        Ok(snapshot)
     }
 }

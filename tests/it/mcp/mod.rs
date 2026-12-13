@@ -6,3 +6,4 @@
 pub(crate) mod fixtures;
 mod scenarios;
 mod upstream;
+mod wire_uri_fixtures;

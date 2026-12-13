@@ -6,6 +6,11 @@
 //! plane changes (`NOTIFY garmr_control`), after a reconnect, and on a timer.
 
 pub mod dev;
+#[cfg(feature = "mcp")]
+mod grants;
+
+#[cfg(feature = "mcp")]
+pub use grants::{GrantPrincipal, McpGrants};
 
 use std::{
     collections::HashMap,
@@ -18,6 +23,8 @@ use time::OffsetDateTime;
 
 use uuid::Uuid;
 
+#[cfg(feature = "mcp")]
+use crate::mcp::grants::PrincipalGrants;
 use crate::{
     budget::rules::OrgRules,
     identity::{Identity, KeyStore, KeyStoreError, hash_key},
@@ -42,6 +49,9 @@ pub struct ControlSnapshot {
     keys: HashMap<[u8; 32], KeyRecord>,
     /// Budgets, policies and prices, for orgs that have any.
     rules: HashMap<Uuid, Arc<OrgRules>>,
+    /// Active MCP allowlist grants, indexed by principal.
+    #[cfg(feature = "mcp")]
+    mcp_grants: Arc<McpGrants>,
     /// When it was built: its age is a metric, since a stale snapshot keeps
     /// revoked keys working.
     loaded_at: Instant,
@@ -65,6 +75,8 @@ impl ControlSnapshot {
         Self {
             keys,
             rules: HashMap::new(),
+            #[cfg(feature = "mcp")]
+            mcp_grants: Arc::new(McpGrants::default()),
             loaded_at: Instant::now(),
         }
     }
@@ -85,6 +97,31 @@ impl ControlSnapshot {
     #[must_use]
     pub fn rules(&self, org_id: Uuid) -> Option<&Arc<OrgRules>> {
         self.rules.get(&org_id)
+    }
+
+    /// The same snapshot, with its active MCP allowlist grants.
+    #[cfg(feature = "mcp")]
+    #[must_use]
+    pub fn with_mcp_grants(self, mcp_grants: McpGrants) -> Self {
+        Self {
+            mcp_grants: Arc::new(mcp_grants),
+            ..self
+        }
+    }
+
+    /// All active MCP allowlist grants in this snapshot.
+    #[cfg(feature = "mcp")]
+    #[must_use]
+    pub fn mcp_grants(&self) -> &McpGrants {
+        &self.mcp_grants
+    }
+
+    /// The MCP allowlist grants applicable to `identity` across org, team,
+    /// member and key levels.
+    #[cfg(feature = "mcp")]
+    #[must_use]
+    pub fn grants_for(&self, identity: &Identity) -> PrincipalGrants {
+        self.mcp_grants.for_identity(identity)
     }
 
     #[must_use]

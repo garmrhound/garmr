@@ -76,6 +76,64 @@ impl ModelLabels {
     }
 }
 
+/// The declared MCP server slugs a scrape may show as `server` labels, and the
+/// sanitisation rule for `tool` labels (milestone 17, ADR 0009 section 4).
+///
+/// A server must be one of the declared slugs; anything else is `other` (or
+/// [`UNROUTED`] when absent). A tool name is kept only when it belongs to a
+/// declared server and holds safe identifier bytes (never URLs, arguments,
+/// whitespace, control characters or overlong strings); otherwise `other`.
+#[cfg(feature = "mcp")]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ToolLabels(BTreeSet<String>);
+
+#[cfg(feature = "mcp")]
+impl ToolLabels {
+    /// `servers`: the declared MCP server slugs.
+    #[must_use]
+    pub fn new<S>(servers: impl IntoIterator<Item = S>) -> Self
+    where
+        S: Into<String>,
+    {
+        Self(servers.into_iter().map(Into::into).collect())
+    }
+
+    /// `slug` if it is a declared MCP server; [`UNROUTED`] for none;
+    /// otherwise `other`.
+    #[must_use]
+    pub fn server<'a>(&'a self, slug: Option<&str>) -> &'a str {
+        match slug {
+            None => UNROUTED,
+            Some(slug) => self.0.get(slug).map_or(OTHER, String::as_str),
+        }
+    }
+
+    /// `raw` if `server` is a declared server and `raw` is a safe tool name;
+    /// otherwise `other`. `server` is a label from [`Self::server`].
+    #[must_use]
+    pub fn tool<'a>(&self, server: &str, raw: Option<&'a str>) -> &'a str {
+        if !self.0.contains(server) {
+            return OTHER;
+        }
+        match raw {
+            Some(name) if is_safe_tool_label(name) => name,
+            _ => OTHER,
+        }
+    }
+}
+
+/// Safe ASCII identifier bytes for a `tool` metric label: no `:`, `?`, `#`,
+/// `=`, whitespace, quotes or control characters, so URLs and JSON arguments
+/// are never emitted as labels.
+#[cfg(feature = "mcp")]
+fn is_safe_tool_label(raw: &str) -> bool {
+    !raw.is_empty()
+        && raw.len() <= model_name::MAX_MODEL_LEN
+        && raw
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || b"._-/".contains(&byte))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -143,5 +201,43 @@ mod tests {
             labels.model("anthropic", Some("claude-sonnet-5-5")),
             "claude-sonnet-5-5"
         );
+    }
+
+    #[cfg(feature = "mcp")]
+    #[test]
+    fn a_declared_mcp_server_and_safe_tool_name_are_their_own_labels() {
+        // Arrange
+        let labels = ToolLabels::new(["search", "files"]);
+
+        // Act
+        let server = labels.server(Some("search"));
+        let tool = labels.tool(server, Some("web_search-v1.0/run"));
+
+        // Assert
+        assert_eq!((server, tool), ("search", "web_search-v1.0/run"));
+    }
+
+    #[cfg(feature = "mcp")]
+    #[test]
+    fn unknown_servers_urls_arguments_and_malformed_tool_names_are_other() {
+        // Arrange
+        let labels = ToolLabels::new(["search"]);
+        let long = format!("web{}", "x".repeat(model_name::MAX_MODEL_LEN));
+
+        // Act + Assert
+        assert_eq!(labels.server(Some("unknown")), OTHER);
+        assert_eq!(labels.server(Some("https://evil.example")), OTHER);
+        assert_eq!(labels.server(None), UNROUTED);
+        assert_eq!(labels.tool("search", Some("https://evil.example/a")), OTHER);
+        assert_eq!(labels.tool("search", Some("file:///docs/a.md")), OTHER);
+        assert_eq!(labels.tool("search", Some("x://Host/a%7Eb")), OTHER);
+        assert_eq!(labels.tool("search", Some(r#"{"q":"secret"}"#)), OTHER);
+        assert_eq!(labels.tool("search", Some("web\nnewline")), OTHER);
+        assert_eq!(labels.tool("search", Some("two words")), OTHER);
+        assert_eq!(labels.tool("search", Some("")), OTHER);
+        assert_eq!(labels.tool("search", Some(&long)), OTHER);
+        assert_eq!(labels.tool("search", None), OTHER);
+        assert_eq!(labels.tool(OTHER, Some("web")), OTHER);
+        assert_eq!(labels.tool(UNROUTED, Some("web")), OTHER);
     }
 }
