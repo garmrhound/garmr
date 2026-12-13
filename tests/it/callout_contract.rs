@@ -14,6 +14,9 @@
 //!   never admits, even under `on_failure = "skip"`).
 //! - `answer-fail-<case>.json`: invalid with no readable denial, so a
 //!   failure, which `on_failure` decides.
+//! - a name containing `duplicate`: a key repeated, which `serde_json`'s
+//!   `Value` would quietly collapse to its last value, so those are read
+//!   as text here and judged by the guide's duplicate-key rule.
 
 use std::{
     collections::BTreeMap,
@@ -60,7 +63,11 @@ fn fixtures(prefix: &str) -> Vec<(String, Value)> {
         .filter(|path| {
             path.file_name()
                 .and_then(|name| name.to_str())
-                .is_some_and(|name| name.starts_with(prefix) && name.ends_with(".json"))
+                .is_some_and(|name| {
+                    name.starts_with(prefix)
+                        && name.ends_with(".json")
+                        && !name.contains("duplicate")
+                })
         })
         .collect();
     paths.sort();
@@ -311,4 +318,154 @@ fn the_docs_class_table_equals_the_schema() {
         from_docs, from_schema,
         "docs/callouts.md's field table and the schema disagree"
     );
+}
+
+fn duplicate_fixtures() -> Vec<(String, String)> {
+    let dir = root().join("tests/fixtures/callouts");
+    let mut found: Vec<(String, String)> = fs::read_dir(&dir)
+        .unwrap_or_else(|error| panic!("read {}: {error}", dir.display()))
+        .map(|entry| entry.expect("a directory entry").path())
+        .filter_map(|path| {
+            let name = path.file_name()?.to_str()?.to_owned();
+            name.contains("duplicate").then(|| {
+                let text = fs::read_to_string(&path).expect("a fixture");
+                (name, text)
+            })
+        })
+        .collect();
+    found.sort();
+    found
+}
+
+#[test]
+fn a_repeated_decision_is_a_denial_if_any_copy_says_deny_and_a_failure_otherwise() {
+    // Arrange: `Value` keeps the last copy of a key, so
+    // `{"decision": "deny", "decision": "allow"}` would read as a valid
+    // allow. The guide's rule: a repeated key makes the answer invalid; a
+    // denial if any copy of `decision` is "deny", else a failure.
+    let duplicates = duplicate_fixtures();
+    assert_eq!(duplicates.len(), 2, "one of each kind");
+
+    // Act and assert
+    for (name, text) in duplicates {
+        assert!(
+            text.matches("\"decision\"").count() >= 2,
+            "{name} must repeat decision"
+        );
+        let says_deny = text.contains("\"deny\"");
+        if name.starts_with("answer-deny-bad-reason-") {
+            assert!(says_deny, "{name}: a repeated denial must say deny");
+        } else {
+            assert!(name.starts_with("answer-fail-"), "{name}: an unknown case");
+            assert!(!says_deny, "{name}: a failure must not say deny");
+        }
+    }
+}
+
+fn metadata_request() -> Value {
+    fixtures("request-metadata")
+        .pop()
+        .expect("request-metadata.json")
+        .1
+}
+
+#[test]
+fn the_schema_accepts_the_request_ids_garmr_generates() {
+    // Arrange
+    let validator = validator("request");
+    let mut request = metadata_request();
+
+    for _ in 0..100 {
+        // Act
+        request["request_id"] = Value::from(garmr::request_id::RequestId::generate().as_str());
+
+        // Assert
+        let errors = errors(&validator, &request);
+        assert!(errors.is_empty(), "{errors:#?}");
+    }
+}
+
+#[test]
+fn the_schema_accepts_exactly_the_provider_slugs_garmr_accepts() {
+    // Arrange
+    let validator = validator("request");
+    let mut request = metadata_request();
+    let long = "a".repeat(32);
+    let too_long = "a".repeat(33);
+    let cases = [
+        "openai",
+        "a",
+        "local-vllm",
+        "my_provider",
+        "x9",
+        long.as_str(),
+        too_long.as_str(),
+        "",
+        "OpenAI",
+        "Openai",
+        "9lives",
+        "-x",
+        "_x",
+        "a.b",
+        "a b",
+        "ollama:latest",
+    ];
+
+    for slug in cases {
+        // Act
+        request["provider"] = Value::from(slug);
+
+        // Assert
+        assert_eq!(
+            validator.is_valid(&request),
+            garmr::provider::is_valid(slug),
+            "the schema and provider::is_valid disagree on {slug:?}"
+        );
+    }
+}
+
+#[test]
+fn every_nested_field_in_garmrs_own_requests_is_one_the_schema_names() {
+    // Arrange: the nested objects are open to new fields too, so the
+    // fixtures are held to the names the schema gives them.
+    let schema = schema();
+    let props = &schema["$defs"]["request"]["properties"];
+    let named = |value: &Value| -> Vec<String> {
+        value
+            .as_object()
+            .expect("properties")
+            .keys()
+            .cloned()
+            .collect()
+    };
+    let nested = [
+        ("identity", named(&props["identity"]["properties"])),
+        (
+            "alias_targets",
+            named(&props["alias_targets"]["items"]["properties"]),
+        ),
+        ("messages", named(&props["messages"]["items"]["properties"])),
+    ];
+
+    // Act and assert
+    for (name, request) in fixtures("request-") {
+        if name.starts_with("request-invalid-") {
+            continue;
+        }
+        for (field, allowed) in &nested {
+            let objects: Vec<&Value> = match &request[*field] {
+                Value::Array(items) => items.iter().collect(),
+                Value::Object(_) => vec![&request[*field]],
+                _ => Vec::new(),
+            };
+            for object in objects {
+                for key in object.as_object().expect("an object").keys() {
+                    assert!(
+                        allowed.contains(key),
+                        "{name}: {field}.{key} isn't in the schema"
+                    );
+                }
+            }
+        }
+    }
 }

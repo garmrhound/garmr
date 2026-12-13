@@ -22,6 +22,7 @@ A callout lets you add a check to Garmr without forking it. You run a small HTTP
   "provider": "openai",
   "model": "gpt-4.1-mini",
   "alias": null,
+  "alias_targets": null,
   "cost_estimate_usd": "0.012000"
 }
 ```
@@ -44,11 +45,12 @@ Each entry declares the most it may receive with `data_classification`: `metadat
 | `kind` | `metadata` | `model_call`. Milestone 17 adds `tool_call`. |
 | `endpoint` | `metadata` | `messages` (`POST /v1/messages`) or `chat_completions` (`POST /v1/chat/completions`). |
 | `provider` | `metadata` | The slug of the provider the request routes to. |
-| `model` | `metadata` | The model the request routes to. For an alias, the target being tried. |
+| `model` | `metadata` | The model the request routes to. For an alias, its first target. |
 | `alias` | `metadata` | The `[aliases]` name the client sent, or `null`. |
-| `cost_estimate_usd` | `metadata` | The admission estimate in dollars, six decimal places, as a string. `null` for an unpriced model. |
+| `alias_targets` | `metadata` | For an alias, every target (`provider`, `model`) Garmr may send the request to, in order, or `null`. When one fails before its first byte, Garmr tries the next without calling you again, so your decision covers them all: deny if any target is one you'd refuse. |
+| `cost_estimate_usd` | `metadata` | The admission estimate in dollars, six decimal places, as a string. `null` when no price book prices the model (a forwarded unpriced model); a model priced at $0 is `"0.000000"`. |
 | `identity` | `identity` | `org`, `team` and `member` slugs and the key's label. Needs `read_identity`. |
-| `messages` | `content` | The message text, as `{"role", "text"}` entries, text parts only: no images, files, audio or tool definitions. Needs `read_prompt`. |
+| `messages` | `content` | The message text, as `{"role", "text"}` entries: the text parts of every message, with Anthropic's top-level `system` prompt first as role `system`. Not sent: images, files, audio, tool definitions, `tool_use` and `tool_result` blocks, thinking blocks, and tool call arguments (milestone 17's `read_tool_arguments`). Roles are `"system"`, `"developer"` (OpenAI's), `"user"`, `"assistant"` or `"tool"`; Garmr refuses a request with any other role before calling you. Needs `read_prompt`. |
 <!-- request-fields:end -->
 
 ## What your service answers
@@ -69,21 +71,22 @@ The client of a denied request gets a `403` with reason code `callout_denied`, a
 
 ## How Garmr reads an answer
 
-An answer is **valid** only if it is HTTP `200`, at most 16 KiB, and exactly one of the two bodies above. Garmr reads every answer this way, in this order:
+An answer is **valid** only if it is HTTP `200`, at most 16 KiB, and exactly one of the two bodies above, with no key repeated. Garmr reads every answer this way, in this order:
 
-1. **A valid answer** is followed: allow lets the request go on to the next callout and then the budgets, and deny refuses it.
-2. **A body whose `decision` is `"deny"` is always a denial,** even when the rest of it is wrong: a missing reason, a reason that breaks the pattern, `invalid_reason`, or a field the schema doesn't name. Garmr refuses the request, sends `callout_reason: "invalid_reason"` in place of your code, logs it and counts it. A malformed denial never lets a request through, whatever `on_failure` says.
-3. **Anything else is a failure:** a timeout, a connection error, another status, a body over 16 KiB, a body that isn't a JSON object, a missing or misspelt `decision`, or an allow with an extra field. The entry's `on_failure` decides what happens. `deny` (the default) refuses with a retryable `503`, reason `callout_unavailable`. `skip` lets the request go on, counts the skip, and flags its ledger entry `callout_skipped`.
+1. **Not HTTP `200`, or more than 16 KiB, or no answer at all** (a timeout, a connection error) is a failure, whatever the body says. Garmr reads no further.
+2. **A valid answer** is followed: allow lets the request go on to the next callout and then the budgets, and deny refuses it.
+3. **A JSON object in which any copy of `decision` is `"deny"` is always a denial,** even when the rest of it is wrong: a missing reason, a reason that breaks the pattern, `invalid_reason`, a field the schema doesn't name, or a repeated key (`{"decision": "deny", "decision": "allow"}` is a denial, not an allow). Garmr refuses the request, sends `callout_reason: "invalid_reason"` in place of your code, logs it and counts it. A malformed denial never lets a request through, whatever `on_failure` says.
+4. **Anything else is a failure:** a body that isn't a JSON object, a missing or misspelt `decision`, an allow with an extra field, or an allow with a repeated key. The entry's `on_failure` decides what happens. `deny` (the default) refuses with a retryable `503`, reason `callout_unavailable`. `skip` lets the request go on, counts the skip, and flags its ledger entry `callout_skipped`.
 
-So a typo never reads as allow. `{"decison": "deny"}` is a failure (rule 3), and `{"decision": "allow", "reason": "ok"}` is a failure too, never an allow.
+So a typo never reads as allow. `{"decison": "deny"}` is a failure (rule 4), and `{"decision": "allow", "reason": "ok"}` is a failure too, never an allow.
 
-The fixtures name each case: `answer-ok-*` are valid, `answer-deny-bad-reason-*` are rule 2, and `answer-fail-*` are rule 3.
+The fixtures name each case: `answer-ok-*` are valid, `answer-deny-bad-reason-*` are rule 3, and `answer-fail-*` are rule 4.
 
 ## Limits
 
 - One call per entry per request, made before anything is sent upstream. With several `policy` entries, they run in config order, and the first denial ends the request.
 - `timeout_ms` is required, from 5 to 1,000. There is no default. A callout's time adds to every request's latency: a hard-cap request with a 50 ms callout can't meet a 50 ms p99 overhead.
-- Garmr refuses to send a request body over 1 MiB, and treats that as a failure. It reads at most 16 KiB of the answer.
+- Garmr never sends a request body over 1 MiB. Its size is in the client's hands (the message text), so it is never a failure that `on_failure = "skip"` could wave through: the client's request is refused, `413`, reason `callout_request_too_large`, not retryable. Garmr reads at most 16 KiB of the answer.
 - A callout can't change the estimate, the hold, the settlement or the record. A denial comes before the budgets, so nothing is held.
 
 ## Signing and TLS
@@ -91,12 +94,16 @@ The fixtures name each case: `answer-ok-*` are valid, `answer-deny-bad-reason-*`
 With `signing_secret_env`, every call carries:
 
 ```
-garmr-signature: t=<unix seconds>,v1=<hex HMAC-SHA256 of "<t>.<body>">
+garmr-signature: t=<unix seconds>,v1=<lowercase hex HMAC-SHA256 of "<t>.<body>">
 ```
+
+`<body>` is the exact bytes Garmr sent, so check the signature before you parse or re-serialise anything.
 
 The secret comes from the named environment variable, or the file its `*_FILE` variable names, and must be at least 32 bytes. Check the signature in constant time, and refuse a `t` more than 300 seconds from your clock. The templates (milestone 5c, task 6) do both.
 
 With `tls_client_cert_file` and `tls_client_key_file`, Garmr presents a client certificate; `tls_ca_file` pins your server's CA. A callout beyond loopback with neither signing nor a client certificate is refused at load unless its entry sets `allow_unauthenticated = true`, and `garmr check` warns while it does.
+
+Signing proves to you that Garmr sent the call; it does nothing for your answer on the way back. Only TLS protects the answer, so a `policy` callout beyond loopback must use `https://`: `allow_cleartext` is refused for it, because a forged `{"decision": "allow"}` would admit what you denied.
 
 ## Not in `v1`
 

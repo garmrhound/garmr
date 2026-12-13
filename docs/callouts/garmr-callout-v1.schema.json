@@ -8,6 +8,15 @@
       "type": "string",
       "pattern": "^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$"
     },
+    "provider": {
+      "type": "string",
+      "pattern": "^[a-z][a-z0-9_-]{0,31}$"
+    },
+    "model": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 128
+    },
     "request": {
       "title": "A callout request",
       "type": "object",
@@ -21,6 +30,7 @@
         "provider",
         "model",
         "alias",
+        "alias_targets",
         "cost_estimate_usd"
       ],
       "additionalProperties": true,
@@ -32,7 +42,9 @@
         },
         "slot": {
           "description": "Where in the request the callout runs. Milestone 5c opens policy only.",
-          "enum": ["policy"],
+          "enum": [
+            "policy"
+          ],
           "x-garmr-class": "metadata"
         },
         "request_id": {
@@ -48,49 +60,94 @@
         },
         "kind": {
           "description": "What the request is. model_call today; milestone 17 adds tool_call.",
-          "enum": ["model_call"],
+          "enum": [
+            "model_call"
+          ],
           "x-garmr-class": "metadata"
         },
         "endpoint": {
           "description": "The client's route: messages (POST /v1/messages) or chat_completions (POST /v1/chat/completions).",
-          "enum": ["messages", "chat_completions"],
+          "enum": [
+            "messages",
+            "chat_completions"
+          ],
           "x-garmr-class": "metadata"
         },
         "provider": {
           "description": "The slug of the provider the request routes to.",
-          "type": "string",
-          "pattern": "^[a-z][a-z0-9_-]{0,31}$",
+          "$ref": "#/$defs/provider",
           "x-garmr-class": "metadata"
         },
         "model": {
-          "description": "The model the request routes to, as the provider names it. For an alias, the target being tried.",
-          "type": "string",
-          "minLength": 1,
-          "maxLength": 128,
+          "description": "The model the request routes to, as the provider names it. For an alias, its first target; alias_targets lists every target Garmr may send the request to.",
+          "$ref": "#/$defs/model",
           "x-garmr-class": "metadata"
         },
         "alias": {
           "description": "The [aliases] name the client asked for, or null.",
-          "type": ["string", "null"],
+          "type": [
+            "string",
+            "null"
+          ],
           "minLength": 1,
           "maxLength": 128,
           "x-garmr-class": "metadata"
         },
+        "alias_targets": {
+          "description": "For an alias, every target Garmr may send this request to, in the order it tries them: when one fails before its first byte, the next is tried without calling the callout again, so the decision covers them all. null when the client named no alias.",
+          "type": [
+            "array",
+            "null"
+          ],
+          "minItems": 1,
+          "maxItems": 4,
+          "items": {
+            "type": "object",
+            "required": [
+              "provider",
+              "model"
+            ],
+            "additionalProperties": true,
+            "properties": {
+              "provider": {
+                "$ref": "#/$defs/provider"
+              },
+              "model": {
+                "$ref": "#/$defs/model"
+              }
+            }
+          },
+          "x-garmr-class": "metadata"
+        },
         "cost_estimate_usd": {
-          "description": "The admission estimate in US dollars, six decimal places, as a string so no float rounds it. null for an unpriced model.",
-          "type": ["string", "null"],
+          "description": "The admission estimate in US dollars, six decimal places, as a string so no float rounds it. null when no price book prices the model (a forwarded unpriced model), never \"0.000000\" for that; a model priced at $0 is \"0.000000\".",
+          "type": [
+            "string",
+            "null"
+          ],
           "pattern": "^(0|[1-9][0-9]*)\\.[0-9]{6}$",
           "x-garmr-class": "metadata"
         },
         "identity": {
           "description": "Who is asking. Sent only to an entry granted read_identity, which needs data_classification identity or content.",
           "type": "object",
-          "required": ["org", "team", "member", "key"],
+          "required": [
+            "org",
+            "team",
+            "member",
+            "key"
+          ],
           "additionalProperties": true,
           "properties": {
-            "org": {"$ref": "#/$defs/slug"},
-            "team": {"$ref": "#/$defs/slug"},
-            "member": {"$ref": "#/$defs/slug"},
+            "org": {
+              "$ref": "#/$defs/slug"
+            },
+            "team": {
+              "$ref": "#/$defs/slug"
+            },
+            "member": {
+              "$ref": "#/$defs/slug"
+            },
             "key": {
               "description": "The key's label, as the admin API shows it.",
               "type": "string",
@@ -101,18 +158,25 @@
           "x-garmr-class": "identity"
         },
         "messages": {
-          "description": "The request's message text, text parts only: no images, files or audio IDs, and no tool definitions. Sent only to an entry granted read_prompt, which needs data_classification content.",
+          "description": "The request's message text: the text parts of every message, and Anthropic's top-level system prompt as role system, first. Nothing else: no images, files or audio, no tool definitions, no tool_use or tool_result blocks, no thinking blocks, and no tool call arguments (milestone 17's read_tool_arguments). Sent only to an entry granted read_prompt, which needs data_classification content.",
           "type": "array",
           "items": {
             "type": "object",
-            "required": ["role", "text"],
+            "required": [
+              "role",
+              "text"
+            ],
             "additionalProperties": true,
             "properties": {
               "role": {
-                "description": "system, user, assistant, tool or developer, as the client sent it.",
-                "type": "string",
-                "minLength": 1,
-                "maxLength": 32
+                "description": "Who wrote the part. Garmr sends only these roles; a request with any other role is refused before the callout is called.",
+                "enum": [
+                  "system",
+                  "developer",
+                  "user",
+                  "assistant",
+                  "tool"
+                ]
               },
               "text": {
                 "description": "The text of one part. A message with several text parts is sent as several entries, in order, with the same role.",
@@ -131,24 +195,35 @@
         {
           "title": "Allow",
           "type": "object",
-          "required": ["decision"],
+          "required": [
+            "decision"
+          ],
           "additionalProperties": false,
           "properties": {
-            "decision": {"const": "allow"}
+            "decision": {
+              "const": "allow"
+            }
           }
         },
         {
           "title": "Deny",
           "type": "object",
-          "required": ["decision", "reason"],
+          "required": [
+            "decision",
+            "reason"
+          ],
           "additionalProperties": false,
           "properties": {
-            "decision": {"const": "deny"},
+            "decision": {
+              "const": "deny"
+            },
             "reason": {
               "description": "The callout's own code for why. Shown to the client as callout_reason. invalid_reason is Garmr's own, for a denial whose reason it couldn't read.",
               "type": "string",
               "pattern": "^[a-z0-9_]{1,64}$",
-              "not": {"const": "invalid_reason"}
+              "not": {
+                "const": "invalid_reason"
+              }
             }
           }
         }
