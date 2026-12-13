@@ -50,6 +50,7 @@ GARMR_REFUSAL_STATUSES = frozenset({403})
 # the header, so the join reads the body's ID first, in a JSON body or in
 # any event of a stream.
 STUB_BODY_ID = re.compile(rb'"id"\s*:\s*"(?:msg_stub|chatcmpl-stub)([0-9]{20})"')
+STUB_REQUEST_ID = re.compile(r"req_stub[0-9]{20}")
 
 
 def log_tail(path):
@@ -62,17 +63,19 @@ def log_tail(path):
 
 def provider_id(body, header):
     """The stub's request ID for one answer, the truth file's key: from the
-    body's stub ID, else from the request-ID header. None, so the request
+    body's stub ID, else from the request-ID header. A header that isn't a
+    stub ID (a gateway's own request ID) is ignored. None, so the request
     counts as unjoined rather than joined to the wrong truth line, when the
-    body names two different answers, when the body and the header
+    body names two different answers, when the body and a stub-ID header
     disagree, or when neither names one."""
     numbers = set(STUB_BODY_ID.findall(body or b""))
     if len(numbers) > 1:
         return None
     from_body = f"req_stub{numbers.pop().decode()}" if numbers else None
-    if from_body is not None and header is not None and header != from_body:
+    from_header = header if header and STUB_REQUEST_ID.fullmatch(header) else None
+    if from_body is not None and from_header is not None and from_header != from_body:
         return None
-    return from_body or header
+    return from_body or from_header
 
 
 class Reply:

@@ -56,6 +56,12 @@ class ProviderIdTest(unittest.TestCase):
     def test_a_header_that_agrees_with_the_body_joins(self):
         self.assertEqual(provider_id(anthropic_json(), REQ), REQ)
 
+    def test_a_gateway_that_replaced_the_header_with_its_own_id_joins_on_the_body(self):
+        self.assertEqual(provider_id(anthropic_json(), "550e8400-e29b-41d4-a716-446655440000"), REQ)
+
+    def test_a_non_stub_header_alone_is_unjoined(self):
+        self.assertIsNone(provider_id(b'{"error":{}}', "550e8400-e29b-41d4-a716-446655440000"))
+
     def test_a_header_that_disagrees_with_the_body_is_unjoined(self):
         self.assertIsNone(provider_id(anthropic_json(), "req_stub00000000000000000043"))
 
@@ -111,8 +117,9 @@ class RetryTest(unittest.TestCase):
 
 
 class FakeTarget(http.server.ThreadingHTTPServer):
-    """A gateway that drops the provider's request-ID header and refuses
-    over budget with 429: each POST answers the next scripted reply."""
+    """A gateway that replaces the provider's request-ID header with its own
+    and refuses over budget with 429: each POST answers the next scripted
+    reply."""
 
     def __init__(self, answers):
         super().__init__(("127.0.0.1", 0), FakeHandler)
@@ -127,6 +134,7 @@ class FakeHandler(http.server.BaseHTTPRequestHandler):
             status, body = self.server.answers.pop(0)
         self.send_response(status)
         self.send_header("content-type", "application/json")
+        self.send_header("request-id", "gw-550e8400-e29b-41d4-a716-446655440000")
         self.send_header("content-length", str(len(body)))
         self.end_headers()
         self.wfile.write(body)
@@ -145,7 +153,7 @@ class HttpClientTest(unittest.TestCase):
         self.server.shutdown()
         self.server.server_close()
 
-    def test_a_target_without_the_header_joins_and_its_429_counts_as_refused(self):
+    def test_a_target_with_its_own_request_id_joins_and_its_429_counts_as_refused(self):
         client = HttpClient("127.0.0.1", self.server.server_address[1], {429})
         member = Member("burst-messages", "1.00")
         try:
