@@ -184,6 +184,41 @@ pub fn matches_template(grant: &ResourceGrant, template: &str) -> bool {
     }
 }
 
+/// [`crate::mcp::grants::ResourceMatcher`] backed by RFC 3986 section 6.2.2
+/// normalisation and the refusal checks in this module.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct UriResourceMatcher;
+
+impl crate::mcp::grants::ResourceMatcher for UriResourceMatcher {
+    fn is_admissible_uri(&self, uri: &str) -> bool {
+        ResourceUri::parse(uri).is_ok()
+    }
+
+    fn is_admissible_template(&self, template: &str) -> bool {
+        match template.split_once('{') {
+            Some((raw_prefix, _)) => validate_and_normalise(raw_prefix).is_ok(),
+            None => ResourceUri::parse(template).is_ok(),
+        }
+    }
+
+    fn matches(&self, grant: &str, uri: &str) -> bool {
+        let Ok(parsed_grant) = ResourceGrant::parse(grant) else {
+            return false;
+        };
+        let Ok(parsed_uri) = ResourceUri::parse(uri) else {
+            return false;
+        };
+        parsed_grant.matches(&parsed_uri)
+    }
+
+    fn matches_template(&self, grant: &str, template: &str) -> bool {
+        let Ok(parsed_grant) = ResourceGrant::parse(grant) else {
+            return false;
+        };
+        parsed_grant.matches_template(template)
+    }
+}
+
 /// Parsed slices of an RFC 3986 URI before normalisation.
 struct Components<'a> {
     scheme: &'a str,

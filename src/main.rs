@@ -42,6 +42,11 @@ use garmr::{
     },
     store_mode::StoreMode,
 };
+#[cfg(feature = "mcp")]
+use garmr::{
+    mcp::{McpServer, McpServers},
+    metrics::ToolLabels,
+};
 use time::UtcDateTime;
 use tokio::{net::TcpListener, sync::watch};
 use tracing_subscriber::{EnvFilter, fmt};
@@ -133,6 +138,10 @@ async fn run() -> anyhow::Result<()> {
             .and_then(|providers| providers.with_aliases(&config.aliases))
             .context("failed to set up the providers")?,
     );
+    #[cfg(feature = "mcp")]
+    let mcp_servers = Arc::new(
+        McpServers::from_config(&config.mcp_servers).context("failed to set up the MCP servers")?,
+    );
     log_providers(&providers);
     log_prices(&providers);
     if let Some(warning) = garmr::accept::open_files_warning(
@@ -142,8 +151,25 @@ async fn run() -> anyhow::Result<()> {
         tracing::warn!("{warning}");
     }
     match &config.store {
-        StoreConfig::Durable(database) => run_durable(&config, database, providers).await,
-        StoreConfig::Ephemeral => run_ephemeral(&config, providers).await,
+        StoreConfig::Durable(database) => {
+            run_durable(
+                &config,
+                database,
+                providers,
+                #[cfg(feature = "mcp")]
+                mcp_servers,
+            )
+            .await
+        }
+        StoreConfig::Ephemeral => {
+            run_ephemeral(
+                &config,
+                providers,
+                #[cfg(feature = "mcp")]
+                mcp_servers,
+            )
+            .await
+        }
     }
 }
 
@@ -152,6 +178,7 @@ async fn run_durable(
     config: &Config,
     database: &DatabaseConfig,
     providers: Arc<Providers>,
+    #[cfg(feature = "mcp")] mcp_servers: Arc<McpServers>,
 ) -> anyhow::Result<()> {
     dev::refuse_in_durable_mode(|name| std::env::var(name).ok())
         .context("invalid configuration")?;
@@ -298,7 +325,14 @@ async fn run_durable(
         Some((sink, writer)) => (Some(Arc::new(sink) as Arc<dyn Consumer>), Some(writer)),
         None => (None, None),
     };
-    let sink = outbox(Arc::new(sink), metrics.as_ref(), &providers, decision_sink);
+    let outbox = outbox(
+        Arc::new(sink),
+        metrics.as_ref(),
+        &providers,
+        #[cfg(feature = "mcp")]
+        &mcp_servers,
+        decision_sink,
+    );
     let metrics_app = metrics_app(
         config,
         metrics.as_ref(),
@@ -314,11 +348,22 @@ async fn run_durable(
             Arc::clone(&cache),
             providers.catalogs(),
         );
+        #[cfg(feature = "mcp")]
+        let state = state.with_mcp_servers(Arc::clone(&mcp_servers));
         build_admin_app(state)
     });
-    let state = AppState::from_providers(cache, providers, budget)
-        .with_usage_sink(sink)
-        .with_budget_reads(garmr::my_budget::budget_reads_for(database.max_connections));
+    let state = AppState::from_providers(
+        Arc::clone(&cache) as Arc<dyn garmr::identity::KeyStore>,
+        providers,
+        budget,
+    )
+    .with_usage_sink(Arc::clone(&outbox) as Arc<dyn UsageSink>)
+    .with_budget_reads(garmr::my_budget::budget_reads_for(database.max_connections));
+    #[cfg(feature = "mcp")]
+    let state = state
+        .with_mcp_servers(mcp_servers)
+        .with_mcp_grants(cache)
+        .with_mcp_outbox(outbox);
     let state = match metrics {
         Some(metrics) => state.with_metrics(metrics),
         None => state,
@@ -367,7 +412,11 @@ async fn run_durable(
 
 /// Ephemeral mode: keys, budgets and spend in memory, lost on restart.
 /// The dev identity, or a seed file loaded into memory.
-async fn run_ephemeral(config: &Config, providers: Arc<Providers>) -> anyhow::Result<()> {
+async fn run_ephemeral(
+    config: &Config,
+    providers: Arc<Providers>,
+    #[cfg(feature = "mcp")] mcp_servers: Arc<McpServers>,
+) -> anyhow::Result<()> {
     let source = EphemeralSource::from_env(|name| std::env::var(name).ok())
         .context("invalid ephemeral settings")?;
     let catalogs = providers.catalogs();
@@ -419,7 +468,14 @@ async fn run_ephemeral(config: &Config, providers: Arc<Providers>) -> anyhow::Re
         limits: garmr::accept::describe(&config.listener_limits, config.body_deadline),
     };
 
-    let sink = outbox(Arc::new(sink), metrics.as_ref(), &providers, None);
+    let outbox = outbox(
+        Arc::new(sink),
+        metrics.as_ref(),
+        &providers,
+        #[cfg(feature = "mcp")]
+        &mcp_servers,
+        None,
+    );
     let metrics_app = metrics_app(
         config,
         metrics.as_ref(),
@@ -428,9 +484,18 @@ async fn run_ephemeral(config: &Config, providers: Arc<Providers>) -> anyhow::Re
         StoreMode::Ephemeral,
         None,
     );
-    let state = AppState::from_providers(cache, providers, Arc::new(budget))
-        .with_usage_sink(sink)
-        .with_store_mode(StoreMode::Ephemeral);
+    let state = AppState::from_providers(
+        Arc::clone(&cache) as Arc<dyn garmr::identity::KeyStore>,
+        providers,
+        Arc::new(budget),
+    )
+    .with_usage_sink(Arc::clone(&outbox) as Arc<dyn UsageSink>)
+    .with_store_mode(StoreMode::Ephemeral);
+    #[cfg(feature = "mcp")]
+    let state = state
+        .with_mcp_servers(mcp_servers)
+        .with_mcp_grants(cache)
+        .with_mcp_outbox(outbox);
     let state = match metrics {
         Some(metrics) => state.with_metrics(metrics),
         None => state,
@@ -603,13 +668,19 @@ fn outbox(
     money: Arc<dyn Consumer>,
     metrics: Option<&Arc<Metrics>>,
     providers: &Providers,
+    #[cfg(feature = "mcp")] mcp_servers: &McpServers,
     decisions: Option<Arc<dyn Consumer>>,
-) -> Arc<dyn UsageSink> {
+) -> Arc<Outbox> {
     let metrics = metrics.map(|metrics| {
-        Arc::new(MetricsSink::new(
+        let sink = MetricsSink::new(
             Arc::clone(metrics),
             Arc::new(ModelLabels::from_providers(providers)),
-        )) as Arc<dyn Consumer>
+        );
+        #[cfg(feature = "mcp")]
+        let sink = sink.with_tool_labels(Arc::new(ToolLabels::new(
+            mcp_servers.iter().map(McpServer::slug),
+        )));
+        Arc::new(sink) as Arc<dyn Consumer>
     });
     let outbox = Outbox::gateway(metrics, money);
     Arc::new(match decisions {

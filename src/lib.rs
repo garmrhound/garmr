@@ -91,6 +91,15 @@ pub struct AppState {
     /// How long the gateway's routes give a request's body
     /// ([`body_deadline`]).
     body_deadline: std::time::Duration,
+    /// Declared remote MCP servers, indexed by slug (milestone 17).
+    #[cfg(feature = "mcp")]
+    pub(crate) mcp_servers: Arc<mcp::McpServers>,
+    /// Control-plane cache providing active MCP allowlist grants.
+    #[cfg(feature = "mcp")]
+    pub(crate) mcp_grants: Option<Arc<control::ControlCache>>,
+    /// Outbox for `Completed::tool_call` events (metrics, log, money, decisions).
+    #[cfg(feature = "mcp")]
+    pub(crate) mcp_outbox: Arc<record::outbox::Outbox>,
 }
 
 impl AppState {
@@ -127,6 +136,12 @@ impl AppState {
             readiness: Readiness::default(),
             body_deadline: accept::BODY_DEADLINE,
             store_mode: StoreMode::default(),
+            #[cfg(feature = "mcp")]
+            mcp_servers: Arc::new(mcp::McpServers::default()),
+            #[cfg(feature = "mcp")]
+            mcp_grants: None,
+            #[cfg(feature = "mcp")]
+            mcp_outbox: Arc::new(record::outbox::Outbox::new(vec![Arc::new(LogUsageSink)])),
         }
     }
 
@@ -188,6 +203,33 @@ impl AppState {
     pub fn with_usage_sink(self, usage_sink: Arc<dyn UsageSink>) -> Self {
         Self { usage_sink, ..self }
     }
+
+    /// Attaches the declared remote MCP servers (milestone 17).
+    #[cfg(feature = "mcp")]
+    #[must_use]
+    pub fn with_mcp_servers(self, mcp_servers: Arc<mcp::McpServers>) -> Self {
+        Self {
+            mcp_servers,
+            ..self
+        }
+    }
+
+    /// Attaches the control cache supplying active MCP allowlist grants.
+    #[cfg(feature = "mcp")]
+    #[must_use]
+    pub fn with_mcp_grants(self, mcp_grants: Arc<control::ControlCache>) -> Self {
+        Self {
+            mcp_grants: Some(mcp_grants),
+            ..self
+        }
+    }
+
+    /// Attaches the outbox receiving `Completed::tool_call` events.
+    #[cfg(feature = "mcp")]
+    #[must_use]
+    pub fn with_mcp_outbox(self, mcp_outbox: Arc<record::outbox::Outbox>) -> Self {
+        Self { mcp_outbox, ..self }
+    }
 }
 
 /// Builds the HTTP router. `main` and the integration tests both use this.
@@ -221,9 +263,10 @@ pub fn build_app(state: AppState) -> Router {
             state.clone(),
             auth::require_identity_by_client,
         ));
-    let api = anthropic_shaped
-        .merge(openai_shaped)
-        .merge(either_shaped)
+    let api = anthropic_shaped.merge(openai_shaped).merge(either_shaped);
+    #[cfg(feature = "mcp")]
+    let api = api.route("/mcp/{slug}", axum::routing::any(mcp::endpoint::handle));
+    let api = api
         .layer(DefaultBodyLimit::max(proxy::MAX_REQUEST_BODY_BYTES))
         // Outermost on the API, so the clock starts as the headers arrive,
         // before authentication.
