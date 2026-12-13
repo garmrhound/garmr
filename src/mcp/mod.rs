@@ -6,6 +6,7 @@
 
 pub mod grants;
 pub mod uri;
+pub mod wire;
 
 use std::{collections::HashMap, fmt, time::Duration};
 

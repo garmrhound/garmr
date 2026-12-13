@@ -280,6 +280,36 @@ fn a_missing_file_is_an_error() {
 }
 
 #[test]
+fn the_report_counts_the_open_files_the_caps_could_need() {
+    // Arrange: two per gateway connection, one per metrics connection on a
+    // listener of its own, none extra when metrics share the gateway's.
+    let ephemeral = || env(&[("GARMR_ALLOW_EPHEMERAL", "1")]);
+    let defaults = file("");
+    let own_metrics =
+        file("[server]\nmax_connections = 100\n[metrics]\nlisten_addr = \"127.0.0.1:9090\"\n");
+    let shared_metrics = file("[server]\nmax_connections = 100\nsingle_port = true\n[metrics]\n");
+
+    // Act
+    let default_report = check(Some(&defaults), ephemeral(), no_default_file).unwrap();
+    let own_report = check(Some(&own_metrics), ephemeral(), no_default_file).unwrap();
+    let shared_report = check(Some(&shared_metrics), ephemeral(), no_default_file).unwrap();
+
+    // Assert
+    let other = crate::accept::OTHER_OPEN_FILES;
+    assert_eq!(default_report.open_files_at_caps, 2 * 512 + 1 + other);
+    assert_eq!(own_report.open_files_at_caps, 3 * 100 + 2 + other);
+    assert_eq!(shared_report.open_files_at_caps, 2 * 100 + 1 + other);
+    assert!(
+        !default_report
+            .warnings
+            .iter()
+            .any(|warning| warning.contains("RLIMIT_NOFILE")),
+        "check itself never reads the process's limit: {:?}",
+        default_report.warnings
+    );
+}
+
+#[test]
 fn no_file_and_no_keys_is_valid_ephemeral_with_no_routes() {
     // Act
     let report = check(None, env(&[]), no_default_file).unwrap();
