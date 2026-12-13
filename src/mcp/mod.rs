@@ -5,6 +5,7 @@
 //! endpoint, never a provider `WireFormat` (ADR 0009 section 5).
 
 pub mod grants;
+pub mod uri;
 
 use std::{collections::HashMap, fmt, time::Duration};
 

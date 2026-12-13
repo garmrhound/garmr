@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """The gateway audit, part one (docs/audit.md): stdlib only, Python 3.11+.
 
-    audit.py run --garmr BIN --out DIR [--scenarios cache-heavy,...]
+    audit.py run --out DIR [--targets garmr] [--garmr BIN] [--scenarios cache-heavy,...]
         [--strategies strict,loose] [--formats messages,chat] [--burst 200]
         [--steady 1000] [--concurrency 16] [--members 10]
     audit.py report DIR/results.jsonl [--doc docs/audit.md] [--previous OLD.jsonl]
@@ -19,10 +19,16 @@ enforcement strategy, in each wire format:
     `--members` members whose caps don't bind, and each request's recorded
     cost against its true cost from the stub's truth file, joined on the
     provider's request ID.
-The provider is scripts/stub-upstream.py, started once per scenario. The
-gateway is a Target (audit_targets.py): GarmrTarget is the only one.
-DATABASE_URL, from the environment and never argv, names a Postgres whose
-user may create databases; each scenario and strategy gets a throwaway one.
+The provider is scripts/stub-upstream.py, started once per scenario and
+shared by every target in `--targets` (default garmr), each run in turn on
+a fresh instance per strategy. A gateway is a Target (audit_targets.py),
+named in TARGETS: today only `garmr`, GarmrTarget, which needs `--garmr`
+and DATABASE_URL, from the environment and never argv, naming a Postgres
+whose user may create databases (each scenario and strategy gets a
+throwaway one). Part Two adds the other gateways there. Every measurement
+line names its target; `report` tables Garmr's alone (Part Two's
+cross-gateway tables come with its runs), and `compare` pairs lines of the
+same target only.
 One JSON line per measurement goes to DIR/results.jsonl, with the truth
 files and the gateway's and stub's logs beside it. SIGTERM, SIGHUP and
 Ctrl-C stop the run cleanly: the gateway and stub are stopped and the
@@ -38,7 +44,6 @@ seed's SHA-256 only, and never printed.
 """
 
 import argparse
-import functools
 import json
 import os
 import platform
@@ -61,11 +66,13 @@ sys.dont_write_bytecode = True
 sys.path.insert(0, str(HERE))
 
 from audit_report import (  # noqa: E402
+    GARMR,
     MICROS_PER_USD,
     RESULTS_VERSION,
     AuditError,
     check_doc,
     compare_lines,
+    garmr_lines,
     load,
     render,
     write_doc,
@@ -343,13 +350,14 @@ def steady_measure(replies, recorded, truth):
 # --- Running ---
 
 
-def run_strategy(args, scenarios, scenario, strategy, stub, make_target, out):
-    """One scenario under one strategy, on a fresh target from
-    `make_target(stub_url, work_dir, strategy, label)`."""
-    label = f"{scenario}-{strategy}"
+def run_strategy(args, scenarios, scenario, strategy, stub, make_target, out, name=GARMR):
+    """One scenario under one strategy, on a fresh target `name` from
+    `make_target(stub, work_dir, strategy, label)`. Garmr's work folders keep
+    their part one names; another target's carry its name first."""
+    label = f"{scenario}-{strategy}" if name == GARMR else f"{name}-{scenario}-{strategy}"
     work = out / f"work-{label}"
     work.mkdir(parents=True, exist_ok=True)
-    target = make_target(stub.url, work, strategy, label)
+    target = make_target(stub, work, strategy, label)
     calibrators = {
         fmt: target.add_member(f"calibrate-{fmt}", STEADY_CAP_USD) for fmt in args.formats
     }
@@ -380,7 +388,7 @@ def run_strategy(args, scenarios, scenario, strategy, stub, make_target, out):
         recorded, truth = target.recorded(), stub.read_truth()
         lines = []
         for fmt in args.formats:
-            base = {"scenario": scenario, "strategy": strategy, "format": fmt}
+            base = {"target": name, "scenario": scenario, "strategy": strategy, "format": fmt}
             lines.append({**base, "kind": "calibration", **calibration_measure(
                 replies[("calibration", fmt)], recorded, truth)})
             spent = target.member_spent(bursters[fmt])
@@ -391,14 +399,16 @@ def run_strategy(args, scenarios, scenario, strategy, stub, make_target, out):
         checks = target.ledger_checks()
         if checks is not None:
             admitted = sum(tally(r)["admitted"] for r in replies.values())
-            lines.append({"scenario": scenario, "strategy": strategy, "kind": "ledger",
+            lines.append({"target": name, "scenario": scenario, "strategy": strategy,
+                          "kind": "ledger",
                           "admitted": admitted, **checks})
         return lines
     finally:
         target.close()
 
 
-def run(args):
+def garmr_target(args):
+    """Garmr's factory, and what the run's header says about its setup."""
     postgres = Postgres(os.environ["DATABASE_URL"])
     try:
         server_version = postgres.run(postgres.admin_database, "SHOW server_version")
@@ -406,39 +416,60 @@ def run(args):
         raise AuditError(
             f"no Postgres at DATABASE_URL (docker compose up -d --wait postgres): {error}"
         ) from None
+
+    def make(stub, work, strategy, label):
+        return GarmrTarget(args.garmr, postgres, stub.url, work, strategy, label)
+
+    return make, {"postgres": server_version}
+
+
+# The targets `--targets` can name: each a setup taking the parsed arguments
+# and returning (make_target, header fields), where `make_target(stub,
+# work_dir, strategy, label)` builds a fresh Target for one scenario and
+# strategy. `needs` is what the target requires on the command line. Part
+# Two adds an entry per gateway; the harness's own tests add a fake one.
+TARGETS = {GARMR: {"setup": garmr_target, "needs": ("garmr", "DATABASE_URL")}}
+
+
+def run(args):
     with open(SCENARIO_FILE, "rb") as handle:
         scenarios = tomllib.load(handle)
-    make_target = functools.partial(GarmrTarget, args.garmr, postgres)
+    makers, setup = {}, {}
+    for name in args.targets:
+        makers[name], fields = TARGETS[name]["setup"](args)
+        setup.update(fields)
     out = args.out
     out.mkdir(parents=True, exist_ok=True)
     results = out / "results.jsonl"
     started = datetime.now(timezone.utc)
     with open(results, "w", encoding="utf-8") as sink:
-        header = describe_run(args, server_version, started)
+        header = describe_run(args, setup, started)
         sink.write(json.dumps({"kind": "run", **header}) + "\n")
         for scenario in args.scenarios:
             stub = Stub(scenario, out / f"truth-{scenario}.jsonl", out / f"stub-{scenario}.log")
             try:
-                for strategy in args.strategies:
-                    say(f"== {scenario}, {strategy}")
-                    for line in run_strategy(
-                        args, scenarios, scenario, strategy, stub, make_target, out
-                    ):
-                        sink.write(json.dumps(line) + "\n")
-                        sink.flush()
+                for name in args.targets:
+                    for strategy in args.strategies:
+                        say(f"== {name}: {scenario}, {strategy}")
+                        for line in run_strategy(
+                            args, scenarios, scenario, strategy, stub, makers[name], out, name
+                        ):
+                            sink.write(json.dumps(line) + "\n")
+                            sink.flush()
             finally:
                 stub.stop()
     say(f"== results: {results}")
     return 0
 
 
-def describe_run(args, server_version, started):
+def describe_run(args, setup, started):
     return {
         "results_version": RESULTS_VERSION,
         "date": started.strftime("%Y-%m-%d"),
         "commit": git_commit(),
         "machine": machine(),
-        "postgres": server_version,
+        "targets": args.targets,
+        **setup,
         "python": platform.python_version(),
         "burst": args.burst,
         "steady": args.steady,
@@ -494,9 +525,10 @@ def say(text):
 
 
 def report(args):
+    header, lines = load(args.results)
+    garmr_lines(lines)  # before --doc is read, so a refused file never reaches it
     if args.doc:
         check_doc(args.doc)
-    header, lines = load(args.results)
     previous = load(args.previous) if args.previous else None
     text, met = render(header, lines, previous)
     print(text)
@@ -524,8 +556,9 @@ def parse_args(argv):
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     commands = parser.add_subparsers(dest="command", required=True)
     measure = commands.add_parser("run")
-    measure.add_argument("--garmr", type=Path, required=True)
+    measure.add_argument("--garmr", type=Path)
     measure.add_argument("--out", type=Path, required=True)
+    measure.add_argument("--targets", default=GARMR)
     measure.add_argument("--scenarios", default=",".join(SCENARIOS))
     measure.add_argument("--strategies", default=",".join(STRATEGIES))
     measure.add_argument("--formats", default=",".join(FORMATS))
@@ -540,17 +573,20 @@ def parse_args(argv):
     pair.add_argument("second", type=Path)
     args = parser.parse_args(argv)
     if args.command == "run":
-        for name, allowed in (("scenarios", SCENARIOS), ("strategies", STRATEGIES),
-                              ("formats", tuple(FORMATS))):
+        for name, allowed in (("targets", tuple(TARGETS)), ("scenarios", SCENARIOS),
+                              ("strategies", STRATEGIES), ("formats", tuple(FORMATS))):
             chosen = [item for item in getattr(args, name).split(",") if item]
             unknown = sorted(set(chosen) - set(allowed))
-            if unknown or not chosen:
+            if unknown or not chosen or len(set(chosen)) != len(chosen):
                 parser.error(f"--{name}: choose from {', '.join(allowed)}")
             setattr(args, name, chosen)
         for name in ("burst", "steady", "concurrency", "members"):
             if getattr(args, name) < 1:
                 parser.error(f"--{name} must be at least 1")
-        if "DATABASE_URL" not in os.environ:
+        needs = {need for name in args.targets for need in TARGETS[name]["needs"]}
+        if "garmr" in needs and args.garmr is None:
+            parser.error("--garmr BIN is needed to audit garmr")
+        if "DATABASE_URL" in needs and "DATABASE_URL" not in os.environ:
             parser.error("DATABASE_URL must be set (in the environment, never argv)")
     return args
 

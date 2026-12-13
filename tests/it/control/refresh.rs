@@ -23,12 +23,18 @@ const QUICK_RETRY: Duration = Duration::from_millis(100);
 /// A cache loaded from `store`, kept current by a refresher reloading
 /// every `interval` and retrying after [`QUICK_RETRY`].
 async fn started(store: PgStore, interval: Duration) -> (Arc<ControlCache>, Refresher) {
-    let snapshot = store.load_snapshot(&catalog()).await.expect("initial load");
-    let cache = Arc::new(ControlCache::new(snapshot));
     let timing = RefreshTiming {
         interval,
         retry_first_wait: QUICK_RETRY,
+        listener_idle: NO_TIMER,
     };
+    started_with(store, timing).await
+}
+
+/// As [`started`], with every timing given.
+async fn started_with(store: PgStore, timing: RefreshTiming) -> (Arc<ControlCache>, Refresher) {
+    let snapshot = store.load_snapshot(&catalog()).await.expect("initial load");
+    let cache = Arc::new(ControlCache::new(snapshot));
     let refresher = Refresher::spawn_with_timing(store, Arc::clone(&cache), catalog(), timing);
     (cache, refresher)
 }
@@ -212,4 +218,76 @@ async fn a_failed_reload_is_retried_without_waiting_for_the_timer(pool: PgPool) 
     })
     .await;
     assert!(took.is_some(), "the failed reload was never retried");
+}
+
+/// The LISTEN session's backend, once it is a different one from `old`.
+async fn new_listener_pid(pool: &PgPool, old: i32, wait: Duration) -> Option<i32> {
+    let find = || async {
+        sqlx::query_scalar::<_, i32>(
+            "SELECT pid FROM pg_stat_activity
+             WHERE datname = current_database() AND state = 'idle'
+               AND query LIKE 'LISTEN %' AND pid <> $1
+             ORDER BY backend_start DESC LIMIT 1",
+        )
+        .bind(old)
+        .fetch_optional(pool)
+        .await
+        .expect("pg_stat_activity")
+    };
+    within(wait, || async { find().await.is_some() }).await?;
+    find().await
+}
+
+#[sqlx::test]
+async fn an_idle_listener_reconnects_reloads_and_still_hears_notices(pool: PgPool) {
+    // Arrange: no reload timer, and a listener that reconnects after 2 s
+    // without a notice (production: 5 min).
+    let idle = Duration::from_secs(2);
+    let mut conn = conn(&pool).await;
+    let alice = tenant(&mut conn, "acme", ALICE_KEY).await;
+    let timing = RefreshTiming {
+        interval: NO_TIMER,
+        retry_first_wait: QUICK_RETRY,
+        listener_idle: idle,
+    };
+    let (cache, _refresher) = started_with(PgStore::from_pool(pool.clone()), timing).await;
+    let first = listener_pid(&pool).await;
+    // Let the reloads that follow starting and subscribing finish.
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let before = cache.snapshot();
+
+    // Act: send nothing, and wait for the idle reconnect.
+    let second = new_listener_pid(&pool, first, idle * 3).await;
+
+    // Assert: a new LISTEN session, the old one gone, and a reload with no
+    // notice and no timer (the reconnect asks for one).
+    let second = second.expect("the idle listener never reconnected");
+    let old_alive = sqlx::query_scalar::<_, bool>(
+        "SELECT EXISTS (SELECT 1 FROM pg_stat_activity WHERE pid = $1)",
+    )
+    .bind(first)
+    .fetch_one(&pool)
+    .await
+    .expect("pg_stat_activity");
+    assert!(!old_alive, "the idle session was left open");
+    let reloaded = within(Duration::from_secs(1), || async {
+        !Arc::ptr_eq(&before, &cache.snapshot())
+    })
+    .await;
+    assert!(reloaded.is_some(), "the reconnect didn't reload");
+    assert!(cache.snapshot().age() < idle);
+
+    // Act: a change notice to the new session, well before its own idle
+    // reconnect.
+    admin::revoke_key(&mut conn, &ctx(), alice.key)
+        .await
+        .expect("revoke");
+
+    // Assert: heard within half a second, so by the notice, not a reconnect.
+    let took = within(Duration::from_millis(500), || async {
+        !accepts(&cache, ALICE_KEY).await
+    })
+    .await;
+    assert!(took.is_some(), "the reconnected listener missed the notice");
+    assert_eq!(listener_pid(&pool).await, second, "no reconnect in between");
 }
