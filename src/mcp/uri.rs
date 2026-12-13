@@ -13,9 +13,10 @@ pub enum UriError {
     /// The URI could not be parsed as an RFC 3986 URI.
     #[error("resource URI is unreadable or invalid")]
     Unreadable,
-    /// A dot segment (`.` or `..`, plain or percent-encoded, including with
-    /// path parameters or trailing encoded spaces) appeared in the path.
-    #[error("resource URI contains a dot segment in its path")]
+    /// A dot segment in the path (`.` or `..`, plain or percent-encoded, or
+    /// any segment made only of dots and `%20` with at least one dot, before
+    /// its first `;` or `%3B`) or a `..` piece in the query or fragment.
+    #[error("resource URI contains a dot segment")]
     DotSegment,
     /// An empty segment (`//`) appeared inside the path.
     #[error("resource URI contains an empty path segment")]
@@ -214,7 +215,7 @@ struct NormalisedUri {
 
 fn validate_and_normalise(raw: &str) -> Result<NormalisedUri, UriError> {
     let components = parse_components(raw)?;
-    check_refusals(raw, components.path)?;
+    check_refusals(raw, components.path, components.query, components.fragment)?;
 
     let has_authority = components.authority.is_some();
     let has_non_empty_authority = components.authority.as_ref().is_some_and(|auth| {
@@ -256,17 +257,25 @@ fn validate_and_normalise(raw: &str) -> Result<NormalisedUri, UriError> {
     normalise_component(&mut out, components.path, false);
     let path_end = out.len();
 
-    if let Some(query) = components.query {
+    let norm_query_range = components.query.map(|query| {
         out.push('?');
+        let start = out.len();
         normalise_component(&mut out, query, false);
-    }
-    if let Some(fragment) = components.fragment {
+        start..out.len()
+    });
+    let norm_fragment_range = components.fragment.map(|fragment| {
         out.push('#');
+        let start = out.len();
         normalise_component(&mut out, fragment, false);
-    }
+        start..out.len()
+    });
 
     let norm_path = &out[path_start..path_end];
-    check_refusals(&out, norm_path)?;
+    let norm_query = norm_query_range.as_ref().map(|range| &out[range.clone()]);
+    let norm_fragment = norm_fragment_range
+        .as_ref()
+        .map(|range| &out[range.clone()]);
+    check_refusals(&out, norm_path, norm_query, norm_fragment)?;
     let path_is_empty = norm_path.is_empty();
     let path_ends_with_slash = norm_path.ends_with('/');
 
@@ -378,7 +387,12 @@ fn parse_authority(raw: &str) -> Result<Authority<'_>, UriError> {
     })
 }
 
-fn check_refusals(full: &str, path: &str) -> Result<(), UriError> {
+fn check_refusals(
+    full: &str,
+    path: &str,
+    query: Option<&str>,
+    fragment: Option<&str>,
+) -> Result<(), UriError> {
     if has_double_encoding(full) {
         return Err(UriError::DoubleEncoding);
     }
@@ -391,7 +405,10 @@ fn check_refusals(full: &str, path: &str) -> Result<(), UriError> {
     if has_empty_segment(path) {
         return Err(UriError::EmptySegment);
     }
-    if has_dot_segment(path) {
+    if has_dot_segment(path)
+        || query.is_some_and(has_query_or_fragment_parent_dot)
+        || fragment.is_some_and(has_query_or_fragment_parent_dot)
+    {
         return Err(UriError::DotSegment);
     }
     Ok(())
@@ -456,25 +473,21 @@ fn has_dot_segment(path: &str) -> bool {
 fn is_dot_segment(segment: &str) -> bool {
     let bytes = segment.as_bytes();
     let mut i = 0;
-    let mut dots = 0u8;
-    let mut saw_trailing_space = false;
+    let mut saw_dot = false;
     while i < bytes.len() {
-        if !saw_trailing_space && bytes[i] == b'.' {
-            dots = dots.saturating_add(1);
+        if bytes[i] == b'.' {
+            saw_dot = true;
             i += 1;
-        } else if !saw_trailing_space
-            && i + 2 < bytes.len()
+        } else if i + 2 < bytes.len()
             && bytes[i] == b'%'
             && decode_hex_pair(bytes[i + 1], bytes[i + 2]) == Some(b'.')
         {
-            dots = dots.saturating_add(1);
+            saw_dot = true;
             i += 3;
-        } else if dots > 0
-            && i + 2 < bytes.len()
+        } else if i + 2 < bytes.len()
             && bytes[i] == b'%'
             && decode_hex_pair(bytes[i + 1], bytes[i + 2]) == Some(b' ')
         {
-            saw_trailing_space = true;
             i += 3;
         } else if bytes[i] == b';'
             || (i + 2 < bytes.len()
@@ -486,7 +499,33 @@ fn is_dot_segment(segment: &str) -> bool {
             return false;
         }
     }
-    dots == 1 || dots == 2
+    saw_dot
+}
+
+fn has_query_or_fragment_parent_dot(text: &str) -> bool {
+    text.split(['/', '\\', '?', '&', '=', ';'])
+        .any(is_parent_dot_piece)
+}
+
+fn is_parent_dot_piece(piece: &str) -> bool {
+    let bytes = piece.as_bytes();
+    let mut i = 0;
+    let mut dots = 0u8;
+    while i < bytes.len() {
+        if bytes[i] == b'.' {
+            dots = dots.saturating_add(1);
+            i += 1;
+        } else if i + 2 < bytes.len()
+            && bytes[i] == b'%'
+            && decode_hex_pair(bytes[i + 1], bytes[i + 2]) == Some(b'.')
+        {
+            dots = dots.saturating_add(1);
+            i += 3;
+        } else {
+            return false;
+        }
+    }
+    dots == 2
 }
 
 fn normalise_component(out: &mut String, input: &str, lowercase_ascii: bool) {

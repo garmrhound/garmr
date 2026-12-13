@@ -221,8 +221,6 @@ fn filenames_containing_dots_that_are_not_dot_segments_are_allowed() {
         "file:///docs/.hidden",
         "file:///docs/..foo",
         "file:///docs/a..b",
-        "file:///docs/...",
-        "file:///docs/a.md?rel=..#..",
     ];
 
     // Act + Assert
@@ -489,11 +487,7 @@ fn dot_segments_with_path_parameters_are_refused() {
         "file:///docs/%2E%2E%3Bx/secrets",
         "file:///docs/..;x",
     ];
-    let allowed = [
-        "file:///docs/a;v=1/b.md",
-        "file:///docs/...;v=1/b.md",
-        "file:///docs/;v=1/b.md",
-    ];
+    let allowed = ["file:///docs/a;v=1/b.md", "file:///docs/;v=1/b.md"];
 
     // Act + Assert
     for raw in refused {
@@ -737,5 +731,124 @@ fn no_error_variant_echoes_uri_input() {
         assert_eq!(err, expected, "unexpected variant for {raw}");
         assert!(!err.to_string().contains("canary"));
         assert!(!format!("{err:?}").contains("canary"));
+    }
+}
+
+// --- ADR 0009 #110 follow-up (dots + %20 path segments; `..` in query/fragment) ---
+
+#[test]
+fn path_segments_of_only_dots_and_encoded_spaces_are_refused() {
+    // Arrange
+    let refused = [
+        "file:///docs/.../secrets",
+        "file:///docs/...",
+        "file:///docs/..../secrets",
+        "file:///docs/.%20./secrets",
+        "file:///docs/..%20./secrets",
+        "file:///docs/%20./secrets",
+        "file:///docs/%20..%20/secrets",
+        "file:///docs/%2e%20%2e/secrets",
+        "file:///docs/...;v=1/b.md",
+        "file:///docs/.%20.%3Bx/secrets",
+        "file:///docs/..%20.;p=1/secrets",
+    ];
+
+    // Act + Assert
+    for raw in refused {
+        assert_eq!(
+            ResourceUri::parse(raw),
+            Err(UriError::DotSegment),
+            "expected DotSegment for {raw}"
+        );
+    }
+    assert_eq!(
+        ResourceGrant::parse("file:///docs/.../"),
+        Err(UriError::DotSegment)
+    );
+    assert_eq!(
+        ResourceGrant::parse("file:///docs/.%20./"),
+        Err(UriError::DotSegment)
+    );
+}
+
+#[test]
+fn path_segments_of_encoded_spaces_without_dots_are_allowed() {
+    // Arrange
+    let allowed = [
+        "file:///docs/%20/a.md",
+        "file:///docs/%20%20;v=1/a.md",
+        "file:///docs/a%20.md",
+    ];
+
+    // Act + Assert
+    for raw in allowed {
+        assert!(
+            ResourceUri::parse(raw).is_ok(),
+            "expected Ok for segment with no dots: {raw}"
+        );
+    }
+}
+
+#[test]
+fn parent_dot_piece_in_query_or_fragment_is_refused() {
+    // Arrange
+    let refused = [
+        "file:///docs/a.md?p=../secrets",
+        "file:///docs/a.md?p=..",
+        "file:///docs/a.md?..",
+        "file:///docs/a.md?a=1&..&b=2",
+        "file:///docs/a.md?a=1;..;b=2",
+        "file:///docs/a.md?a=b?../c",
+        "file:///docs/a.md?p=%2e%2e/secrets",
+        "file:///docs/a.md?p=.%2E",
+        "file:///docs/a.md?p=%2E%2e",
+        "file:///docs/a.md#../x",
+        "file:///docs/a.md#..",
+        "file:///docs/a.md#sec=..",
+        "file:///docs/a.md#a&..&b",
+        "file:///docs/a.md#a;..",
+        "file:///docs/a.md#%2e%2e/x",
+        "file:///docs/a.md?rel=..#..",
+    ];
+
+    // Act + Assert
+    for raw in refused {
+        assert_eq!(
+            ResourceUri::parse(raw),
+            Err(UriError::DotSegment),
+            "expected DotSegment for {raw}"
+        );
+    }
+    assert_eq!(
+        ResourceGrant::parse("file:///docs/a.md?p=../x"),
+        Err(UriError::DotSegment)
+    );
+    assert_eq!(
+        ResourceGrant::parse("file:///docs/a.md#.."),
+        Err(UriError::DotSegment)
+    );
+}
+
+#[test]
+fn non_parent_dots_in_query_or_fragment_are_allowed() {
+    // Arrange
+    let allowed = [
+        "file:///docs/a.md?q=a..b",
+        "file:///docs/a.md#v1..v2",
+        "file:///docs/a.md?page=.",
+        "file:///docs/a.md#.",
+        "file:///docs/a.md?p=file.txt",
+        "file:///docs/a.md?p=..foo",
+        "file:///docs/a.md?p=foo..",
+        "file:///docs/a.md?q=...",
+        "file:///docs/a.md#...",
+    ];
+
+    // Act + Assert
+    for raw in allowed {
+        assert!(
+            ResourceUri::parse(raw).is_ok(),
+            "expected Ok for non-parent dots in query/fragment: {raw}"
+        );
     }
 }

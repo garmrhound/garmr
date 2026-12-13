@@ -47,7 +47,19 @@ pub struct CheckReport {
     pub limits: String,
     pub providers: Vec<ProviderRow>,
     pub routes: Vec<RouteRow>,
+    #[cfg(feature = "mcp")]
+    pub mcp_servers: Vec<McpServerRow>,
     pub warnings: Vec<String>,
+}
+
+/// One declared MCP server: never its URL or credential.
+#[cfg(feature = "mcp")]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct McpServerRow {
+    pub slug: String,
+    pub trusted: bool,
+    /// Whether an upstream credential is configured (`configured` or `none`).
+    pub credential: &'static str,
 }
 
 /// One provider: never its URL or key.
@@ -93,12 +105,25 @@ pub fn check(
     let providers = Providers::from_config(loaded.upstream.as_ref(), &loaded.providers)
         .and_then(|providers| providers.with_aliases(&loaded.aliases))
         .context("cannot set up the providers")?;
+    #[cfg(feature = "mcp")]
+    let mcp_servers = crate::mcp::McpServers::from_config(&loaded.mcp_servers)
+        .context("cannot set up the MCP servers")?;
     let StoreSummary {
         mode: store,
         keys,
         notices: seed_notices,
     } = store_and_keys(&loaded, &providers, &env)?;
     let mut warnings = provider_warnings(&providers);
+    #[cfg(feature = "mcp")]
+    for server in mcp_servers.iter() {
+        if server.is_cleartext_remote() {
+            warnings.push(format!(
+                "{} uses plain http to a non-local host: MCP traffic and any credential are \
+                 sent unencrypted",
+                server.slug()
+            ));
+        }
+    }
     if location.deprecated_variable {
         warnings.push(format!(
             "{DEPRECATED_CONFIG_PATH_ENV} is deprecated: set {CONFIG_PATH_ENV} instead"
@@ -142,6 +167,8 @@ pub fn check(
         limits: crate::accept::describe(&loaded.listener_limits, loaded.body_deadline),
         providers: providers.iter().map(provider_row).collect(),
         routes: routes(&providers),
+        #[cfg(feature = "mcp")]
+        mcp_servers: mcp_servers.iter().map(mcp_server_row).collect(),
         warnings,
     })
 }
@@ -253,6 +280,19 @@ fn provider_row(provider: &Provider) -> ProviderRow {
         format: provider.format().as_str(),
         key,
         prices,
+    }
+}
+
+#[cfg(feature = "mcp")]
+fn mcp_server_row(server: &crate::mcp::McpServer) -> McpServerRow {
+    McpServerRow {
+        slug: server.slug().to_owned(),
+        trusted: server.is_trusted(),
+        credential: if server.has_credential() {
+            "configured"
+        } else {
+            "none"
+        },
     }
 }
 
@@ -397,6 +437,19 @@ impl fmt::Display for CheckReport {
                 ]
             });
             let header = ["ENDPOINT", "MODEL", "PROVIDER", "PRICES"].map(str::to_owned);
+            f.write_str(&indent(&table(&with_header(header, rows))))?;
+        }
+        #[cfg(feature = "mcp")]
+        if !self.mcp_servers.is_empty() {
+            writeln!(f, "\nmcp servers")?;
+            let rows = self.mcp_servers.iter().map(|row| {
+                [
+                    row.slug.clone(),
+                    row.trusted.to_string(),
+                    row.credential.to_owned(),
+                ]
+            });
+            let header = ["SLUG", "TRUSTED", "CREDENTIAL"].map(str::to_owned);
             f.write_str(&indent(&table(&with_header(header, rows))))?;
         }
         if !self.warnings.is_empty() {
