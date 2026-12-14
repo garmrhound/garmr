@@ -367,8 +367,6 @@ async fn run_durable(
     served
 }
 
-/// Ephemeral mode: keys, budgets and spend in memory, lost on restart.
-/// The dev identity, or a seed file loaded into memory.
 /// The `policy` callouts (5c), each with its client, called by every
 /// proxied and estimated request; their metrics series registered on the
 /// instance the gateway counts into, so each is written from the first
@@ -386,6 +384,8 @@ fn with_callouts(state: AppState, config: &Config) -> anyhow::Result<AppState> {
     Ok(state.with_callouts(callouts))
 }
 
+/// Ephemeral mode: keys, budgets and spend in memory, lost on restart.
+/// The dev identity, or a seed file loaded into memory.
 async fn run_ephemeral(config: &Config, providers: Arc<Providers>) -> anyhow::Result<()> {
     let source = EphemeralSource::from_env(|name| std::env::var(name).ok())
         .context("invalid ephemeral settings")?;

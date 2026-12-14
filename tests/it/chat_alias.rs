@@ -1577,6 +1577,75 @@ mod callouts {
         );
     }
 
+    /// [`gateway`] on ephemeral mode's real in-memory gate (the dev key, a
+    /// strict $5 daily cap), which holds an alias at its dearest target.
+    fn memory_gateway(
+        providers: Arc<Providers>,
+        check: &MockServer,
+    ) -> (axum::Router, Arc<RecordingSink>) {
+        use crate::ephemeral::DEV_KEY;
+        use garmr::{
+            control::{
+                ControlCache,
+                dev::{DevKey, EphemeralSource, dev_snapshot},
+            },
+            store::memory_store,
+        };
+        let EphemeralSource::Dev(settings) = EphemeralSource::from_env(|name: &str| {
+            (name == "GARMR_DEV_KEY").then(|| DEV_KEY.to_owned())
+        })
+        .expect("valid") else {
+            panic!("the dev identity");
+        };
+        let key = DevKey::resolve(settings.key).expect("key");
+        let snapshot = dev_snapshot(key.sha256(), settings.daily_limit, &providers.catalogs());
+        let cache = Arc::new(ControlCache::new(snapshot));
+        let (gate, _settles) = memory_store(Arc::clone(&cache), 10);
+        let url = format!("{}/check", check.uri()).parse().expect("URL");
+        let client = CalloutClient::new(url, Duration::from_millis(200), None).expect("client");
+        let entry = PolicyEntry::new("targets", OnFailure::Deny, Grants::default(), client);
+        let sink = Arc::new(RecordingSink::default());
+        let state = AppState::from_providers(cache, providers, Arc::new(gate))
+            .with_callouts(PolicyCallouts::from_entries(vec![entry]))
+            .with_usage_sink(sink.clone());
+        (build_app(state), sink)
+    }
+
+    #[tokio::test]
+    async fn an_alias_s_callout_gets_the_dearest_target_s_estimate_the_amount_held() {
+        // Arrange: OpenAI's `gpt-6-astra`, the fallback, costs more than
+        // vLLM's `qwen3`, the first target.
+        let vllm = openai_answering(completion("qwen3")).await;
+        let openai = untouched().await;
+        let check = callout(r#"{"decision":"allow"}"#).await;
+        let (app, sink) = memory_gateway(providers(&openai.uri(), &vllm.uri()), &check);
+        let request = Request::post("/v1/chat/completions")
+            .header(
+                header::AUTHORIZATION,
+                format!("Bearer {}", crate::ephemeral::DEV_KEY),
+            )
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(asking_for("chat").to_string()))
+            .unwrap();
+
+        // Act
+        let response = app.oneshot(request).await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let _ = response.into_body().collect().await.unwrap();
+
+        // Assert: a fallback can't spend more than the callout was shown.
+        let record = sink.reports().remove(0);
+        let admission = record.admission.as_ref().expect("admitted");
+        assert!(
+            admission.held > admission.estimated_cost,
+            "the fallback is dearer: {admission:?}"
+        );
+        let shown = received(&check).await[0]["cost_estimate_usd"]
+            .as_str()
+            .map(|usd| Micros::parse_usd(usd).expect("dollars"));
+        assert_eq!(shown, Some(admission.held));
+    }
+
     #[tokio::test]
     async fn a_model_named_directly_has_no_alias_or_targets() {
         // Arrange

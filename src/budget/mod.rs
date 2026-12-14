@@ -334,15 +334,22 @@ impl std::fmt::Debug for Fallback {
 }
 
 impl Admission {
-    /// The estimate in dollars, or `None` when nothing priced the model
-    /// (an unpriced ticket's `estimated_cost` is $0, never the figure).
+    /// The estimate in dollars a callout is shown, or `None` when nothing
+    /// priced the model (an unpriced ticket's `estimated_cost` is $0, never
+    /// the figure). For an alias it is the dearest target's estimate, as
+    /// the hold is, since a fallback reaches the later targets without
+    /// asking the callout again.
     #[must_use]
-    pub const fn priced_estimate(&self) -> Option<Micros> {
+    pub fn priced_estimate(&self) -> Option<Micros> {
         if self.unpriced {
-            None
-        } else {
-            Some(self.estimated_cost)
+            return None;
         }
+        Some(
+            self.fallbacks
+                .iter()
+                .map(|fallback| fallback.estimated_cost)
+                .fold(self.estimated_cost, Micros::max),
+        )
     }
 
     /// The provider the request was priced for, such as `anthropic`.

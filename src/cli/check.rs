@@ -245,8 +245,7 @@ pub fn check(
     })
 }
 
-/// Each callout accepted without authentication beyond loopback, then,
-/// while the `policy` slot isn't wired, that `serve` refuses them.
+/// Each callout accepted without authentication beyond loopback.
 fn callout_warnings(callouts: &[ExtensionConfig]) -> Vec<String> {
     callouts
         .iter()
