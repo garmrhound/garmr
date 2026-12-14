@@ -237,3 +237,153 @@ async fn budget_claims_something_claimed_is_restored_to_pre_0010_definition(pool
     .await
     .expect("claim with claim_tokens");
 }
+
+#[sqlx::test(migrations = false)]
+async fn migration_0011_cleans_tool_calls_only_rows_and_keeps_delete_trigger_enabled(pool: PgPool) {
+    // Arrange: build a 0010-era database by running migrations 0001..=0010, then
+    // seed tool_calls-only and normal rows in both `budgets` and `budget_claims`.
+    let pre_0011_migrations: [&str; 10] = [
+        include_str!("../../../migrations/0001_control_plane.sql"),
+        include_str!("../../../migrations/0002_ledger.sql"),
+        include_str!("../../../migrations/0003_providers_and_enforcement.sql"),
+        include_str!("../../../migrations/0004_admin_keys.sql"),
+        include_str!("../../../migrations/0005_gateway_heartbeats.sql"),
+        include_str!("../../../migrations/0006_budget_claims.sql"),
+        include_str!("../../../migrations/0007_request_decisions.sql"),
+        include_str!("../../../migrations/0008_settle_by_answering_provider.sql"),
+        include_str!("../../../migrations/0009_allowlist_grants.sql"),
+        include_str!("../../../migrations/0010_tool_calls_measure.sql"),
+    ];
+    for migration in pre_0011_migrations {
+        let mut tx = pool.begin().await.expect("begin migration tx");
+        sqlx::raw_sql(migration)
+            .execute(&mut *tx)
+            .await
+            .expect("apply pre-0011 migration");
+        tx.commit().await.expect("commit migration tx");
+    }
+
+    let org_id = org(&pool, "acme").await;
+    let gateway = Uuid::new_v4();
+    let subject = Uuid::new_v4();
+    sqlx::query("INSERT INTO gateway_heartbeats (gateway_id) VALUES ($1)")
+        .bind(gateway)
+        .execute(&pool)
+        .await
+        .expect("heartbeat");
+
+    let tool_calls_budget_id: Uuid = sqlx::query_scalar(
+        "INSERT INTO budgets (org_id, scope, period, limit_micros, limit_tokens,
+                              limit_tool_calls, enabled, effective_from, created_by)
+         VALUES ($1, 'org', 'monthly', NULL, NULL, 500, true, '2026-11-01T00:00:00Z', 'test')
+         RETURNING id",
+    )
+    .bind(org_id)
+    .fetch_one(&pool)
+    .await
+    .expect("insert tool_calls-only budget");
+
+    let normal_budget_id: Uuid = sqlx::query_scalar(
+        "INSERT INTO budgets (org_id, scope, period, limit_micros, limit_tokens,
+                              limit_tool_calls, enabled, effective_from, created_by)
+         VALUES ($1, 'org', 'monthly', 100000, NULL, NULL, true, '2026-11-02T00:00:00Z', 'test')
+         RETURNING id",
+    )
+    .bind(org_id)
+    .fetch_one(&pool)
+    .await
+    .expect("insert normal dollar budget");
+
+    sqlx::query(
+        "INSERT INTO budget_claims (gateway_id, subject_kind, subject_id, period,
+                                    period_start, claim_micros, claim_tokens, claim_tool_calls)
+         VALUES ($1, 'org', $2, 'daily', '2026-12-01', NULL, NULL, 10)",
+    )
+    .bind(gateway)
+    .bind(subject)
+    .execute(&pool)
+    .await
+    .expect("insert tool_calls-only claim");
+
+    sqlx::query(
+        "INSERT INTO budget_claims (gateway_id, subject_kind, subject_id, period,
+                                    period_start, claim_micros, claim_tokens, claim_tool_calls)
+         VALUES ($1, 'org', $2, 'daily', '2026-12-02', 500, NULL, NULL)",
+    )
+    .bind(gateway)
+    .bind(subject)
+    .execute(&pool)
+    .await
+    .expect("insert normal micros claim");
+
+    // Act: apply migration 0011 in one transaction, matching sqlx::migrate!.
+    let mut tx = pool.begin().await.expect("begin 0011 tx");
+    let migration_0011 = sqlx::raw_sql(include_str!(
+        "../../../migrations/0011_drop_tool_calls_measure.sql"
+    ))
+    .execute(&mut *tx)
+    .await;
+    assert!(
+        migration_0011.is_ok(),
+        "migration 0011 must succeed on a 0010-era database with tool_calls-only rows: {migration_0011:?}"
+    );
+    tx.commit().await.expect("commit 0011 tx");
+
+    // Assert: tool_calls-only rows are gone; normal rows are untouched.
+    let tool_calls_budget_exists: bool =
+        sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM budgets WHERE id = $1)")
+            .bind(tool_calls_budget_id)
+            .fetch_one(&pool)
+            .await
+            .expect("query tool_calls budget");
+    assert!(
+        !tool_calls_budget_exists,
+        "tool_calls-only budget row should have been retired by migration 0011"
+    );
+
+    let normal_budget_limit: Option<i64> =
+        sqlx::query_scalar("SELECT limit_micros FROM budgets WHERE id = $1")
+            .bind(normal_budget_id)
+            .fetch_one(&pool)
+            .await
+            .expect("normal budget row must remain untouched");
+    assert_eq!(normal_budget_limit, Some(100_000));
+
+    let tool_calls_claim_exists: bool = sqlx::query_scalar(
+        "SELECT EXISTS (
+             SELECT 1 FROM budget_claims
+             WHERE gateway_id = $1 AND subject_id = $2 AND period_start = '2026-12-01'
+         )",
+    )
+    .bind(gateway)
+    .bind(subject)
+    .fetch_one(&pool)
+    .await
+    .expect("query tool_calls claim");
+    assert!(
+        !tool_calls_claim_exists,
+        "tool_calls-only budget_claims row should have been deleted by migration 0011"
+    );
+
+    let normal_claim_micros: Option<i64> = sqlx::query_scalar(
+        "SELECT claim_micros FROM budget_claims
+         WHERE gateway_id = $1 AND subject_id = $2 AND period_start = '2026-12-02'",
+    )
+    .bind(gateway)
+    .bind(subject)
+    .fetch_one(&pool)
+    .await
+    .expect("normal budget_claims row must remain untouched");
+    assert_eq!(normal_claim_micros, Some(500));
+
+    // Assert: budgets_no_delete is re-enabled and rejects subsequent deletes with GR001.
+    let delete_attempt = sqlx::query("DELETE FROM budgets WHERE id = $1")
+        .bind(normal_budget_id)
+        .execute(&pool)
+        .await;
+    assert_eq!(
+        sqlstate(delete_attempt),
+        FORBIDDEN,
+        "budgets_no_delete must still reject DELETE on budgets with GR001"
+    );
+}
