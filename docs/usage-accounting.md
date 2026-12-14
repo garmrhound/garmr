@@ -149,7 +149,7 @@ What the hard cap no longer covers for these requests, which the Postgres path d
 - **A crash between admission and settlement.** The hold lived only in memory: the request leaves no ledger entry at all, where the Postgres path leaves a `reserve` that the hold reaper closes at its estimate. True spend can exceed what is recorded by up to the gateway's claims, per crashed gateway.
 - **A lowered budget.** Until the change reaches a gateway (its reload drops every claim), requests within claims it already holds can pass the new, lower cap by up to the sum of those claims.
 - **A gateway cut off from Postgres, or stalled for longer than its heartbeat window** (overloaded, paused, its resync starved). It stops admitting from memory once its resync is late, but requests it admitted before can still be streaming. When its heartbeat lapses the other gateways stop counting its claim and may admit up to the cap, and those requests settle on top: up to that gateway's claim over the cap, per such gateway.
-- **The outage path and the soft cap's copy.** The in-memory counters that `on_store_unavailable = "allow"` and the soft cap judge by don't include this gateway's unsettled far-zone holds until they settle.
+- **Other gateways' far-zone holds while the store is down.** The in-memory counters that `on_store_unavailable = "allow"` judges by count this gateway's own unsettled far-zone holds beside them, as the soft cap's checks and a reservation judged by memory while the store recovers do, so those holds and what the gateway admits never pass a cap together. Other gateways' open far-zone holds are not in them, as other gateways' outage spend never is.
 
 ### Failed calls
 
