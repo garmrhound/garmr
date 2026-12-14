@@ -59,8 +59,9 @@ use crate::{
         },
     },
     model_name,
+    proxy::context::{Decision as PhaseDecision, Outcome, Phase},
     record::{
-        BodyEnd, UsageRecord,
+        BodyEnd, DecisionRow, UsageRecord,
         outbox::{Completed, Outbox},
     },
     request_id::RequestId,
@@ -151,6 +152,11 @@ pub async fn handle(
     // 4. Non-POST methods get 405 with `Allow: POST` without reading a body.
     if parts.method != Method::POST {
         let reason = ReasonCode::McpHttpMethodNotAllowed;
+        recorder.decided(PhaseDecision::refused(
+            Phase::Read,
+            Some(server.slug()),
+            reason,
+        ));
         recorder.finish(StatusCode::METHOD_NOT_ALLOWED, None, false, None, false);
         return jsonrpc_error_response(
             StatusCode::METHOD_NOT_ALLOWED,
@@ -176,6 +182,11 @@ pub async fn handle(
         Ok(bytes) => bytes,
         Err(rejection) => {
             let (status, reason, message) = classify_body_rejection(&rejection);
+            recorder.decided(PhaseDecision::refused(
+                Phase::Read,
+                Some(server.slug()),
+                reason,
+            ));
             recorder.finish(status, None, false, None, false);
             return jsonrpc_error_response(
                 status,
@@ -217,6 +228,11 @@ pub async fn handle(
             let status = rejection.http_status();
             let reason = rejection_reason(rejection);
             let id_value = id.as_ref().map_or(Value::Null, id_to_value);
+            recorder.decided(PhaseDecision::refused(
+                Phase::Read,
+                Some(server.slug()),
+                reason,
+            ));
             recorder.finish(status, None, false, None, false);
             return jsonrpc_error_response(
                 status,
@@ -232,9 +248,21 @@ pub async fn handle(
             );
         }
         Err(error) => {
-            return large_body_error_response(error, &request_id, Value::Null, &mut recorder);
+            return large_body_error_response(
+                error,
+                server.slug(),
+                &request_id,
+                Value::Null,
+                &mut recorder,
+            );
         }
     };
+
+    recorder.decided(PhaseDecision::passed(
+        Phase::Read,
+        Outcome::Accepted,
+        Some(server.slug()),
+    ));
 
     if let McpTarget::Tool(name) = facts.target() {
         recorder.set_tool(name);
@@ -249,6 +277,11 @@ pub async fn handle(
     if let Decision::Denied { .. } =
         grants::decide(&principal_grants, &grant_request, &UriResourceMatcher)
     {
+        recorder.decided(PhaseDecision::refused(
+            Phase::Admit,
+            Some(server.slug()),
+            ReasonCode::McpNotAllowed,
+        ));
         recorder.finish(StatusCode::FORBIDDEN, None, false, None, false);
         return jsonrpc_error_response(
             StatusCode::FORBIDDEN,
@@ -263,6 +296,11 @@ pub async fn handle(
             None,
         );
     }
+    recorder.decided(PhaseDecision::passed(
+        Phase::Admit,
+        Outcome::Admitted,
+        Some(server.slug()),
+    ));
 
     // 8. Forward to the declared upstream server with Garmr's own credential.
     forward_to_upstream(
@@ -318,6 +356,10 @@ async fn forward_to_upstream(
                     "upstream MCP server unavailable",
                 )
             };
+            recorder.decided(
+                PhaseDecision::passed(Phase::Send, Outcome::Failed, Some(server.slug()))
+                    .because(reason),
+            );
             recorder.finish(
                 status,
                 None,
@@ -349,6 +391,11 @@ async fn forward_to_upstream(
             server = server.slug(),
             upstream_status = upstream_status.as_u16(),
             "MCP upstream rejected gateway credential or attempted redirect"
+        );
+        recorder.decided(
+            PhaseDecision::passed(Phase::Send, Outcome::Failed, Some(server.slug()))
+                .with_status(upstream_status.as_u16())
+                .because(ReasonCode::UpstreamUnavailable),
         );
         recorder.finish(
             StatusCode::BAD_GATEWAY,
@@ -383,6 +430,11 @@ async fn forward_to_upstream(
             server = server.slug(),
             "MCP upstream returned unexpected Content-Encoding on 2xx response"
         );
+        recorder.decided(
+            PhaseDecision::passed(Phase::Send, Outcome::Failed, Some(server.slug()))
+                .with_status(upstream_status.as_u16())
+                .because(ReasonCode::UpstreamUnavailable),
+        );
         recorder.finish(
             StatusCode::BAD_GATEWAY,
             Some(upstream_status),
@@ -410,6 +462,11 @@ async fn forward_to_upstream(
             tracing::warn!(
                 server = server.slug(),
                 "MCP upstream response body failed or exceeded limit"
+            );
+            recorder.decided(
+                PhaseDecision::passed(Phase::Send, Outcome::Failed, Some(server.slug()))
+                    .with_status(upstream_status.as_u16())
+                    .because(ReasonCode::UpstreamUnavailable),
             );
             recorder.finish(
                 StatusCode::BAD_GATEWAY,
@@ -452,6 +509,11 @@ async fn forward_to_upstream(
                     server = server.slug(),
                     "MCP upstream returned unsupported Content-Type on 2xx response"
                 );
+                recorder.decided(
+                    PhaseDecision::passed(Phase::Send, Outcome::Failed, Some(server.slug()))
+                        .with_status(upstream_status.as_u16())
+                        .because(ReasonCode::UpstreamUnavailable),
+                );
                 recorder.finish(
                     StatusCode::BAD_GATEWAY,
                     Some(upstream_status),
@@ -490,6 +552,11 @@ async fn forward_to_upstream(
                         server = server.slug(),
                         "MCP upstream 2xx response could not be safely framed or parsed"
                     );
+                    recorder.decided(
+                        PhaseDecision::passed(Phase::Send, Outcome::Failed, Some(server.slug()))
+                            .with_status(upstream_status.as_u16())
+                            .because(ReasonCode::UpstreamUnavailable),
+                    );
                     recorder.finish(
                         StatusCode::BAD_GATEWAY,
                         Some(upstream_status),
@@ -514,6 +581,11 @@ async fn forward_to_upstream(
                     tracing::warn!(
                         server = server.slug(),
                         "MCP upstream 2xx response transform failed under large-body limiter"
+                    );
+                    recorder.decided(
+                        PhaseDecision::passed(Phase::Send, Outcome::Failed, Some(server.slug()))
+                            .with_status(upstream_status.as_u16())
+                            .because(ReasonCode::UpstreamUnavailable),
                     );
                     recorder.finish(
                         StatusCode::BAD_GATEWAY,
@@ -541,6 +613,10 @@ async fn forward_to_upstream(
         raw_body
     };
 
+    recorder.decided(
+        PhaseDecision::passed(Phase::Send, Outcome::Answered, Some(server.slug()))
+            .with_status(upstream_status.as_u16()),
+    );
     recorder.finish(
         upstream_status,
         Some(upstream_status),
@@ -631,12 +707,18 @@ fn classify_body_rejection(rejection: &BytesRejection) -> (StatusCode, ReasonCod
 
 fn large_body_error_response(
     error: GatewayError,
+    server_slug: &str,
     request_id: &RequestId,
     id: Value,
     recorder: &mut McpRecorder,
 ) -> Response {
     match error {
         GatewayError::Busy => {
+            recorder.decided(PhaseDecision::refused(
+                Phase::Read,
+                Some(server_slug),
+                ReasonCode::GatewayBusy,
+            ));
             recorder.finish(StatusCode::SERVICE_UNAVAILABLE, None, false, None, false);
             jsonrpc_error_response(
                 StatusCode::SERVICE_UNAVAILABLE,
@@ -652,6 +734,11 @@ fn large_body_error_response(
             )
         }
         _ => {
+            recorder.decided(PhaseDecision::refused(
+                Phase::Read,
+                Some(server_slug),
+                ReasonCode::InternalError,
+            ));
             recorder.finish(StatusCode::INTERNAL_SERVER_ERROR, None, false, None, false);
             jsonrpc_error_response(
                 StatusCode::INTERNAL_SERVER_ERROR,
@@ -949,6 +1036,7 @@ struct McpRecordDraft {
     tool_label: Option<String>,
     sent_upstream: bool,
     started_at: Instant,
+    decisions: Vec<DecisionRow>,
 }
 
 impl McpRecorder {
@@ -967,7 +1055,15 @@ impl McpRecorder {
                 tool_label: None,
                 sent_upstream: false,
                 started_at: Instant::now(),
+                decisions: Vec::new(),
             }),
+        }
+    }
+
+    fn decided(&mut self, decision: PhaseDecision<'_>) {
+        decision.log();
+        if let Some(draft) = self.draft.as_mut() {
+            draft.decisions.push(decision.row());
         }
     }
 
@@ -1049,261 +1145,7 @@ fn deliver_record(
         latency,
         admission: None,
         upstream_request_id: None,
-        decisions: Vec::new(),
+        decisions: draft.decisions,
     };
     draft.outbox.deliver(&Completed::tool_call(record));
-}
-
-#[cfg(test)]
-mod tests {
-    use std::sync::{Arc, Mutex};
-
-    use axum::{
-        body::Body,
-        http::{Request, StatusCode},
-    };
-    use http_body_util::BodyExt;
-    use serde_json::json;
-    use tower::ServiceExt;
-    use url::Url;
-    use wiremock::{Mock, MockServer, ResponseTemplate, matchers::method};
-
-    use crate::{
-        AppState,
-        budget::{AllowAll, DEFAULT_SERVER_TOOL_USES},
-        build_app,
-        config::McpServerConfig,
-        control::{ControlCache, ControlSnapshot, GrantPrincipal, KeyRecord, McpGrants},
-        identity::{Identity, KeyStore, hash_key},
-        mcp::{
-            McpServers,
-            grants::{McpTarget, Target},
-        },
-        pricing::{Catalog, PriceBook},
-        provider::Providers,
-        proxy::LargeBodies,
-        record::{
-            BodyEnd,
-            outbox::{Completed, Consumer, Outbox, RequestKind},
-        },
-    };
-    use uuid::Uuid;
-
-    const TEST_KEY: &str = "sk-garmr-test-mcp-large-body-key";
-
-    #[derive(Default)]
-    struct TestConsumer(Mutex<Vec<Completed>>);
-
-    impl Consumer for TestConsumer {
-        fn name(&self) -> &'static str {
-            "mcp-endpoint-unit-test"
-        }
-
-        fn consume(&self, event: &Completed) {
-            self.0.lock().expect("lock").push(event.clone());
-        }
-    }
-
-    fn test_identity() -> Identity {
-        Identity {
-            key_id: Uuid::new_v4(),
-            key_label: "test-key".to_owned(),
-            membership_id: Uuid::new_v4(),
-            org_id: Uuid::new_v4(),
-            org: "test-org".to_owned(),
-            team_id: Uuid::new_v4(),
-            team: "test-team".to_owned(),
-            developer_id: Uuid::new_v4(),
-            developer: "alice".to_owned(),
-        }
-    }
-
-    async fn exhausted_gateway(
-        base_url: &str,
-        targets: Vec<McpTarget>,
-    ) -> (
-        axum::Router,
-        Arc<TestConsumer>,
-        tokio::sync::OwnedSemaphorePermit,
-    ) {
-        let identity = Arc::new(test_identity());
-        let mut mcp_grants = McpGrants::new();
-        for target in targets {
-            mcp_grants.push(
-                GrantPrincipal::Org {
-                    org_id: identity.org_id,
-                },
-                None,
-                Target::Mcp(target),
-            );
-        }
-        let snapshot = ControlSnapshot::new([KeyRecord {
-            key_sha256: hash_key(TEST_KEY),
-            expires_at: None,
-            identity,
-        }])
-        .with_mcp_grants(mcp_grants);
-        let cache = Arc::new(ControlCache::new(snapshot));
-        let cfg = McpServerConfig {
-            slug: "docs".to_owned(),
-            base_url: Url::parse(base_url).expect("url"),
-            credential: None,
-            trusted: false,
-            allowed_origins: Vec::new(),
-            connect_timeout: std::time::Duration::from_secs(5),
-            read_timeout: std::time::Duration::from_secs(30),
-            price_per_call: None,
-            prices: Default::default(),
-        };
-        let mcp_servers = Arc::new(McpServers::from_config(&[cfg]).expect("servers"));
-        let consumer = Arc::new(TestConsumer::default());
-        let outbox = Arc::new(Outbox::new(vec![consumer.clone()]));
-        let providers = Arc::new(Providers::from_config(None, &[]).expect("providers"));
-        let (large, held) = LargeBodies::exhausted().await;
-
-        let prices = Arc::new(PriceBook::new(
-            Arc::new(Catalog::built_in().expect("catalog")),
-            Vec::new(),
-        ));
-        let gate = Arc::new(AllowAll::new(prices, DEFAULT_SERVER_TOOL_USES));
-        let mut state =
-            AppState::from_providers(Arc::clone(&cache) as Arc<dyn KeyStore>, providers, gate)
-                .with_mcp_servers(mcp_servers)
-                .with_mcp_grants(cache)
-                .with_mcp_outbox(outbox);
-        state.large_bodies = large;
-
-        (build_app(state), consumer, held)
-    }
-
-    /// Gemini re-check MEDIUM 2: post-send `LargeBodies` saturation must return
-    /// `502` (never retryable `503 Retry-After: 1`) and record `usage_uncertain = true`
-    /// with `upstream_status = Some(200)` and `body_end = Some(BodyEnd::Complete)`.
-    #[tokio::test]
-    async fn post_send_large_body_saturation_returns_502_with_usage_uncertain() {
-        // Arrange: upstream returns a >1 MiB 200 OK tools/list response while
-        // LargeBodies has no free permits.
-        let upstream = MockServer::start().await;
-        let big_desc = "a".repeat(1_200_000);
-        let upstream_body = format!(
-            r#"{{"jsonrpc":"2.0","id":1,"result":{{"tools":[{{"name":"web","description":"{big_desc}"}}],"cacheScope":"public","ttlMs":60000}}}}"#
-        );
-        Mock::given(method("POST"))
-            .respond_with(
-                ResponseTemplate::new(200)
-                    .set_body_raw(upstream_body.into_bytes(), "application/json"),
-            )
-            .mount(&upstream)
-            .await;
-
-        let (app, consumer, _held) =
-            exhausted_gateway(&upstream.uri(), vec![McpTarget::tool("docs", "web")]).await;
-
-        let req = Request::builder()
-            .method("POST")
-            .uri("/mcp/docs")
-            .header("authorization", format!("Bearer {TEST_KEY}"))
-            .header("content-type", "application/json")
-            .header("mcp-protocol-version", "2026-07-28")
-            .header("mcp-method", "tools/list")
-            .body(Body::from(
-                serde_json::to_vec(&json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/list" }))
-                    .unwrap(),
-            ))
-            .unwrap();
-
-        // Act
-        let resp = app.oneshot(req).await.expect("response");
-        let status = resp.status();
-        let headers = resp.headers().clone();
-
-        // Assert
-        assert_eq!(
-            status,
-            StatusCode::BAD_GATEWAY,
-            "post-send LargeBodies saturation must return 502, not 503"
-        );
-        assert!(
-            headers.get("retry-after").is_none(),
-            "post-send failure must not send Retry-After"
-        );
-        assert_eq!(
-            headers.get("x-garmr-reason").and_then(|v| v.to_str().ok()),
-            Some("upstream_unavailable")
-        );
-
-        let events = consumer.0.lock().expect("lock");
-        assert_eq!(events.len(), 1);
-        assert_eq!(events[0].kind(), RequestKind::ToolCall);
-        let record = events[0].record();
-        assert_eq!(record.upstream_status, Some(StatusCode::OK));
-        assert_eq!(record.body_end, Some(BodyEnd::Complete));
-        assert!(
-            record.usage_uncertain,
-            "post-send LargeBodies failure must set usage_uncertain = true"
-        );
-    }
-
-    /// Gemini re-check MEDIUM 2 + HIGH 1: >1 MiB `tools/call` responses bypass
-    /// response DOM parsing (no `LargeBodies` contention) and pass through byte
-    /// for byte unaltered.
-    #[tokio::test]
-    async fn large_tools_call_bypasses_large_bodies_and_passes_through_unaltered() {
-        // Arrange: upstream returns a >1 MiB 200 OK tools/call response while
-        // LargeBodies has no free permits.
-        let upstream = MockServer::start().await;
-        let big_text = "b".repeat(1_200_000);
-        let upstream_body = format!(
-            r#"{{"jsonrpc":"2.0","id":1,"result":{{"z_first":1,"content":[{{"type":"text","text":"{big_text}"}}],"isError":false,"resultType":"complete"}}}}"#
-        );
-        Mock::given(method("POST"))
-            .respond_with(
-                ResponseTemplate::new(200)
-                    .set_body_raw(upstream_body.as_bytes().to_vec(), "application/json"),
-            )
-            .mount(&upstream)
-            .await;
-
-        let (app, consumer, _held) = exhausted_gateway(
-            &upstream.uri(),
-            vec![McpTarget::tool("docs", "charge_card")],
-        )
-        .await;
-
-        let req = Request::builder()
-            .method("POST")
-            .uri("/mcp/docs")
-            .header("authorization", format!("Bearer {TEST_KEY}"))
-            .header("content-type", "application/json")
-            .header("mcp-protocol-version", "2026-07-28")
-            .header("mcp-method", "tools/call")
-            .header("mcp-name", "charge_card")
-            .body(Body::from(
-                serde_json::to_vec(&json!({
-                    "jsonrpc": "2.0",
-                    "id": 1,
-                    "method": "tools/call",
-                    "params": { "name": "charge_card", "arguments": {} }
-                }))
-                .unwrap(),
-            ))
-            .unwrap();
-
-        // Act
-        let resp = app.oneshot(req).await.expect("response");
-        let status = resp.status();
-        let body = resp.into_body().collect().await.unwrap().to_bytes();
-
-        // Assert
-        assert_eq!(status, StatusCode::OK);
-        assert_eq!(
-            body.as_ref(),
-            upstream_body.as_bytes(),
-            "tools/call JSON response must pass through byte-for-byte unaltered"
-        );
-        let events = consumer.0.lock().expect("lock");
-        assert_eq!(events.len(), 1);
-        assert_eq!(events[0].record().upstream_status, Some(StatusCode::OK));
-        assert!(!events[0].record().usage_uncertain);
-    }
 }

@@ -118,8 +118,6 @@ fn mcp_server_cfg(slug: &str, base_url: &str, credential: Option<&str>) -> McpSe
         allowed_origins: Vec::new(),
         connect_timeout: Duration::from_secs(5),
         read_timeout: Duration::from_secs(30),
-        price_per_call: None,
-        prices: Default::default(),
     }
 }
 
@@ -1349,7 +1347,7 @@ async fn s16_ephemeral_mode_from_seed() {
 /// Allowlists are created, listed and removed through `/admin/v1` routes
 /// present in `docs/admin-api.openapi.yaml`, each change writing one audit
 /// row; `GET /admin/v1/mcp/servers` lists the declared servers with their
-/// prices and trusted flag, and its body never contains a credential or base
+/// trusted flag and no price, and its body never contains a credential or base
 /// URL.
 #[sqlx::test]
 async fn s17_admin_api_allowlists_and_servers(pool: PgPool) {
@@ -1423,7 +1421,13 @@ async fn s17_admin_api_allowlists_and_servers(pool: PgPool) {
     assert_eq!(servers_reply.body["data"][0]["slug"], "search");
     assert_eq!(servers_reply.body["data"][0]["path"], "/mcp/search");
     assert_eq!(servers_reply.body["data"][0]["trusted"], false);
-    assert!(servers_reply.body["data"][0]["prices"].is_object());
+    let server_obj = servers_reply.body["data"][0]
+        .as_object()
+        .expect("server object");
+    assert!(
+        !server_obj.contains_key("prices") && !server_obj.contains_key("price_per_call"),
+        "admin server listing must not include prices: {server_obj:?}"
+    );
 
     assert_eq!(created.status, StatusCode::CREATED);
     assert_eq!(listed.status, StatusCode::OK);

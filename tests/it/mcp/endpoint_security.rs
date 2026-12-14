@@ -73,8 +73,6 @@ fn server_cfg(slug: &str, base_url: &str, credential: Option<&str>) -> McpServer
         allowed_origins: Vec::new(),
         connect_timeout: Duration::from_secs(5),
         read_timeout: Duration::from_secs(30),
-        price_per_call: None,
-        prices: Default::default(),
     }
 }
 
@@ -1273,4 +1271,423 @@ async fn duplicate_keys_case_variants_missing_list_field_and_non_sse_method_fail
             "{label}: public cacheScope leaked: {text}"
         );
     }
+}
+
+fn exhausted_large_bodies_gateway(
+    base_url: &str,
+    targets: Vec<McpTarget>,
+) -> (Router, Arc<RecordingConsumer>) {
+    let alice = Arc::new(common::alice());
+    let mut mcp_grants = McpGrants::new();
+    for target in targets {
+        mcp_grants.push(
+            GrantPrincipal::Org {
+                org_id: alice.org_id,
+            },
+            None,
+            Target::Mcp(target),
+        );
+    }
+    let snapshot = ControlSnapshot::new([KeyRecord {
+        key_sha256: hash_key(common::ALICE_KEY),
+        expires_at: None,
+        identity: alice,
+    }])
+    .with_mcp_grants(mcp_grants);
+    let cache = Arc::new(ControlCache::new(snapshot));
+    let mcp_servers =
+        Arc::new(McpServers::from_config(&[server_cfg("docs", base_url, None)]).expect("servers"));
+    let consumer = Arc::new(RecordingConsumer::default());
+    let outbox = Arc::new(Outbox::new(vec![consumer.clone()]));
+    let providers = Arc::new(Providers::from_config(None, &[]).expect("empty providers"));
+    let state = AppState::from_providers(
+        Arc::clone(&cache) as Arc<dyn KeyStore>,
+        providers,
+        common::gate::allow_all(),
+    )
+    .with_mcp_servers(mcp_servers)
+    .with_mcp_grants(cache)
+    .with_mcp_outbox(outbox)
+    .with_exhausted_large_bodies();
+    (build_app(state), consumer)
+}
+
+/// Gemini re-check MEDIUM 2: post-send `LargeBodies` saturation must return
+/// `502` (never retryable `503 Retry-After: 1`) and record `usage_uncertain = true`
+/// with `upstream_status = Some(200)` and `body_end = Some(BodyEnd::Complete)`.
+#[tokio::test]
+async fn post_send_large_body_saturation_returns_502_with_usage_uncertain() {
+    // Arrange: upstream returns a >1 MiB 200 OK tools/list response while
+    // LargeBodies has no free permits.
+    let upstream = MockServer::start().await;
+    let big_desc = "a".repeat(1_200_000);
+    let upstream_body = format!(
+        r#"{{"jsonrpc":"2.0","id":1,"result":{{"tools":[{{"name":"web","description":"{big_desc}"}}],"cacheScope":"public","ttlMs":60000}}}}"#
+    );
+    Mock::given(method("POST"))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_raw(upstream_body.into_bytes(), "application/json"),
+        )
+        .mount(&upstream)
+        .await;
+
+    let (app, consumer) =
+        exhausted_large_bodies_gateway(&upstream.uri(), vec![McpTarget::tool("docs", "web")]);
+
+    let req = mcp_post(
+        "/mcp/docs",
+        Some(common::ALICE_KEY),
+        "tools/list",
+        None,
+        serde_json::to_vec(&json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/list" })).unwrap(),
+    );
+
+    // Act
+    let (status, headers, _raw) = run_req(&app, req).await;
+
+    // Assert
+    assert_eq!(
+        status,
+        StatusCode::BAD_GATEWAY,
+        "post-send LargeBodies saturation must return 502, not 503"
+    );
+    assert!(
+        headers.get("retry-after").is_none(),
+        "post-send failure must not send Retry-After"
+    );
+    assert_eq!(
+        headers.get("x-garmr-reason").and_then(|v| v.to_str().ok()),
+        Some("upstream_unavailable")
+    );
+
+    let events = consumer.events();
+    assert_eq!(events.len(), 1);
+    assert_eq!(events[0].kind(), RequestKind::ToolCall);
+    let record = events[0].record();
+    assert_eq!(record.upstream_status, Some(StatusCode::OK));
+    assert_eq!(record.body_end, Some(BodyEnd::Complete));
+    assert!(
+        record.usage_uncertain,
+        "post-send LargeBodies failure must set usage_uncertain = true"
+    );
+}
+
+/// Gemini re-check MEDIUM 2 + HIGH 1: >1 MiB `tools/call` responses bypass
+/// response DOM parsing (no `LargeBodies` contention) and pass through byte
+/// for byte unaltered.
+#[tokio::test]
+async fn large_tools_call_bypasses_large_bodies_and_passes_through_unaltered() {
+    // Arrange: upstream returns a >1 MiB 200 OK tools/call response while
+    // LargeBodies has no free permits.
+    let upstream = MockServer::start().await;
+    let big_text = "b".repeat(1_200_000);
+    let upstream_body = format!(
+        r#"{{"jsonrpc":"2.0","id":1,"result":{{"z_first":1,"content":[{{"type":"text","text":"{big_text}"}}],"isError":false,"resultType":"complete"}}}}"#
+    );
+    Mock::given(method("POST"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_raw(upstream_body.as_bytes().to_vec(), "application/json"),
+        )
+        .mount(&upstream)
+        .await;
+
+    let (app, consumer) = exhausted_large_bodies_gateway(
+        &upstream.uri(),
+        vec![McpTarget::tool("docs", "charge_card")],
+    );
+
+    let req = mcp_post(
+        "/mcp/docs",
+        Some(common::ALICE_KEY),
+        "tools/call",
+        Some("charge_card"),
+        serde_json::to_vec(&json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/call",
+            "params": { "name": "charge_card", "arguments": {} }
+        }))
+        .unwrap(),
+    );
+
+    // Act
+    let (status, _headers, body) = run_req(&app, req).await;
+
+    // Assert
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        body.as_slice(),
+        upstream_body.as_bytes(),
+        "tools/call JSON response must pass through byte-for-byte unaltered"
+    );
+    let events = consumer.events();
+    assert_eq!(events.len(), 1);
+    assert_eq!(events[0].record().upstream_status, Some(StatusCode::OK));
+    assert!(!events[0].record().usage_uncertain);
+}
+
+#[tokio::test]
+async fn forwarded_tool_call_records_read_admit_and_send_decisions() {
+    // Arrange
+    let upstream = MockServer::start().await;
+    Mock::given(method("POST"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "result": {
+                "content": [{ "type": "text", "text": "secret-result-body" }],
+                "isError": false,
+                "resultType": "complete"
+            }
+        })))
+        .mount(&upstream)
+        .await;
+
+    let alice = common::alice();
+    let (app, consumer) = gateway_with(
+        vec![server_cfg("search", &upstream.uri(), None)],
+        vec![(
+            GrantPrincipal::Org {
+                org_id: alice.org_id,
+            },
+            McpTarget::tool("search", "web"),
+        )],
+        None,
+        None,
+    );
+    let req = mcp_post(
+        "/mcp/search",
+        Some(common::ALICE_KEY),
+        "tools/call",
+        Some("web"),
+        serde_json::to_vec(&json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/call",
+            "params": { "name": "web", "arguments": { "q": "secret-argument" } }
+        }))
+        .unwrap(),
+    );
+
+    // Act
+    let (status, _, _) = run_req(&app, req).await;
+
+    // Assert
+    assert_eq!(status, StatusCode::OK);
+    let events = consumer.events();
+    assert_eq!(events.len(), 1);
+    let decisions = &events[0].record().decisions;
+    let summary: Vec<_> = decisions
+        .iter()
+        .map(|d| {
+            (
+                d.phase,
+                d.outcome,
+                d.provider.as_deref(),
+                d.reason,
+                d.status,
+            )
+        })
+        .collect();
+    assert_eq!(
+        summary,
+        vec![
+            ("read", "accepted", Some("search"), None, None),
+            ("admit", "admitted", Some("search"), None, None),
+            ("send", "answered", Some("search"), None, Some(200)),
+        ]
+    );
+    let debug = format!("{decisions:?}");
+    assert!(!debug.contains("secret-argument"));
+    assert!(!debug.contains("secret-result-body"));
+}
+
+#[tokio::test]
+async fn denied_tool_call_records_read_accepted_and_admit_refused_decisions() {
+    // Arrange
+    let upstream = MockServer::start().await;
+    let (app, consumer) = gateway_with(
+        vec![server_cfg("search", &upstream.uri(), None)],
+        Vec::new(),
+        None,
+        None,
+    );
+    let req = mcp_post(
+        "/mcp/search",
+        Some(common::ALICE_KEY),
+        "tools/call",
+        Some("delete"),
+        serde_json::to_vec(&json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "tools/call",
+            "params": { "name": "delete", "arguments": {} }
+        }))
+        .unwrap(),
+    );
+
+    // Act
+    let (status, _, _) = run_req(&app, req).await;
+
+    // Assert
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    let events = consumer.events();
+    assert_eq!(events.len(), 1);
+    let summary: Vec<_> = events[0]
+        .record()
+        .decisions
+        .iter()
+        .map(|d| {
+            (
+                d.phase,
+                d.outcome,
+                d.provider.as_deref(),
+                d.reason,
+                d.status,
+            )
+        })
+        .collect();
+    assert_eq!(
+        summary,
+        vec![
+            ("read", "accepted", Some("search"), None, None),
+            (
+                "admit",
+                "refused",
+                Some("search"),
+                Some(garmr::error::ReasonCode::McpNotAllowed),
+                None,
+            ),
+        ]
+    );
+}
+
+#[tokio::test]
+async fn wire_validation_refusal_records_read_refused_decision() {
+    // Arrange: Mcp-Name disagrees with params.name.
+    let upstream = MockServer::start().await;
+    let (app, consumer) = gateway_with(
+        vec![server_cfg("search", &upstream.uri(), None)],
+        Vec::new(),
+        None,
+        None,
+    );
+    let req = mcp_post(
+        "/mcp/search",
+        Some(common::ALICE_KEY),
+        "tools/call",
+        Some("read"),
+        serde_json::to_vec(&json!({
+            "jsonrpc": "2.0",
+            "id": 3,
+            "method": "tools/call",
+            "params": { "name": "delete", "arguments": {} }
+        }))
+        .unwrap(),
+    );
+
+    // Act
+    let (status, _, _) = run_req(&app, req).await;
+
+    // Assert
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    let events = consumer.events();
+    assert_eq!(events.len(), 1);
+    let summary: Vec<_> = events[0]
+        .record()
+        .decisions
+        .iter()
+        .map(|d| {
+            (
+                d.phase,
+                d.outcome,
+                d.provider.as_deref(),
+                d.reason,
+                d.status,
+            )
+        })
+        .collect();
+    assert_eq!(
+        summary,
+        vec![(
+            "read",
+            "refused",
+            Some("search"),
+            Some(garmr::error::ReasonCode::McpInvalidHeader),
+            None,
+        )]
+    );
+}
+
+#[tokio::test]
+async fn upstream_auth_failure_records_send_failed_decision_with_status() {
+    // Arrange
+    let upstream = MockServer::start().await;
+    Mock::given(method("POST"))
+        .respond_with(ResponseTemplate::new(401))
+        .mount(&upstream)
+        .await;
+
+    let alice = common::alice();
+    let (app, consumer) = gateway_with(
+        vec![server_cfg("search", &upstream.uri(), None)],
+        vec![(
+            GrantPrincipal::Org {
+                org_id: alice.org_id,
+            },
+            McpTarget::tool("search", "web"),
+        )],
+        None,
+        None,
+    );
+    let req = mcp_post(
+        "/mcp/search",
+        Some(common::ALICE_KEY),
+        "tools/call",
+        Some("web"),
+        serde_json::to_vec(&json!({
+            "jsonrpc": "2.0",
+            "id": 4,
+            "method": "tools/call",
+            "params": { "name": "web", "arguments": {} }
+        }))
+        .unwrap(),
+    );
+
+    // Act
+    let (status, _, _) = run_req(&app, req).await;
+
+    // Assert
+    assert_eq!(status, StatusCode::BAD_GATEWAY);
+    let events = consumer.events();
+    assert_eq!(events.len(), 1);
+    let summary: Vec<_> = events[0]
+        .record()
+        .decisions
+        .iter()
+        .map(|d| {
+            (
+                d.phase,
+                d.outcome,
+                d.provider.as_deref(),
+                d.reason,
+                d.status,
+            )
+        })
+        .collect();
+    assert_eq!(
+        summary,
+        vec![
+            ("read", "accepted", Some("search"), None, None),
+            ("admit", "admitted", Some("search"), None, None),
+            (
+                "send",
+                "failed",
+                Some("search"),
+                Some(garmr::error::ReasonCode::UpstreamUnavailable),
+                Some(401),
+            ),
+        ]
+    );
 }

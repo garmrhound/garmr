@@ -70,12 +70,22 @@ impl LargeBodies {
             GatewayError::Internal
         })
     }
+    /// Zero permits: every large body waits [`LARGE_BODY_WAIT`], then fails
+    /// with [`GatewayError::Busy`]. Intended for integration tests that
+    /// exercise saturation without racing a blocking parse.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn zero_for_test() -> Self {
+        Self {
+            permits: Arc::new(Semaphore::new(0)),
+        }
+    }
 }
 
 #[cfg(test)]
 impl LargeBodies {
     /// One permit, already taken: every large body waits, then gets a 503.
-    pub(crate) async fn exhausted() -> (Self, tokio::sync::OwnedSemaphorePermit) {
+    pub(super) async fn exhausted() -> (Self, tokio::sync::OwnedSemaphorePermit) {
         let large = Self::new(1);
         let held = Arc::clone(&large.permits)
             .acquire_owned()

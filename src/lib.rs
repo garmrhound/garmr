@@ -98,7 +98,7 @@ pub struct AppState {
     /// Control-plane cache providing active MCP allowlist grants.
     #[cfg(feature = "mcp")]
     pub(crate) mcp_grants: Option<Arc<control::ControlCache>>,
-    /// Outbox for `Completed::tool_call` events (metrics, log, money, decisions).
+    /// Outbox for `Completed::tool_call` events (metrics, log, decisions).
     #[cfg(feature = "mcp")]
     pub(crate) mcp_outbox: Arc<record::outbox::Outbox>,
 }
@@ -235,6 +235,17 @@ impl AppState {
     #[must_use]
     pub fn with_mcp_outbox(self, mcp_outbox: Arc<record::outbox::Outbox>) -> Self {
         Self { mcp_outbox, ..self }
+    }
+
+    /// Replaces the large-body semaphore with an already-exhausted pool (0 permits).
+    #[cfg(feature = "mcp")]
+    #[doc(hidden)]
+    #[must_use]
+    pub fn with_exhausted_large_bodies(self) -> Self {
+        Self {
+            large_bodies: proxy::LargeBodies::zero_for_test(),
+            ..self
+        }
     }
 }
 

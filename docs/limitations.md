@@ -52,4 +52,4 @@ These are on the roadmap or parked, not hidden:
 - **Amazon Bedrock, Google Vertex AI, Azure OpenAI and translation between the two API formats** (milestone 8).
 - **Guardrails** (milestone 10): a guardrail slot with callouts to services such as Presidio for PII redaction.
 - **Reconciliation with provider reports and chargeback exports** (milestone 13).
-- **An MCP gateway** (milestone 17). Response caching and A2A proxying are parked.
+- **An MCP gateway** (milestone 17, behind the off-by-default `mcp` feature while in progress). Today `/mcp/{slug}` checks only static org/team/key allowlist grants (refusing ungranted calls `403` `mcp_not_allowed`); IdP token authentication and agent-on-behalf-of-person delegation chains come in slice 5. Response caching and A2A proxying are parked.
