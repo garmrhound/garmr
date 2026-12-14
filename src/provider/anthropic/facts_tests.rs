@@ -420,6 +420,7 @@ fn an_odd_case_spelling_of_a_top_level_field_garmr_reads_is_refused() {
         r#"{"max_tokens":1,"MAX_TOKENS":100000}"#,
         r#"{"max_tokens":1,"Max_Tokens":100000}"#,
         r#"{"max_tokens":1,"max_toKens":100000}"#,
+        r#"{"max_tokens":1,"MAX_TOKENS":100000}"#,
         r#"{"max_tokens":1,"Tools":[{"type":"web_search_20260209"}]}"#,
         r#"{"max_tokens":1,"MCP_Servers":[]}"#,
         r#"{"max_tokens":1,"Container":"c"}"#,
@@ -459,6 +460,7 @@ fn an_odd_case_source_field_in_content_is_assumed_external() {
         r#"{"max_tokens":1,"messages":[{"role":"user","content":[{"type":"text","Type":"url"}]}]}"#,
         r#"{"max_tokens":1,"messages":[{"role":"user","content":[{"type":"document","source":{"TYPE":"base64"}}]}]}"#,
         r#"{"max_tokens":1,"messages":[{"role":"user","content":[{"type":"image","source":{"File_Id":"f"}}]}]}"#,
+        r#"{"max_tokens":1,"output_format":{"type":"json_schema","schema":{"properties":{"Type":{"type":"string"}}}}}"#,
     ];
 
     for body in bodies {
