@@ -888,6 +888,43 @@ class LiteLLMPiecesTest(unittest.TestCase):
         with_password = LiteLLMDatabase(audit.Postgres("postgres://u:pw@h/db"), "x")
         self.assertEqual(with_password.url(), f"postgres://u:pw@h/{with_password.name}")
 
+    def test_a_url_with_no_user_names_the_user_libpq_would_use(self):
+        saved = {name: os.environ.get(name) for name in ("PGPASSWORD", "PGUSER")}
+        os.environ["PGPASSWORD"], os.environ["PGUSER"] = "pw", "auditor"
+        try:
+            database = LiteLLMDatabase(audit.Postgres("postgres://127.0.0.1:5432/garmr"), "x")
+            url = database.url()
+        finally:
+            for name, value in saved.items():
+                if value is None:
+                    os.environ.pop(name, None)
+                else:
+                    os.environ[name] = value
+        self.assertEqual(url, f"postgres://auditor:pw@127.0.0.1:5432/{database.name}")
+
+    def test_two_spend_logs_naming_one_answer_leave_it_unjoined(self):
+        alice = Member("alice", "1.00")
+        rows = [
+            {"id": "msg_stub00000000000000000001", "spend": "0.25",
+             "api_key": key_token(alice.key), "status": "success"},
+            {"id": "msg_stub00000000000000000001", "spend": "0.25",
+             "api_key": key_token(alice.key), "status": "success"},
+            {"id": "msg_stub00000000000000000002", "spend": "0.5",
+             "api_key": key_token(alice.key), "status": "success"},
+        ]
+        self.assertEqual(recorded_from_rows(rows, [alice]), {
+            "req_stub00000000000000000002": Recorded(500000, [], "alice")})
+
+    def test_an_unreadable_member_spend_fails_the_run(self):
+        class Unreadable:
+            def key_spend(self, _token):
+                return "not a number"
+        target = LiteLLMTarget("litellm", Unreadable(), "http://127.0.0.1:9", Path("."),
+                               "strict", "x")
+        member = target.add_member("alice", "1.00")
+        with self.assertRaisesRegex(AuditError, "spend for alice is unreadable"):
+            target.member_spent(member)
+
     def test_the_database_is_named_per_label_and_process_with_no_hyphen(self):
         class Fake:
             admin_database = "postgres"
@@ -1037,6 +1074,30 @@ class LiteLLMStopTest(unittest.TestCase):
         self.assertEqual(status, 1)
         self.assertIn("LiteLLM exited", errors)
         self.assertEqual(orphans, [])
+
+    def test_a_litellm_gone_while_its_writer_looked_settled_fails_the_stop(self):
+        class Settled:
+            def written(self, _tokens):
+                return 0, ()
+
+        class DiesDuringTheWait:
+            pid, returncode, polls, signalled = 0, None, 0, False
+
+            def poll(self):
+                self.polls += 1
+                if self.polls > 1:
+                    self.returncode = 3
+                return self.returncode
+
+        with tempfile.TemporaryDirectory() as temp:
+            target = LiteLLMTarget("litellm", Settled(), "http://127.0.0.1:9", Path(temp),
+                                   "loose", "x", flush_wait=0, settled=0, deadline=1)
+            target.process = process = DiesDuringTheWait()
+            target.signal_group = lambda _signum: setattr(process, "signalled", True)
+            with self.assertRaisesRegex(AuditError, r"exited before it was stopped \(3\)"):
+                target.stop()
+        self.assertFalse(process.signalled)
+        self.assertIsNone(target.process)
 
     def test_a_spend_writer_that_never_settles_fails_the_run(self):
         status, errors, _ = self.run_litellm(FAKE_LITELLM_BATCH_SECONDS="0.02",
