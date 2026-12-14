@@ -144,8 +144,6 @@ struct Allowance {
 struct Limits {
     micros: Option<i64>,
     tokens: Option<i64>,
-    #[cfg(feature = "mcp")]
-    tool_calls: Option<i64>,
 }
 
 impl Limits {
@@ -157,24 +155,14 @@ impl Limits {
                     .is_some_and(|total| total <= limit)
             })
         };
-        #[cfg(feature = "mcp")]
-        let tool_calls = fits(self.tool_calls, spent.tool_calls, amount.tool_calls);
-        #[cfg(not(feature = "mcp"))]
-        let tool_calls = true;
         fits(self.micros, spent.micros, amount.micros)
             && fits(self.tokens, spent.tokens, amount.tokens)
-            && tool_calls
     }
 
     /// Whether the claim covers `held` in every measure it caps.
     fn covers(self, held: Held) -> bool {
-        #[cfg(feature = "mcp")]
-        let tool_calls = self.tool_calls.is_none_or(|limit| limit >= held.tool_calls);
-        #[cfg(not(feature = "mcp"))]
-        let tool_calls = true;
         self.micros.is_none_or(|limit| limit >= held.micros)
             && self.tokens.is_none_or(|limit| limit >= held.tokens)
-            && tool_calls
     }
 }
 
@@ -182,17 +170,10 @@ fn add(a: Held, b: Held) -> Held {
     Held {
         micros: a.micros.saturating_add(b.micros),
         tokens: a.tokens.saturating_add(b.tokens),
-        #[cfg(feature = "mcp")]
-        tool_calls: a.tool_calls.saturating_add(b.tool_calls),
     }
 }
 
 fn sub(a: Held, b: Held) -> Held {
-    #[cfg(feature = "mcp")]
-    debug_assert!(
-        a.tool_calls >= b.tool_calls,
-        "a far-zone tool_calls hold settled twice, or after its budget was forgotten"
-    );
     debug_assert!(
         a.micros >= b.micros && a.tokens >= b.tokens,
         "a far-zone hold settled twice, or after its budget was forgotten"
@@ -200,8 +181,6 @@ fn sub(a: Held, b: Held) -> Held {
     Held {
         micros: a.micros.saturating_sub(b.micros).max(0),
         tokens: a.tokens.saturating_sub(b.tokens).max(0),
-        #[cfg(feature = "mcp")]
-        tool_calls: a.tool_calls.saturating_sub(b.tool_calls).max(0),
     }
 }
 
@@ -451,8 +430,6 @@ impl FarZone {
                 let limits = Limits {
                     micros: claim.micros,
                     tokens: claim.tokens,
-                    #[cfg(feature = "mcp")]
-                    tool_calls: claim.tool_calls,
                 };
                 limits.covers(renewal.held).then_some(limits)
             }
@@ -606,20 +583,13 @@ mod tests {
     }
 
     fn usd(micros: i64) -> Held {
-        Held {
-            micros,
-            tokens: 0,
-            #[cfg(feature = "mcp")]
-            tool_calls: 0,
-        }
+        Held { micros, tokens: 0 }
     }
 
     fn claim(micros: i64) -> Claim {
         Claim {
             micros: Some(micros),
             tokens: None,
-            #[cfg(feature = "mcp")]
-            tool_calls: None,
             open: true,
         }
     }
@@ -764,8 +734,6 @@ mod tests {
             ClaimOutcome::Written(Claim {
                 micros: Some(0),
                 tokens: None,
-                #[cfg(feature = "mcp")]
-                tool_calls: None,
                 open: false,
             }),
         );
@@ -893,8 +861,6 @@ mod tests {
             ClaimOutcome::Written(Claim {
                 micros: None,
                 tokens: Some(1_000),
-                #[cfg(feature = "mcp")]
-                tool_calls: None,
                 open: true,
             }),
         ));
@@ -905,8 +871,6 @@ mod tests {
             Held {
                 micros: i64::MAX,
                 tokens: 1_000,
-                #[cfg(feature = "mcp")]
-                tool_calls: 0,
             },
         );
         let more = zone.try_admit(
@@ -914,8 +878,6 @@ mod tests {
             Held {
                 micros: 0,
                 tokens: 1,
-                #[cfg(feature = "mcp")]
-                tool_calls: 0,
             },
         );
 
@@ -1153,8 +1115,6 @@ mod tests {
             ClaimOutcome::Written(Claim {
                 micros: Some(100),
                 tokens: Some(1_000),
-                #[cfg(feature = "mcp")]
-                tool_calls: None,
                 open: true,
             }),
         ));
@@ -1165,8 +1125,6 @@ mod tests {
             Held {
                 micros: 1,
                 tokens: 1_001,
-                #[cfg(feature = "mcp")]
-                tool_calls: 0,
             },
         );
         let dollars_over = zone.try_admit(
@@ -1174,8 +1132,6 @@ mod tests {
             Held {
                 micros: 101,
                 tokens: 1,
-                #[cfg(feature = "mcp")]
-                tool_calls: 0,
             },
         );
         let both_fit = zone.try_admit(
@@ -1183,8 +1139,6 @@ mod tests {
             Held {
                 micros: 100,
                 tokens: 1_000,
-                #[cfg(feature = "mcp")]
-                tool_calls: 0,
             },
         );
 

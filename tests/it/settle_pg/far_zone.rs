@@ -23,8 +23,6 @@ fn far_claim() -> Claim {
     Claim {
         micros: Some(1_000_000_000),
         tokens: None,
-        #[cfg(feature = "mcp")]
-        tool_calls: None,
         open: true,
     }
 }
@@ -61,8 +59,6 @@ pub(super) fn far(
     let amount = Held {
         micros: admission.held.get(),
         tokens: i64::try_from(admission.held_tokens).expect("tokens"),
-        #[cfg(feature = "mcp")]
-        tool_calls: i64::try_from(admission.held_tool_calls).expect("tool_calls"),
     };
     assert!(zone.admit_request(id.as_str(), &[key], amount));
     Admission {
