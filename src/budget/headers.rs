@@ -262,6 +262,8 @@ mod tests {
         Settlement {
             amount: Micros::new(micros),
             tokens: 10,
+            #[cfg(feature = "mcp")]
+            tool_calls: 0,
             outcome: crate::budget::settle::SettleOutcome::Completed,
             flags: Vec::new(),
             override_version: None,

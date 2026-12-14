@@ -815,4 +815,70 @@ mod mcp_grants_snapshot {
         // Assert: only the single active org grant was loaded.
         assert_eq!(snapshot.mcp_grants().len(), 1);
     }
+
+    #[sqlx::test]
+    async fn a_tool_calls_budget_loads_from_postgres_into_the_org_rules(pool: PgPool) {
+        use super::{BudgetLimit, BudgetTarget, Micros, NewBudget, Period};
+
+        // Arrange: one org budget with only limit_tool_calls and one team budget
+        // combining limit_micros, limit_tokens, and limit_tool_calls.
+        let mut conn = conn(&pool).await;
+        let live = tenant(&mut conn, "acme", ALICE_KEY).await;
+        let start = OffsetDateTime::now_utc() - time::Duration::hours(1);
+        admin::create_budget(
+            &mut conn,
+            &ctx(),
+            NewBudget {
+                org_id: live.org,
+                target: BudgetTarget::Org,
+                period: Period::Daily,
+                limit: BudgetLimit::with_tool_calls(None, None, Some(250)).expect("limit"),
+                effective_from: Some(start),
+            },
+        )
+        .await
+        .expect("org tool_calls budget");
+        admin::create_budget(
+            &mut conn,
+            &ctx(),
+            NewBudget {
+                org_id: live.org,
+                target: BudgetTarget::Team(live.team),
+                period: Period::Monthly,
+                limit: BudgetLimit::with_tool_calls(
+                    Some(Micros::new(10_000_000)),
+                    Some(500_000),
+                    Some(1_000),
+                )
+                .expect("limit"),
+                effective_from: Some(start),
+            },
+        )
+        .await
+        .expect("team combined budget");
+
+        // Act
+        let snapshot = PgStore::from_pool(pool)
+            .load_snapshot(&catalog())
+            .await
+            .expect("load snapshot");
+        let now = OffsetDateTime::now_utc();
+        let alice = snapshot.lookup(&hash_key(ALICE_KEY), now).expect("alice");
+        let rules = snapshot.rules(live.org).expect("org rules");
+        let limits = rules.limits(&alice, now.to_utc());
+
+        // Assert
+        assert_eq!(limits.len(), 2);
+        assert_eq!(limits[0].scope, garmr::budget::BudgetScope::Org);
+        assert_eq!(limits[0].period, Period::Daily);
+        assert_eq!(limits[0].micros, None);
+        assert_eq!(limits[0].tokens, None);
+        assert_eq!(limits[0].tool_calls, Some(250));
+
+        assert_eq!(limits[1].scope, garmr::budget::BudgetScope::Team);
+        assert_eq!(limits[1].period, Period::Monthly);
+        assert_eq!(limits[1].micros, Some(Micros::new(10_000_000)));
+        assert_eq!(limits[1].tokens, Some(500_000));
+        assert_eq!(limits[1].tool_calls, Some(1_000));
+    }
 }

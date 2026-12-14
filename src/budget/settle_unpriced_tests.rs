@@ -31,10 +31,10 @@ fn unpriced_ticket() -> Admission {
         held_tokens: 1_016,
         model_listed: false,
         unpriced: true,
-        prices: Arc::new(PriceBook::new(
+        prices: Some(Arc::new(PriceBook::new(
             Arc::new(Catalog::built_in_named("openai").expect("catalog")),
             Vec::new(),
-        )),
+        ))),
         ..admission()
     }
 }
@@ -63,6 +63,8 @@ fn completed(model: &str, input: u64, output: u64) -> UsageRecord {
         admission: Some(unpriced_ticket()),
         upstream_request_id: Some("req_up".into()),
         decisions: Vec::new(),
+        #[cfg(feature = "mcp")]
+        tool_call_outcome: None,
     }
 }
 

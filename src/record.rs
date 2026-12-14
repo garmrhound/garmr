@@ -130,6 +130,24 @@ impl BodyReport {
     }
 }
 
+/// How a forwarded MCP `tools/call` answered, for settlement (ADR 0009
+/// section 4).
+#[cfg(feature = "mcp")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ToolCallOutcome {
+    /// `resultType: "complete"` (with `isError: false` or omitted): 1 call + price.
+    Complete,
+    /// `resultType: "complete"` with `isError: true` (the tool ran and failed): 1 call + price.
+    IsError,
+    /// `resultType: "input_required"`: 0 calls, $0, flagged `input_required`.
+    InputRequired,
+    /// A JSON-RPC protocol error from the upstream server: 0 calls, $0, flagged `upstream_error`.
+    ProtocolError,
+    /// No answer, a cut connection, or an unreadable answer after sending: 1 call + price,
+    /// flagged `usage_uncertain`.
+    LostAnswer,
+}
+
 /// What one authenticated request used.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct UsageRecord {
@@ -170,6 +188,10 @@ pub struct UsageRecord {
     pub upstream_request_id: Option<String>,
     /// Each phase's decision, in the order the phases ran.
     pub decisions: Vec<DecisionRow>,
+    /// How a counted MCP `tools/call` answered; `None` for model calls or
+    /// uncounted MCP methods.
+    #[cfg(feature = "mcp")]
+    pub tool_call_outcome: Option<ToolCallOutcome>,
 }
 
 /// Where usage records go: a log line today, budget accounting in M2.
@@ -282,6 +304,8 @@ struct Draft {
     admission: Option<Admission>,
     upstream_request_id: Option<String>,
     decisions: Vec<DecisionRow>,
+    #[cfg(feature = "mcp")]
+    tool_call_outcome: Option<ToolCallOutcome>,
 }
 
 impl UsageRecorder {
@@ -301,8 +325,20 @@ impl UsageRecorder {
                 admission: None,
                 upstream_request_id: None,
                 decisions: Vec::new(),
+                #[cfg(feature = "mcp")]
+                tool_call_outcome: None,
             }),
         }
+    }
+
+    /// Records how a forwarded MCP `tools/call` answered (ADR 0009 section 4).
+    #[cfg(feature = "mcp")]
+    #[must_use]
+    pub fn with_tool_call_outcome(mut self, outcome: ToolCallOutcome) -> Self {
+        if let Some(draft) = self.draft.as_mut() {
+            draft.tool_call_outcome = Some(outcome);
+        }
+        self
     }
 
     /// Adds one phase's decision to the record, after the ones before it.
@@ -576,6 +612,8 @@ impl Draft {
             admission: self.admission,
             upstream_request_id: self.upstream_request_id,
             decisions: self.decisions,
+            #[cfg(feature = "mcp")]
+            tool_call_outcome: self.tool_call_outcome,
         };
         (self.sink, record)
     }
@@ -688,7 +726,9 @@ mod tests {
             estimate: crate::budget::test_support::admission().estimate,
             estimated_cost: crate::money::Micros::new(7),
             model_listed: true,
-            prices: crate::budget::test_support::admission().prices,
+            prices: crate::budget::test_support::admission()
+                .prices
+                .expect("book"),
         };
         let ticket = Admission {
             fallbacks: vec![later],
@@ -824,6 +864,8 @@ mod tests {
             admission: None,
             upstream_request_id: Some("req_011CUpstream".to_string()),
             decisions: Vec::new(),
+            #[cfg(feature = "mcp")]
+            tool_call_outcome: None,
         }
     }
 

@@ -473,6 +473,8 @@ impl<'a> Kernel<'a> {
             AdmitFacts::Chat(facts) => chat::route(&self.state.providers, facts),
             // Messages always pins its provider; nothing else routes it.
             AdmitFacts::Messages(_) => None,
+            #[cfg(feature = "mcp")]
+            AdmitFacts::ToolCall(_) => None,
         };
         let Some(to) = to else {
             tracing::info!(
@@ -549,6 +551,8 @@ impl<'a> Kernel<'a> {
         let provider = routed.provider;
         let rewrite = match facts {
             AdmitFacts::Messages(_) => None,
+            #[cfg(feature = "mcp")]
+            AdmitFacts::ToolCall(_) => None,
             AdmitFacts::Chat(facts) => match ChatRewrite::for_provider(facts, provider) {
                 Ok(rewrite) => Some(match aliased {
                     Some(alias) => rewrite.with_model(alias.model),
@@ -572,6 +576,8 @@ impl<'a> Kernel<'a> {
                 AdmitFacts::Chat(facts) => ChatRewrite::for_provider(facts, target.provider)
                     .map(|rewrite| Some(rewrite.with_model(target.model))),
                 AdmitFacts::Messages(_) => Ok(None),
+                #[cfg(feature = "mcp")]
+                AdmitFacts::ToolCall(_) => Ok(None),
             };
             match rewrite {
                 Ok(rewrite) => targets.push(Target {

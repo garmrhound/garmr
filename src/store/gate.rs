@@ -52,7 +52,7 @@ use super::{
     Fault, PgStore, begin_with_timeouts,
     check::{Charge, Check, Judged, exhausted},
     claims::Held,
-    counters::{Counters, Spent, SpentBy},
+    counters::{Counters, Delta, Spent, SpentBy},
     failpoint::{Failpoint, Failpoints},
     fault, ledger,
     outage::{Counted, Health, HoldTicket, Outage, OutageHold},
@@ -179,6 +179,8 @@ impl PgBudgetGate {
         let amount = Held {
             micros: charge.micros.get(),
             tokens: charge.tokens_stored(),
+            #[cfg(feature = "mcp")]
+            tool_calls: charge.tool_calls_stored(),
         };
         if !two_zone.admit(
             request.request_id.as_str(),
@@ -417,8 +419,15 @@ impl PgBudgetGate {
         // so the next request on these counters sees it; undone once the
         // commit is known to have failed (the outage path, if taken, counts
         // it again).
-        let (micros, tokens) = (charge.micros.get(), charge.tokens_stored());
-        let hold = self.outage.count_hold(&check.counters, micros, tokens);
+        let hold = self.outage.count_hold(
+            &check.counters,
+            Delta {
+                micros: charge.micros.get(),
+                tokens: charge.tokens_stored(),
+                #[cfg(feature = "mcp")]
+                tool_calls: charge.tool_calls_stored(),
+            },
+        );
         let wait = self.timing.commit_wait_for(self.timeout);
         let answer = if let Err(injected) = self.failpoints.hit(Failpoint::AdmitCommitUnsent) {
             // The connection dies before the `COMMIT` leaves: never sent,
@@ -721,6 +730,50 @@ pub(super) fn plan(
         return Err(AdmitError::StoreUnavailable);
     };
     let team_policies = rules.policies(identity.team_id, at);
+    #[cfg(feature = "mcp")]
+    if let crate::budget::AdmitFacts::ToolCall(tool_call) = request.facts {
+        let enforcement = team_policies.enforcement;
+        let price = tool_call.price;
+        let charge = match enforcement {
+            Enforcement::Strict => Charge {
+                micros: price.unwrap_or(crate::money::Micros::ZERO),
+                tokens: 0,
+                tool_calls: 1,
+            },
+            Enforcement::Loose => Charge::NOTHING,
+        };
+        return Ok(Planned {
+            check: check_for(&rules, identity, at),
+            admission: Admission {
+                enforcement,
+                started_at: at,
+                estimate: crate::pricing::Estimate {
+                    input_tokens: 0,
+                    output_tokens: 0,
+                    web_searches: 0,
+                    web_fetches: 0,
+                },
+                estimated_cost: price.unwrap_or(crate::money::Micros::ZERO),
+                held: charge.micros,
+                held_tokens: 0,
+                held_tool_calls: charge.tool_calls,
+                model_listed: price.is_some(),
+                unpriced: price.is_none(),
+                prices: None,
+                tool_call: Some(crate::budget::ToolCallTicket {
+                    server: request.provider.to_owned(),
+                    price,
+                }),
+                over_limit: false,
+                during_outage: false,
+                far_zone: false,
+                view: BudgetView::default(),
+                fallbacks: Vec::new(),
+            },
+            charge,
+            on_outage: team_policies.on_store_unavailable,
+        });
+    }
     // No book means no price: refuse, never admit at $0. Counted in
     // `admit`, as its own reason.
     let Some(prices) = rules.prices.get(request.provider) else {
@@ -775,6 +828,8 @@ pub(super) fn plan(
         Enforcement::Strict => Charge {
             micros: dearest.micros,
             tokens: dearest.tokens,
+            #[cfg(feature = "mcp")]
+            tool_calls: 0,
         },
         Enforcement::Loose => Charge::NOTHING,
     };
@@ -787,9 +842,13 @@ pub(super) fn plan(
             estimated_cost: costed.estimated_cost(),
             held: charge.micros,
             held_tokens: charge.tokens,
+            #[cfg(feature = "mcp")]
+            held_tool_calls: 0,
             model_listed: costed.model_listed,
             unpriced: costed.unpriced,
-            prices: Arc::clone(prices),
+            prices: Some(Arc::clone(prices)),
+            #[cfg(feature = "mcp")]
+            tool_call: None,
             over_limit: false,
             during_outage: false,
             far_zone: false,
@@ -1036,6 +1095,8 @@ async fn prepare_reservation(
     let charge = Charge {
         micros: admission.held,
         tokens: admission.held_tokens,
+        #[cfg(feature = "mcp")]
+        tool_calls: admission.held_tool_calls,
     };
     failpoints.hit(Failpoint::AdmitLock)?;
     let locked = check.counters.lock(tx).await?;
@@ -1114,40 +1175,83 @@ async fn hold_and_reserve(
     let charge = Charge {
         micros: admission.held,
         tokens: admission.held_tokens,
+        #[cfg(feature = "mcp")]
+        tool_calls: admission.held_tool_calls,
     };
     let (kinds, ids, periods, starts) = counters.keys();
-    sqlx::query_scalar(
-        "WITH held AS (
-             UPDATE spend_counters
-             SET spent_micros = spent_micros + $5, spent_tokens = spent_tokens + $6
-             WHERE (subject_kind, subject_id, period, period_start) IN
-                   (SELECT * FROM unnest($1::text[], $2::uuid[], $3::text[], $4::date[]))
-         )
-         INSERT INTO ledger_entries (request_id, kind, started_at, org_id, team_id,
-             membership_id, key_id, amount_micros, tokens, requested_model, catalog_version,
-             flags, provider, enforcement)
-         VALUES ($7, 'reserve', $8, $9, $10, $11, $12, $5, $6, $13, $14, $15, $16, 'strict')
-         ON CONFLICT (request_id, kind) DO NOTHING
-         RETURNING pg_current_xact_id()::text",
-    )
-    .bind(kinds)
-    .bind(ids)
-    .bind(periods)
-    .bind(starts)
-    .bind(charge.micros.get())
-    .bind(charge.tokens_stored())
-    .bind(reserve.request_id)
-    .bind(admission.started_at.to_offset(UtcOffset::UTC))
-    .bind(identity.org_id)
-    .bind(identity.team_id)
-    .bind(identity.membership_id)
-    .bind(identity.key_id)
-    .bind(reserve.model)
-    .bind(admission.prices.catalog().version())
-    .bind(reserve.flags)
-    .bind(admission.provider())
-    .fetch_optional(&mut **tx)
-    .await
+    #[cfg(feature = "mcp")]
+    {
+        sqlx::query_scalar(
+            "WITH held AS (
+                 UPDATE spend_counters
+                 SET spent_micros = spent_micros + $5,
+                     spent_tokens = spent_tokens + $6,
+                     spent_tool_calls = spent_tool_calls + $17
+                 WHERE (subject_kind, subject_id, period, period_start) IN
+                       (SELECT * FROM unnest($1::text[], $2::uuid[], $3::text[], $4::date[]))
+             )
+             INSERT INTO ledger_entries (request_id, kind, started_at, org_id, team_id,
+                 membership_id, key_id, amount_micros, tokens, tool_calls, requested_model,
+                 catalog_version, flags, provider, enforcement)
+             VALUES ($7, 'reserve', $8, $9, $10, $11, $12, $5, $6, $17, $13, $14, $15, $16, 'strict')
+             ON CONFLICT (request_id, kind) DO NOTHING
+             RETURNING pg_current_xact_id()::text",
+        )
+        .bind(kinds)
+        .bind(ids)
+        .bind(periods)
+        .bind(starts)
+        .bind(charge.micros.get())
+        .bind(charge.tokens_stored())
+        .bind(reserve.request_id)
+        .bind(admission.started_at.to_offset(UtcOffset::UTC))
+        .bind(identity.org_id)
+        .bind(identity.team_id)
+        .bind(identity.membership_id)
+        .bind(identity.key_id)
+        .bind(reserve.model)
+        .bind(admission.catalog_version())
+        .bind(reserve.flags)
+        .bind(admission.provider())
+        .bind(charge.tool_calls_stored())
+        .fetch_optional(&mut **tx)
+        .await
+    }
+    #[cfg(not(feature = "mcp"))]
+    {
+        sqlx::query_scalar(
+            "WITH held AS (
+                 UPDATE spend_counters
+                 SET spent_micros = spent_micros + $5, spent_tokens = spent_tokens + $6
+                 WHERE (subject_kind, subject_id, period, period_start) IN
+                       (SELECT * FROM unnest($1::text[], $2::uuid[], $3::text[], $4::date[]))
+             )
+             INSERT INTO ledger_entries (request_id, kind, started_at, org_id, team_id,
+                 membership_id, key_id, amount_micros, tokens, requested_model, catalog_version,
+                 flags, provider, enforcement)
+             VALUES ($7, 'reserve', $8, $9, $10, $11, $12, $5, $6, $13, $14, $15, $16, 'strict')
+             ON CONFLICT (request_id, kind) DO NOTHING
+             RETURNING pg_current_xact_id()::text",
+        )
+        .bind(kinds)
+        .bind(ids)
+        .bind(periods)
+        .bind(starts)
+        .bind(charge.micros.get())
+        .bind(charge.tokens_stored())
+        .bind(reserve.request_id)
+        .bind(admission.started_at.to_offset(UtcOffset::UTC))
+        .bind(identity.org_id)
+        .bind(identity.team_id)
+        .bind(identity.membership_id)
+        .bind(identity.key_id)
+        .bind(reserve.model)
+        .bind(admission.catalog_version())
+        .bind(reserve.flags)
+        .bind(admission.provider())
+        .fetch_optional(&mut **tx)
+        .await
+    }
 }
 
 /// Replays a strict hold taken during an outage: its `reserve` entry,

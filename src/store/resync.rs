@@ -343,56 +343,111 @@ impl SpendResync {
         // Forgets the changes kept for the read if it fails, or if this
         // future is dropped (the task aborted) before it finishes.
         let read_guard = ReadGuard(&self.outage);
-        let read = sqlx::query_as::<_, (Uuid, String, Date, i64, i64)>(
-            "WITH beat AS (
-                 INSERT INTO gateway_heartbeats (gateway_id, live_for_ms) VALUES ($3, $4)
-                 ON CONFLICT (gateway_id) DO UPDATE
-                     SET last_seen = greatest(now(), gateway_heartbeats.last_seen),
-                         live_for_ms = EXCLUDED.live_for_ms
-             ), lapsed AS (
-                 -- Every part of the statement sees the row as it was, so
-                 -- a heartbeat past its window voids its gateway's claims
-                 -- as it comes back: others may have used that room.
-                 DELETE FROM budget_claims
-                 WHERE gateway_id = $3
-                   AND EXISTS (SELECT 1 FROM gateway_heartbeats
-                               WHERE gateway_id = $3
-                                 AND (live_for_ms IS NULL
-                                      OR last_seen < now() - live_for_ms * interval '1 millisecond'))
-             ), gone AS (
-                 DELETE FROM gateway_heartbeats
-                 WHERE last_seen < now() - interval '7 days' AND gateway_id <> $3
-             )
-             SELECT subject_id, period, period_start, spent_micros, spent_tokens
-             FROM spend_counters
-             WHERE period_start >= (SELECT min(d) FROM unnest($2::date[]) AS d)
-               AND (period, period_start) IN (SELECT * FROM unnest($1::text[], $2::date[]))",
-        )
-        .bind(&periods)
-        .bind(&dates)
-        .bind(self.gateway)
-        .bind(live_for_ms(self.interval))
-        .fetch_all(&mut *conn);
-        // A little longer than the server's own statement timeout, so the
-        // server ends the statement first and the connection stays usable;
-        // never past the resync's deadline. A connection that came right at
-        // the deadline still sends the statement: the client gives up at
-        // once, and the server may still write the heartbeat (the safe side).
-        let limit = deadline.min(Instant::now() + self.timeout() + CLIENT_MARGIN);
-        let rows = match tokio::time::timeout_at(limit.into(), read).await {
-            Ok(Ok(rows)) => rows,
-            Ok(Err(error)) => return Err(error.into()),
-            Err(_) => return Err(ResyncError::TimedOut),
+        #[cfg(feature = "mcp")]
+        let replaced = {
+            let read = sqlx::query_as::<_, (Uuid, String, Date, i64, i64, i64)>(
+                "WITH beat AS (
+                     INSERT INTO gateway_heartbeats (gateway_id, live_for_ms) VALUES ($3, $4)
+                     ON CONFLICT (gateway_id) DO UPDATE
+                         SET last_seen = greatest(now(), gateway_heartbeats.last_seen),
+                             live_for_ms = EXCLUDED.live_for_ms
+                 ), lapsed AS (
+                     -- Every part of the statement sees the row as it was, so
+                     -- a heartbeat past its window voids its gateway's claims
+                     -- as it comes back: others may have used that room.
+                     DELETE FROM budget_claims
+                     WHERE gateway_id = $3
+                       AND EXISTS (SELECT 1 FROM gateway_heartbeats
+                                   WHERE gateway_id = $3
+                                     AND (live_for_ms IS NULL
+                                          OR last_seen < now() - live_for_ms * interval '1 millisecond'))
+                 ), gone AS (
+                     DELETE FROM gateway_heartbeats
+                     WHERE last_seen < now() - interval '7 days' AND gateway_id <> $3
+                 )
+                 SELECT subject_id, period, period_start, spent_micros, spent_tokens,
+                        spent_tool_calls
+                 FROM spend_counters
+                 WHERE period_start >= (SELECT min(d) FROM unnest($2::date[]) AS d)
+                   AND (period, period_start) IN (SELECT * FROM unnest($1::text[], $2::date[]))",
+            )
+            .bind(&periods)
+            .bind(&dates)
+            .bind(self.gateway)
+            .bind(live_for_ms(self.interval))
+            .fetch_all(&mut *conn);
+            let limit = deadline.min(Instant::now() + self.timeout() + CLIENT_MARGIN);
+            let rows = match tokio::time::timeout_at(limit.into(), read).await {
+                Ok(Ok(rows)) => rows,
+                Ok(Err(error)) => return Err(error.into()),
+                Err(_) => return Err(ResyncError::TimedOut),
+            };
+            std::mem::forget(read_guard);
+            self.outage.finish_resync_read(
+                starts,
+                rows.into_iter().filter_map(
+                    |(subject, period, start, micros, tokens, tool_calls)| {
+                        let period = Period::from_stored(&period)?;
+                        Some((
+                            (subject, period, start),
+                            Spent {
+                                micros,
+                                tokens,
+                                tool_calls,
+                            },
+                        ))
+                    },
+                ),
+            )
         };
-        std::mem::forget(read_guard);
-        let replaced = self.outage.finish_resync_read(
-            starts,
-            rows.into_iter()
-                .filter_map(|(subject, period, start, micros, tokens)| {
-                    let period = Period::from_stored(&period)?;
-                    Some(((subject, period, start), Spent { micros, tokens }))
-                }),
-        );
+        #[cfg(not(feature = "mcp"))]
+        let replaced = {
+            let read = sqlx::query_as::<_, (Uuid, String, Date, i64, i64)>(
+                "WITH beat AS (
+                     INSERT INTO gateway_heartbeats (gateway_id, live_for_ms) VALUES ($3, $4)
+                     ON CONFLICT (gateway_id) DO UPDATE
+                         SET last_seen = greatest(now(), gateway_heartbeats.last_seen),
+                             live_for_ms = EXCLUDED.live_for_ms
+                 ), lapsed AS (
+                     -- Every part of the statement sees the row as it was, so
+                     -- a heartbeat past its window voids its gateway's claims
+                     -- as it comes back: others may have used that room.
+                     DELETE FROM budget_claims
+                     WHERE gateway_id = $3
+                       AND EXISTS (SELECT 1 FROM gateway_heartbeats
+                                   WHERE gateway_id = $3
+                                     AND (live_for_ms IS NULL
+                                          OR last_seen < now() - live_for_ms * interval '1 millisecond'))
+                 ), gone AS (
+                     DELETE FROM gateway_heartbeats
+                     WHERE last_seen < now() - interval '7 days' AND gateway_id <> $3
+                 )
+                 SELECT subject_id, period, period_start, spent_micros, spent_tokens
+                 FROM spend_counters
+                 WHERE period_start >= (SELECT min(d) FROM unnest($2::date[]) AS d)
+                   AND (period, period_start) IN (SELECT * FROM unnest($1::text[], $2::date[]))",
+            )
+            .bind(&periods)
+            .bind(&dates)
+            .bind(self.gateway)
+            .bind(live_for_ms(self.interval))
+            .fetch_all(&mut *conn);
+            let limit = deadline.min(Instant::now() + self.timeout() + CLIENT_MARGIN);
+            let rows = match tokio::time::timeout_at(limit.into(), read).await {
+                Ok(Ok(rows)) => rows,
+                Ok(Err(error)) => return Err(error.into()),
+                Err(_) => return Err(ResyncError::TimedOut),
+            };
+            std::mem::forget(read_guard);
+            self.outage.finish_resync_read(
+                starts,
+                rows.into_iter()
+                    .filter_map(|(subject, period, start, micros, tokens)| {
+                        let period = Period::from_stored(&period)?;
+                        Some(((subject, period, start), Spent { micros, tokens }))
+                    }),
+            )
+        };
         if replaced {
             self.forget_ended_holds(&mut conn, deadline).await;
         }
