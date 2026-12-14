@@ -1253,7 +1253,8 @@ sys.exit(1)
 
 # Bifrost as far as the target sees it: virtual keys and budgets from
 # config.json, a request refused with 402 once its key's usage reaches the
-# budget (checked before, charged after, as Bifrost documents), forwarded
+# budget (checked before, charged after, as Bifrost documents, but one
+# request per key at a time so the test is deterministic), forwarded
 # to the stub and charged its true cost (FAKE_BIFROST_TRUTH), its own
 # request ID in x-bifrost-request-id, the budgets API behind the setup
 # token, and its SQLite stores written at SIGTERM.
@@ -1271,7 +1272,8 @@ base = urllib.parse.urlsplit(config["providers"]["openai"]["network_config"]["ba
 assert config["providers"]["openai"]["keys"][0]["value"] == "env.STUB_PROVIDER_KEY"
 assert os.environ["STUB_PROVIDER_KEY"]
 keys = {k["value"]: k["id"] for k in config["governance"]["virtual_keys"]}
-budgets = {b["virtual_key_id"]: {"id": b["id"], "max": b["max_limit"], "used": 0.0}
+budgets = {b["virtual_key_id"]: {"id": b["id"], "max": b["max_limit"], "used": 0.0,
+                                  "serial": threading.Lock()}
            for b in config["governance"]["budgets"]}
 logs, lock = [], threading.Lock()
 
@@ -1305,6 +1307,12 @@ class Handler(http.server.BaseHTTPRequestHandler):
         if vk is None:
             return self.answer(401, b'{"type":"virtual_key_required"}')
         budget = budgets[vk]
+        # One request per key at a time, so the test's burst is refused
+        # whatever the threads' timing (real Bifrost checks before and
+        # charges after with nothing held between).
+        with budget["serial"]:
+            return self.forward(body, routes, vk, budget)
+    def forward(self, body, routes, vk, budget):
         with lock:
             if budget["used"] >= budget["max"]:
                 return self.answer(402, b'{"type":"budget_exceeded"}')
