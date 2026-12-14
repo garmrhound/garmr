@@ -355,3 +355,72 @@ async fn estimates_are_counted_as_estimates_never_as_requests_or_refusals() {
         "no refusal counted: {text}"
     );
 }
+
+#[cfg(feature = "mcp")]
+#[tokio::test]
+async fn a_tool_calls_only_member_budget_is_omitted_from_estimate() {
+    // Arrange: an ephemeral gateway seeded with a tool-calls-only member budget.
+    let secret = "sk-garmr-tool-calls-only-estimate-alice";
+    let source = format!(
+        r#"
+[[orgs]]
+slug = "acme"
+name = "Acme"
+
+[[teams]]
+org = "acme"
+slug = "payments"
+name = "Payments"
+
+[[members]]
+org = "acme"
+slug = "alice"
+display_name = "Alice"
+
+[[memberships]]
+org = "acme"
+team = "payments"
+member = "alice"
+
+[[keys]]
+org = "acme"
+team = "payments"
+member = "alice"
+label = "laptop"
+key_sha256 = "{hash}"
+
+[[budgets]]
+org = "acme"
+scope = "member"
+team = "payments"
+member = "alice"
+period = "daily"
+limit_tool_calls = 50
+"#,
+        hash = hex::encode(garmr::identity::hash_key(secret)),
+    );
+    let seed = garmr::admin::seed::Seed::parse(&source).expect("parse seed");
+    let providers = providers("http://127.0.0.1:9", "http://127.0.0.1:9");
+    let snapshot = seed
+        .snapshot(&providers.catalogs(), time::UtcDateTime::now())
+        .expect("snapshot");
+    let cache = Arc::new(ControlCache::new(snapshot));
+    let (gate, sink) = memory_store(cache.clone(), 10);
+    let state = AppState::from_providers(cache, providers, Arc::new(gate))
+        .with_usage_sink(Arc::new(Outbox::gateway(None, Arc::new(sink))));
+    let app = build_app(state);
+    let req = Request::post("/garmr/v1/estimate/messages")
+        .header("x-api-key", secret)
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from(messages_body().to_string()))
+        .unwrap();
+
+    // Act
+    let (status, body) = send(&app, req).await;
+
+    // Assert: admitted with no all-null ghost entry in budgets.
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["admitted"], true);
+    assert_eq!(body["budgets"], json!([]));
+    assert_eq!(body["tightest"], json!({"usd": null, "tokens": null}));
+}
