@@ -110,7 +110,7 @@ Engineering should settle these with MCP in mind while building them, so milesto
   - The **completed event** carries a request kind, so the ledger, metrics and logs consumers handle `tool_call` without a new event type.
   - The **settlement guarantee** must not assume the held amount is tokens or dollars: a held call count settles, expires and is reaped like any hold.
   - **Decision records** name the allowlist entry that allowed or refused a call.
-- **5b, policies.** Counters are keyed by measure, and `tool_calls` is one more measure, with no schema change beyond a value. Rate limit keys take a server or tool as well as a model.
+- **5b, policies.** `tool_calls` is one more measure, held as a column beside dollars and tokens on the same counter, budget and claim rows (decided 2026-12-14 in the milestone 17 plan's slice 3: a measure in the counter key would multiply the rows a strict admission locks). Rate limit keys take a server or tool as well as a model.
 - **5c, callouts.** `garmr-callout/v1`'s request projection has a request kind field from the start, and a capability `read_tool_arguments` beside `read_prompt`, so milestone 10's guardrails can see a tool call's arguments without a `v2`.
 - **6a, identity.**
   - Token validation takes the **expected audience per protected resource**, not one audience per gateway.
