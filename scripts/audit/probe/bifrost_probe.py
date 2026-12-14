@@ -160,15 +160,15 @@ def main():
         conn.request("POST", path, body=json.dumps(body),
                      headers={**headers, "content-type": "application/json"})
         resp = conn.getresponse()
-        data = resp.read()
+        answer = resp.read()
         conn.close()
         rid = resp.getheader("x-bifrost-request-id")
-        print("REQ", label, resp.status, rid, data[:600].decode(errors="replace"), flush=True)
+        print("REQ", label, resp.status, rid, answer[:200].decode(errors="replace"), flush=True)
         ids.append(rid)
     print("IDS", ids, flush=True)
     setup = {"X-Bifrost-Setup-Token": SETUP}
     start = time.time()
-    while time.time() - start < 150:
+    while time.time() - start < 25:
         status, body = call("GET", "/api/governance/budgets", headers=setup)
         print("T+%.0fs" % (time.time() - start), flush=True)
         if b'"current_usage":0,' not in body and b'"current_usage":0}' not in body and time.time() - start > 15:
