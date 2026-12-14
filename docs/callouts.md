@@ -91,6 +91,8 @@ The fixtures name each case: `answer-ok-*` are valid, `answer-deny-bad-reason-*`
 - `timeout_ms` is required, from 5 to 1,000. There is no default. A callout's time adds to every request's latency: a hard-cap request with a 50 ms callout can't meet a 50 ms p99 overhead.
 - Garmr never sends a request body over 1 MiB. Its size is in the client's hands (the message text), so it is never a failure that `on_failure = "skip"` could wave through: the client's request is refused, `413`, reason `callout_request_too_large`, not retryable. Garmr reads at most 16 KiB of the answer.
 - A callout can't change the estimate, the hold, the settlement or the record. A denial comes before the budgets, so nothing is held.
+- An entry with `on_failure = "skip"` that fails lets the request on, and its ledger entry is flagged `callout_skipped`.
+- On `POST /garmr/v1/estimate/*` the entries are called as for the real request, with `"estimate": true`. A denial is part of the answer: `admitted: false`, a `refusal` with reason `callout_denied`, the entry's `callout` and the callout's `callout_reason`, and no estimate, since nothing reached the budgets. A failure under `deny`, or a request body over 1 MiB, gets the same error the real request would.
 
 ## Signing and TLS
 

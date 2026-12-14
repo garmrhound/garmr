@@ -174,6 +174,8 @@ For example, a free Ollama request: `{"reasoning_tokens": 0, "audio_input_tokens
 
 Prices come from the ticket's price book. Each org has one book per provider (`pricing::PriceBooks`, in `OrgRules`): that provider's base catalog with the org's overrides for that provider only. Admission takes the book of the provider the request goes to (`AdmitRequest::provider`; `/v1/messages` always goes to `anthropic`, and is a 404 holding nothing when there is none) and the ticket keeps it, so settlement prices with the same book. `main` takes each provider's base prices from the registry (`Providers::catalogs`): Anthropic's built-in catalog, a built-in catalog named by `catalog = "…"` (kept under the provider's own slug), or a self-hosted provider's configured rates. A provider with none of these has no book and is refused whatever `on_unpriced_model` says (`AdmitError::NoPriceBook`, rendered as `GatewayError::ProviderNotPriced`: a 403 with the same message as an unpriced model, but reason `provider_not_priced`, which is also its refusal metric label), and nothing is held: a missing book never means $0.
 
+A request admitted after a `policy` callout failed under `on_failure = "skip"` ([callouts](callouts.md)) settles as the table says, flagged `callout_skipped`; the flag comes from the request's own decision records, so it can't disagree with them.
+
 While Postgres is down, settlements go to the outage buffer instead, flagged `during_outage`, and are replayed in order once it is back (see [operations](operations.md#budget-store-outages)). The same table decides what each counts.
 
 ## Remaining budget in headers
