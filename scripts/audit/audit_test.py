@@ -156,6 +156,41 @@ class RetryTest(unittest.TestCase):
         answer = send_like_an_sdk(client, None, "chat", b"{}")
         self.assertEqual((answer.status, answer.refused, client.sent), (503, True, 1))
 
+    def test_a_503_without_x_should_retry_is_retried_as_the_sdks_do(self):
+        client = ScriptedClient([Reply(503, {"retry-after": "0"}), reply(200)])
+        answer = send_like_an_sdk(client, None, "chat", b"{}")
+        self.assertEqual((answer.status, answer.busy, client.sent), (200, 1, 2))
+
+    def test_a_503_with_x_should_retry_false_is_not_retried(self):
+        client = ScriptedClient([Reply(503, {"x-should-retry": "false"}), reply(200)])
+        answer = send_like_an_sdk(client, None, "chat", b"{}")
+        self.assertEqual((answer.status, answer.busy, client.sent), (503, 0, 1))
+
+    def test_without_the_header_408_409_429_and_5xx_are_retried_and_other_4xx_not(self):
+        for status, retried in ((408, True), (409, True), (429, True), (500, True),
+                                (502, True), (504, True), (400, False), (401, False),
+                                (404, False), (422, False)):
+            client = ScriptedClient([Reply(status, {"retry-after": "0"}), reply(200)])
+            answer = send_like_an_sdk(client, None, "chat", b"{}")
+            self.assertEqual(client.sent, 2 if retried else 1, status)
+            self.assertEqual(answer.busy, 1 if retried else 0, status)
+
+    def test_x_should_retry_true_is_honoured_on_any_status(self):
+        client = ScriptedClient([Reply(400, {"x-should-retry": "true", "retry-after": "0"}),
+                                 reply(200)])
+        answer = send_like_an_sdk(client, None, "chat", b"{}")
+        self.assertEqual((answer.status, client.sent), (200, 2))
+
+    def test_a_refusal_is_never_retried_even_as_a_429_without_the_header(self):
+        client = ScriptedClient([Reply(429, {"retry-after": "0"}, refused=True), reply(200)])
+        answer = send_like_an_sdk(client, None, "chat", b"{}")
+        self.assertEqual((answer.status, answer.refused, client.sent), (429, True, 1))
+
+    def test_retries_stop_at_five_attempts(self):
+        client = ScriptedClient([Reply(500, {"retry-after": "0"}) for _ in range(6)])
+        answer = send_like_an_sdk(client, None, "chat", b"{}")
+        self.assertEqual((answer.status, answer.busy, client.sent), (500, 4, 5))
+
 
 class FakeTarget(http.server.ThreadingHTTPServer):
     """A gateway that replaces the provider's request-ID header with its own
