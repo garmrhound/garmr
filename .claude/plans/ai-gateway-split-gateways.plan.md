@@ -59,7 +59,7 @@ Each task is its own pull request, tested first (RED, then GREEN), with its acce
 - Two binaries (ADR 0009, Alternatives considered).
 - Moving the model gateway's tables out of the core set: it needs edits to merged migrations.
 - Any budget, price or ledger change for MCP (ADR 0009 section 4).
-- The crate split (milestone 18). This plan's layering is what makes it cheap later.
+- A crate split: dropped with milestone 18 (the board, 2026-12-14). The layout test in task 4 holds the layering instead.
 
 ## Kill rules
 
