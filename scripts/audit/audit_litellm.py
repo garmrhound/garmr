@@ -52,6 +52,7 @@ Garmr's ledger keeps money (`usd_text_micros`).
 audit.py imports it (see the note there on sys.path).
 """
 
+import getpass
 import hashlib
 import http.client
 import json
@@ -256,17 +257,27 @@ def recorded_from_rows(rows, members):
     `spend` as text, `api_key` the key's hash, `status`). A row whose ID
     isn't one stub answer's, or whose spend isn't readable, is left out,
     so its request counts as unjoined rather than joined to the wrong
-    truth line; one whose key isn't a member's is charged to nobody."""
+    truth line; one whose key isn't a member's is charged to nobody; and an
+    answer two rows name is left out, as the client leaves an answer named
+    twice unjoined."""
     slugs = {key_token(member.key): member.slug for member in members}
-    found = {}
+    found, seen = {}, set()
     for row in rows:
         match = STUB_ANSWER_ID.fullmatch(str(row.get("id") or ""))
+        if match is None:
+            continue
+        stub_id = f"req_stub{match.group(1)}"
+        if stub_id in seen:
+            # Two logs naming one answer: neither is trusted as its charge.
+            found.pop(stub_id, None)
+            continue
+        seen.add(stub_id)
         micros = usd_text_micros(row.get("spend"))
-        if match is None or micros is None:
+        if micros is None:
             continue
         status = row.get("status")
         flags = [] if status in (None, "", "success") else [f"status_{status}"]
-        found[f"req_stub{match.group(1)}"] = Recorded(micros, flags, slugs.get(row.get("api_key")))
+        found[stub_id] = Recorded(micros, flags, slugs.get(row.get("api_key")))
     return found
 
 
@@ -303,7 +314,9 @@ class LiteLLMDatabase:
         parts = urllib.parse.urlsplit(url)
         password = urllib.parse.quote(self.postgres.password, safe="")
         host = parts.netloc.rpartition("@")[2]
-        user = parts.netloc.rpartition("@")[0]
+        # No user in the URL: the one libpq would use, which Prisma doesn't.
+        user = parts.netloc.rpartition("@")[0] or urllib.parse.quote(
+            os.environ.get("PGUSER") or getpass.getuser(), safe="")
         return urllib.parse.urlunsplit(parts._replace(netloc=f"{user}:{password}@{host}"))
 
     def written(self, tokens):
@@ -430,6 +443,11 @@ class LiteLLMTarget(Target):
             raise AuditError(f"LiteLLM exited early ({status}); {self.log} ends:\n"
                              f"{log_tail(self.log)}")
         self.wait_for_spend_writer()
+        if self.process.poll() is not None:
+            # Gone while the writer looked settled: what it wrote is partial.
+            status, self.process = self.process.returncode, None
+            raise AuditError(f"LiteLLM exited before it was stopped ({status}); "
+                             f"{self.log} ends:\n{log_tail(self.log)}")
         self.signal_group(signal.SIGTERM)
         try:
             self.process.wait(timeout=SHUTDOWN_SECONDS)

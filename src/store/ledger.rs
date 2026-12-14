@@ -409,12 +409,7 @@ async fn insert_own_reserve(
     .bind(identity.membership_id)
     .bind(identity.key_id)
     .bind(record.model.as_deref())
-    .bind(
-        admission
-            .prices
-            .as_deref()
-            .map_or("", |prices| prices.catalog().version()),
-    )
+    .bind(admission.prices.catalog().version())
     .bind(admission.provider())
     .bind(&reserve.flags)
     .bind(reserve.micros)
@@ -465,12 +460,7 @@ async fn insert_settle(
     .bind(settlement.amount.get().min(LEDGER_MAX))
     .bind(capped(settlement.tokens))
     .bind(record.model.as_deref())
-    .bind(
-        admission
-            .prices
-            .as_deref()
-            .map_or("", |prices| prices.catalog().version()),
-    )
+    .bind(admission.prices.catalog().version())
     .bind(admission.provider())
     .bind(admission.enforcement.as_str())
     .bind(settlement.override_version)
@@ -545,7 +535,6 @@ mod tests {
             admission: Some(admission()),
             upstream_request_id: None,
             decisions: Vec::new(),
-            tool_call_outcome: None,
         };
 
         // Act
