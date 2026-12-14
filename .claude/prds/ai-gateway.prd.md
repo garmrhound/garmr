@@ -240,6 +240,7 @@ Redesigned 2026-11-15. The core is a small request kernel. Budgets, pricing, rat
 ### Budgets
 - Budgets in **dollars and/or tokens**, per developer and per team. A request must fit within both its developer's budget and its team's budget.
 - Each budget resets on its own period: daily, weekly or monthly.
+- **A member's own budget overrides the team's per-member default one measure at a time** (the board, 2026-12-14, decision `board-20261214-member-budget-per-measure`). For each period, a measure the member's budget sets (dollars or tokens) replaces the team default's; a measure it leaves unset still comes from `team_default_member`. So a $50/day team default and a member's 20M tokens/day budget cap that member at both. Until 2026-12-14 the member budget replaced the default whole, silently dropping its dollar cap; the change tightens limits for anyone who relied on that, and the release notes say so.
 - The action taken when a budget is exceeded is **configurable**:
   - block the request (default);
   - alert, which allows the request and flags it `over_limit`; from milestone 9 it also emits the 100% notification event, once per period (see Visibility; not to be confused with the soft-cap strategy);
@@ -453,7 +454,7 @@ The board asked for everything through milestone 17 as fast as quality allows (2
 
 Open items when this session ended. Start the next session here.
 
-- **A member budget replaces the team default whole (2026-12-14).** Dan raised it for tool-call budgets (#136), which the board's decision of 14 December removed, but the rule is 5a's and still holds for tokens: a member's tokens-only budget for a period replaces the team-default member budget for that period whole, so its dollar cap silently stops applying to that member. Product's leaning: replace per measure (a member budget overrides the team default only on the measures it sets). Decide when 5b's plan next changes, with Dan's estimate; until then `docs/usage-accounting.md` should say it plainly.
+- [x] **A member budget replaces the team default whole (2026-12-14): decided the same night, per measure** (the board, decision `board-20261214-member-budget-per-measure`). The rule is now in Budgets; Dan builds it in `OrgRules::limits` with the docs and a changelog line saying it tightens limits.
 
 - **Callouts and long prompts, and callouts on a mesh (2026-12-14).** 5c (#119) refuses a request whose callout body would pass 1 MiB (413 `callout_request_too_large`), and refuses `http://` for a `policy` callout beyond loopback. Both are accepted as built (decision engineering-20261213-callout-answer-rules), because the alternatives let a request switch a policy off by padding, or let an allow be forged on the wire. The costs: a long-context request under a `read_prompt` callout can't pass, and a policy service reached over plain HTTP inside a service mesh that provides mTLS can't be used. Look again at the first user report of either: a configurable cap per entry, and an explicit opt-in for cleartext that `garmr check` warns on.
 - **Anthropic's usage API is legacy (2026-12-14).** Its Usage and Cost API page says "For new integrations, use the Usage and Cost Analytics API", and its cost report leaves out Priority Tier. Milestone 13's task 1 picks the API from the page on the day (the m13 plan).
