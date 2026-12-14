@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """The gateway audit, part one (docs/audit.md): stdlib only, Python 3.11+.
 
-    audit.py run --out DIR [--targets garmr,litellm] [--garmr BIN] [--litellm BIN]
+    audit.py run --out DIR [--targets garmr,litellm,bifrost] [--garmr BIN] [--litellm BIN]
+                 [--docker BIN]
         [--scenarios cache-heavy,...]
         [--strategies strict,loose] [--formats messages,chat] [--burst 200]
         [--steady 1000] [--concurrency 16] [--members 10]
@@ -27,8 +28,10 @@ named in TARGETS: `garmr`, GarmrTarget, which needs `--garmr` and
 DATABASE_URL, from the environment and never argv, naming a Postgres
 whose user may create databases (each scenario and strategy gets a
 throwaway one); and `litellm`, LiteLLMTarget (audit_litellm.py), which
-needs `--litellm VENV/bin/litellm` and the same DATABASE_URL. Part Two
-adds the other gateways there. Every measurement
+needs `--litellm VENV/bin/litellm` and the same DATABASE_URL; and
+`bifrost`, BifrostTarget (audit_bifrost.py), which needs Docker (on PATH,
+or `--docker`) to run its pinned image. Part Two adds the other gateways
+there. Every measurement
 line names its target; `report` tables Garmr's alone (Part Two's
 cross-gateway tables come with its runs), and `compare` pairs lines of the
 same target only.
@@ -80,6 +83,12 @@ from audit_report import (  # noqa: E402
     render,
     write_doc,
 )
+from audit_bifrost import (  # noqa: E402
+    BIFROST_IMAGE,
+    BIFROST_VERSION,
+    BifrostTarget,
+)
+from audit_bifrost import MODES as BIFROST_MODES  # noqa: E402
 from audit_litellm import (  # noqa: E402
     LITELLM_VERSION,
     MODES,
@@ -462,6 +471,18 @@ def litellm_target(args):
     }
 
 
+def bifrost_target(args):
+    """Bifrost's factory (audit_bifrost.py): its pinned image through
+    `docker` (on PATH, or --docker), a fresh container per scenario and
+    strategy, and its version, image and mode in the run's header."""
+
+    def make(stub, work, strategy, label):
+        return BifrostTarget(args.docker, stub.url, work, strategy, label)
+
+    return make, {"bifrost": BIFROST_VERSION, "bifrost_image": BIFROST_IMAGE,
+                  "bifrost_modes": dict(BIFROST_MODES)}
+
+
 # The targets `--targets` can name: each a setup taking the parsed arguments
 # and returning (make_target, header fields), where `make_target(stub,
 # work_dir, strategy, label)` builds a fresh Target for one scenario and
@@ -470,6 +491,7 @@ def litellm_target(args):
 TARGETS = {
     GARMR: {"setup": garmr_target, "needs": ("garmr", "DATABASE_URL")},
     "litellm": {"setup": litellm_target, "needs": ("litellm", "DATABASE_URL")},
+    "bifrost": {"setup": bifrost_target, "needs": ("docker",)},
 }
 
 
@@ -600,6 +622,7 @@ def parse_args(argv):
     measure = commands.add_parser("run")
     measure.add_argument("--garmr", type=Path)
     measure.add_argument("--litellm", type=Path)
+    measure.add_argument("--docker", type=Path)
     measure.add_argument("--out", type=Path, required=True)
     measure.add_argument("--targets", default=GARMR)
     measure.add_argument("--scenarios", default=",".join(SCENARIOS))
@@ -631,6 +654,11 @@ def parse_args(argv):
             parser.error("--garmr BIN is needed to audit garmr")
         if "litellm" in needs and args.litellm is None:
             parser.error("--litellm BIN (VENV/bin/litellm) is needed to audit litellm")
+        if "docker" in needs and args.docker is None:
+            found = shutil.which("docker")
+            if found is None:
+                parser.error("docker is needed to audit bifrost (on PATH, or --docker BIN)")
+            args.docker = Path(found)
         if "DATABASE_URL" in needs and "DATABASE_URL" not in os.environ:
             parser.error("DATABASE_URL must be set (in the environment, never argv)")
     return args

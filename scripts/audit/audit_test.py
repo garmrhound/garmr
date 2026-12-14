@@ -38,6 +38,18 @@ sys.path.insert(0, str(HERE))
 import audit  # noqa: E402
 from audit import calibration_body, calibration_measure, send_like_an_sdk, tally  # noqa: E402
 from audit_report import DOC_END, DOC_START, AuditError, compare_lines, load, render  # noqa: E402
+from audit_bifrost import (  # noqa: E402
+    BIFROST_IMAGE,
+    BIFROST_REFUSAL_STATUSES,
+    BifrostClient,
+    BifrostMember,
+    BifrostTarget,
+    bifrost_config,
+    read_sqlite,
+)
+from audit_bifrost import MODES as BIFROST_MODES  # noqa: E402
+from audit_bifrost import pricing_overrides as bifrost_pricing_overrides  # noqa: E402
+from audit_bifrost import recorded_from_logs as bifrost_recorded  # noqa: E402
 from audit_litellm import (  # noqa: E402
     LITELLM_REFUSAL_STATUSES,
     LITELLM_VERSION,
@@ -53,6 +65,7 @@ from audit_litellm import (  # noqa: E402
     litellm_model,
     model_info,
     model_list,
+    per_token,
 )
 from audit_targets import (  # noqa: E402
     FORMATS,
@@ -440,7 +453,8 @@ class TargetsArgumentTest(unittest.TestCase):
         self.assertIn("--garmr BIN is needed to audit garmr", self.parse())
 
     def test_an_unknown_target_is_refused(self):
-        self.assertIn("--targets: choose from garmr, litellm", self.parse("--targets", "bifrost"))
+        self.assertIn("--targets: choose from garmr, litellm, bifrost",
+                      self.parse("--targets", "agentgateway"))
 
     def test_litellm_needs_its_binary(self):
         self.assertIn("--litellm BIN (VENV/bin/litellm) is needed to audit litellm",
@@ -1020,6 +1034,164 @@ class LiteLLMStopTest(unittest.TestCase):
                                              FAKE_LITELLM_CHURN="1")
         self.assertEqual(status, 1)
         self.assertIn("still being written after 5 s", errors)
+
+
+# --- Bifrost (step D) ---
+
+
+class BifrostRecordingHandler(http.server.BaseHTTPRequestHandler):
+    """Answers like Bifrost: the stub's body with Bifrost's own request ID
+    in x-bifrost-request-id, on Bifrost's paths only."""
+
+    def do_POST(self):
+        self.rfile.read(int(self.headers.get("content-length", 0)))
+        self.server.seen.append((self.path, self.headers.get("x-api-key"),
+                                 self.headers.get("authorization")))
+        if self.path not in ("/anthropic/v1/messages", "/v1/chat/completions"):
+            self.send_response(405)
+            self.send_header("content-length", "0")
+            self.end_headers()
+            return
+        body = anthropic_json() if self.path.startswith("/anthropic") else (
+            b'{"id":"chatcmpl-stub00000000000000000002","usage":{}}')
+        self.send_response(200)
+        self.send_header("content-type", "application/json")
+        self.send_header("x-bifrost-request-id", f"bf-{len(self.server.seen)}")
+        self.send_header("content-length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def log_message(self, *_args):
+        pass
+
+
+class BifrostClientTest(unittest.TestCase):
+    def setUp(self):
+        self.server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), BifrostRecordingHandler)
+        self.server.seen = []
+        threading.Thread(target=self.server.serve_forever, daemon=True).start()
+
+    def tearDown(self):
+        self.server.shutdown()
+        self.server.server_close()
+
+    def test_each_format_goes_to_bifrosts_path_with_the_harness_auth_header(self):
+        joins = {}
+        client = BifrostClient("127.0.0.1", self.server.server_address[1], joins,
+                               threading.Lock())
+        member = BifrostMember("alice", "1.00")
+        try:
+            messages = client.send(member, "messages", b"{}")
+            chat = client.send(member, "chat", b"{}")
+        finally:
+            client.close()
+        self.assertEqual((messages.status, chat.status), (200, 200))
+        self.assertEqual(self.server.seen, [
+            ("/anthropic/v1/messages", member.key, None),
+            ("/v1/chat/completions", None, f"Bearer {member.key}"),
+        ])
+        self.assertEqual(joins, {"bf-1": REQ, "bf-2": "req_stub00000000000000000002"})
+
+    def test_the_shared_formats_keep_their_own_paths(self):
+        client = BifrostClient("127.0.0.1", self.server.server_address[1], {}, threading.Lock())
+        try:
+            client.send(BifrostMember("alice", "1.00"), "messages", b"{}")
+        finally:
+            client.close()
+        self.assertEqual(audit.FORMATS["messages"]["path"], "/v1/messages")
+
+    def test_bifrost_refuses_over_budget_with_402(self):
+        self.assertEqual(BIFROST_REFUSAL_STATUSES, frozenset({402}))
+
+
+class BifrostPiecesTest(unittest.TestCase):
+    def test_a_members_key_is_a_bifrost_virtual_key(self):
+        member = BifrostMember("burst-chat", "1.00")
+        self.assertRegex(member.key, r"^sk-bf-[0-9a-f]{64}$")
+        self.assertEqual((member.key_id, member.budget_id), ("vk-burst-chat", "budget-burst-chat"))
+
+    def test_the_image_is_pinned_by_digest(self):
+        self.assertRegex(BIFROST_IMAGE, r"^maximhq/bifrost@sha256:[0-9a-f]{64}$")
+
+    def test_both_strategies_run_bifrosts_one_documented_mode(self):
+        self.assertEqual(BIFROST_MODES["strict"], BIFROST_MODES["loose"])
+
+    def test_prices_are_the_catalogs_per_token_rates_for_each_scenario_model(self):
+        overrides = bifrost_pricing_overrides()
+        self.assertEqual([o["pattern"] for o in overrides], ["claude-opus-5-5", "gpt-6-astra"])
+        for override in overrides:
+            self.assertEqual((override["scope_kind"], override["match_type"]), ("global", "exact"))
+            self.assertIn("chat_completion", override["request_types"])
+            self.assertIn("responses", override["request_types"])
+        claude = json.loads(overrides[0]["pricing_patch"])
+        entry = catalog_entry("anthropic_messages", "claude-opus-5-5")
+        self.assertEqual(claude["input_cost_per_token"], per_token(entry["input"]))
+        self.assertEqual(claude["cache_creation_input_token_cost_above_1hr"],
+                         per_token(entry["cache_write_1h"]))
+        self.assertNotIn("max_input_tokens", claude)
+
+    def test_the_config_governs_every_member_and_keeps_requests_on_the_stubs_endpoints(self):
+        alice, bob = BifrostMember("alice", "1.00"), BifrostMember("bob", "0.25")
+        config = bifrost_config("http://127.0.0.1:9", [alice, bob])
+        self.assertTrue(config["client"]["enforce_auth_on_inference"])
+        self.assertEqual(config["client"]["compat"], {
+            "force_reasoning_only_models_to_responses": False,
+            "convert_chat_to_responses": False})
+        for name in ("openai", "anthropic"):
+            provider = config["providers"][name]
+            self.assertEqual(provider["network_config"]["base_url"], "http://127.0.0.1:9")
+            self.assertEqual(provider["keys"][0]["value"], "env.STUB_PROVIDER_KEY")
+        governance = config["governance"]
+        self.assertEqual([(k["id"], k["value"]) for k in governance["virtual_keys"]],
+                         [("vk-alice", alice.key), ("vk-bob", bob.key)])
+        self.assertEqual(governance["budgets"], [
+            {"id": "budget-alice", "max_limit": 1.0, "reset_duration": "1d",
+             "virtual_key_id": "vk-alice"},
+            {"id": "budget-bob", "max_limit": 0.25, "reset_duration": "1d",
+             "virtual_key_id": "vk-bob"},
+        ])
+        self.assertNotIn(STUB_PROVIDER_KEY, json.dumps(config))
+
+    def test_logs_join_through_bifrosts_request_id_and_charge_the_keys_member(self):
+        alice = BifrostMember("alice", "1.00")
+        rows = [
+            {"id": "bf-1", "cost": "0.00036", "status": "success", "virtual_key_id": "vk-alice"},
+            {"id": "bf-2", "cost": "0.1", "status": "error", "virtual_key_id": "vk-alice"},
+            {"id": "bf-3", "cost": "0.5", "status": "success", "virtual_key_id": "vk-other"},
+            {"id": "bf-unseen", "cost": "1", "status": "success", "virtual_key_id": "vk-alice"},
+            {"id": "bf-4", "cost": "bad", "status": "success", "virtual_key_id": "vk-alice"},
+        ]
+        joins = {"bf-1": "req_stub00000000000000000001", "bf-2": "req_stub00000000000000000002",
+                 "bf-3": "req_stub00000000000000000003", "bf-4": "req_stub00000000000000000004"}
+        self.assertEqual(bifrost_recorded(rows, joins, [alice]), {
+            "req_stub00000000000000000001": Recorded(360, [], "alice"),
+            "req_stub00000000000000000003": Recorded(500000, [], None),
+        })
+
+    def test_its_stores_are_read_from_a_copy_with_their_write_ahead_log(self):
+        with tempfile.TemporaryDirectory() as folder:
+            folder = Path(folder)
+            import sqlite3
+            connection = sqlite3.connect(folder / "config.db")
+            connection.execute("PRAGMA journal_mode=WAL")
+            connection.execute("CREATE TABLE governance_budgets (id TEXT, current_usage REAL)")
+            connection.execute("INSERT INTO governance_budgets VALUES ('budget-alice', 0.001096)")
+            connection.commit()
+            rows = read_sqlite(folder, "config.db", BifrostTarget.BUDGETS)
+            connection.close()
+            self.assertEqual(rows, [{"id": "budget-alice", "current_usage": "0.001096"}])
+            self.assertEqual(read_sqlite(folder, "missing.db", "SELECT 1"), [])
+
+    def test_bifrost_needs_docker(self):
+        saved = os.environ.get("PATH")
+        os.environ["PATH"] = "/nonexistent"
+        errors = io.StringIO()
+        try:
+            with contextlib.redirect_stderr(errors), self.assertRaises(SystemExit):
+                audit.parse_args(["run", "--out", "x", "--targets", "bifrost"])
+        finally:
+            os.environ["PATH"] = saved
+        self.assertIn("docker is needed to audit bifrost", errors.getvalue())
 
 
 if __name__ == "__main__":

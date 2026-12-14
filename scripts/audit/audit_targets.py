@@ -87,6 +87,7 @@ class Reply:
         self.status = status
         self.refused = refused
         self.provider_id = headers.get("provider_id")
+        self.gateway_id = headers.get("gateway_id")
         self.should_retry = headers.get("x-should-retry") == "true"
         self.retry_after = headers.get("retry-after")
         self.error = error
@@ -155,11 +156,18 @@ class Target:
 
 class HttpClient:
     """Keep-alive requests from one thread to a gateway at `host:port`,
-    whose budget refusals answer one of `refusal_statuses`."""
+    whose budget refusals answer one of `refusal_statuses`. `paths` maps a
+    format to the gateway's path for it where that isn't the format's own
+    (FORMATS), and `gateway_id_header` names a response header holding the
+    gateway's own request ID, kept on each Reply as `gateway_id`, for a
+    gateway whose records are keyed by it rather than the stub's."""
 
-    def __init__(self, host, port, refusal_statuses=GARMR_REFUSAL_STATUSES):
+    def __init__(self, host, port, refusal_statuses=GARMR_REFUSAL_STATUSES, paths=None,
+                 gateway_id_header=None):
         self.host, self.port = host, port
         self.refusal_statuses = frozenset(refusal_statuses)
+        self.paths = dict(paths or {})
+        self.gateway_id_header = gateway_id_header
         self.connection = None
 
     def connect(self):
@@ -184,7 +192,8 @@ class HttpClient:
                 self.connection = http.client.HTTPConnection(
                     self.host, self.port, timeout=HTTP_TIMEOUT_SECONDS
                 )
-            self.connection.request("POST", spec["path"], body=body, headers=headers)
+            path = self.paths.get(fmt, spec["path"])
+            self.connection.request("POST", path, body=body, headers=headers)
             response = self.connection.getresponse()
             answer = response.read()
         except (OSError, http.client.HTTPException) as error:
@@ -192,6 +201,8 @@ class HttpClient:
             return Reply(None, error=type(error).__name__)
         found = {name.lower(): value for name, value in response.getheaders()}
         found["provider_id"] = provider_id(answer, found.get(spec["id"]))
+        if self.gateway_id_header is not None:
+            found["gateway_id"] = found.get(self.gateway_id_header)
         return Reply(response.status, found, refused=response.status in self.refusal_statuses)
 
     def close(self):
