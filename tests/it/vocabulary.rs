@@ -3,9 +3,10 @@
 //! name is the point (the deprecations page, a line that says "deprecated",
 //! the schema block of the data model).
 //!
-//! The scan covers the README, every `docs/*.md` page (not the ADRs, which
-//! are not edited after acceptance), the config examples and the starter
-//! `garmr init` writes. It looks for exact old spellings, so persona prose
+//! The scan covers the README, every Markdown page under `docs/`, subfolders
+//! included (not the ADRs, which are not edited after acceptance, nor the
+//! benchmark runs' raw notes under `docs/benchmarks/runs/`), the config
+//! examples and the starter `garmr init` writes. It looks for exact old spellings, so persona prose
 //! ("developer tools", "developer machines") is left alone.
 
 use std::path::Path;
@@ -76,12 +77,8 @@ fn read(path: &str) -> String {
 /// Every page the scan covers, as repo-relative paths with `/`.
 fn scanned_pages() -> Vec<Page> {
     let mut paths = vec![README.to_owned()];
-    let mut docs: Vec<String> = std::fs::read_dir(root().join("docs"))
-        .unwrap()
-        .map(|entry| entry.unwrap().file_name().into_string().unwrap())
-        .filter(|name| name.ends_with(".md"))
-        .map(|name| format!("docs/{name}"))
-        .collect();
+    let mut docs = Vec::new();
+    markdown_under("docs", &mut docs);
     docs.sort();
     paths.extend(docs);
     paths.extend(SHIPPED_CONFIGS.map(str::to_owned));
@@ -92,6 +89,28 @@ fn scanned_pages() -> Vec<Page> {
             path,
         })
         .collect()
+}
+
+/// Folders under `docs/` the scan leaves alone: accepted ADRs, and the raw
+/// notes of benchmark runs, kept as measured.
+const UNSCANNED_DOCS: [&str; 2] = ["docs/adr", "docs/benchmarks/runs"];
+
+/// Every `.md` file under `dir` (repo-relative, `/`-separated), subfolders
+/// included, but for [`UNSCANNED_DOCS`].
+fn markdown_under(dir: &str, found: &mut Vec<String>) {
+    if UNSCANNED_DOCS.contains(&dir) {
+        return;
+    }
+    for entry in std::fs::read_dir(root().join(dir)).unwrap() {
+        let entry = entry.unwrap();
+        let name = entry.file_name().into_string().unwrap();
+        let path = format!("{dir}/{name}");
+        if entry.file_type().unwrap().is_dir() {
+            markdown_under(&path, found);
+        } else if name.ends_with(".md") {
+            found.push(path);
+        }
+    }
 }
 
 /// The lines of `path`'s `text` that may use an old name, by line number.
@@ -169,12 +188,17 @@ fn the_scan_covers_the_pages_and_leaves_the_adrs_alone() {
         .into_iter()
         .chain(SHIPPED_CONFIGS)
         .chain(["docs/operations.md", "docs/clients.md", "docs/admin-api.md"])
+        .chain(["docs/security/threat-model.md"])
     {
         assert!(paths.contains(&expected), "{expected} is not scanned");
     }
     assert!(
         paths.iter().all(|path| !path.starts_with("docs/adr/")),
         "the ADRs are not edited: {paths:?}"
+    );
+    assert!(
+        paths.iter().all(|path| !path.starts_with("docs/benchmarks/runs/")),
+        "benchmark runs' notes are kept as measured: {paths:?}"
     );
 }
 
