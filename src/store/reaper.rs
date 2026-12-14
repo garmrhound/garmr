@@ -214,6 +214,9 @@ pub struct Reaped {
     pub request_id: String,
     /// What it stays counted at: its estimate, in micro-USD.
     pub amount_micros: i64,
+    /// Tool calls held on the expired reserve (0 for model calls).
+    #[cfg(feature = "mcp")]
+    pub tool_calls: i64,
 }
 
 /// Finds holds older than their lifetime with no settle, and settles them
@@ -591,6 +594,29 @@ async fn reap_window(
     // the provider, which since migration 0008 may differ), its
     // flags (say `during_outage`), and its amount and tokens: the estimate,
     // so `final − held` is 0 and no counter needs to move.
+    #[cfg(feature = "mcp")]
+    let reaped = sqlx::query_as::<_, Reaped>(
+        "INSERT INTO ledger_entries (request_id, kind, started_at, org_id, team_id,
+             membership_id, key_id, amount_micros, tokens, tool_calls, requested_model,
+             catalog_version, override_version, provider, enforcement, flags, outcome)
+         SELECT r.request_id, 'settle', r.started_at, r.org_id, r.team_id, r.membership_id,
+                r.key_id, r.amount_micros, r.tokens, r.tool_calls, r.requested_model,
+                r.catalog_version, r.override_version, r.provider, r.enforcement,
+                array_append(array_remove(r.flags, $3::text), $3::text), $3
+         FROM ledger_entries r
+         WHERE r.kind = 'reserve' AND r.enforcement = 'strict' AND r.at >= $1 AND r.at < $2
+           AND NOT EXISTS (SELECT 1 FROM ledger_entries s
+                           WHERE s.request_id = r.request_id AND s.kind = 'settle')
+         ORDER BY r.at
+         ON CONFLICT (request_id, kind) DO NOTHING
+         RETURNING request_id, amount_micros, tool_calls",
+    )
+    .bind(from)
+    .bind(to)
+    .bind(HOLD_EXPIRED)
+    .fetch_all(&mut *tx)
+    .await?;
+    #[cfg(not(feature = "mcp"))]
     let reaped = sqlx::query_as::<_, Reaped>(
         "INSERT INTO ledger_entries (request_id, kind, started_at, org_id, team_id,
              membership_id, key_id, amount_micros, tokens, requested_model, catalog_version,

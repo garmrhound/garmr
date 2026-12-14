@@ -39,7 +39,7 @@ use tokio::sync::mpsc::{self, error::TrySendError};
 
 use super::{
     PgStore,
-    counters::Counters,
+    counters::{Counters, Delta},
     detail::usage_detail,
     failpoint::{Failpoint, Failpoints},
     outage::Outage,
@@ -73,6 +73,8 @@ pub const FAR_ZONE_FLAG: &str = "far_zone";
 pub(super) struct OwnReserve {
     pub(super) micros: i64,
     pub(super) tokens: i64,
+    #[cfg(feature = "mcp")]
+    pub(super) tool_calls: i64,
     pub(super) enforcement: &'static str,
     pub(super) flags: Vec<&'static str>,
 }
@@ -94,9 +96,9 @@ impl Pending {
         )
     }
 
-    /// How far it moves them, in micros and tokens: `final − held` for
-    /// strict held in Postgres, `final` for loose and the far zone.
-    pub(super) fn delta(&self) -> (i64, i64) {
+    /// How far it moves them: `final − held` for strict held in Postgres,
+    /// `final` for loose and the far zone.
+    pub(super) fn delta(&self) -> Delta {
         let admission = &self.admission;
         let (held, held_tokens) = match admission.enforcement {
             Enforcement::Strict if admission.far_zone => (0, 0),
@@ -106,10 +108,17 @@ impl Pending {
             ),
             Enforcement::Loose => (0, 0),
         };
-        (
-            self.settlement.amount.get().min(LEDGER_MAX) - held,
-            capped(self.settlement.tokens) - held_tokens,
-        )
+        #[cfg(feature = "mcp")]
+        let held_tool_calls = match admission.enforcement {
+            Enforcement::Strict if !admission.far_zone => capped(admission.held_tool_calls),
+            _ => 0,
+        };
+        Delta {
+            micros: self.settlement.amount.get().min(LEDGER_MAX) - held,
+            tokens: capped(self.settlement.tokens) - held_tokens,
+            #[cfg(feature = "mcp")]
+            tool_calls: capped(self.settlement.tool_calls) - held_tool_calls,
+        }
     }
 
     /// The `reserve` entry to write with the settle, if admission wrote
@@ -126,6 +135,8 @@ impl Pending {
             Enforcement::Loose => Some(OwnReserve {
                 micros: 0,
                 tokens: 0,
+                #[cfg(feature = "mcp")]
+                tool_calls: 0,
                 enforcement: Enforcement::Loose.as_str(),
                 flags,
             }),
@@ -134,6 +145,8 @@ impl Pending {
                 Some(OwnReserve {
                     micros: admission.held.get().min(LEDGER_MAX),
                     tokens: capped(admission.held_tokens),
+                    #[cfg(feature = "mcp")]
+                    tool_calls: capped(admission.held_tool_calls),
                     enforcement: Enforcement::Strict.as_str(),
                     flags,
                 })
@@ -343,17 +356,17 @@ pub(super) async fn write(
     let counters = pending.counters();
     failpoints.hit(Failpoint::SettleLock)?;
     let spent = counters.lock(&mut tx).await?;
-    let (micros, tokens) = pending.delta();
-    if spent.would_go_negative(micros, tokens) {
+    let delta = pending.delta();
+    if spent.would_go_negative(delta) {
         tracing::error!(
             request_id = pending.record.request_id.as_str(),
-            micros,
-            tokens,
+            micros = delta.micros,
+            tokens = delta.tokens,
             "a settlement would take a spend counter below zero; stopping it at zero"
         );
     }
     failpoints.hit(Failpoint::SettleCount)?;
-    counters.add(&mut tx, micros, tokens).await?;
+    counters.add(&mut tx, delta).await?;
     commit(
         tx,
         failpoints,
@@ -392,28 +405,57 @@ async fn insert_own_reserve(
     let record = &pending.record;
     let admission = &pending.admission;
     let identity = &record.identity;
-    sqlx::query(
-        "INSERT INTO ledger_entries (request_id, kind, started_at, org_id, team_id,
-             membership_id, key_id, amount_micros, tokens, requested_model, catalog_version,
-             provider, enforcement, flags)
-         VALUES ($1, 'reserve', $2, $3, $4, $5, $6, $11, $12, $7, $8, $9, $13, $10)
-         ON CONFLICT (request_id, kind) DO NOTHING",
-    )
-    .bind(record.request_id.as_str())
-    .bind(admission.started_at.to_offset(UtcOffset::UTC))
-    .bind(identity.org_id)
-    .bind(identity.team_id)
-    .bind(identity.membership_id)
-    .bind(identity.key_id)
-    .bind(record.model.as_deref())
-    .bind(admission.prices.catalog().version())
-    .bind(admission.provider())
-    .bind(&reserve.flags)
-    .bind(reserve.micros)
-    .bind(reserve.tokens)
-    .bind(reserve.enforcement)
-    .execute(&mut **tx)
-    .await?;
+    #[cfg(feature = "mcp")]
+    {
+        sqlx::query(
+            "INSERT INTO ledger_entries (request_id, kind, started_at, org_id, team_id,
+                 membership_id, key_id, amount_micros, tokens, tool_calls, requested_model,
+                 catalog_version, provider, enforcement, flags)
+             VALUES ($1, 'reserve', $2, $3, $4, $5, $6, $11, $12, $14, $7, $8, $9, $13, $10)
+             ON CONFLICT (request_id, kind) DO NOTHING",
+        )
+        .bind(record.request_id.as_str())
+        .bind(admission.started_at.to_offset(UtcOffset::UTC))
+        .bind(identity.org_id)
+        .bind(identity.team_id)
+        .bind(identity.membership_id)
+        .bind(identity.key_id)
+        .bind(record.model.as_deref())
+        .bind(admission.catalog_version())
+        .bind(admission.provider())
+        .bind(&reserve.flags)
+        .bind(reserve.micros)
+        .bind(reserve.tokens)
+        .bind(reserve.enforcement)
+        .bind(reserve.tool_calls)
+        .execute(&mut **tx)
+        .await?;
+    }
+    #[cfg(not(feature = "mcp"))]
+    {
+        sqlx::query(
+            "INSERT INTO ledger_entries (request_id, kind, started_at, org_id, team_id,
+                 membership_id, key_id, amount_micros, tokens, requested_model, catalog_version,
+                 provider, enforcement, flags)
+             VALUES ($1, 'reserve', $2, $3, $4, $5, $6, $11, $12, $7, $8, $9, $13, $10)
+             ON CONFLICT (request_id, kind) DO NOTHING",
+        )
+        .bind(record.request_id.as_str())
+        .bind(admission.started_at.to_offset(UtcOffset::UTC))
+        .bind(identity.org_id)
+        .bind(identity.team_id)
+        .bind(identity.membership_id)
+        .bind(identity.key_id)
+        .bind(record.model.as_deref())
+        .bind(admission.catalog_version())
+        .bind(admission.provider())
+        .bind(&reserve.flags)
+        .bind(reserve.micros)
+        .bind(reserve.tokens)
+        .bind(reserve.enforcement)
+        .execute(&mut **tx)
+        .await?;
+    }
     Ok(())
 }
 
@@ -437,6 +479,50 @@ async fn insert_settle(
         web_fetches,
     ] = super::batch::counts(usage);
     let anthropic = usage.and_then(Usage::anthropic);
+    #[cfg(feature = "mcp")]
+    let written = sqlx::query(
+        "INSERT INTO ledger_entries (request_id, kind, started_at, org_id, team_id,
+             membership_id, key_id, amount_micros, tokens, tool_calls, requested_model,
+             catalog_version, provider, enforcement, override_version, flags, response_model,
+             input_tokens, output_tokens, cache_write_5m_tokens, cache_write_1h_tokens,
+             cache_read_tokens, web_search_requests, web_fetch_requests, service_tier,
+             inference_geo, speed, outcome, upstream_request_id, usage_detail)
+         VALUES ($1, 'settle', $2, $3, $4, $5, $6, $7, $8, $29, $9, $10, $11, $12, $13, $14, $15,
+                 $16, $17, $18, $19, $20, $21, $22, $23, $24, $25, $26, $27, $28::jsonb)
+         ON CONFLICT (request_id, kind) DO NOTHING",
+    )
+    .bind(record.request_id.as_str())
+    .bind(admission.started_at.to_offset(UtcOffset::UTC))
+    .bind(identity.org_id)
+    .bind(identity.team_id)
+    .bind(identity.membership_id)
+    .bind(identity.key_id)
+    .bind(settlement.amount.get().min(LEDGER_MAX))
+    .bind(capped(settlement.tokens))
+    .bind(record.model.as_deref())
+    .bind(admission.catalog_version())
+    .bind(admission.provider())
+    .bind(admission.enforcement.as_str())
+    .bind(settlement.override_version)
+    .bind(&settlement.flags[..])
+    .bind(record.response_model.as_deref())
+    .bind(input)
+    .bind(output)
+    .bind(write_5m)
+    .bind(write_1h)
+    .bind(read)
+    .bind(web_searches)
+    .bind(web_fetches)
+    .bind(super::batch::tier(anthropic))
+    .bind(super::batch::geo(anthropic))
+    .bind(super::batch::speed(anthropic))
+    .bind(settlement.outcome.as_str())
+    .bind(record.upstream_request_id.as_deref())
+    .bind(usage_detail(usage, settlement.notes))
+    .bind(capped(settlement.tool_calls))
+    .execute(&mut **tx)
+    .await?;
+    #[cfg(not(feature = "mcp"))]
     let written = sqlx::query(
         "INSERT INTO ledger_entries (request_id, kind, started_at, org_id, team_id,
              membership_id, key_id, amount_micros, tokens, requested_model, catalog_version,
@@ -457,7 +543,7 @@ async fn insert_settle(
     .bind(settlement.amount.get().min(LEDGER_MAX))
     .bind(capped(settlement.tokens))
     .bind(record.model.as_deref())
-    .bind(admission.prices.catalog().version())
+    .bind(admission.catalog_version())
     .bind(admission.provider())
     .bind(admission.enforcement.as_str())
     .bind(settlement.override_version)

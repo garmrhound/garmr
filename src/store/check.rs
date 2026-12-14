@@ -9,18 +9,22 @@ use crate::{
     policy::Enforcement,
 };
 
-/// What a request holds: its estimated cost and tokens (nothing in loose
-/// mode).
+/// What a request holds: its estimated cost, tokens and (for MCP) tool calls
+/// (nothing in loose mode).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) struct Charge {
     pub(super) micros: Micros,
     pub(super) tokens: u64,
+    #[cfg(feature = "mcp")]
+    pub(super) tool_calls: u64,
 }
 
 impl Charge {
     pub(super) const NOTHING: Self = Self {
         micros: Micros::ZERO,
         tokens: 0,
+        #[cfg(feature = "mcp")]
+        tool_calls: 0,
     };
 
     /// Whether this charge doesn't fit `limit` given `spent`: the limit is
@@ -35,11 +39,22 @@ impl Charge {
         let tokens = limit
             .tokens
             .is_some_and(|cap| over(spent.tokens, self.tokens_stored(), stored(cap)));
-        micros || tokens
+        #[cfg(feature = "mcp")]
+        let tool_calls = limit
+            .tool_calls
+            .is_some_and(|cap| over(spent.tool_calls, self.tool_calls_stored(), stored(cap)));
+        #[cfg(not(feature = "mcp"))]
+        let tool_calls = false;
+        micros || tokens || tool_calls
     }
 
     pub(super) fn tokens_stored(self) -> i64 {
         stored(self.tokens)
+    }
+
+    #[cfg(feature = "mcp")]
+    pub(super) fn tool_calls_stored(self) -> i64 {
+        stored(self.tool_calls)
     }
 }
 
@@ -234,6 +249,8 @@ mod tests {
                 let spent = Spent {
                     micros: usd(dollars).get(),
                     tokens,
+                    #[cfg(feature = "mcp")]
+                    tool_calls: 0,
                 };
                 ((subject, period), spent)
             })
@@ -244,6 +261,8 @@ mod tests {
         Charge {
             micros: usd(dollars),
             tokens,
+            #[cfg(feature = "mcp")]
+            tool_calls: 0,
         }
     }
 
@@ -466,7 +485,12 @@ mod tests {
     fn a_zero_charge_fits_below_a_dollar_cap_and_is_refused_at_or_past_it() {
         // Arrange: a $1 cap.
         let cap = limit(BudgetScope::Developer, Period::Daily, Some(1), None);
-        let micros = |micros: i64| Spent { micros, tokens: 0 };
+        let micros = |micros: i64| Spent {
+            micros,
+            tokens: 0,
+            #[cfg(feature = "mcp")]
+            tool_calls: 0,
+        };
 
         // Act
         let below = Charge::NOTHING.exceeds(&cap, micros(999_999));
@@ -483,7 +507,12 @@ mod tests {
     fn a_zero_charge_fits_below_a_token_cap_and_is_refused_at_or_past_it() {
         // Arrange: a 1,000-token cap.
         let cap = limit(BudgetScope::Developer, Period::Daily, None, Some(1_000));
-        let tokens = |tokens: i64| Spent { micros: 0, tokens };
+        let tokens = |tokens: i64| Spent {
+            micros: 0,
+            tokens,
+            #[cfg(feature = "mcp")]
+            tool_calls: 0,
+        };
 
         // Act
         let below = Charge::NOTHING.exceeds(&cap, tokens(999));

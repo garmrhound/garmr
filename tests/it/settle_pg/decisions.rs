@@ -71,6 +71,8 @@ fn completed_shape(who: &Arc<Identity>, id: &RequestId) -> UsageRecord {
         admission: None,
         upstream_request_id: None,
         decisions: Vec::new(),
+        #[cfg(feature = "mcp")]
+        tool_call_outcome: None,
     }
 }
 

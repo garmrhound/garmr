@@ -23,6 +23,7 @@ use uuid::Uuid;
 
 use super::{
     PgStore,
+    counters::Delta,
     detail::usage_detail,
     failpoint::{Failpoint, Failpoints},
     ledger::{LEDGER_MAX, OwnReserve, Pending, capped, commit},
@@ -109,44 +110,81 @@ async fn insert_own_reserves(
         .map(|(p, _)| utc(p.admission.started_at))
         .collect();
     let models: Vec<Option<&str>> = own.iter().map(|(p, _)| p.record.model.as_deref()).collect();
-    let catalogs: Vec<&str> = own
+    let catalogs: Vec<Option<&str>> = own
         .iter()
-        .map(|(p, _)| p.admission.prices.catalog().version())
+        .map(|(p, _)| p.admission.catalog_version())
         .collect();
     let providers: Vec<&str> = own.iter().map(|(p, _)| p.admission.provider()).collect();
     let flags: Vec<String> = own.iter().map(|(_, r)| joined(&r.flags)).collect();
     let amounts: Vec<i64> = own.iter().map(|(_, r)| r.micros).collect();
     let tokens: Vec<i64> = own.iter().map(|(_, r)| r.tokens).collect();
     let strategies: Vec<&str> = own.iter().map(|(_, r)| r.enforcement).collect();
-    sqlx::query(
-        "INSERT INTO ledger_entries (request_id, kind, started_at, org_id, team_id,
-             membership_id, key_id, amount_micros, tokens, requested_model, catalog_version,
-             provider, enforcement, flags)
-         SELECT r.id, 'reserve', r.started_at, r.org_id, r.team_id, r.membership_id, r.key_id,
-                r.amount, r.tokens, r.model, r.catalog, r.provider, r.enforcement,
-                string_to_array(r.flags, ',')
-         FROM unnest($1::text[], $2::timestamptz[], $3::uuid[], $4::uuid[], $5::uuid[],
-                     $6::uuid[], $7::text[], $8::text[], $9::text[], $10::text[],
-                     $11::bigint[], $12::bigint[], $13::text[])
-             AS r(id, started_at, org_id, team_id, membership_id, key_id, model, catalog,
-                  provider, flags, amount, tokens, enforcement)
-         ON CONFLICT (request_id, kind) DO NOTHING",
-    )
-    .bind(&ids)
-    .bind(&started)
-    .bind(column(|p| p.record.identity.org_id))
-    .bind(column(|p| p.record.identity.team_id))
-    .bind(column(|p| p.record.identity.membership_id))
-    .bind(column(|p| p.record.identity.key_id))
-    .bind(&models)
-    .bind(&catalogs)
-    .bind(&providers)
-    .bind(&flags)
-    .bind(&amounts)
-    .bind(&tokens)
-    .bind(&strategies)
-    .execute(&mut **tx)
-    .await?;
+    #[cfg(feature = "mcp")]
+    {
+        let tool_calls: Vec<i64> = own.iter().map(|(_, r)| r.tool_calls).collect();
+        sqlx::query(
+            "INSERT INTO ledger_entries (request_id, kind, started_at, org_id, team_id,
+                 membership_id, key_id, amount_micros, tokens, tool_calls, requested_model,
+                 catalog_version, provider, enforcement, flags)
+             SELECT r.id, 'reserve', r.started_at, r.org_id, r.team_id, r.membership_id, r.key_id,
+                    r.amount, r.tokens, r.tool_calls, r.model, r.catalog, r.provider, r.enforcement,
+                    string_to_array(r.flags, ',')
+             FROM unnest($1::text[], $2::timestamptz[], $3::uuid[], $4::uuid[], $5::uuid[],
+                         $6::uuid[], $7::text[], $8::text[], $9::text[], $10::text[],
+                         $11::bigint[], $12::bigint[], $13::text[], $14::bigint[])
+                 AS r(id, started_at, org_id, team_id, membership_id, key_id, model, catalog,
+                      provider, flags, amount, tokens, enforcement, tool_calls)
+             ON CONFLICT (request_id, kind) DO NOTHING",
+        )
+        .bind(&ids)
+        .bind(&started)
+        .bind(column(|p| p.record.identity.org_id))
+        .bind(column(|p| p.record.identity.team_id))
+        .bind(column(|p| p.record.identity.membership_id))
+        .bind(column(|p| p.record.identity.key_id))
+        .bind(&models)
+        .bind(&catalogs)
+        .bind(&providers)
+        .bind(&flags)
+        .bind(&amounts)
+        .bind(&tokens)
+        .bind(&strategies)
+        .bind(&tool_calls)
+        .execute(&mut **tx)
+        .await?;
+    }
+    #[cfg(not(feature = "mcp"))]
+    {
+        sqlx::query(
+            "INSERT INTO ledger_entries (request_id, kind, started_at, org_id, team_id,
+                 membership_id, key_id, amount_micros, tokens, requested_model, catalog_version,
+                 provider, enforcement, flags)
+             SELECT r.id, 'reserve', r.started_at, r.org_id, r.team_id, r.membership_id, r.key_id,
+                    r.amount, r.tokens, r.model, r.catalog, r.provider, r.enforcement,
+                    string_to_array(r.flags, ',')
+             FROM unnest($1::text[], $2::timestamptz[], $3::uuid[], $4::uuid[], $5::uuid[],
+                         $6::uuid[], $7::text[], $8::text[], $9::text[], $10::text[],
+                         $11::bigint[], $12::bigint[], $13::text[])
+                 AS r(id, started_at, org_id, team_id, membership_id, key_id, model, catalog,
+                      provider, flags, amount, tokens, enforcement)
+             ON CONFLICT (request_id, kind) DO NOTHING",
+        )
+        .bind(&ids)
+        .bind(&started)
+        .bind(column(|p| p.record.identity.org_id))
+        .bind(column(|p| p.record.identity.team_id))
+        .bind(column(|p| p.record.identity.membership_id))
+        .bind(column(|p| p.record.identity.key_id))
+        .bind(&models)
+        .bind(&catalogs)
+        .bind(&providers)
+        .bind(&flags)
+        .bind(&amounts)
+        .bind(&tokens)
+        .bind(&strategies)
+        .execute(&mut **tx)
+        .await?;
+    }
     Ok(())
 }
 
@@ -199,8 +237,10 @@ struct SettleColumns<'a> {
     keys: Vec<Uuid>,
     amounts: Vec<i64>,
     tokens: Vec<i64>,
+    #[cfg(feature = "mcp")]
+    tool_calls: Vec<i64>,
     models: Vec<Option<&'a str>>,
-    catalogs: Vec<&'a str>,
+    catalogs: Vec<Option<&'a str>>,
     providers: Vec<&'a str>,
     enforcements: Vec<&'static str>,
     overrides: Vec<Option<i64>>,
@@ -238,8 +278,10 @@ impl<'a> SettleColumns<'a> {
         self.keys.push(identity.key_id);
         self.amounts.push(settlement.amount.get().min(LEDGER_MAX));
         self.tokens.push(capped(settlement.tokens));
+        #[cfg(feature = "mcp")]
+        self.tool_calls.push(capped(settlement.tool_calls));
         self.models.push(record.model.as_deref());
-        self.catalogs.push(admission.prices.catalog().version());
+        self.catalogs.push(admission.catalog_version());
         self.providers.push(admission.provider());
         self.enforcements.push(admission.enforcement.as_str());
         self.overrides.push(settlement.override_version);
@@ -267,6 +309,64 @@ async fn insert_settles(
 ) -> Result<HashSet<String>, sqlx::Error> {
     let c = SettleColumns::of(batch);
     let [input, output, write_5m, write_1h, read, searches, fetches] = &c.counts;
+    #[cfg(feature = "mcp")]
+    let written: Vec<String> = sqlx::query_scalar(
+        "INSERT INTO ledger_entries (request_id, kind, started_at, org_id, team_id,
+             membership_id, key_id, amount_micros, tokens, tool_calls, requested_model,
+             catalog_version, provider, enforcement, override_version, flags, response_model,
+             input_tokens, output_tokens, cache_write_5m_tokens, cache_write_1h_tokens,
+             cache_read_tokens, web_search_requests, web_fetch_requests, service_tier,
+             inference_geo, speed, outcome, upstream_request_id, usage_detail)
+         SELECT r.id, 'settle', r.started_at, r.org_id, r.team_id, r.membership_id, r.key_id,
+                r.amount, r.tokens, r.tool_calls, r.model, r.catalog, r.provider, r.enforcement,
+                r.override_version, string_to_array(r.flags, ','), r.response_model,
+                r.input, r.output, r.write_5m, r.write_1h, r.read, r.searches, r.fetches,
+                r.tier, r.geo, r.speed, r.outcome, r.upstream_id, r.detail::jsonb
+         FROM unnest($1::text[], $2::timestamptz[], $3::uuid[], $4::uuid[], $5::uuid[],
+                     $6::uuid[], $7::bigint[], $8::bigint[], $9::text[], $10::text[],
+                     $11::text[], $12::text[], $13::bigint[], $14::text[], $15::text[],
+                     $16::bigint[], $17::bigint[], $18::bigint[], $19::bigint[], $20::bigint[],
+                     $21::bigint[], $22::bigint[], $23::text[], $24::text[], $25::text[],
+                     $26::text[], $27::text[], $28::text[], $29::bigint[])
+             AS r(id, started_at, org_id, team_id, membership_id, key_id, amount, tokens,
+                  model, catalog, provider, enforcement, override_version, flags,
+                  response_model, input, output, write_5m, write_1h, read, searches, fetches,
+                  tier, geo, speed, outcome, upstream_id, detail, tool_calls)
+         ON CONFLICT (request_id, kind) DO NOTHING
+         RETURNING request_id",
+    )
+    .bind(&c.ids)
+    .bind(&c.started)
+    .bind(&c.orgs)
+    .bind(&c.teams)
+    .bind(&c.memberships)
+    .bind(&c.keys)
+    .bind(&c.amounts)
+    .bind(&c.tokens)
+    .bind(&c.models)
+    .bind(&c.catalogs)
+    .bind(&c.providers)
+    .bind(&c.enforcements)
+    .bind(&c.overrides)
+    .bind(&c.flags)
+    .bind(&c.response_models)
+    .bind(input)
+    .bind(output)
+    .bind(write_5m)
+    .bind(write_1h)
+    .bind(read)
+    .bind(searches)
+    .bind(fetches)
+    .bind(&c.tiers)
+    .bind(&c.geos)
+    .bind(&c.speeds)
+    .bind(&c.outcomes)
+    .bind(&c.upstream_ids)
+    .bind(&c.details)
+    .bind(&c.tool_calls)
+    .fetch_all(&mut **tx)
+    .await?;
+    #[cfg(not(feature = "mcp"))]
     let written: Vec<String> = sqlx::query_scalar(
         "INSERT INTO ledger_entries (request_id, kind, started_at, org_id, team_id,
              membership_id, key_id, amount_micros, tokens, requested_model, catalog_version,
@@ -328,20 +428,19 @@ async fn insert_settles(
 /// A counter, sorted the way admission locks counters.
 type CounterId = (&'static str, Uuid, &'static str, Date);
 
-/// The new settles' counter moves (micros, tokens), summed per counter.
-struct Moves(BTreeMap<CounterId, (i64, i64)>);
+/// The new settles' counter moves, summed per counter.
+struct Moves(BTreeMap<CounterId, Delta>);
 
 impl Moves {
     fn of<'a>(settled: impl Iterator<Item = &'a Pending>) -> Self {
-        let mut moves: BTreeMap<CounterId, (i64, i64)> = BTreeMap::new();
+        let mut moves: BTreeMap<CounterId, Delta> = BTreeMap::new();
         for pending in settled {
-            let (micros, tokens) = pending.delta();
+            let delta = pending.delta();
             let counters = pending.counters();
             let (kinds, ids, periods, starts) = counters.keys();
             for (((kind, id), period), start) in kinds.iter().zip(ids).zip(periods).zip(starts) {
                 let total = moves.entry((kind, *id, period, *start)).or_default();
-                total.0 = total.0.saturating_add(micros);
-                total.1 = total.1.saturating_add(tokens);
+                *total = total.saturating_add(delta);
             }
         }
         Self(moves)
@@ -359,8 +458,10 @@ impl Moves {
         let ids: Vec<Uuid> = self.0.keys().map(|k| k.1).collect();
         let periods: Vec<&str> = self.0.keys().map(|k| k.2).collect();
         let starts: Vec<Date> = self.0.keys().map(|k| k.3).collect();
-        let micros: Vec<i64> = self.0.values().map(|m| m.0).collect();
-        let tokens: Vec<i64> = self.0.values().map(|m| m.1).collect();
+        let micros: Vec<i64> = self.0.values().map(|m| m.micros).collect();
+        let tokens: Vec<i64> = self.0.values().map(|m| m.tokens).collect();
+        #[cfg(feature = "mcp")]
+        let tool_calls: Vec<i64> = self.0.values().map(|m| m.tool_calls).collect();
         sqlx::query(
             "INSERT INTO spend_counters (subject_kind, subject_id, period, period_start)
              SELECT * FROM unnest($1::text[], $2::uuid[], $3::text[], $4::date[])
@@ -376,6 +477,28 @@ impl Moves {
         .await?;
         // Locked in key order, as admission and `ledger::write` lock them;
         // each row says whether its move would take it below zero.
+        #[cfg(feature = "mcp")]
+        let below_zero: Vec<bool> = sqlx::query_scalar(
+            "SELECT c.spent_micros + d.m < 0
+                 OR c.spent_tokens + d.t < 0
+                 OR c.spent_tool_calls + d.tc < 0
+             FROM spend_counters c
+             JOIN unnest($1::text[], $2::uuid[], $3::text[], $4::date[], $5::bigint[],
+                         $6::bigint[], $7::bigint[]) AS d(k, i, p, s, m, t, tc)
+               ON (c.subject_kind, c.subject_id, c.period, c.period_start) = (d.k, d.i, d.p, d.s)
+             ORDER BY c.subject_kind, c.subject_id, c.period, c.period_start
+             FOR NO KEY UPDATE OF c",
+        )
+        .bind(&kinds)
+        .bind(&ids)
+        .bind(&periods)
+        .bind(&starts)
+        .bind(&micros)
+        .bind(&tokens)
+        .bind(&tool_calls)
+        .fetch_all(&mut **tx)
+        .await?;
+        #[cfg(not(feature = "mcp"))]
         let below_zero: Vec<bool> = sqlx::query_scalar(
             "SELECT c.spent_micros + d.m < 0 OR c.spent_tokens + d.t < 0
              FROM spend_counters c
@@ -407,8 +530,11 @@ impl Moves {
         // A counter whose moves cancel out (a strict request that cost its
         // exact estimate) stays locked but isn't rewritten: no new row
         // version for nothing.
-        let moved: Vec<usize> = (0..micros.len())
-            .filter(|&i| micros[i] != 0 || tokens[i] != 0)
+        let moved: Vec<usize> = self
+            .0
+            .values()
+            .enumerate()
+            .filter_map(|(i, delta)| (!delta.is_zero()).then_some(i))
             .collect();
         if moved.is_empty() {
             return Ok(());
@@ -422,22 +548,47 @@ impl Moves {
             pick(&micros),
             pick(&tokens),
         );
-        sqlx::query(
-            "UPDATE spend_counters c
-             SET spent_micros = GREATEST(c.spent_micros + d.m, 0),
-                 spent_tokens = GREATEST(c.spent_tokens + d.t, 0)
-             FROM unnest($1::text[], $2::uuid[], $3::text[], $4::date[], $5::bigint[],
-                         $6::bigint[]) AS d(k, i, p, s, m, t)
-             WHERE (c.subject_kind, c.subject_id, c.period, c.period_start) = (d.k, d.i, d.p, d.s)",
-        )
-        .bind(&kinds)
-        .bind(&ids)
-        .bind(&periods)
-        .bind(&starts)
-        .bind(&micros)
-        .bind(&tokens)
-        .execute(&mut **tx)
-        .await?;
+        #[cfg(feature = "mcp")]
+        {
+            let tool_calls = pick(&tool_calls);
+            sqlx::query(
+                "UPDATE spend_counters c
+                 SET spent_micros = GREATEST(c.spent_micros + d.m, 0),
+                     spent_tokens = GREATEST(c.spent_tokens + d.t, 0),
+                     spent_tool_calls = GREATEST(c.spent_tool_calls + d.tc, 0)
+                 FROM unnest($1::text[], $2::uuid[], $3::text[], $4::date[], $5::bigint[],
+                             $6::bigint[], $7::bigint[]) AS d(k, i, p, s, m, t, tc)
+                 WHERE (c.subject_kind, c.subject_id, c.period, c.period_start) = (d.k, d.i, d.p, d.s)",
+            )
+            .bind(&kinds)
+            .bind(&ids)
+            .bind(&periods)
+            .bind(&starts)
+            .bind(&micros)
+            .bind(&tokens)
+            .bind(&tool_calls)
+            .execute(&mut **tx)
+            .await?;
+        }
+        #[cfg(not(feature = "mcp"))]
+        {
+            sqlx::query(
+                "UPDATE spend_counters c
+                 SET spent_micros = GREATEST(c.spent_micros + d.m, 0),
+                     spent_tokens = GREATEST(c.spent_tokens + d.t, 0)
+                 FROM unnest($1::text[], $2::uuid[], $3::text[], $4::date[], $5::bigint[],
+                             $6::bigint[]) AS d(k, i, p, s, m, t)
+                 WHERE (c.subject_kind, c.subject_id, c.period, c.period_start) = (d.k, d.i, d.p, d.s)",
+            )
+            .bind(&kinds)
+            .bind(&ids)
+            .bind(&periods)
+            .bind(&starts)
+            .bind(&micros)
+            .bind(&tokens)
+            .execute(&mut **tx)
+            .await?;
+        }
         Ok(())
     }
 }
