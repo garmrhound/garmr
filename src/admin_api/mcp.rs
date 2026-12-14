@@ -5,8 +5,6 @@
 //! - `POST /admin/v1/mcp/grants`
 //! - `DELETE /admin/v1/mcp/grants/{id}`
 
-use std::collections::BTreeMap;
-
 use axum::{
     Extension, Json,
     extract::{Query, State, rejection::QueryRejection},
@@ -41,30 +39,13 @@ pub struct McpServerList {
     data: Vec<McpServerView>,
 }
 
-/// Public view of one declared MCP server: slug, gateway path, prices and
-/// trusted flag. Deliberately omits `base_url` and `credential`.
+/// Public view of one declared MCP server: slug, gateway path and trusted
+/// flag. Deliberately omits `base_url` and `credential`.
 #[derive(Debug, Serialize)]
 struct McpServerView {
     slug: String,
     path: String,
     trusted: bool,
-    prices: McpServerPricesView,
-}
-
-/// Per-call and per-tool prices for a declared MCP server. Slice 3 reads
-/// configured prices; in slice 2 every server reports no prices.
-#[derive(Debug, Default, Serialize)]
-struct McpServerPricesView {
-    per_call_micros: Option<i64>,
-    per_call_usd: Option<String>,
-    tools: BTreeMap<String, McpToolPriceView>,
-}
-
-/// One tool's per-call price in micros and decimal USD.
-#[derive(Debug, Serialize)]
-struct McpToolPriceView {
-    per_call_micros: i64,
-    per_call_usd: String,
 }
 
 impl From<&McpServer> for McpServerView {
@@ -73,14 +54,12 @@ impl From<&McpServer> for McpServerView {
             slug: server.slug().to_owned(),
             path: format!("/mcp/{}", server.slug()),
             trusted: server.is_trusted(),
-            prices: McpServerPricesView::default(),
         }
     }
 }
 
 /// `GET /admin/v1/mcp/servers`: returns every declared MCP server's slug,
-/// gateway path, prices and trusted flag. Never exposes credentials or base
-/// URLs.
+/// gateway path and trusted flag. Never exposes credentials or base URLs.
 pub async fn list_servers(State(state): State<AdminState>) -> Json<McpServerList> {
     let data = state.mcp_servers.iter().map(McpServerView::from).collect();
     Json(McpServerList { data })
@@ -307,6 +286,7 @@ mod tests {
         assert!(!json.contains("super-secret-upstream-token"), "{json}");
         assert!(!json.contains("base_url"), "{json}");
         assert!(!json.contains("credential"), "{json}");
+        assert!(!json.contains("prices"), "{json}");
         assert!(json.contains("\"slug\":\"files\""), "{json}");
         assert!(json.contains("\"path\":\"/mcp/files\""), "{json}");
         assert!(json.contains("\"trusted\":true"), "{json}");

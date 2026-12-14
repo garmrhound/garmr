@@ -31,7 +31,7 @@ async fn audit_rows(app: &Router) -> Vec<Value> {
 }
 
 #[sqlx::test]
-async fn declared_servers_are_listed_with_path_prices_and_trusted_and_never_url_or_credential(
+async fn declared_servers_are_listed_with_path_and_trusted_and_never_url_credential_or_prices(
     pool: PgPool,
 ) {
     // Arrange
@@ -76,20 +76,22 @@ async fn declared_servers_are_listed_with_path_prices_and_trusted_and_never_url_
         !raw.contains("credential"),
         "must not expose credential: {raw}"
     );
+    assert!(!raw.contains("prices"), "must not expose prices: {raw}");
 
     let data = reply.body["data"].as_array().expect("data array");
     assert_eq!(data.len(), 2);
+    for server in data {
+        assert!(
+            server.get("prices").is_none(),
+            "server object must not contain prices: {server}"
+        );
+    }
     assert_eq!(
         data[0],
         json!({
             "slug": "files",
             "path": "/mcp/files",
-            "trusted": true,
-            "prices": {
-                "per_call_micros": null,
-                "per_call_usd": null,
-                "tools": {}
-            }
+            "trusted": true
         })
     );
     assert_eq!(
@@ -97,12 +99,7 @@ async fn declared_servers_are_listed_with_path_prices_and_trusted_and_never_url_
         json!({
             "slug": "search",
             "path": "/mcp/search",
-            "trusted": false,
-            "prices": {
-                "per_call_micros": null,
-                "per_call_usd": null,
-                "tools": {}
-            }
+            "trusted": false
         })
     );
 }
