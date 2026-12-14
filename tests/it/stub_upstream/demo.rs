@@ -15,8 +15,31 @@ fn script() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("scripts/demo.sh")
 }
 
-/// Runs the demo on a free port with `burst` requests in beat 4.
+/// How many times the demo is started when its port was taken.
+const PORT_ATTEMPTS: usize = 3;
+
+/// Runs the demo on a free port with `burst` requests in beat 4. The port
+/// is free when chosen but bound later by the gateway, so another test can
+/// take it in between; only that failure is tried again, on a new port.
 fn run_demo(burst: &str) -> Output {
+    let mut output = run_demo_once(burst);
+    for _ in 1..PORT_ATTEMPTS {
+        if output.status.success() || !port_was_taken(&output) {
+            break;
+        }
+        output = run_demo_once(burst);
+    }
+    output
+}
+
+/// Whether the demo failed because its gateway couldn't bind the port.
+fn port_was_taken(output: &Output) -> bool {
+    [&output.stdout, &output.stderr]
+        .iter()
+        .any(|text| String::from_utf8_lossy(text).contains("Address already in use"))
+}
+
+fn run_demo_once(burst: &str) -> Output {
     Command::new("bash")
         .arg(script())
         .env("GARMR_BIN", env!("CARGO_BIN_EXE_garmr"))

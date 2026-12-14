@@ -175,17 +175,13 @@ impl FakeGate {
             estimated_cost: costed.estimated_cost(),
             held,
             held_tokens,
-            #[cfg(feature = "mcp")]
-            held_tool_calls: 0,
             model_listed: costed.model_listed,
             unpriced: costed.unpriced,
             over_limit: false,
             during_outage: false,
             far_zone: false,
             view,
-            prices: Some(Arc::clone(&self.prices)),
-            #[cfg(feature = "mcp")]
-            tool_call: None,
+            prices: Arc::clone(&self.prices),
             // One book and one limit: alias targets aren't priced here.
             fallbacks: Vec::new(),
         })

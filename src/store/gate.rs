@@ -787,13 +787,9 @@ pub(super) fn plan(
             estimated_cost: costed.estimated_cost(),
             held: charge.micros,
             held_tokens: charge.tokens,
-            #[cfg(feature = "mcp")]
-            held_tool_calls: 0,
             model_listed: costed.model_listed,
             unpriced: costed.unpriced,
-            prices: Some(Arc::clone(prices)),
-            #[cfg(feature = "mcp")]
-            tool_call: None,
+            prices: Arc::clone(prices),
             over_limit: false,
             during_outage: false,
             far_zone: false,
@@ -1147,12 +1143,7 @@ async fn hold_and_reserve(
     .bind(identity.membership_id)
     .bind(identity.key_id)
     .bind(reserve.model)
-    .bind(
-        admission
-            .prices
-            .as_deref()
-            .map_or("", |prices| prices.catalog().version()),
-    )
+    .bind(admission.prices.catalog().version())
     .bind(reserve.flags)
     .bind(admission.provider())
     .fetch_optional(&mut **tx)

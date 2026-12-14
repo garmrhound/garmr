@@ -47,8 +47,6 @@ fn gate(limit: Micros, enforcement: Enforcement) -> (MemoryBudgetGate, MemorySin
             period: Period::Daily,
             limit_micros: Some(limit),
             limit_tokens: None,
-            #[cfg(feature = "mcp")]
-            limit_tool_calls: None,
             enabled: true,
             effective_from: UtcDateTime::MIN,
         }],
@@ -120,8 +118,6 @@ fn record(admission: Admission, usage: Option<Usage>) -> UsageRecord {
         admission: Some(admission),
         upstream_request_id: None,
         decisions: Vec::new(),
-        #[cfg(feature = "mcp")]
-        tool_call_outcome: None,
     }
 }
 
@@ -513,4 +509,22 @@ fn price_refuses_what_admission_refuses_before_reading_spend() {
 
     // Assert
     assert_eq!(refused, Err(AdmitError::NoPriceBook));
+}
+
+#[cfg(feature = "mcp")]
+#[tokio::test]
+async fn consume_ignores_tool_call_events_even_with_an_admission() {
+    // Arrange: a loose gate whose counters start at zero, and a record
+    // carrying an admission that would move the counter if settled.
+    let limit = Micros::new(1_000_000);
+    let (gate, sink) = gate(limit, Enforcement::Loose);
+    let admission = admit(&gate).await.expect("admitted");
+    assert_eq!(spent(&gate, limit).await, Micros::ZERO);
+    let event = Completed::tool_call(record(admission, Some(usage(120, 30))));
+
+    // Act
+    sink.consume(&event);
+
+    // Assert: defence in depth — counters stay at zero.
+    assert_eq!(spent(&gate, limit).await, Micros::ZERO);
 }

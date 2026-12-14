@@ -685,7 +685,7 @@ paths:
     get:
       x-garmr-feature: mcp
       operationId: listMcpServers
-      summary: List declared MCP servers (slug, gateway path, prices and trusted flag; never credentials or base URLs)
+      summary: List declared MCP servers (slug, gateway path and trusted flag; never credentials or base URLs)
       responses:
         '200':
           description: Declared MCP servers in configuration order
@@ -1482,29 +1482,13 @@ components:
       properties:
         data: { type: array, items: { $ref: '#/components/schemas/AuditEntry' } }
         next_after: { type: [integer, 'null'], format: int64 }
-    McpToolPrice:
-      type: object
-      required: [per_call_micros, per_call_usd]
-      properties:
-        per_call_micros: { type: integer, format: int64 }
-        per_call_usd: { type: string }
-    McpServerPrices:
-      type: object
-      required: [per_call_micros, per_call_usd, tools]
-      properties:
-        per_call_micros: { type: [integer, 'null'], format: int64 }
-        per_call_usd: { type: [string, 'null'] }
-        tools:
-          type: object
-          additionalProperties: { $ref: '#/components/schemas/McpToolPrice' }
     McpServer:
       type: object
-      required: [slug, path, trusted, prices]
+      required: [slug, path, trusted]
       properties:
         slug: { type: string }
         path: { type: string }
         trusted: { type: boolean }
-        prices: { $ref: '#/components/schemas/McpServerPrices' }
     McpServerList:
       type: object
       required: [data]

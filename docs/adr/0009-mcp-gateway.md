@@ -1,6 +1,6 @@
 # ADR 0009: Garmr's MCP gateway authorises and records tool calls, never budgets or prices them, and never passes a token through
 
-- **Status:** Proposed (draft, decided by Product 2026-12-03, revised 2026-12-04 after the Reviewer's and Engineering's reviews on #43, 2026-12-08 for resource URI forwarding (#55's review), 2026-12-13 for the seven points where the 2026-07-28 pages differ from this record (slice 1's direct re-read, #85; section 7), and 2026-12-14 for the board's decision that tool calls have nothing to do with budgets (section 4, which replaces the earlier "the unit is the call")). Engineering reviews it at the daily catch-ups and may object on correctness or safety.
+- **Status:** Proposed (draft, decided by Product 2026-12-03, revised 2026-12-04 after the Reviewer's and Engineering's reviews on #43, 2026-12-08 for resource URI forwarding (#55's review), 2026-12-13 for the seven points where the 2026-07-28 pages differ from this record (slice 1's direct re-read, #85; section 7), and 2026-12-14 for the board's decision that tool calls have nothing to do with budgets (section 4, which replaces the earlier "the unit is the call"), and 2026-12-14 for the board's architecture decision: one binary, a model gateway and an MCP gateway on a shared core (section 8, which changes section 5's 5a contract). Engineering reviews it at the daily catch-ups and may object on correctness or safety.
 - **Date:** 2026-12-03
 - **Milestone:** 17 (the MCP gateway); it names contracts that milestones 5a, 5b, 5c and 6a must settle with MCP in mind
 - **Builds on:** [ADR 0002](0002-spend-ledger-postgres.md) (the ledger, which tool calls never enter: section 4), [ADR 0005](0005-extensions-config.md) (extensions and capabilities), [ADR 0008](0008-what-stays-open.md) (what stays open)
@@ -101,16 +101,16 @@ Statelessness matters most: every MCP request is a self-contained HTTP request t
   These are audit outcomes, not charges: none of them counts against anything. `input_required` answers are rate limited like every other request, so they cannot be used for unlimited calls on Garmr's credential.
 - **What a call does not show.** If a tool spends money of its own (an LLM call inside the server, a paid API), Garmr sees none of it, unless that inner call also goes through Garmr, where it is a model call and counted as any is. The docs say this plainly when milestone 17 ships.
 - **Never the arguments or the result.** No record, log or metric holds a tool's arguments or result, as usage records never hold prompts or responses. `Mcp-Param-<name>` headers are arguments too: never logged or stored, and shown to a guardrail callout with the body. They cross the gateway as one allowlisted header family, as `x-ratelimit-*` does: every `Mcp-Param-*` header is forwarded as sent (Base64 form included), at most 32 of them and each value at most 8 KiB, a request past either bound refused 400 before sending. The specification requires intermediaries to forward them, and the upstream server, which alone knows the tool's `x-mcp-header` mapping, checks them against the body; Garmr has no mapping, so it does not check them, and a mismatch comes back as the server's own `-32020`, recorded as a protocol error (`upstream_error`). Garmr's grants rest on `Mcp-Method`, `Mcp-Name` and the body, never on an `Mcp-Param-*` value, so forwarding them cannot steer the allowlist (section 7, point 4). How a callout's redaction reaches a header copy is decided in slice 6. Metrics get `server` and `tool` labels, capped with `other` as model labels are.
-- **What was built for the earlier section 4 is removed.** Slice 3's merged work (#133 prices, #136 tool-call budgets, #140, #141 holds and settlement, and the `tool_calls` part of #144) is unwound by new pull requests; migration 0010's `tool_calls` columns are dropped by a new migration, since merged migrations are never edited. #145 and #146 were closed unmerged. The product questions that work raised (whether a tool-calls-only member budget replaces the team default, and which measure gates which request) no longer exist.
+- **What was built for the earlier section 4 is removed.** Slice 3's merged work (#133 prices, #135 migration 0010's `tool_calls` columns, #136 tool-call budgets, #140, #141 holds and settlement, and the `tool_calls` part of #144) is unwound by new pull requests; migration 0010's `tool_calls` columns are dropped by a new migration, since merged migrations are never edited. #145 and #146 were closed unmerged. The product questions that work raised (whether a tool-calls-only member budget replaces the team default, and which measure gates which request) no longer exist.
 
 ### 5. The contracts milestone 17 depends on
 
 Engineering should settle these with MCP in mind while building them, so milestone 17 adds a module and changes no contract:
 
-- **5a, the kernel.**
-  - The phases `authenticate → read → route → admit → send → observe stream → complete → record` run a second request kind: the `read` phase is per **endpoint**, and MCP is a third endpoint (beside `/v1/messages` and `/v1/chat/completions`) with its own facts (method, server, kind and name), not a provider wire format. `WireFormat` stays the closed enum of provider formats; a tool server never enters the provider registry (Engineering's objection on #43, accepted).
-  - The typed request context: the **route** section must name a target that is either (provider, model) or (server, kind, name); the **usage** section must carry the outcome of a call without requiring tokens; no section may require a model. A tool call never reaches the admission section and has no measure (section 4): the ledger and the spend counters stay model calls' alone.
-  - The **completed event** carries a request kind, so the metrics and logs consumers handle `tool_call` without a new event type, and the money consumers ignore it (section 4).
+- **5a, the kernel** (amended 2026-12-14 by section 8).
+  - The kernel and its phases belong to the model gateway. MCP does not run through them: it is its own request handler on the shared core, with its own facts (method, server, kind and name), and not a provider wire format. `WireFormat` stays the closed enum of provider formats; a tool server never enters the provider registry (Engineering's objection on #43, accepted).
+  - The typed request context and its startup validation are the model gateway's; no MCP request builds one, so no section needs a target kind or an outcome without tokens for MCP. A tool call never reaches admission and has no measure (section 4): the ledger and the spend counters stay model calls' alone.
+  - The **completed event**, part of the shared core, carries a request kind, so the metrics and logs consumers handle `tool_call` without a new event type, and the money consumers ignore it (section 4).
   - **Decision records** name the allowlist entry that allowed or refused a call.
 - **5b, policies.** Rate limit keys take a server or tool as well as a model. Budgets, counters and claims gain nothing for MCP: a tool call never reaches the budget gate, so 5b's per-provider ceilings and per-key counters need no request kind (section 4; the 2026-12-14 note making `tool_calls` a column is withdrawn with the measure).
 - **5c, callouts.** `garmr-callout/v1`'s request projection has a request kind field from the start, and a capability `read_tool_arguments` beside `read_prompt`, so milestone 10's guardrails can see a tool call's arguments without a `v2`.
@@ -161,6 +161,81 @@ Milestone 17's slice 1 read the six pages directly (#85, from `modelcontextproto
 
 Scenarios 4, 6, 14, 15 and 18 changed to match; the count stays 22. (On 2026-12-14 the board's decision rewrote scenarios 1, 8 to 13, 16 and 18's mismatch part to section 4; the count still stays 22.)
 
+### 8. One binary, two gateways on a shared core (the board, 2026-12-14)
+
+**The board's decision** (decision `board-20261214-split-architecture`, 14 December 2026, 10:44 pm Sydney, from the architecture review of the same day): Garmr stays one binary, and runs a **model gateway**, an **MCP gateway** or both, each started only when it is configured, on a **shared core** of identity and audit. This section replaces "MCP is a module on the same kernel" (section 5's first 5a contract and the last alternative below, as they read before today). The plan that builds it is [`.claude/plans/ai-gateway-split-gateways.plan.md`](../../.claude/plans/ai-gateway-split-gateways.plan.md). Engineering may object on correctness or safety.
+
+```mermaid
+flowchart TB
+    Client["Model client"] --> Listener
+    Agent["MCP client or agent"] --> Listener
+    Operator["Operator"] --> AdminListener["Admin and metrics listeners"]
+
+    subgraph Core["Shared core (always started)"]
+        Listener["Listeners and accept loop, readiness"]
+        Auth["Caller check: gateway keys (6a: IdP tokens)"]
+        Identity["Control snapshot, identity part: keys, memberships, grants"]
+        Outbox["Outbox: completed event with request kind"]
+        Audit["Usage log line, metrics, decision records"]
+        Admin["Admin API and audit log"]
+        Listener --> Auth
+        Auth -.-> Identity
+        Outbox --> Audit
+        AdminListener --> Admin
+    end
+
+    subgraph Model["Model gateway (started when configured)"]
+        Kernel["proxy::Kernel phases: read, route, admit, send, meter"]
+        Providers["Providers, wire formats, pricing"]
+        Rules["Control snapshot, spending rules: budgets, policies, price books"]
+        Budget["Budget gate, outage buffer, ledger writer"]
+        Jobs["Background jobs: spend resync and heartbeats, hold reaper, two-zone claims"]
+        Money["Money consumer: ledger or memory"]
+        Kernel --> Providers
+        Kernel --> Budget
+        Budget -.-> Rules
+        Jobs --> Budget
+    end
+
+    subgraph Mcp["MCP gateway (feature mcp, started when configured)"]
+        Handler["mcp handler: wire checks, grants, forward"]
+    end
+
+    Auth --> Kernel
+    Auth --> Handler
+    Handler -.-> Identity
+    Kernel --> Outbox
+    Handler --> Outbox
+    Outbox --> Money
+    Kernel --> LLM["Model providers"]
+    Handler --> Servers["Declared MCP servers"]
+    Budget --> PG[("Postgres: core migrations, plus migrations/mcp with the feature")]
+    Admin --> PG
+    Identity -.-> PG
+```
+
+- **The shared core** is what both gateways need, and nothing that counts money:
+  - **Identity:** gateway keys, memberships and grants (`allowlist_grants`, migration 0009, the one allowlist model that 6a extends to model targets: section 5), and the caller check (`auth`). In the control snapshot, the identity part.
+  - **Audit:** the outbox and its completed event (with its request kind), the usage log line, metrics and decision records.
+  - **The frame:** the listeners and accept loop, readiness, the admin API and metrics listeners, the config loader, `garmr check`, the startup banner, and the refresher that keeps the snapshot current.
+- **The model gateway** is today's request path and everything that counts money: the kernel (`proxy::Kernel`, its phases and its context validation), providers and wire formats, pricing, the budget engine, every store part that admits, holds, settles or counts (the gate, the counters, the ledger and its writer, the outage buffer, the spend resync and its heartbeats, the hold reaper, two-zone claims), the snapshot's spending rules, the money consumer, and the routes `/v1/messages`, `/v1/chat/completions`, `/v1/models`, `/garmr/v1/budget` and `/garmr/v1/estimate/*`.
+- **The MCP gateway** (Cargo feature `mcp`) is its own request handler: authenticate (core), read and check (`mcp::wire`), allow (`mcp::grants`), then 5b's rate limit and 10's guardrail callout when they land, forward, and record through the core's outbox with request kind `tool_call`. It never runs through `Kernel::run`, never builds the kernel's request context, and never reaches the budget gate (section 4).
+- **When each starts.**
+
+  | What is configured | Model gateway | MCP gateway |
+  |---|---|---|
+  | At least one model provider (`[[providers]]`, `[upstream]`, or a provider key in the environment with no config file) | Started | Started too if `[[mcp_servers]]` has an entry and the build has `mcp` |
+  | `[[mcp_servers]]` entries and no model provider | **Not started**: none of its routes, tasks, pools or consumers; its routes answer the gateway's 404 | Started |
+  | Neither | Started, as today, so the first run does not change | Not started |
+
+  In MCP-only mode Garmr builds no providers, catalogs or price books, no budget gate, outage buffer, ledger writer, spend resync (so it writes no `gateway_heartbeats` row), hold reaper, two-zone claims or money consumer, and loads no spending rules. The banner and `garmr check` say which gateways run.
+- **The control snapshot splits** into the identity part (keys, memberships, grants: what the caller check and the allowlist read) and the spending rules (each org's budgets, policies and price books: what admission and settlement read). Both still load in one repeatable-read transaction and are swapped together, so a key and its org's rules always come from the same instant; the spending rules are loaded only when the model gateway runs. A reload that leaves the spending rules unchanged (a new key, a grant) no longer closes the far zone's claims.
+- **The money consumer is optional.** The outbox takes one only when the model gateway runs. With it, the money consumer still ignores request kind `tool_call` (section 4).
+- **Migrations: two sets, one history.**
+  - **The core set**, `migrations/`, applied by every durable build, holds identity, audit and the model gateway's tables, as today. Migration 0009 (`allowlist_grants`) belongs to it: it is the shared allowlist model (section 5). Migration 0010 and the migration that drops its columns (0011, #151) stay in it: merged migrations are never edited, moved or deleted, and the two together leave the schema as it was before 0010. An MCP-only durable deployment therefore has the model gateway's tables, empty; moving them would mean editing merged migrations, which this project never does.
+  - **The MCP set**, `migrations/mcp/`, embedded and applied only by builds with `mcp`, after the core set, for a table only the MCP gateway uses. Its versions start at 1000001, so the two sets never collide in sqlx's history table, and both migrators keep `ignore_missing`, so a build without `mcp` starts against a database that a build with it migrated. A core table never references an MCP table. No such table exists or is planned today: the set is created with the first one, and that pull request says why the table is not core (Rosa reviews it, as every migration). Before it merges, a test shows the two migrators sharing one history table in both orders; if sqlx cannot, the MCP set keeps its own history table instead.
+- **Enforced by tests** (the plan names them): Garmr starts MCP-only, durable and ephemeral, with no budget task, pool or route; `src/mcp` imports nothing from the model gateway (the guard of section 4); the core's modules import neither `mcp` nor the model gateway, which first needs the `budget` and `record` cycle broken; and a build without `mcp` embeds no MCP migration.
+
 ## Consequences
 
 - The PRD gains an "MCP gateway (milestone 17)" requirements section that points here, and its Identity section's delegation rule changes from the outermost actor to the intersection.
@@ -168,6 +243,7 @@ Scenarios 4, 6, 14, 15 and 18 changed to match; the count stays 22. (On 2026-12-
 - The position decided on 2026-11-16 stands until milestone 17 ships: Garmr is the spend-control gateway that sits beside an MCP gateway. Nothing public claims MCP support before then.
 - ID-JAG's trigger "Garmr starts its MCP gateway" fires when milestone 17 starts, and its plan decides whether per-user upstream tokens come with it.
 - No budget, price, ledger or settlement change is made for MCP, now or later (section 4).
+- The model gateway and the MCP gateway share only the core (section 8). A change to the core is reviewed for both; a change to either gateway never reaches into the other.
 - New user-facing words (`tool_call`, `mcp_not_allowed`, server and tool labels) go into `docs/glossary.md` and the reason-code list when they are built, not before.
 
 ## Alternatives considered
@@ -176,4 +252,5 @@ Scenarios 4, 6, 14, 15 and 18 changed to match; the count stays 22. (On 2026-12-
 - **Count tool calls against budgets: a `tool_calls` measure, operator prices, holds and settlement.** This record's section 4 said so from 2026-12-03 and slice 3 built most of it. The board removed it on 2026-12-14: "tool calls have nothing to do with budgets and never will." Garmr cannot know what a tool costs, so a dollar figure would be the operator's guess presented as spend; a call count in budgets let a tool cap block model calls, or a model cap block tools, which every rule written to stop that made more complicated; and the abuse a call budget would stop (unlimited requests on Garmr's credential) is what rate limits are for. Budgets stay about model spend.
 - **Authorise on the outermost actor, as the PRD said.** An agent granted more than the person it acts for would act beyond that person's rights. The intersection is the rule that keeps a delegation from widening access.
 - **Support 2025-11-25 sessions too.** It would add per-connection state to a gateway whose kernel is per request, for a revision already superseded. Revisited when the milestone starts, on client evidence.
-- **A separate MCP gateway binary.** It would duplicate identity and the audit trail, and split the community's attention. MCP is a module on the same kernel, behind a Cargo feature as the PRD's Architecture section already says.
+- **A separate MCP gateway binary.** It would duplicate identity and the audit trail, add a second release, image and config to learn, and split the community's attention. One binary that starts each gateway only when it is configured (section 8) gives an MCP-only operator what a second binary would, without them.
+- **MCP as a third endpoint on the model kernel (this record from 2026-12-03 until 2026-12-14).** The kernel's phases include admission, its context validation requires a budget owner, and its startup builds the providers and the whole budget runtime, so an MCP-only operator would have run the budget engine for nothing and every MCP change would have touched the model path. The board replaced it with section 8 on 2026-12-14, after the architecture review found exactly that coupling.

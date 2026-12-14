@@ -53,10 +53,6 @@ pub enum SettleOutcome {
     UpstreamError,
     /// Anything else: cut short, errored mid-stream, usage missing or unsure.
     Incomplete,
-    /// An MCP `tools/call` answered `input_required`: counts 0, flagged
-    /// `input_required` (ADR 0009 section 4).
-    #[cfg(feature = "mcp")]
-    InputRequired,
 }
 
 impl SettleOutcome {
@@ -67,8 +63,6 @@ impl SettleOutcome {
             Self::NotSent => "not_sent",
             Self::UpstreamError => "upstream_error",
             Self::Incomplete => "incomplete",
-            #[cfg(feature = "mcp")]
-            Self::InputRequired => "input_required",
         }
     }
 }
@@ -78,8 +72,6 @@ impl SettleOutcome {
 pub struct Settlement {
     pub amount: Micros,
     pub tokens: u64,
-    #[cfg(feature = "mcp")]
-    pub tool_calls: u64,
     pub outcome: SettleOutcome,
     /// Short lowercase words, for the ledger's `flags`.
     pub flags: Vec<&'static str>,
@@ -107,15 +99,9 @@ pub fn budget_spend(record: &UsageRecord) -> Option<Settlement> {
     if record.decisions.iter().any(DecisionRow::is_callout_skip) {
         flags.push(CALLOUT_SKIPPED_FLAG);
     }
-    #[cfg(feature = "mcp")]
-    if let Some(tool_call) = &admission.tool_call {
-        return Some(settle_tool_call(record, tool_call, flags));
-    }
     let nothing = |outcome, flags| Settlement {
         amount: Micros::ZERO,
         tokens: 0,
-        #[cfg(feature = "mcp")]
-        tool_calls: 0,
         outcome,
         flags,
         override_version: None,
@@ -130,19 +116,15 @@ pub fn budget_spend(record: &UsageRecord) -> Option<Settlement> {
         }
         _ => {}
     }
-    let priced = record
-        .usage
-        .as_ref()
-        .zip(admission.prices.as_ref())
-        .map(|(usage, prices)| {
-            let price = prices.price_for(
-                record.model.as_deref(),
-                record.response_model.as_deref(),
-                usage,
-                admission.started_at,
-            );
-            (usage, price)
-        });
+    let priced = record.usage.as_ref().map(|usage| {
+        let price = admission.prices.price_for(
+            record.model.as_deref(),
+            record.response_model.as_deref(),
+            usage,
+            admission.started_at,
+        );
+        (usage, price)
+    });
     let complete = record.outcome == Some(StreamOutcome::Completed)
         && record.body_end == Some(crate::record::BodyEnd::Complete)
         && !unsure;
@@ -172,8 +154,6 @@ pub fn budget_spend(record: &UsageRecord) -> Option<Settlement> {
             Settlement {
                 amount,
                 tokens: usage.total_tokens(),
-                #[cfg(feature = "mcp")]
-                tool_calls: 0,
                 outcome: SettleOutcome::Completed,
                 flags,
                 override_version,
@@ -186,84 +166,6 @@ pub fn budget_spend(record: &UsageRecord) -> Option<Settlement> {
         priced.as_ref().map(|(_, price)| *price),
     ));
     Some(fallback(admission, priced, flags))
-}
-
-/// Settlement for a counted MCP `tools/call` per ADR 0009 section 4:
-/// - `complete` and `isError: true`: 1 call and its price (or $0 flagged `unpriced`);
-/// - `input_required`: 0 calls, $0, flagged `input_required`;
-/// - JSON-RPC protocol error (or upstream HTTP error): 0 calls, $0, flagged `upstream_error`;
-/// - lost/unreadable answer after sending: 1 call and its price, flagged `usage_uncertain`;
-/// - never sent: 0 calls, $0 (`not_sent`, releasing any strict hold).
-#[cfg(feature = "mcp")]
-fn settle_tool_call(
-    record: &UsageRecord,
-    tool_call: &crate::budget::ToolCallTicket,
-    mut flags: Vec<&'static str>,
-) -> Settlement {
-    use crate::record::ToolCallOutcome;
-
-    let zero = |outcome, flags| Settlement {
-        amount: Micros::ZERO,
-        tokens: 0,
-        tool_calls: 0,
-        outcome,
-        flags,
-        override_version: None,
-        notes: PriceNotes::NONE,
-    };
-    let one = |outcome, mut flags: Vec<&'static str>| {
-        let mut notes = PriceNotes::NONE;
-        let amount = match tool_call.price {
-            Some(price) => price,
-            None => {
-                flags.push(UNPRICED_FLAG);
-                notes.unpriced = true;
-                Micros::ZERO
-            }
-        };
-        Settlement {
-            amount,
-            tokens: 0,
-            tool_calls: 1,
-            outcome,
-            flags,
-            override_version: None,
-            notes,
-        }
-    };
-
-    match record.tool_call_outcome {
-        Some(ToolCallOutcome::Complete | ToolCallOutcome::IsError) => {
-            one(SettleOutcome::Completed, flags)
-        }
-        Some(ToolCallOutcome::InputRequired) => {
-            flags.push("input_required");
-            zero(SettleOutcome::InputRequired, flags)
-        }
-        Some(ToolCallOutcome::ProtocolError) => {
-            flags.push("upstream_error");
-            zero(SettleOutcome::UpstreamError, flags)
-        }
-        Some(ToolCallOutcome::LostAnswer) => {
-            flags.push("usage_uncertain");
-            one(SettleOutcome::Incomplete, flags)
-        }
-        None if record.usage_uncertain => {
-            flags.push("usage_uncertain");
-            one(SettleOutcome::Incomplete, flags)
-        }
-        None => match record.upstream_status {
-            None => zero(SettleOutcome::NotSent, flags),
-            Some(status) if !status.is_success() => {
-                flags.push("upstream_error");
-                zero(SettleOutcome::UpstreamError, flags)
-            }
-            Some(_) => {
-                flags.push("usage_uncertain");
-                one(SettleOutcome::Incomplete, flags)
-            }
-        },
-    }
 }
 
 /// A complete, certain response that nothing priced, on an unpriced
@@ -281,8 +183,6 @@ fn unpriced(usage: &Usage, why: Unpriced, mut flags: Vec<&'static str>) -> Settl
     Settlement {
         amount: Micros::ZERO,
         tokens: usage.total_tokens(),
-        #[cfg(feature = "mcp")]
-        tool_calls: 0,
         outcome: SettleOutcome::Completed,
         flags,
         override_version: None,
@@ -349,8 +249,6 @@ fn fallback(
         Settlement {
             amount,
             tokens: estimate_tokens.max(known_tokens),
-            #[cfg(feature = "mcp")]
-            tool_calls: 0,
             outcome: SettleOutcome::Incomplete,
             flags,
             override_version,
@@ -415,8 +313,6 @@ mod tests {
             admission: Some(admission()),
             upstream_request_id: Some("req_up".into()),
             decisions: Vec::new(),
-            #[cfg(feature = "mcp")]
-            tool_call_outcome: None,
         }
     }
 
@@ -435,7 +331,7 @@ mod tests {
     /// The priced cost of the record's usage, by the ticket's prices.
     fn priced(record: &UsageRecord) -> Micros {
         let admission = record.admission.as_ref().unwrap();
-        match admission.prices.as_ref().unwrap().price_for(
+        match admission.prices.price_for(
             record.model.as_deref(),
             record.response_model.as_deref(),
             record.usage.as_ref().unwrap(),
@@ -655,10 +551,10 @@ mod tests {
         // Arrange: Luna with no reported tier, on an OpenAI ticket.
         let openai = Admission {
             started_at: time::macros::utc_datetime!(2026-11-08 12:00),
-            prices: Some(Arc::new(crate::pricing::PriceBook::new(
+            prices: Arc::new(crate::pricing::PriceBook::new(
                 Arc::new(crate::pricing::Catalog::built_in_named("openai").unwrap()),
                 Vec::new(),
-            ))),
+            )),
             ..admission()
         };
         let record = UsageRecord {
@@ -703,10 +599,10 @@ mod tests {
             alias: None,
             response_model: Some("big:latest".into()),
             admission: Some(Admission {
-                prices: Some(Arc::new(crate::pricing::PriceBook::new(
+                prices: Arc::new(crate::pricing::PriceBook::new(
                     Arc::new(catalog),
                     Vec::new(),
-                ))),
+                )),
                 ..admission()
             }),
             ..completed(Usage {
@@ -743,10 +639,10 @@ mod tests {
         )
         .unwrap();
         let ticket = Admission {
-            prices: Some(Arc::new(crate::pricing::PriceBook::new(
+            prices: Arc::new(crate::pricing::PriceBook::new(
                 Arc::new(catalog),
                 Vec::new(),
-            ))),
+            )),
             ..admission()
         };
         let complete = UsageRecord {
@@ -830,215 +726,6 @@ mod tests {
         // Assert
         assert!(finished.flags.contains(&"during_outage"));
         assert!(not_sent.flags.contains(&"during_outage"));
-    }
-}
-
-#[cfg(all(test, feature = "mcp"))]
-mod tool_call_tests {
-    use std::{sync::Arc, time::Duration};
-
-    use axum::http::StatusCode;
-    use time::macros::utc_datetime;
-
-    use super::*;
-    use crate::{
-        budget::{BudgetView, ToolCallTicket},
-        identity::test_support::alice,
-        policy::Enforcement,
-        pricing::Estimate,
-        record::{BodyEnd, ToolCallOutcome},
-    };
-
-    fn tool_admission(price: Option<Micros>) -> Admission {
-        Admission {
-            enforcement: Enforcement::Strict,
-            started_at: utc_datetime!(2026-11-06 12:00),
-            estimate: Estimate {
-                input_tokens: 0,
-                output_tokens: 0,
-                web_searches: 0,
-                web_fetches: 0,
-            },
-            estimated_cost: price.unwrap_or(Micros::ZERO),
-            held: price.unwrap_or(Micros::ZERO),
-            held_tokens: 0,
-            held_tool_calls: 1,
-            model_listed: price.is_some(),
-            unpriced: price.is_none(),
-            over_limit: false,
-            during_outage: false,
-            far_zone: false,
-            view: BudgetView::default(),
-            prices: None,
-            tool_call: Some(ToolCallTicket {
-                server: "search".into(),
-                price,
-            }),
-            fallbacks: Vec::new(),
-        }
-    }
-
-    fn tool_record(
-        price: Option<Micros>,
-        outcome: Option<ToolCallOutcome>,
-        upstream_status: Option<StatusCode>,
-        usage_uncertain: bool,
-    ) -> UsageRecord {
-        UsageRecord {
-            request_id: "req_garmr_00000000000000000000000000000001".into(),
-            identity: Arc::new(alice()),
-            provider: Some("search".into()),
-            model: Some("web".into()),
-            alias: None,
-            response_model: None,
-            status: Some(StatusCode::OK),
-            upstream_status,
-            stream: false,
-            usage: None,
-            outcome: None,
-            body_end: upstream_status.map(|_| BodyEnd::Complete),
-            usage_uncertain,
-            latency: Duration::from_millis(5),
-            admission: Some(tool_admission(price)),
-            upstream_request_id: None,
-            decisions: Vec::new(),
-            tool_call_outcome: outcome,
-        }
-    }
-
-    #[test]
-    fn a_complete_priced_tool_call_counts_one_call_and_its_price() {
-        // Arrange
-        let price = Micros::new(10_000);
-        let record = tool_record(
-            Some(price),
-            Some(ToolCallOutcome::Complete),
-            Some(StatusCode::OK),
-            false,
-        );
-
-        // Act
-        let settled = budget_spend(&record).expect("settlement");
-
-        // Assert
-        assert_eq!(settled.tool_calls, 1);
-        assert_eq!(settled.amount, price);
-        assert_eq!(settled.tokens, 0);
-        assert_eq!(settled.outcome, SettleOutcome::Completed);
-        assert!(settled.flags.is_empty(), "{:?}", settled.flags);
-    }
-
-    #[test]
-    fn a_complete_is_error_tool_call_still_counts_one_call_and_its_price() {
-        // Arrange
-        let price = Micros::new(10_000);
-        let record = tool_record(
-            Some(price),
-            Some(ToolCallOutcome::IsError),
-            Some(StatusCode::OK),
-            false,
-        );
-
-        // Act
-        let settled = budget_spend(&record).expect("settlement");
-
-        // Assert
-        assert_eq!(settled.tool_calls, 1);
-        assert_eq!(settled.amount, price);
-        assert_eq!(settled.outcome, SettleOutcome::Completed);
-        assert!(settled.flags.is_empty(), "{:?}", settled.flags);
-    }
-
-    #[test]
-    fn an_unpriced_tool_call_counts_one_call_at_zero_flagged_unpriced() {
-        // Arrange
-        let record = tool_record(
-            None,
-            Some(ToolCallOutcome::Complete),
-            Some(StatusCode::OK),
-            false,
-        );
-
-        // Act
-        let settled = budget_spend(&record).expect("settlement");
-
-        // Assert
-        assert_eq!(settled.tool_calls, 1);
-        assert_eq!(settled.amount, Micros::ZERO);
-        assert_eq!(settled.outcome, SettleOutcome::Completed);
-        assert_eq!(settled.flags, vec![UNPRICED_FLAG]);
-        assert!(settled.notes.unpriced);
-    }
-
-    #[test]
-    fn an_input_required_tool_call_counts_zero_flagged_input_required() {
-        // Arrange
-        let record = tool_record(
-            Some(Micros::new(10_000)),
-            Some(ToolCallOutcome::InputRequired),
-            Some(StatusCode::OK),
-            false,
-        );
-
-        // Act
-        let settled = budget_spend(&record).expect("settlement");
-
-        // Assert
-        assert_eq!(settled.tool_calls, 0);
-        assert_eq!(settled.amount, Micros::ZERO);
-        assert_eq!(settled.outcome, SettleOutcome::InputRequired);
-        assert_eq!(settled.flags, vec!["input_required"]);
-    }
-
-    #[test]
-    fn a_protocol_error_tool_call_counts_zero_flagged_upstream_error() {
-        // Arrange
-        let record = tool_record(
-            Some(Micros::new(10_000)),
-            Some(ToolCallOutcome::ProtocolError),
-            Some(StatusCode::OK),
-            false,
-        );
-
-        // Act
-        let settled = budget_spend(&record).expect("settlement");
-
-        // Assert
-        assert_eq!(settled.tool_calls, 0);
-        assert_eq!(settled.amount, Micros::ZERO);
-        assert_eq!(settled.outcome, SettleOutcome::UpstreamError);
-        assert_eq!(settled.flags, vec!["upstream_error"]);
-    }
-
-    #[test]
-    fn a_lost_answer_tool_call_counts_one_call_and_its_price_flagged_usage_uncertain() {
-        // Arrange
-        let price = Micros::new(10_000);
-        let record = tool_record(Some(price), Some(ToolCallOutcome::LostAnswer), None, true);
-
-        // Act
-        let settled = budget_spend(&record).expect("settlement");
-
-        // Assert
-        assert_eq!(settled.tool_calls, 1);
-        assert_eq!(settled.amount, price);
-        assert_eq!(settled.outcome, SettleOutcome::Incomplete);
-        assert_eq!(settled.flags, vec!["usage_uncertain"]);
-    }
-
-    #[test]
-    fn a_not_sent_tool_call_counts_zero_and_releases_hold() {
-        // Arrange
-        let record = tool_record(Some(Micros::new(10_000)), None, None, false);
-
-        // Act
-        let settled = budget_spend(&record).expect("settlement");
-
-        // Assert
-        assert_eq!(settled.tool_calls, 0);
-        assert_eq!(settled.amount, Micros::ZERO);
-        assert_eq!(settled.outcome, SettleOutcome::NotSent);
-        assert!(settled.flags.is_empty(), "{:?}", settled.flags);
     }
 }
 

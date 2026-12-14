@@ -289,6 +289,8 @@ A body with more than 256 top-level fields (`request body has too many top-level
 
 Some upstreams match keys case-insensitively, the last match winning (Go's `encoding/json`, so Ollama): `{"max_tokens":1,"MAX_TOKENS":4096}` would reserve one token and generate 4,096. So a key that could be read as one of those fields, or as `stream_options.include_usage` or a tool's `type`, is a 400 (`request body spells a known field in another case`). The rule is wider than Unicode case folding: the same length in characters, each the same ASCII letter in any case or any non-ASCII character (the Kelvin sign `K` folds to `k`). Inside a message, such a spelling of `type`, `content` or `audio` counts as input from outside the body instead of being refused.
 
+`/v1/messages` follows the same rule (`provider::anthropic::facts`): another spelling of `model`, `max_tokens`, `tools`, `mcp_servers` or `container`, or of a tool's `type` or `max_uses`, is the same 400. In content, another spelling of `type` or `file_id` counts as input from outside the body, and another spelling of `input` is searched like any other field (only an exact `input`, a tool call's own arguments, is skipped).
+
 ### The OpenAI Chat body rewrite
 
 After admission, `provider::openai::rewrite` makes the only change Garmr makes to a Chat Completions body. A `ChatRewrite` is built only from the request's `ChatFacts` and its provider (`ChatRewrite::for_provider`), so it never runs on a body the facts didn't accept. It changes at most three things:
