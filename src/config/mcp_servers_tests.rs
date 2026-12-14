@@ -1,15 +1,12 @@
 //! `[[mcp_servers]]` configuration parsing and validation.
 
-use std::{collections::BTreeMap, time::Duration};
+use std::time::Duration;
 
 use url::Url;
 
-use crate::{
-    config::{
-        Config, ConfigError, McpServerConfig, Secret,
-        tests::{TempFile, assert_invalid, config_toml, env_with_secrets},
-    },
-    money::Micros,
+use crate::config::{
+    Config, ConfigError, McpServerConfig, Secret,
+    tests::{TempFile, assert_invalid, config_toml, env_with_secrets},
 };
 
 const SEARCH_TOKEN_ENV: &str = "SEARCH_MCP_TOKEN";
@@ -366,263 +363,6 @@ fn credential_env_cannot_be_shared_between_servers_or_with_a_provider() {
 }
 
 #[test]
-fn server_default_and_per_tool_prices_parse_as_exact_micros_and_resolve_by_tool() {
-    // Arrange
-    let source = config_toml(&format!(
-        "{}{}{}{}",
-        server("unpriced", "https://unpriced.internal/mcp", ""),
-        server(
-            "flat",
-            "https://flat.internal/mcp",
-            "price_per_call = \"0.01\"",
-        ),
-        server(
-            "per_tool",
-            "https://per-tool.internal/mcp",
-            "[mcp_servers.prices]\nweb = \"0.000001\"\nmax = \"1000.000000\"",
-        ),
-        server(
-            "combined",
-            "https://combined.internal/mcp",
-            "price_per_call = \"0.01\"\n[mcp_servers.prices]\nweb = \"0.025\"\nfree = \"0\"",
-        ),
-    ));
-
-    // Act
-    let config = Config::parse(&source, env_with_secrets).unwrap();
-
-    // Assert
-    let [unpriced, flat, per_tool, combined] = config.mcp_servers.as_slice() else {
-        panic!("{:?}", config.mcp_servers);
-    };
-
-    assert_eq!(unpriced.price_per_call, None);
-    assert!(unpriced.prices.is_empty());
-    assert_eq!(unpriced.price_for_tool("anything"), None);
-
-    assert_eq!(flat.price_per_call, Some(Micros::new(10_000)));
-    assert!(flat.prices.is_empty());
-    assert_eq!(flat.price_for_tool("anything"), Some(Micros::new(10_000)));
-
-    assert_eq!(per_tool.price_per_call, None);
-    assert_eq!(per_tool.price_for_tool("web"), Some(Micros::new(1)));
-    assert_eq!(
-        per_tool.price_for_tool("max"),
-        Some(Micros::new(1_000_000_000))
-    );
-    assert_eq!(per_tool.price_for_tool("other"), None);
-
-    assert_eq!(combined.price_per_call, Some(Micros::new(10_000)));
-    assert_eq!(combined.price_for_tool("web"), Some(Micros::new(25_000)));
-    assert_eq!(combined.price_for_tool("free"), Some(Micros::ZERO));
-    assert_eq!(combined.price_for_tool("other"), Some(Micros::new(10_000)));
-    // Tool names are matched case-sensitively.
-    assert_eq!(combined.price_for_tool("WEB"), Some(Micros::new(10_000)));
-}
-
-#[test]
-fn zero_prices_are_allowed_and_distinct_from_unpriced() {
-    // Arrange
-    let source = config_toml(&format!(
-        "{}{}",
-        server(
-            "free_server",
-            "https://free.internal/mcp",
-            "price_per_call = \"0.00\"",
-        ),
-        server(
-            "free_tools",
-            "https://tools.internal/mcp",
-            "[mcp_servers.prices]\na = \"0\"\nb = \"0.000000\"",
-        ),
-    ));
-
-    // Act
-    let config = Config::parse(&source, env_with_secrets).unwrap();
-
-    // Assert
-    let [free_server, free_tools] = config.mcp_servers.as_slice() else {
-        panic!("{:?}", config.mcp_servers);
-    };
-    assert_eq!(free_server.price_per_call, Some(Micros::ZERO));
-    assert_eq!(free_server.price_for_tool("any"), Some(Micros::ZERO));
-    assert_eq!(free_tools.price_for_tool("a"), Some(Micros::ZERO));
-    assert_eq!(free_tools.price_for_tool("b"), Some(Micros::ZERO));
-    assert_eq!(free_tools.price_for_tool("unlisted"), None);
-}
-
-#[test]
-fn invalid_price_strings_are_refused_without_echoing_raw_values() {
-    let cases = [
-        ("", "empty"),
-        ("-0.01", "-0.01"),
-        ("+0.01", "+0.01"),
-        ("NaN", "NaN"),
-        ("inf", "inf"),
-        ("1e-2", "1e-2"),
-        ("$0.01", "$0.01"),
-        ("0.0000001", "0.0000001"),
-        (" 0.01", "0.01"),
-        ("1,000", "1,000"),
-        ("secret-price-value-999", "secret-price-value-999"),
-    ];
-
-    for (raw_price, forbidden) in cases {
-        // Arrange
-        let server_default = config_toml(&server(
-            "search",
-            "https://mcp.internal/mcp",
-            &format!("price_per_call = \"{raw_price}\""),
-        ));
-        let tool_entry = config_toml(&server(
-            "search",
-            "https://mcp.internal/mcp",
-            &format!("[mcp_servers.prices]\nweb = \"{raw_price}\""),
-        ));
-
-        // Act
-        let err_default = assert_invalid(&server_default);
-        let err_tool = assert_invalid(&tool_entry);
-
-        // Assert
-        assert!(
-            err_default.contains("price_per_call:"),
-            "{raw_price}: {err_default}"
-        );
-        assert!(
-            err_tool.contains("prices[\"web\"]:"),
-            "{raw_price}: {err_tool}"
-        );
-        if forbidden != "empty" {
-            assert!(
-                !err_default.contains(forbidden),
-                "echoed {forbidden}: {err_default}"
-            );
-            assert!(
-                !err_tool.contains(forbidden),
-                "echoed {forbidden}: {err_tool}"
-            );
-        }
-    }
-}
-
-#[test]
-fn non_string_toml_prices_are_refused_without_echoing_values() {
-    // Arrange: float and integer literals must be refused to prevent float rounding.
-    let cases = [
-        (
-            config_toml(&server(
-                "search",
-                "https://mcp.internal/mcp",
-                "price_per_call = 123.45",
-            )),
-            "123.45",
-        ),
-        (
-            config_toml(&server(
-                "search",
-                "https://mcp.internal/mcp",
-                "[mcp_servers.prices]\nweb = 6789",
-            )),
-            "6789",
-        ),
-    ];
-
-    for (source, forbidden) in cases {
-        // Act
-        let result = Config::parse(&source, env_with_secrets);
-
-        // Assert
-        let Err(error @ ConfigError::Parse { .. }) = result else {
-            panic!("expected Parse, got {result:?}");
-        };
-        let text = error.to_string();
-        assert!(!text.contains(forbidden), "echoed {forbidden}: {text}");
-    }
-}
-
-#[test]
-fn prices_above_the_model_rate_bound_are_refused_without_echoing_values() {
-    for over in ["1000.000001", "1000.01", "999999"] {
-        // Arrange
-        let server_default = config_toml(&server(
-            "search",
-            "https://mcp.internal/mcp",
-            &format!("price_per_call = \"{over}\""),
-        ));
-        let tool_entry = config_toml(&server(
-            "search",
-            "https://mcp.internal/mcp",
-            &format!("[mcp_servers.prices]\nweb = \"{over}\""),
-        ));
-
-        // Act
-        let err_default = assert_invalid(&server_default);
-        let err_tool = assert_invalid(&tool_entry);
-
-        // Assert
-        assert!(
-            err_default.contains("price_per_call must be at most $1,000 per call"),
-            "{over}: {err_default}"
-        );
-        assert!(
-            err_tool.contains("prices[\"web\"] must be at most $1,000 per call"),
-            "{over}: {err_tool}"
-        );
-        assert!(!err_default.contains(over), "{err_default}");
-        assert!(!err_tool.contains(over), "{err_tool}");
-    }
-}
-
-#[test]
-fn invalid_tool_names_in_prices_are_refused_without_echoing_the_key() {
-    let overlong = "t".repeat(2049);
-    let cases = [
-        ("", "empty"),
-        (" web", "web"),
-        ("web ", "web"),
-        ("web\\u0000secret", "secret"),
-        ("web\\nsecret", "secret"),
-        ("web\\tsecret", "secret"),
-        ("web\\u007fsecret", "secret"),
-        (overlong.as_str(), "tttttttt"),
-    ];
-
-    for (raw_key, forbidden) in cases {
-        // Arrange
-        let source = config_toml(&server(
-            "search",
-            "https://mcp.internal/mcp",
-            &format!("[mcp_servers.prices]\n\"{raw_key}\" = \"0.01\""),
-        ));
-
-        // Act
-        let error = assert_invalid(&source);
-
-        // Assert
-        assert!(
-            error.contains("prices tool name must be"),
-            "{raw_key}: {error}"
-        );
-        if forbidden != "empty" {
-            assert!(!error.contains(forbidden), "echoed {forbidden}: {error}");
-        }
-    }
-
-    // Wildcard "*" is refused with a pointer to price_per_call.
-    let wildcard = config_toml(&server(
-        "search",
-        "https://mcp.internal/mcp",
-        "[mcp_servers.prices]\n\"*\" = \"0.01\"",
-    ));
-    let err_wildcard = assert_invalid(&wildcard);
-    assert!(
-        err_wildcard.contains("use price_per_call"),
-        "{err_wildcard}"
-    );
-}
-
-#[test]
 fn mcp_server_config_debug_hides_credentials_and_url_userinfo() {
     // Arrange
     let config = McpServerConfig {
@@ -633,8 +373,6 @@ fn mcp_server_config_debug_hides_credentials_and_url_userinfo() {
         allowed_origins: Vec::new(),
         connect_timeout: Duration::from_secs(10),
         read_timeout: Duration::from_secs(600),
-        price_per_call: Some(Micros::new(10_000)),
-        prices: BTreeMap::from([("web".to_owned(), Micros::new(25_000))]),
     };
 
     // Act
@@ -751,4 +489,84 @@ fn duplicate_allowed_origins_are_refused_without_echoing_the_origin() {
     assert!(error.contains("listed more than once"), "{error}");
     assert!(!error.contains("app.example"), "{error}");
     assert!(!error.contains("App.Example"), "{error}");
+}
+
+#[test]
+fn price_per_call_and_prices_table_are_refused_pointing_at_adr_0009_without_echoing_values() {
+    // Arrange
+    let cases = [
+        (
+            "price_per_call string",
+            config_toml(&server(
+                "search",
+                "https://mcp.internal/mcp",
+                "price_per_call = \"0.01\"",
+            )),
+            "0.01",
+        ),
+        (
+            "price_per_call secret-shaped string",
+            config_toml(&server(
+                "search",
+                "https://mcp.internal/mcp",
+                "price_per_call = \"secret-price-value-999\"",
+            )),
+            "secret-price-value-999",
+        ),
+        (
+            "price_per_call number",
+            config_toml(&server(
+                "search",
+                "https://mcp.internal/mcp",
+                "price_per_call = 123.45",
+            )),
+            "123.45",
+        ),
+        (
+            "prices table with tool",
+            config_toml(&server(
+                "search",
+                "https://mcp.internal/mcp",
+                "[mcp_servers.prices]\nsecret_tool = \"0.025\"",
+            )),
+            "secret_tool",
+        ),
+        (
+            "prices table with numeric value",
+            config_toml(&server(
+                "search",
+                "https://mcp.internal/mcp",
+                "[mcp_servers.prices]\nweb = 6789",
+            )),
+            "6789",
+        ),
+        (
+            "empty prices table",
+            config_toml(&server(
+                "search",
+                "https://mcp.internal/mcp",
+                "[mcp_servers.prices]",
+            )),
+            "never-present-sentinel",
+        ),
+    ];
+
+    for (label, source, forbidden) in cases {
+        // Act
+        let error = assert_invalid(&source);
+
+        // Assert
+        assert!(
+            error.contains("docs/adr/0009-mcp-gateway.md"),
+            "{label}: expected ADR 0009 pointer, got: {error}"
+        );
+        assert!(
+            error.contains("tool calls are not priced"),
+            "{label}: expected static refusal text, got: {error}"
+        );
+        assert!(
+            !error.contains(forbidden),
+            "{label}: echoed {forbidden}: {error}"
+        );
+    }
 }

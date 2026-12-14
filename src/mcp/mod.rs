@@ -177,8 +177,6 @@ mod tests {
             allowed_origins: Vec::new(),
             connect_timeout: Duration::from_secs(10),
             read_timeout: Duration::from_secs(600),
-            price_per_call: None,
-            prices: Default::default(),
         }
     }
 

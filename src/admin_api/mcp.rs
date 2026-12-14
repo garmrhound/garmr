@@ -295,8 +295,6 @@ mod tests {
             allowed_origins: vec!["https://app.example".to_owned()],
             connect_timeout: Duration::from_secs(10),
             read_timeout: Duration::from_secs(600),
-            price_per_call: None,
-            prices: Default::default(),
         }];
         let servers = McpServers::from_config(&configs).unwrap();
         let view = McpServerView::from(servers.get("files").unwrap());

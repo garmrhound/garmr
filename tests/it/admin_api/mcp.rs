@@ -45,8 +45,6 @@ async fn declared_servers_are_listed_with_path_prices_and_trusted_and_never_url_
             allowed_origins: vec!["https://app.example".to_owned()],
             connect_timeout: Duration::from_secs(10),
             read_timeout: Duration::from_secs(600),
-            price_per_call: None,
-            prices: Default::default(),
         },
         McpServerConfig {
             slug: "search".to_owned(),
@@ -56,8 +54,6 @@ async fn declared_servers_are_listed_with_path_prices_and_trusted_and_never_url_
             allowed_origins: Vec::new(),
             connect_timeout: Duration::from_secs(10),
             read_timeout: Duration::from_secs(600),
-            price_per_call: None,
-            prices: Default::default(),
         },
     ];
     let servers = McpServers::from_config(&configs).unwrap();
