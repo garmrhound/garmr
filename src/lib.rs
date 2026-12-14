@@ -10,6 +10,7 @@ pub mod auth;
 pub mod banner;
 pub mod body_deadline;
 pub mod budget;
+pub mod callout;
 pub mod cli;
 pub mod config;
 pub mod control;

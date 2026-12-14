@@ -16,3 +16,4 @@ mod heartbeats;
 mod ledger;
 mod notify;
 mod strategy;
+mod tool_calls;

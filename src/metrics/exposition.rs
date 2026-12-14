@@ -92,6 +92,33 @@ impl Exposition {
         self.sample(&format!("{name}_count"), &[], Value::Int(sample.count));
     }
 
+    /// One histogram family with a series per label set, in the order
+    /// given: each series's buckets, sum and count carry its labels.
+    pub fn labelled_histograms<'a>(
+        &mut self,
+        name: &'static str,
+        help: &'static str,
+        series: impl IntoIterator<Item = (Vec<(&'static str, &'a str)>, HistogramSample)>,
+    ) {
+        self.header(name, Kind::Histogram, help);
+        let bucket = format!("{name}_bucket");
+        let sum = format!("{name}_sum");
+        let count = format!("{name}_count");
+        for (labels, sample) in series {
+            for &(bound, total) in &sample.buckets {
+                let le = float(bound);
+                let mut with_le = labels.clone();
+                with_le.push(("le", le.as_str()));
+                self.sample(&bucket, &with_le, Value::Int(total));
+            }
+            let mut with_le = labels.clone();
+            with_le.push(("le", "+Inf"));
+            self.sample(&bucket, &with_le, Value::Int(sample.count));
+            self.sample(&sum, &labels, Value::Float(sample.sum));
+            self.sample(&count, &labels, Value::Int(sample.count));
+        }
+    }
+
     /// The finished text: every line ends with a line feed.
     #[must_use]
     pub fn finish(self) -> String {

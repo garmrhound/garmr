@@ -1057,3 +1057,63 @@ name = \"x://Host/a%7Eb\"
         assert!(!message.contains("a%7Eb"), "{message}");
     }
 }
+
+#[test]
+fn two_budgets_for_one_target_period_and_start_are_refused_naming_both() {
+    // Arrange: a version replaces every measure of the one before it, so
+    // these two would leave only the token cap.
+    let budget = |limit: &str, start: &str| {
+        format!(
+            "[[budgets]]\norg = \"acme\"\nscope = \"org\"\nperiod = \"daily\"\n{limit}\n{start}"
+        )
+    };
+    let source = format!(
+        "{ORG}{}{}",
+        budget("limit_usd = \"100.00\"", ""),
+        budget("limit_tokens = 500", "")
+    );
+
+    // Act
+    let message = problem(&source);
+
+    // Assert
+    assert_eq!(
+        message,
+        "invalid seed file: budgets[1] (acme org daily): has the same org, target, period \
+         and effective_from as budgets[0] (acme org daily); a later budget replaces every \
+         limit of the earlier one, so put both limits in one entry"
+    );
+}
+
+#[test]
+fn budgets_for_one_target_differ_by_period_scope_or_start() {
+    // Arrange: each pair differs in exactly one of the key's parts.
+    let budget =
+        |fields: &str| format!("[[budgets]]\norg = \"acme\"\nlimit_usd = \"1\"\n{fields}\n");
+    let cases = [
+        (
+            "scope = \"org\"\nperiod = \"daily\"",
+            "scope = \"org\"\nperiod = \"weekly\"",
+        ),
+        (
+            "scope = \"team\"\nteam = \"payments\"\nperiod = \"daily\"",
+            "scope = \"team_default_member\"\nteam = \"payments\"\nperiod = \"daily\"",
+        ),
+        (
+            "scope = \"org\"\nperiod = \"daily\"",
+            "scope = \"org\"\nperiod = \"daily\"\neffective_from = 2026-01-01T00:00:00Z",
+        ),
+        (
+            "scope = \"org\"\nperiod = \"daily\"\neffective_from = 2026-01-01T00:00:00Z",
+            "scope = \"org\"\nperiod = \"daily\"\neffective_from = 2026-02-01T00:00:00Z",
+        ),
+    ];
+
+    for (first, second) in cases {
+        // Act
+        let parsed = Seed::parse(&format!("{ORG}{}{}", budget(first), budget(second)));
+
+        // Assert
+        assert!(parsed.is_ok(), "{first} / {second}: {parsed:?}");
+    }
+}
