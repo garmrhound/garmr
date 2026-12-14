@@ -382,7 +382,7 @@ Records never contain prompts, responses or keys. Requests with a bad gateway ke
 
 ### Not there yet (know these before deploying)
 
-Garmr is before 1.0. [Limitations](docs/limitations.md) lists what it doesn't do yet: among others, no rate limiting, one instance tested, spend counted after the response, and ephemeral mode only for trying it out. One gap needs a component in front of Garmr:
+Garmr is before 1.0. [Limitations](docs/limitations.md) lists what it doesn't do yet: among others, no rate limiting, one instance tested, spend counted after the response, and ephemeral mode only for trying it out. Codex and other clients that speak only OpenAI's Responses API get a `404` until milestone 8's second slice ([connecting clients](docs/clients.md#codex)). One gap needs a component in front of Garmr:
 
 - **The listener limits are per listener, not per client, and there is no TLS.** Garmr serves HTTP/1.1 only and has no TLS: run it behind a reverse proxy or load balancer that terminates TLS and limits connections per client ([operations](docs/operations.md#deployment-topology)). Each listener (gateway, admin API, metrics) runs Garmr's own accept loop: a header-read timeout of 10 s (which also closes a keep-alive connection idle that long), at most 512 open connections (more wait in the listen backlog, unanswered), a connection closed once a write to its client makes no progress for 30 s (a client that stopped reading its responses), and cleartext HTTP/2 refused. On the gateway's routes a request's whole body must arrive within 60 s of its headers, or it is answered `408` (`request_timeout`) and nothing is sent upstream; the admin API still gives each request 10 s, body included, and handles 8 at once. All four are `[server]` keys (`header_read_timeout_ms`, `max_connections`, `write_stall_timeout_ms`, `body_deadline_ms`), and `garmr check` and the startup banner show them. Nothing limits one client's share: 512 clients that each send a byte just often enough can hold every gateway connection for about 70 s per request, or read a byte of each response just often enough to hold it as long as the response lasts, and a 32 MB body each while they do, so an exposed gateway still needs the proxy's per-client limits.
 
@@ -502,7 +502,7 @@ Re-prioritised 2026-11-15 after persona reviews; the full table is in the PRD.
 15. Deployment and scale-out: optional separate gateway and admin images, multi-region and data-residency guidance
 16. Back-pricing forwarded usage recorded at $0 (`unpriced`) once its model has a price
 17. MCP gateway
-18. An extension SDK for Rust (`garmr-extension`), unstable until 1.0; until then, callouts (milestone 5) are how you add your own code
+18. *(dropped: an extension SDK for Rust; callouts (milestone 5) are how you add your own code)*
 
 Parked: semantic caching, prompt management, ID-JAG, A2A proxying, and the CLI beyond `init`, `check`, `version` and `callout test`.
 

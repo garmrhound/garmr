@@ -54,7 +54,7 @@ use super::{
     PgStore,
     backlog::{Backlog, Slot},
     check::{Charge, Check, Judged},
-    counters::{CounterKey, Counters, Delta, Spent, SpentBy},
+    counters::{CounterKey, Counters, Spent, SpentBy},
     far_zone::FarZone,
     ledger::Pending,
     spend::SpendCounters,
@@ -115,7 +115,7 @@ enum Kept {
 
 /// A ledger write waiting for Postgres.
 pub(super) enum Buffered {
-    Hold(Box<OutageHold>),
+    Hold(OutageHold),
     Settle(Box<Pending>),
 }
 
@@ -218,7 +218,8 @@ struct Unanswered {
 /// A strict hold counted in memory before its commit is answered.
 struct Uncommitted {
     counters: Vec<CounterKey>,
-    delta: Delta,
+    micros: i64,
+    tokens: i64,
 }
 
 /// A strict hold counted in memory ahead of its commit
@@ -267,13 +268,13 @@ impl Inner {
     /// the change, and adding an increase twice over-counts, while adding a
     /// decrease twice would under-count. A decrease the read missed is
     /// over-counted until the next resync.
-    fn keep_for_read(&mut self, keys: &[CounterKey], delta: Delta) {
+    fn keep_for_read(&mut self, keys: &[CounterKey], micros: i64, tokens: i64) {
         if let Some(during) = self
             .resync
             .as_mut()
             .and_then(|resync| resync.during_read.as_mut())
         {
-            keep_increase(during, keys, delta);
+            keep_increase(during, keys, micros, tokens);
         }
     }
 
@@ -284,19 +285,20 @@ impl Inner {
 
 /// Adds a change's increases to `during` for each of `keys` (see
 /// [`Inner::keep_for_read`]).
-fn keep_increase(during: &mut HashMap<CounterKey, Spent>, keys: &[CounterKey], delta: Delta) {
-    let inc = delta.positive();
-    if inc.is_zero() {
+fn keep_increase(
+    during: &mut HashMap<CounterKey, Spent>,
+    keys: &[CounterKey],
+    micros: i64,
+    tokens: i64,
+) {
+    let (micros, tokens) = (micros.max(0), tokens.max(0));
+    if micros == 0 && tokens == 0 {
         return;
     }
     for key in keys {
         let change = during.entry(*key).or_default();
-        change.micros = change.micros.saturating_add(inc.micros);
-        change.tokens = change.tokens.saturating_add(inc.tokens);
-        #[cfg(feature = "mcp")]
-        {
-            change.tool_calls = change.tool_calls.saturating_add(inc.tool_calls);
-        }
+        change.micros = change.micros.saturating_add(micros);
+        change.tokens = change.tokens.saturating_add(tokens);
     }
 }
 
@@ -415,52 +417,23 @@ impl Outage {
             .iter()
             .map(|&period| (period.as_str(), starts.get(period)))
             .unzip();
+        let rows: Vec<(Uuid, String, Date, i64, i64)> = sqlx::query_as(
+            "SELECT subject_id, period, period_start, spent_micros, spent_tokens
+             FROM spend_counters
+             WHERE (period, period_start) IN (SELECT * FROM unnest($1::text[], $2::date[]))",
+        )
+        .bind(&periods)
+        .bind(&dates)
+        .fetch_all(store.pool())
+        .await?;
         let outage = Self::new(capacity);
-        #[cfg(feature = "mcp")]
-        {
-            let rows: Vec<(Uuid, String, Date, i64, i64, i64)> = sqlx::query_as(
-                "SELECT subject_id, period, period_start, spent_micros, spent_tokens,
-                        spent_tool_calls
-                 FROM spend_counters
-                 WHERE (period, period_start) IN (SELECT * FROM unnest($1::text[], $2::date[]))",
-            )
-            .bind(&periods)
-            .bind(&dates)
-            .fetch_all(store.pool())
-            .await?;
-            outage.seed(rows.into_iter().filter_map(
-                |(subject, period, start, micros, tokens, tool_calls)| {
+        outage.seed(
+            rows.into_iter()
+                .filter_map(|(subject, period, start, micros, tokens)| {
                     let period = Period::from_stored(&period)?;
-                    Some((
-                        (subject, period, start),
-                        Spent {
-                            micros,
-                            tokens,
-                            tool_calls,
-                        },
-                    ))
-                },
-            ));
-        }
-        #[cfg(not(feature = "mcp"))]
-        {
-            let rows: Vec<(Uuid, String, Date, i64, i64)> = sqlx::query_as(
-                "SELECT subject_id, period, period_start, spent_micros, spent_tokens
-                 FROM spend_counters
-                 WHERE (period, period_start) IN (SELECT * FROM unnest($1::text[], $2::date[]))",
-            )
-            .bind(&periods)
-            .bind(&dates)
-            .fetch_all(store.pool())
-            .await?;
-            outage.seed(
-                rows.into_iter()
-                    .filter_map(|(subject, period, start, micros, tokens)| {
-                        let period = Period::from_stored(&period)?;
-                        Some(((subject, period, start), Spent { micros, tokens }))
-                    }),
-            );
-        }
+                    Some(((subject, period, start), Spent { micros, tokens }))
+                }),
+        );
         Ok(Arc::new(outage))
     }
 
@@ -585,16 +558,7 @@ impl Outage {
     #[cfg(test)]
     fn counted(&self, counters: &Counters, micros: i64, tokens: i64) {
         let mark = self.resync_mark();
-        self.counted_since(
-            mark,
-            counters,
-            Delta {
-                micros,
-                tokens,
-                #[cfg(feature = "mcp")]
-                tool_calls: 0,
-            },
-        );
+        self.counted_since(mark, counters, micros, tokens);
     }
 
     /// Moves the in-memory counters, for a change committed to Postgres
@@ -602,32 +566,39 @@ impl Outage {
     /// again. If a resync replaced the copy since `mark`, its read may
     /// already include the change: only the increases are added (over,
     /// never under), and a decrease waits for the next resync to show it.
-    pub(super) fn counted_since(&self, mark: ResyncMark, counters: &Counters, delta: Delta) {
+    pub(super) fn counted_since(
+        &self,
+        mark: ResyncMark,
+        counters: &Counters,
+        micros: i64,
+        tokens: i64,
+    ) {
         let mut inner = self.lock();
-        let delta = if inner.replaced == mark.0 {
-            delta
+        let (micros, tokens) = if inner.replaced == mark.0 {
+            (micros, tokens)
         } else {
-            delta.positive()
+            (micros.max(0), tokens.max(0))
         };
-        inner.mirror.add(counters, delta);
-        inner.keep_for_read(counters.entries(), delta);
+        inner.mirror.add(counters, micros, tokens);
+        inner.keep_for_read(counters.entries(), micros, tokens);
     }
 
     /// Counts a strict hold in memory before its reservation commits, so
     /// the next request on these counters sees it. Until its commit is
     /// answered, every resync read adds it again on top (the read may or
     /// may not include it: over, never under).
-    pub(super) fn count_hold(&self, counters: &Counters, delta: Delta) -> HoldTicket {
+    pub(super) fn count_hold(&self, counters: &Counters, micros: i64, tokens: i64) -> HoldTicket {
         let mut inner = self.lock();
-        inner.mirror.add(counters, delta);
-        inner.keep_for_read(counters.entries(), delta);
+        inner.mirror.add(counters, micros, tokens);
+        inner.keep_for_read(counters.entries(), micros, tokens);
         let ticket = inner.next_hold;
         inner.next_hold = inner.next_hold.wrapping_add(1);
         inner.uncommitted.insert(
             ticket,
             Uncommitted {
                 counters: counters.entries().to_vec(),
-                delta,
+                micros,
+                tokens,
             },
         );
         HoldTicket(ticket)
@@ -715,7 +686,7 @@ impl Outage {
     pub(super) fn hold_rolled_back(&self, ticket: HoldTicket, counters: &Counters) {
         let mut inner = self.lock();
         if let Some(hold) = inner.uncommitted.remove(&ticket.0) {
-            inner.mirror.add(counters, hold.delta.neg());
+            inner.mirror.add(counters, -hold.micros, -hold.tokens);
         }
     }
 
@@ -751,7 +722,7 @@ impl Outage {
         let during = resync.during_read.insert(HashMap::new());
         let unanswered = inner.unanswered.values().map(|held| &held.hold);
         for hold in inner.uncommitted.values().chain(unanswered) {
-            keep_increase(during, &hold.counters, hold.delta);
+            keep_increase(during, &hold.counters, hold.micros, hold.tokens);
         }
         true
     }
@@ -789,15 +760,9 @@ impl Outage {
         // change (adding it again would count it twice, each read).
         for ((subject, period, start), change) in during {
             if start == starts.get(period) {
-                inner.mirror.add_to(
-                    (subject, period, start),
-                    Delta {
-                        micros: change.micros,
-                        tokens: change.tokens,
-                        #[cfg(feature = "mcp")]
-                        tool_calls: change.tool_calls,
-                    },
-                );
+                inner
+                    .mirror
+                    .add_to((subject, period, start), change.micros, change.tokens);
             }
         }
         inner.replaced = inner.replaced.wrapping_add(1);
@@ -908,21 +873,16 @@ impl Outage {
             return Err(AdmitError::StoreUnavailable);
         }
         inner.full = false;
-        let delta = Delta {
-            micros: charge.micros.get(),
-            tokens: charge.tokens_stored(),
-            #[cfg(feature = "mcp")]
-            tool_calls: charge.tool_calls_stored(),
-        };
+        let (micros, tokens) = (charge.micros.get(), charge.tokens_stored());
         let spent = inner.mirror.spent(&check.counters);
         let spent = match counted {
-            Counted::Yes => spent.without(delta),
+            Counted::Yes => spent.without(micros, tokens),
             Counted::No => spent,
         };
         let judged = check.assess(enforcement, charge, &spent)?;
         let over_limit = judged.over_limit;
         if counted == Counted::No {
-            inner.mirror.add(&check.counters, delta);
+            inner.mirror.add(&check.counters, micros, tokens);
         }
         inner.promised += 1;
         if let Some(hold) = hold {
@@ -930,10 +890,7 @@ impl Outage {
                 over_limit,
                 ..hold.admission
             };
-            self.push(
-                &mut inner,
-                Buffered::Hold(Box::new(OutageHold { admission, ..hold })),
-            );
+            self.push(&mut inner, Buffered::Hold(OutageHold { admission, ..hold }));
         }
         Ok(judged)
     }
@@ -981,12 +938,12 @@ impl Outage {
         if kept == Kept::ForOutage && !pending.settlement.flags.contains(&DURING_OUTAGE_FLAG) {
             pending.settlement.flags.push(DURING_OUTAGE_FLAG);
         }
-        let delta = pending.delta();
-        let delta = match attempted {
-            Some(mark) if mark.0 != inner.replaced => delta.positive(),
-            _ => delta,
+        let (micros, tokens) = pending.delta();
+        let (micros, tokens) = match attempted {
+            Some(mark) if mark.0 != inner.replaced => (micros.max(0), tokens.max(0)),
+            _ => (micros, tokens),
         };
-        inner.mirror.add(&pending.counters(), delta);
+        inner.mirror.add(&pending.counters(), micros, tokens);
         self.push(&mut inner, Buffered::Settle(pending));
         Ok(())
     }
@@ -1143,8 +1100,6 @@ mod tests {
                     period: Period::Daily,
                     micros: Some(Micros::new(dollars * 1_000_000)),
                     tokens: None,
-                    #[cfg(feature = "mcp")]
-                    tool_calls: None,
                 },
                 false,
             )],
@@ -1155,17 +1110,6 @@ mod tests {
         Charge {
             micros: Micros::new(micros),
             tokens: 0,
-            #[cfg(feature = "mcp")]
-            tool_calls: 0,
-        }
-    }
-
-    fn delta(micros: i64, tokens: i64) -> Delta {
-        Delta {
-            micros,
-            tokens,
-            #[cfg(feature = "mcp")]
-            tool_calls: 0,
         }
     }
 
@@ -1212,15 +1156,11 @@ mod tests {
                 admission: Some(admission.clone()),
                 upstream_request_id: None,
                 decisions: Vec::new(),
-                #[cfg(feature = "mcp")]
-                tool_call_outcome: None,
             },
             admission,
             settlement: Settlement {
                 amount: Micros::new(amount),
                 tokens: 0,
-                #[cfg(feature = "mcp")]
-                tool_calls: 0,
                 outcome: SettleOutcome::Completed,
                 flags: Vec::new(),
                 override_version: None,
@@ -1340,8 +1280,6 @@ mod tests {
                     period: Period::Daily,
                     micros: None,
                     tokens: Some(1_000),
-                    #[cfg(feature = "mcp")]
-                    tool_calls: None,
                 },
                 false,
             )],
@@ -1349,8 +1287,6 @@ mod tests {
         let held = Charge {
             micros: Micros::new(600_000),
             tokens: 600,
-            #[cfg(feature = "mcp")]
-            tool_calls: 0,
         };
 
         // Act
@@ -1410,8 +1346,6 @@ mod tests {
             Spent {
                 micros: 990_000,
                 tokens: 0,
-                #[cfg(feature = "mcp")]
-                tool_calls: 0,
             },
         )]);
         outage.mark_down(&"down");
@@ -1730,12 +1664,7 @@ mod tests {
                 Period::Daily,
                 starts.get(Period::Daily),
             ),
-            Spent {
-                micros,
-                tokens: 0,
-                #[cfg(feature = "mcp")]
-                tool_calls: 0,
-            },
+            Spent { micros, tokens: 0 },
         )
     }
 
@@ -1932,7 +1861,7 @@ mod tests {
         // when the read starts; Postgres's answer doesn't include it.
         let outage = Outage::new(8);
         outage.start_resync(Duration::from_secs(60));
-        let hold = outage.count_hold(&counters(), delta(7, 0));
+        let hold = outage.count_hold(&counters(), 7, 0);
         outage.begin_resync_read();
 
         // Act: the commit lands after the read's snapshot.
@@ -1963,7 +1892,7 @@ mod tests {
     fn a_rolled_back_hold_leaves_memory_once() {
         // Arrange
         let outage = Outage::new(8);
-        let hold = outage.count_hold(&counters(), delta(7, 0));
+        let hold = outage.count_hold(&counters(), 7, 0);
 
         // Act
         outage.hold_rolled_back(hold, &counters());
@@ -2010,7 +1939,7 @@ mod tests {
     /// for request `request_id` (the gate's `Outcome::Unknown`), in a
     /// transaction named after the request.
     fn unanswered_hold(outage: &Outage, request_id: &str) {
-        let hold = outage.count_hold(&counters(), delta(7, 0));
+        let hold = outage.count_hold(&counters(), 7, 0);
         outage.hold_unanswered(hold, request_id, &format!("xact-{request_id}"));
     }
 
@@ -2114,7 +2043,7 @@ mod tests {
         // Arrange: a ticket never settled (a bug, or a task gone).
         let outage = Outage::new(8);
         outage.start_resync(Duration::from_secs(60));
-        let _lost = outage.count_hold(&counters(), delta(7, 0));
+        let _lost = outage.count_hold(&counters(), 7, 0);
         let next_month = PeriodStarts::at(utc_datetime!(2026-12-02 12:00));
 
         // Act
@@ -2213,7 +2142,7 @@ mod tests {
         // before the writer moves memory by -3.
         outage.begin_resync_read();
         outage.finish_resync_read(PeriodStarts::at(AT), [alice_daily(4)]);
-        outage.counted_since(mark, &counters(), delta(-3, 0));
+        outage.counted_since(mark, &counters(), -3, 0);
 
         // Assert: 4, not 1 (never under).
         assert_eq!(daily_spent(&outage), 4);
@@ -2230,7 +2159,7 @@ mod tests {
         // over-counts until the next resync, never under.
         outage.begin_resync_read();
         outage.finish_resync_read(PeriodStarts::at(AT), [alice_daily(10)]);
-        outage.counted_since(mark, &counters(), delta(3, 0));
+        outage.counted_since(mark, &counters(), 3, 0);
 
         // Assert
         assert_eq!(daily_spent(&outage), 13);
@@ -2267,7 +2196,7 @@ mod tests {
         let mark = outage.resync_mark();
 
         // Act
-        outage.counted_since(mark, &counters(), delta(-3, 0));
+        outage.counted_since(mark, &counters(), -3, 0);
 
         // Assert
         assert_eq!(daily_spent(&outage), 4);

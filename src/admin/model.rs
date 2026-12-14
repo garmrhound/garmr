@@ -33,18 +33,10 @@ macro_rules! key_columns {
         "id, membership_id, label, status, expires_at, created_at, revoked_at"
     };
 }
-#[cfg(not(feature = "mcp"))]
 macro_rules! budget_columns {
     () => {
         "id, org_id, scope, team_id, membership_id, period, limit_micros, limit_tokens, \
          enabled, effective_from, created_at, created_by"
-    };
-}
-#[cfg(feature = "mcp")]
-macro_rules! budget_columns {
-    () => {
-        "id, org_id, scope, team_id, membership_id, period, limit_micros, limit_tokens, \
-         limit_tool_calls, enabled, effective_from, created_at, created_by"
     };
 }
 macro_rules! policy_columns {
@@ -166,8 +158,6 @@ pub struct Budget {
     pub period: String,
     pub limit_micros: Option<i64>,
     pub limit_tokens: Option<i64>,
-    #[cfg(feature = "mcp")]
-    pub limit_tool_calls: Option<i64>,
     pub enabled: bool,
     #[serde(with = "time::serde::rfc3339")]
     pub effective_from: OffsetDateTime,

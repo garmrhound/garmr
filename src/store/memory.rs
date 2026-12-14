@@ -26,7 +26,6 @@ use tokio::sync::Semaphore;
 
 use super::{
     check::{Charge, Judged},
-    counters::Delta,
     gate::{Planned, check_for, plan, preview_of, refusal_reason},
     ledger::Pending,
     spend::SpendCounters,
@@ -42,7 +41,7 @@ use crate::{
     policy::Enforcement,
     record::{
         UsageRecord, UsageSink,
-        outbox::{Completed, Consumer},
+        outbox::{Completed, Consumer, RequestKind},
     },
 };
 
@@ -107,15 +106,7 @@ impl MemoryBudgetGate {
         let Judged { over_limit, view } =
             check.assess(admission.enforcement, charge, &spend.spent(&check.counters))?;
         if admission.enforcement == Enforcement::Strict {
-            spend.add(
-                &check.counters,
-                Delta {
-                    micros: charge.micros.get(),
-                    tokens: charge.tokens_stored(),
-                    #[cfg(feature = "mcp")]
-                    tool_calls: charge.tool_calls_stored(),
-                },
-            );
+            spend.add(&check.counters, charge.micros.get(), charge.tokens_stored());
         }
         drop(spend);
         Ok(Admission {
@@ -207,6 +198,9 @@ impl Consumer for MemorySink {
     }
 
     fn consume(&self, event: &Completed) {
+        if event.kind() != RequestKind::ModelCall {
+            return;
+        }
         self.settle(event.record());
     }
 }
@@ -229,8 +223,8 @@ impl MemorySink {
                 admission,
                 settlement,
             };
-            let delta = pending.delta();
-            lock(&self.spend).add(&pending.counters(), delta);
+            let (micros, tokens) = pending.delta();
+            lock(&self.spend).add(&pending.counters(), micros, tokens);
             Some(())
         }));
         if settled.is_err() {
