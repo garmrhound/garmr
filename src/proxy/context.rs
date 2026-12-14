@@ -492,6 +492,22 @@ mod tests {
     }
 
     #[test]
+    fn only_a_skipped_callout_s_row_reads_as_a_skip_for_the_ledger_flag() {
+        let skip =
+            Decision::passed(Phase::Admit, Outcome::Skipped, None).for_callout("flaky", None);
+        let allow =
+            Decision::passed(Phase::Admit, Outcome::Allowed, None).for_callout("flaky", None);
+
+        assert!(skip.row().is_callout_skip());
+        assert!(!allow.row().is_callout_skip());
+        assert!(
+            !Decision::passed(Phase::Admit, Outcome::Skipped, None)
+                .row()
+                .is_callout_skip()
+        );
+    }
+
+    #[test]
     fn a_callout_s_record_carries_the_entry_and_its_code_to_the_row() {
         // Arrange
         let decision = Decision::refused(Phase::Admit, Some("openai"), ReasonCode::CalloutDenied)

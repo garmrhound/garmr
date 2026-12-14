@@ -25,7 +25,7 @@ use super::Admission;
 use crate::{
     money::Micros,
     pricing::{PriceNotes, Priced, UNPRICED_FLAG, Unpriced},
-    record::UsageRecord,
+    record::{DecisionRow, UsageRecord},
     usage::{StreamOutcome, Usage},
 };
 
@@ -34,7 +34,9 @@ use crate::{
 pub const DURING_OUTAGE_FLAG: &str = "during_outage";
 
 /// Ledger flag: a `policy` callout failed and its entry's
-/// `on_failure = "skip"` let the request go on (5c task 4). Set by the slot.
+/// `on_failure = "skip"` let the request go on (5c task 4): set when the
+/// request's decision rows hold a skipped callout
+/// ([`DecisionRow::is_callout_skip`]).
 pub const CALLOUT_SKIPPED_FLAG: &str = "callout_skipped";
 
 /// How a settled request ended, as stored in `ledger_entries.outcome`.
@@ -90,6 +92,12 @@ pub fn budget_spend(record: &UsageRecord) -> Option<Settlement> {
     }
     if admission.during_outage {
         flags.push(DURING_OUTAGE_FLAG);
+    }
+    // Read from the request's own decision rows, which the recorder always
+    // keeps (the decision store that persists them is best-effort, these
+    // are not), so the flag and the record can't disagree.
+    if record.decisions.iter().any(DecisionRow::is_callout_skip) {
+        flags.push(CALLOUT_SKIPPED_FLAG);
     }
     let nothing = |outcome, flags| Settlement {
         amount: Micros::ZERO,

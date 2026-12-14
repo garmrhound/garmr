@@ -66,6 +66,15 @@ pub struct DecisionRow {
     pub at: time::UtcDateTime,
 }
 
+impl DecisionRow {
+    /// A `policy` callout failed and its `on_failure = "skip"` let the
+    /// request on: the ledger entry is flagged `callout_skipped`.
+    #[must_use]
+    pub fn is_callout_skip(&self) -> bool {
+        self.callout.is_some() && self.outcome == "skipped"
+    }
+}
+
 /// How a response body ended.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BodyEnd {
