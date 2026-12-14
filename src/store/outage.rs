@@ -1156,8 +1156,6 @@ mod tests {
                 admission: Some(admission.clone()),
                 upstream_request_id: None,
                 decisions: Vec::new(),
-                #[cfg(feature = "mcp")]
-                tool_call_outcome: None,
             },
             admission,
             settlement: Settlement {

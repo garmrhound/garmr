@@ -301,8 +301,6 @@ mod tests {
             admission: Some(admission()),
             upstream_request_id: Some("req_up".into()),
             decisions: Vec::new(),
-            #[cfg(feature = "mcp")]
-            tool_call_outcome: None,
         }
     }
 

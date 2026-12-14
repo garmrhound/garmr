@@ -138,8 +138,6 @@ fn completed(
         admission: Some(admission),
         upstream_request_id: Some("req_011CUpstream".into()),
         decisions: Vec::new(),
-        #[cfg(feature = "mcp")]
-        tool_call_outcome: None,
     }
 }
 

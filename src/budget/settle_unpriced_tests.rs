@@ -63,8 +63,6 @@ fn completed(model: &str, input: u64, output: u64) -> UsageRecord {
         admission: Some(unpriced_ticket()),
         upstream_request_id: Some("req_up".into()),
         decisions: Vec::new(),
-        #[cfg(feature = "mcp")]
-        tool_call_outcome: None,
     }
 }
 
