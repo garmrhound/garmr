@@ -273,3 +273,46 @@ fn without_read_prompt_messages_are_never_sent_however_large() {
     let bytes = bytes.expect("messages are not part of it");
     assert!(bytes.len() < 1024);
 }
+
+#[test]
+fn debug_never_shows_message_text() {
+    // Arrange: Rosa's LOW 5 on #137, so a future `?projection` in a
+    // tracing call can't log a prompt.
+    let part = MessageText {
+        role: Role::User,
+        text: "a secret prompt".to_owned(),
+    };
+    let messages = Messages {
+        parts: vec![part.clone()],
+        omitted: 0,
+    };
+
+    // Act
+    let shown = format!("{part:?} {messages:?}");
+
+    // Assert
+    assert!(!shown.contains("secret"), "{shown}");
+    assert!(shown.contains("text_bytes: 15"), "{shown}");
+}
+
+#[test]
+fn a_projections_debug_counts_what_it_carries_and_shows_none_of_it() {
+    // Arrange
+    let (view, identity, messages) = (view(), identity(), messages());
+    let grants = Grants {
+        identity: true,
+        prompt: true,
+    };
+
+    // Act
+    let shown = format!(
+        "{:?}",
+        Projection::policy(&view, &identity, &messages, grants)
+    );
+
+    // Assert
+    for hidden in ["one sentence", "callout?", "ana", "acme", "search"] {
+        assert!(!shown.contains(hidden), "{hidden} in {shown}");
+    }
+    assert!(shown.contains("messages: Some(2)"), "{shown}");
+}

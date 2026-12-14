@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """The gateway audit, part one (docs/audit.md): stdlib only, Python 3.11+.
 
-    audit.py run --out DIR [--targets garmr] [--garmr BIN] [--scenarios cache-heavy,...]
+    audit.py run --out DIR [--targets garmr,litellm] [--garmr BIN] [--litellm BIN]
+        [--scenarios cache-heavy,...]
         [--strategies strict,loose] [--formats messages,chat] [--burst 200]
         [--steady 1000] [--concurrency 16] [--members 10]
     audit.py report DIR/results.jsonl [--doc docs/audit.md] [--previous OLD.jsonl]
@@ -22,10 +23,12 @@ enforcement strategy, in each wire format:
 The provider is scripts/stub-upstream.py, started once per scenario and
 shared by every target in `--targets` (default garmr), each run in turn on
 a fresh instance per strategy. A gateway is a Target (audit_targets.py),
-named in TARGETS: today only `garmr`, GarmrTarget, which needs `--garmr`
-and DATABASE_URL, from the environment and never argv, naming a Postgres
+named in TARGETS: `garmr`, GarmrTarget, which needs `--garmr` and
+DATABASE_URL, from the environment and never argv, naming a Postgres
 whose user may create databases (each scenario and strategy gets a
-throwaway one). Part Two adds the other gateways there. Every measurement
+throwaway one); and `litellm`, LiteLLMTarget (audit_litellm.py), which
+needs `--litellm VENV/bin/litellm` and the same DATABASE_URL. Part Two
+adds the other gateways there. Every measurement
 line names its target; `report` tables Garmr's alone (Part Two's
 cross-gateway tables come with its runs), and `compare` pairs lines of the
 same target only.
@@ -76,6 +79,12 @@ from audit_report import (  # noqa: E402
     load,
     render,
     write_doc,
+)
+from audit_litellm import (  # noqa: E402
+    LITELLM_VERSION,
+    MODES,
+    LiteLLMDatabase,
+    LiteLLMTarget,
 )
 from audit_targets import (  # noqa: E402
     FORMATS,
@@ -423,12 +432,45 @@ def garmr_target(args):
     return make, {"postgres": server_version}
 
 
+def audit_postgres(name):
+    """The audit's Postgres (DATABASE_URL) and its server version."""
+    postgres = Postgres(os.environ["DATABASE_URL"])
+    try:
+        return postgres, postgres.run(postgres.admin_database, "SHOW server_version")
+    except AuditError as error:
+        raise AuditError(
+            f"no Postgres at DATABASE_URL for {name} (docker compose up -d --wait postgres): "
+            f"{error}"
+        ) from None
+
+
+def litellm_target(args):
+    """LiteLLM's factory (audit_litellm.py): its proxy from --litellm, a
+    throwaway database per scenario and strategy on the audit's Postgres,
+    and its pinned version and each strategy's mode in the run's header."""
+    postgres, server_version = audit_postgres("litellm")
+
+    def make(stub, work, strategy, label):
+        return LiteLLMTarget(
+            args.litellm, LiteLLMDatabase(postgres, label), stub.url, work, strategy, label
+        )
+
+    return make, {
+        "postgres": server_version,
+        "litellm": LITELLM_VERSION,
+        "litellm_modes": {strategy: mode for strategy, (mode, _) in MODES.items()},
+    }
+
+
 # The targets `--targets` can name: each a setup taking the parsed arguments
 # and returning (make_target, header fields), where `make_target(stub,
 # work_dir, strategy, label)` builds a fresh Target for one scenario and
 # strategy. `needs` is what the target requires on the command line. Part
 # Two adds an entry per gateway; the harness's own tests add a fake one.
-TARGETS = {GARMR: {"setup": garmr_target, "needs": ("garmr", "DATABASE_URL")}}
+TARGETS = {
+    GARMR: {"setup": garmr_target, "needs": ("garmr", "DATABASE_URL")},
+    "litellm": {"setup": litellm_target, "needs": ("litellm", "DATABASE_URL")},
+}
 
 
 def run(args):
@@ -557,6 +599,7 @@ def parse_args(argv):
     commands = parser.add_subparsers(dest="command", required=True)
     measure = commands.add_parser("run")
     measure.add_argument("--garmr", type=Path)
+    measure.add_argument("--litellm", type=Path)
     measure.add_argument("--out", type=Path, required=True)
     measure.add_argument("--targets", default=GARMR)
     measure.add_argument("--scenarios", default=",".join(SCENARIOS))
@@ -586,6 +629,8 @@ def parse_args(argv):
         needs = {need for name in args.targets for need in TARGETS[name]["needs"]}
         if "garmr" in needs and args.garmr is None:
             parser.error("--garmr BIN is needed to audit garmr")
+        if "litellm" in needs and args.litellm is None:
+            parser.error("--litellm BIN (VENV/bin/litellm) is needed to audit litellm")
         if "DATABASE_URL" in needs and "DATABASE_URL" not in os.environ:
             parser.error("DATABASE_URL must be set (in the environment, never argv)")
     return args

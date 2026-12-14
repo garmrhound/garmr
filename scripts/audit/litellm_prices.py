@@ -21,6 +21,7 @@ cross-gateway accuracy. Exit 0 when every other line is exact, 1 if not,
 2 if LiteLLM isn't importable.
 """
 
+import importlib.metadata
 import importlib.util
 import sys
 from decimal import Decimal
@@ -129,6 +130,4 @@ def main():
 
 
 if __name__ == "__main__":
-    import importlib.metadata
-
     sys.exit(main())

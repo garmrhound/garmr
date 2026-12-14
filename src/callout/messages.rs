@@ -15,12 +15,84 @@
 //! design, and it is called after them, so the body is already known to be
 //! well formed in the parts they read.
 
-use std::borrow::Cow;
+use std::{borrow::Cow, fmt};
 
-use serde::Deserialize;
+use serde::{
+    Deserialize, Deserializer,
+    de::{self, IgnoredAny, MapAccess, Visitor},
+};
 use serde_json::value::RawValue;
 
 use super::projection::{MAX_PROJECTION_BYTES, MessageText, Messages, Role};
+use crate::provider::json::{Name, is_lookalike};
+
+/// The keys read at each level. A Go upstream (Ollama) matches keys
+/// case-insensitively and the later copy wins, so an odd-case spelling of
+/// one of these (`Content`, `TEXT`, `tYpe`) would be what the upstream
+/// reads while a case-sensitive reader skipped it: it refuses the request
+/// instead, as `ChatFacts` does for top-level keys.
+const ANTHROPIC_BODY_KEYS: &[&str] = &["system", "messages"];
+const CHAT_BODY_KEYS: &[&str] = &["messages"];
+const ANTHROPIC_MESSAGE_KEYS: &[&str] = &["role", "content"];
+const CHAT_MESSAGE_KEYS: &[&str] = &[
+    "role",
+    "content",
+    "tool_calls",
+    "function_call",
+    "refusal",
+    "audio",
+    "reasoning",
+    "reasoning_content",
+];
+const PART_KEYS: &[&str] = &["type", "text"];
+
+/// Whether an object has a key that is a lookalike of one in `read`.
+/// Values are skipped unread; anything but an object is not this check's
+/// business (the typed parse after it refuses it).
+struct HasLookalike<'r>(&'r [&'r str]);
+
+impl<'de> de::DeserializeSeed<'de> for HasLookalike<'_> {
+    type Value = bool;
+
+    fn deserialize<D: Deserializer<'de>>(self, deserializer: D) -> Result<bool, D::Error> {
+        deserializer.deserialize_map(self)
+    }
+}
+
+impl<'de> Visitor<'de> for HasLookalike<'_> {
+    type Value = bool;
+
+    fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("an object")
+    }
+
+    fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<bool, A::Error> {
+        let mut found = false;
+        while let Some(Name(key)) = map.next_key::<Name<'de>>()? {
+            map.next_value::<IgnoredAny>()?;
+            found |= self.0.iter().any(|name| is_lookalike(&key, name));
+        }
+        Ok(found)
+    }
+}
+
+/// Parses `raw` as `T` after refusing an odd-case spelling of any key in
+/// `read`.
+fn parse_checked<'a, T: Deserialize<'a>>(raw: &'a str, read: &[&str]) -> Result<T, MessagesError> {
+    let mut deserializer = serde_json::Deserializer::from_str(raw);
+    let lookalike = de::DeserializeSeed::deserialize(HasLookalike(read), &mut deserializer)
+        .map_err(|_| MessagesError::Malformed)?;
+    if lookalike {
+        return Err(MessagesError::Malformed);
+    }
+    serde_json::from_str(raw).map_err(|_| MessagesError::Malformed)
+}
+
+/// The body as text: serde_json reads keys from a `str` either way, and a
+/// body that isn't UTF-8 is malformed.
+fn body_text(body: &[u8]) -> Result<&str, MessagesError> {
+    std::str::from_utf8(body).map_err(|_| MessagesError::Malformed)
+}
 
 /// What one part adds to the projection beyond its text: the role, the
 /// keys and the punctuation of `{"role":"assistant","text":""},`.
@@ -107,8 +179,7 @@ fn push_content(
             let parts: Vec<&RawValue> =
                 serde_json::from_str(raw).map_err(|_| MessagesError::Malformed)?;
             for part in parts {
-                let typed: TypedPart<'_> =
-                    serde_json::from_str(part.get()).map_err(|_| MessagesError::Malformed)?;
+                let typed: TypedPart<'_> = parse_checked(part.get(), PART_KEYS)?;
                 if typed.kind == "text" {
                     let text: TextPart =
                         serde_json::from_str(part.get()).map_err(|_| MessagesError::Malformed)?;
@@ -128,13 +199,13 @@ struct AnthropicBody<'a> {
     #[serde(borrow, default)]
     system: Option<Content<'a>>,
     #[serde(borrow)]
-    messages: Vec<Message<'a>>,
+    messages: Vec<&'a RawValue>,
 }
 
 #[derive(Deserialize)]
 struct ChatBody<'a> {
     #[serde(borrow)]
-    messages: Vec<Message<'a>>,
+    messages: Vec<&'a RawValue>,
 }
 
 #[derive(Deserialize)]
@@ -144,8 +215,10 @@ struct Message<'a> {
     #[serde(borrow, default)]
     content: Option<Content<'a>>,
     /// OpenAI's assistant tool calls, the legacy `function_call`, a
-    /// `refusal` and an earlier audio answer (`audio`, an ID): never sent,
-    /// only counted as omitted.
+    /// `refusal`, a reference to an earlier spoken answer (`audio`) and a
+    /// prior turn's reasoning as self-hosted servers read it back
+    /// (Ollama's `reasoning`, vLLM's `reasoning_content`): never sent, only
+    /// counted as omitted.
     #[serde(borrow, default)]
     tool_calls: Option<&'a RawValue>,
     #[serde(borrow, default)]
@@ -154,6 +227,10 @@ struct Message<'a> {
     refusal: Option<&'a RawValue>,
     #[serde(borrow, default)]
     audio: Option<&'a RawValue>,
+    #[serde(borrow, default)]
+    reasoning: Option<&'a RawValue>,
+    #[serde(borrow, default)]
+    reasoning_content: Option<&'a RawValue>,
 }
 
 impl Message<'_> {
@@ -167,7 +244,9 @@ impl Message<'_> {
         };
         let others = usize::from(self.function_call.is_some())
             + usize::from(self.refusal.is_some())
-            + usize::from(self.audio.is_some());
+            + usize::from(self.audio.is_some())
+            + usize::from(self.reasoning.is_some())
+            + usize::from(self.reasoning_content.is_some());
         Ok(u64::try_from(calls + others).unwrap_or(u64::MAX))
     }
 }
@@ -175,13 +254,13 @@ impl Message<'_> {
 /// The text of an Anthropic Messages body: `system` first, then the text
 /// blocks of each `user` and `assistant` message.
 pub fn from_messages_body(body: &[u8]) -> Result<Messages, MessagesError> {
-    let body: AnthropicBody<'_> =
-        serde_json::from_slice(body).map_err(|_| MessagesError::Malformed)?;
+    let body: AnthropicBody<'_> = parse_checked(body_text(body)?, ANTHROPIC_BODY_KEYS)?;
     let mut collected = Collected::default();
     if let Some(system) = body.system {
         push_content(&mut collected, Role::System, system)?;
     }
     for message in body.messages {
+        let message: Message<'_> = parse_checked(message.get(), ANTHROPIC_MESSAGE_KEYS)?;
         let role = match message.role.as_ref() {
             "user" => Role::User,
             "assistant" => Role::Assistant,
@@ -197,12 +276,14 @@ pub fn from_messages_body(body: &[u8]) -> Result<Messages, MessagesError> {
 /// The text of an OpenAI Chat Completions body: the text parts of each
 /// `system`, `developer`, `user` and `assistant` message, in order. `tool`
 /// and `function` messages are tool results and are left out; an
-/// assistant's `tool_calls`, `function_call` and `refusal` are not
-/// content: never sent, each counted in `omitted`.
+/// assistant's `tool_calls`, `function_call`, `refusal`, `audio`,
+/// `reasoning` and `reasoning_content` are not content: never sent, each
+/// counted in `omitted`.
 pub fn from_chat_body(body: &[u8]) -> Result<Messages, MessagesError> {
-    let body: ChatBody<'_> = serde_json::from_slice(body).map_err(|_| MessagesError::Malformed)?;
+    let body: ChatBody<'_> = parse_checked(body_text(body)?, CHAT_BODY_KEYS)?;
     let mut collected = Collected::default();
     for message in body.messages {
+        let message: Message<'_> = parse_checked(message.get(), CHAT_MESSAGE_KEYS)?;
         let role = match message.role.as_ref() {
             "system" => Role::System,
             "developer" => Role::Developer,
