@@ -11,17 +11,20 @@
 -- every request queued behind this migration's lock.
 SET LOCAL lock_timeout = '5s';
 
--- Retire any `tool_calls`-only budget rows before restoring
--- `budgets_enabled_has_limit`. The `tool_calls` measure was removed by the
--- board's 14 Dec decision and migration 0010 never shipped in a release, so
--- `budgets_no_delete` (the append-only delete trigger from 0001) is disabled
--- only for this single statement and re-enabled in the same transaction.
-ALTER TABLE budgets DISABLE TRIGGER budgets_no_delete;
-DELETE FROM budgets
-WHERE limit_micros IS NULL
-  AND limit_tokens IS NULL
-  AND limit_tool_calls IS NOT NULL;
-ALTER TABLE budgets ENABLE TRIGGER budgets_no_delete;
+-- Retire any enabled `tool_calls`-only budget rows by disabling them in place
+-- before restoring `budgets_enabled_has_limit`. Deleting a newer version would
+-- resurrect an earlier dollar/token version that the operator had superseded;
+-- setting `enabled = false` preserves version superseding while retiring the
+-- removed `tool_calls`-only cap per the 14 Dec board decision. Because
+-- `budgets` is normally immutable, `budgets_no_update` is disabled only for
+-- this single statement and re-enabled in the same transaction.
+ALTER TABLE budgets DISABLE TRIGGER budgets_no_update;
+UPDATE budgets
+SET enabled = false
+WHERE enabled
+  AND limit_micros IS NULL
+  AND limit_tokens IS NULL;
+ALTER TABLE budgets ENABLE TRIGGER budgets_no_update;
 
 -- Restore `budgets_enabled_has_limit` before dropping `limit_tool_calls`.
 ALTER TABLE budgets
