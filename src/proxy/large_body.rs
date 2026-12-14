@@ -75,7 +75,7 @@ impl LargeBodies {
 #[cfg(test)]
 impl LargeBodies {
     /// One permit, already taken: every large body waits, then gets a 503.
-    pub(super) async fn exhausted() -> (Self, tokio::sync::OwnedSemaphorePermit) {
+    pub(crate) async fn exhausted() -> (Self, tokio::sync::OwnedSemaphorePermit) {
         let large = Self::new(1);
         let held = Arc::clone(&large.permits)
             .acquire_owned()

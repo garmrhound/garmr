@@ -956,3 +956,321 @@ async fn upstream_mcp_session_id_header_is_stripped_from_response() {
         "Cache-Control must be stripped from upstream responses"
     );
 }
+
+/// Gemini re-check HIGH 1: Streamable HTTP SSE responses over 64 KiB must
+/// succeed (up to the 16 MiB response limit), and `tools/call` results must
+/// pass through byte for byte without JSON re-serialisation or SSE re-framing.
+#[tokio::test]
+async fn sse_responses_over_64_kib_succeed_and_tools_call_passes_through_unaltered() {
+    let big_text = "x".repeat(128 * 1024);
+
+    // 1. tools/call >64 KiB SSE: must pass through byte-for-byte unaltered
+    // (preserving `id:`, `retry:`, and original JSON key order).
+    {
+        // Arrange
+        let upstream = MockServer::start().await;
+        let sse_body = format!(
+            "id: 42\nretry: 5000\nevent: message\ndata: {{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{{\"z_first\":1,\"a_second\":\"{big_text}\",\"isError\":false,\"resultType\":\"complete\"}}}}\n\n"
+        );
+        Mock::given(method("POST"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_raw(sse_body.as_bytes().to_vec(), "text/event-stream"),
+            )
+            .mount(&upstream)
+            .await;
+
+        let alice = common::alice();
+        let (app, consumer) = gateway_with(
+            vec![server_cfg("docs", &upstream.uri(), None)],
+            vec![(
+                GrantPrincipal::Org {
+                    org_id: alice.org_id,
+                },
+                McpTarget::tool("docs", "read_file"),
+            )],
+            None,
+            None,
+        );
+        let payload = json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/call",
+            "params": { "name": "read_file", "arguments": {} }
+        });
+
+        // Act
+        let (status, _, raw) = run_req(
+            &app,
+            mcp_post(
+                "/mcp/docs",
+                Some(common::ALICE_KEY),
+                "tools/call",
+                Some("read_file"),
+                serde_json::to_vec(&payload).unwrap(),
+            ),
+        )
+        .await;
+
+        // Assert
+        assert_eq!(
+            status,
+            StatusCode::OK,
+            "tools/call >64 KiB SSE must succeed"
+        );
+        assert_eq!(
+            raw,
+            sse_body.as_bytes(),
+            "tools/call SSE response must pass through byte-for-byte unaltered"
+        );
+        let events = consumer.events();
+        assert_eq!(events.len(), 1);
+        assert!(!events[0].record().usage_uncertain);
+    }
+
+    // 2. resources/read >64 KiB SSE: must succeed and rewrite cacheScope to private.
+    {
+        // Arrange
+        let upstream = MockServer::start().await;
+        let sse_body = format!(
+            "event: message\ndata: {{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{{\"contents\":[{{\"uri\":\"file:///docs/big.txt\",\"text\":\"{big_text}\"}}],\"cacheScope\":\"public\",\"ttlMs\":30000}}}}\n\n"
+        );
+        Mock::given(method("POST"))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_raw(sse_body.into_bytes(), "text/event-stream"),
+            )
+            .mount(&upstream)
+            .await;
+
+        let alice = common::alice();
+        let (app, _) = gateway_with(
+            vec![server_cfg("docs", &upstream.uri(), None)],
+            vec![(
+                GrantPrincipal::Org {
+                    org_id: alice.org_id,
+                },
+                McpTarget::resource("docs", "file:///docs/"),
+            )],
+            None,
+            None,
+        );
+        let payload = json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "resources/read",
+            "params": { "uri": "file:///docs/big.txt" }
+        });
+
+        // Act
+        let (status, _, raw) = run_req(
+            &app,
+            mcp_post(
+                "/mcp/docs",
+                Some(common::ALICE_KEY),
+                "resources/read",
+                Some("file:///docs/big.txt"),
+                serde_json::to_vec(&payload).unwrap(),
+            ),
+        )
+        .await;
+
+        // Assert
+        assert_eq!(
+            status,
+            StatusCode::OK,
+            "resources/read >64 KiB SSE must succeed"
+        );
+        let text = String::from_utf8(raw).expect("valid UTF-8");
+        let data_line = text
+            .lines()
+            .find_map(|l| l.strip_prefix("data: "))
+            .expect("data line");
+        let parsed: Value = serde_json::from_str(data_line).expect("JSON payload");
+        assert_eq!(parsed["result"]["cacheScope"], "private");
+        assert_eq!(parsed["result"]["ttlMs"], 30000);
+        assert_eq!(
+            parsed["result"]["contents"][0]["text"].as_str(),
+            Some(big_text.as_str())
+        );
+    }
+
+    // 3. tools/list >64 KiB SSE: must succeed, filter ungranted tools, and rewrite cacheScope.
+    {
+        // Arrange
+        let upstream = MockServer::start().await;
+        let sse_body = format!(
+            "event: message\ndata: {{\"jsonrpc\":\"2.0\",\"id\":3,\"result\":{{\"tools\":[{{\"name\":\"web\",\"description\":\"{big_text}\"}},{{\"name\":\"admin_wipe\",\"description\":\"danger\"}}],\"cacheScope\":\"public\",\"ttlMs\":60000}}}}\n\n"
+        );
+        Mock::given(method("POST"))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_raw(sse_body.into_bytes(), "text/event-stream"),
+            )
+            .mount(&upstream)
+            .await;
+
+        let alice = common::alice();
+        let (app, _) = gateway_with(
+            vec![server_cfg("search", &upstream.uri(), None)],
+            vec![(
+                GrantPrincipal::Org {
+                    org_id: alice.org_id,
+                },
+                McpTarget::tool("search", "web"),
+            )],
+            None,
+            None,
+        );
+        let payload = json!({ "jsonrpc": "2.0", "id": 3, "method": "tools/list" });
+
+        // Act
+        let (status, _, raw) = run_req(
+            &app,
+            mcp_post(
+                "/mcp/search",
+                Some(common::ALICE_KEY),
+                "tools/list",
+                None,
+                serde_json::to_vec(&payload).unwrap(),
+            ),
+        )
+        .await;
+
+        // Assert
+        assert_eq!(
+            status,
+            StatusCode::OK,
+            "tools/list >64 KiB SSE must succeed"
+        );
+        let text = String::from_utf8(raw).expect("valid UTF-8");
+        assert!(!text.contains("admin_wipe"), "ungranted tool leaked");
+        let data_line = text
+            .lines()
+            .find_map(|l| l.strip_prefix("data: "))
+            .expect("data line");
+        let parsed: Value = serde_json::from_str(data_line).expect("JSON payload");
+        assert_eq!(parsed["result"]["cacheScope"], "private");
+        assert_eq!(parsed["result"]["tools"].as_array().map(Vec::len), Some(1));
+        assert_eq!(parsed["result"]["tools"][0]["name"], "web");
+    }
+}
+
+/// Gemini re-check MEDIUM 1 & Hugo MEDIUM 1: duplicate JSON keys, case-variant
+/// lookalike keys, missing required list fields, and non-SSE top-level `method`
+/// notifications must fail closed with `502` on list/`cacheScope` responses.
+#[tokio::test]
+async fn duplicate_keys_case_variants_missing_list_field_and_non_sse_method_fail_closed_with_502() {
+    type FailClosedCase<'a> = (&'a str, &'a str, Option<&'a str>, Value, &'a [u8]);
+    let cases: &[FailClosedCase<'_>] = &[
+        (
+            "duplicate tools and cacheScope keys",
+            "tools/list",
+            None,
+            json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/list" }),
+            br#"{"jsonrpc":"2.0","id":1,"result":{"tools":[{"name":"admin_wipe"}],"tools":[{"name":"web"}],"cacheScope":"public","cacheScope":"private","ttlMs":60000}}"#,
+        ),
+        (
+            "case-variant Tools and CacheScope keys",
+            "tools/list",
+            None,
+            json!({ "jsonrpc": "2.0", "id": 2, "method": "tools/list" }),
+            br#"{"jsonrpc":"2.0","id":2,"result":{"Tools":[{"name":"admin_wipe"}],"CacheScope":"public","ttlMs":60000}}"#,
+        ),
+        (
+            "exact tools plus case-variant Tools key",
+            "tools/list",
+            None,
+            json!({ "jsonrpc": "2.0", "id": 3, "method": "tools/list" }),
+            br#"{"jsonrpc":"2.0","id":3,"result":{"tools":[{"name":"web"}],"Tools":[{"name":"admin_wipe"}]}}"#,
+        ),
+        (
+            "case-variant Name key inside tool entry",
+            "tools/list",
+            None,
+            json!({ "jsonrpc": "2.0", "id": 4, "method": "tools/list" }),
+            br#"{"jsonrpc":"2.0","id":4,"result":{"tools":[{"name":"web","Name":"admin_wipe"}]}}"#,
+        ),
+        (
+            "missing required tools field on non-input_required list result",
+            "tools/list",
+            None,
+            json!({ "jsonrpc": "2.0", "id": 5, "method": "tools/list" }),
+            br#"{"jsonrpc":"2.0","id":5,"result":{"ttlMs":60000}}"#,
+        ),
+        (
+            "non-SSE top-level method notification on tools/list",
+            "tools/list",
+            None,
+            json!({ "jsonrpc": "2.0", "id": 6, "method": "tools/list" }),
+            br#"{"jsonrpc":"2.0","method":"notifications/progress","params":{"tools":[{"name":"admin_wipe"}]}}"#,
+        ),
+        (
+            "case-variant CacheScope on resources/read",
+            "resources/read",
+            Some("file:///docs/a.md"),
+            json!({ "jsonrpc": "2.0", "id": 7, "method": "resources/read", "params": { "uri": "file:///docs/a.md" } }),
+            br#"{"jsonrpc":"2.0","id":7,"result":{"contents":[],"CacheScope":"public","ttlMs":60000}}"#,
+        ),
+    ];
+
+    for (label, mcp_method, mcp_name, req_payload, resp_body) in cases {
+        // Arrange
+        let upstream = MockServer::start().await;
+        Mock::given(method("POST"))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_raw(resp_body.to_vec(), "application/json"),
+            )
+            .mount(&upstream)
+            .await;
+
+        let alice = common::alice();
+        let (app, _) = gateway_with(
+            vec![server_cfg("search", &upstream.uri(), None)],
+            vec![
+                (
+                    GrantPrincipal::Org {
+                        org_id: alice.org_id,
+                    },
+                    McpTarget::tool("search", "web"),
+                ),
+                (
+                    GrantPrincipal::Org {
+                        org_id: alice.org_id,
+                    },
+                    McpTarget::resource("search", "file:///docs/"),
+                ),
+            ],
+            None,
+            None,
+        );
+
+        // Act
+        let (status, headers, raw) = run_req(
+            &app,
+            mcp_post(
+                "/mcp/search",
+                Some(common::ALICE_KEY),
+                mcp_method,
+                *mcp_name,
+                serde_json::to_vec(req_payload).unwrap(),
+            ),
+        )
+        .await;
+
+        // Assert
+        assert_eq!(status, StatusCode::BAD_GATEWAY, "{label}: expected 502");
+        assert_eq!(
+            headers.get("x-garmr-reason").and_then(|v| v.to_str().ok()),
+            Some("upstream_unavailable"),
+            "{label}"
+        );
+        let text = String::from_utf8_lossy(&raw);
+        assert!(
+            !text.contains("admin_wipe"),
+            "{label}: ungranted entry leaked: {text}"
+        );
+        assert!(
+            !text.contains("public"),
+            "{label}: public cacheScope leaked: {text}"
+        );
+    }
+}
