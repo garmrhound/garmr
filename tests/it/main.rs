@@ -36,6 +36,7 @@ mod deployment_docs;
 mod ephemeral;
 mod estimate;
 mod example_config;
+mod framing;
 mod healthz;
 mod init_check;
 mod kernel;
