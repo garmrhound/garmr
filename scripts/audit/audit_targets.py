@@ -160,14 +160,18 @@ class HttpClient:
     format to the gateway's path for it where that isn't the format's own
     (FORMATS), and `gateway_id_header` names a response header holding the
     gateway's own request ID, kept on each Reply as `gateway_id`, for a
-    gateway whose records are keyed by it rather than the stub's."""
+    gateway whose records are keyed by it rather than the stub's.
+    `bearer_everywhere` sends Messages' key as `Authorization: Bearer`
+    (as the Anthropic SDKs' auth token does) rather than `x-api-key`, for a
+    gateway that reads one header for every format."""
 
     def __init__(self, host, port, refusal_statuses=GARMR_REFUSAL_STATUSES, paths=None,
-                 gateway_id_header=None):
+                 gateway_id_header=None, bearer_everywhere=False):
         self.host, self.port = host, port
         self.refusal_statuses = frozenset(refusal_statuses)
         self.paths = dict(paths or {})
         self.gateway_id_header = gateway_id_header
+        self.bearer_everywhere = bearer_everywhere
         self.connection = None
 
     def connect(self):
@@ -183,8 +187,11 @@ class HttpClient:
     def send(self, member, fmt, body):
         spec = FORMATS[fmt]
         headers = {"content-type": "application/json"}
-        if fmt == "messages":
+        if fmt == "messages" and not self.bearer_everywhere:
             headers.update({"x-api-key": member.key, "anthropic-version": "2023-06-01"})
+        elif fmt == "messages":
+            headers.update({"authorization": f"Bearer {member.key}",
+                            "anthropic-version": "2023-06-01"})
         else:
             headers["authorization"] = f"Bearer {member.key}"
         try:

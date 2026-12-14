@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """The gateway audit, part one (docs/audit.md): stdlib only, Python 3.11+.
 
-    audit.py run --out DIR [--targets garmr,litellm,bifrost] [--garmr BIN] [--litellm BIN]
-                 [--docker BIN]
+    audit.py run --out DIR [--targets garmr,litellm,bifrost,agentgateway] [--garmr BIN]
+                 [--litellm BIN] [--docker BIN]
         [--scenarios cache-heavy,...]
         [--strategies strict,loose] [--formats messages,chat] [--burst 200]
         [--steady 1000] [--concurrency 16] [--members 10]
@@ -29,8 +29,9 @@ DATABASE_URL, from the environment and never argv, naming a Postgres
 whose user may create databases (each scenario and strategy gets a
 throwaway one); and `litellm`, LiteLLMTarget (audit_litellm.py), which
 needs `--litellm VENV/bin/litellm` and the same DATABASE_URL; and
-`bifrost`, BifrostTarget (audit_bifrost.py), which needs Docker (on PATH,
-or `--docker`) to run its pinned image. Part Two adds the other gateways
+`bifrost`, BifrostTarget (audit_bifrost.py), and `agentgateway`,
+AgentgatewayTarget (audit_agentgateway.py), each of which needs Docker (on
+PATH, or `--docker`) to run its pinned image. Part Two adds the other gateways
 there. Every measurement
 line names its target; `report` tables Garmr's alone (Part Two's
 cross-gateway tables come with its runs), and `compare` pairs lines of the
@@ -83,6 +84,12 @@ from audit_report import (  # noqa: E402
     render,
     write_doc,
 )
+from audit_agentgateway import (  # noqa: E402
+    AGENTGATEWAY_IMAGE,
+    AGENTGATEWAY_VERSION,
+    AgentgatewayTarget,
+)
+from audit_agentgateway import MODES as AGENTGATEWAY_MODES  # noqa: E402
 from audit_bifrost import (  # noqa: E402
     BIFROST_IMAGE,
     BIFROST_VERSION,
@@ -483,6 +490,18 @@ def bifrost_target(args):
                   "bifrost_modes": dict(BIFROST_MODES)}
 
 
+def agentgateway_target(args):
+    """agentgateway's factory (audit_agentgateway.py): its pinned image
+    through `docker` (on PATH, or --docker), a fresh container per scenario
+    and strategy, and its version, image and mode in the run's header."""
+
+    def make(stub, work, strategy, label):
+        return AgentgatewayTarget(args.docker, stub.url, work, strategy, label)
+
+    return make, {"agentgateway": AGENTGATEWAY_VERSION, "agentgateway_image": AGENTGATEWAY_IMAGE,
+                  "agentgateway_modes": dict(AGENTGATEWAY_MODES)}
+
+
 # The targets `--targets` can name: each a setup taking the parsed arguments
 # and returning (make_target, header fields), where `make_target(stub,
 # work_dir, strategy, label)` builds a fresh Target for one scenario and
@@ -492,6 +511,7 @@ TARGETS = {
     GARMR: {"setup": garmr_target, "needs": ("garmr", "DATABASE_URL")},
     "litellm": {"setup": litellm_target, "needs": ("litellm", "DATABASE_URL")},
     "bifrost": {"setup": bifrost_target, "needs": ("docker",)},
+    "agentgateway": {"setup": agentgateway_target, "needs": ("docker",)},
 }
 
 
@@ -657,7 +677,8 @@ def parse_args(argv):
         if "docker" in needs and args.docker is None:
             found = shutil.which("docker")
             if found is None:
-                parser.error("docker is needed to audit bifrost (on PATH, or --docker BIN)")
+                parser.error("docker is needed to audit bifrost and agentgateway "
+                             "(on PATH, or --docker BIN)")
             args.docker = Path(found)
         if "DATABASE_URL" in needs and "DATABASE_URL" not in os.environ:
             parser.error("DATABASE_URL must be set (in the environment, never argv)")

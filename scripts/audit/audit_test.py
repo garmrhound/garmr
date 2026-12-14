@@ -38,6 +38,18 @@ sys.path.insert(0, str(HERE))
 import audit  # noqa: E402
 from audit import calibration_body, calibration_measure, send_like_an_sdk, tally  # noqa: E402
 from audit_report import DOC_END, DOC_START, AuditError, compare_lines, load, render  # noqa: E402
+from audit_agentgateway import (  # noqa: E402
+    AGENTGATEWAY_IMAGE,
+    AGENTGATEWAY_REFUSAL_STATUSES,
+    AgentgatewayMember,
+    AgentgatewayTarget,
+    agentgateway_config,
+)
+from audit_agentgateway import MODES as AGENTGATEWAY_MODES  # noqa: E402
+from audit_agentgateway import budget_id as agentgateway_budget_id  # noqa: E402
+from audit_agentgateway import catalog as agentgateway_catalog  # noqa: E402
+from audit_agentgateway import nanos_to_micros as agentgateway_nanos  # noqa: E402
+from audit_agentgateway import recorded_from_request_logs as agentgateway_recorded  # noqa: E402
 from audit_bifrost import (  # noqa: E402
     BIFROST_IMAGE,
     BIFROST_REFUSAL_STATUSES,
@@ -76,6 +88,7 @@ from audit_targets import (  # noqa: E402
     Recorded,
     Reply,
     Target,
+    free_port,
     provider_id,
 )
 
@@ -453,8 +466,8 @@ class TargetsArgumentTest(unittest.TestCase):
         self.assertIn("--garmr BIN is needed to audit garmr", self.parse())
 
     def test_an_unknown_target_is_refused(self):
-        self.assertIn("--targets: choose from garmr, litellm, bifrost",
-                      self.parse("--targets", "agentgateway"))
+        self.assertIn("--targets: choose from garmr, litellm, bifrost, agentgateway",
+                      self.parse("--targets", "kong"))
 
     def test_litellm_needs_its_binary(self):
         self.assertIn("--litellm BIN (VENV/bin/litellm) is needed to audit litellm",
@@ -1224,7 +1237,8 @@ if args[0] == "run":
             env[k] = v if _ else os.environ[k]
     (state / (name + ".argv")).write_text(json.dumps({"argv": args, "env_names": sorted(env)}))
     log = open(state / (name + ".log"), "wb")
-    child = subprocess.Popen([sys.executable, "-I", str(here / "fake_bifrost.py"), mount],
+    fake = os.environ.get("FAKE_DOCKER_GATEWAY", "bifrost")
+    child = subprocess.Popen([sys.executable, "-I", str(here / f"fake_{fake}.py"), mount],
                              env={**os.environ, **env}, stdout=log, stderr=subprocess.STDOUT,
                              start_new_session=True)
     (state / (name + ".pid")).write_text(str(child.pid))
@@ -1459,6 +1473,299 @@ class BifrostEndToEndTest(unittest.TestCase):
         work = self.out / "work-bifrost-cache-heavy-strict"
         self.assertTrue(list(work.glob("bifrost-config-*.json")))
         self.assertTrue(all(target.app_dir is None for target in self.made))
+
+
+# agentgateway as far as the target sees it: keys and USD budgets from its
+# config (JSON, which YAML reads), Bearer keys only, a request refused with
+# 429 once its key's usage reaches the budget (charged after the response;
+# one request per key at a time so the test is deterministic), forwarded to
+# the stub at hostOverride and charged its true cost in nano-dollars
+# (FAKE_BIFROST_TRUTH, shared with the Bifrost fake), its budgets on an
+# admin API (FAKE_AGW_ADMIN_PORT), and its SQLite database written at
+# SIGTERM.
+FAKE_AGENTGATEWAY = r"""
+import hashlib, http.client, http.server, json, os, signal, sqlite3, sys, threading
+from fractions import Fraction
+from pathlib import Path
+data = Path(sys.argv[1])
+config = json.loads((data / "config.yaml").read_text())
+assert config["config"]["database"]["url"] == "sqlite:///data/agentgateway.db"
+port = config["gateways"]["default"]["port"]
+truth = os.environ["FAKE_BIFROST_TRUTH"]
+models = {m["name"]: m["params"]["hostOverride"] for m in config["llm"]["models"]}
+assert all(m["params"]["apiKey"] == "$STUB_PROVIDER_KEY" for m in config["llm"]["models"])
+assert os.environ["STUB_PROVIDER_KEY"]
+policy = config["llm"]["policies"]["apiKey"]
+assert policy["mode"] == "strict"
+keys = {}
+for entry in policy["keys"]:
+    (budget,) = entry["budgets"]
+    assert budget["onBudgetExceeded"] == "Block" and budget["limit"]["unit"] == "USD"
+    keys[entry["key"]] = {"name": entry["metadata"]["name"], "budget": budget["name"],
+                          "limit": int(round(budget["limit"]["amount"] * 1e9)), "used": 0,
+                          "serial": threading.Lock()}
+logs, lock = [], threading.Lock()
+
+def true_nanos(request_id):
+    for text in open(truth, encoding="utf-8"):
+        line = json.loads(text)
+        if line["request_id"] == request_id and line.get("cost_usd") is not None:
+            return Fraction(line["cost_usd"]) * 10**9
+    return None
+
+class Handler(http.server.BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+    def do_GET(self):
+        if self.server.admin and self.path == "/api/budgets/status":
+            with lock:
+                found = [{"apiKeyName": k["name"], "name": k["budget"],
+                          "usage": {"used": str(Fraction(k["used"], 10**9))}}
+                         for k in keys.values()]
+            return self.answer(200, json.dumps({"budgets": found}).encode())
+        self.answer(404, b"{}")
+    def do_POST(self):
+        body = self.rfile.read(int(self.headers.get("content-length", 0)))
+        if self.path not in ("/v1/messages", "/v1/chat/completions"):
+            return self.answer(404, b"")
+        auth = self.headers.get("authorization", "")
+        entry = keys.get(auth[7:]) if auth.startswith("Bearer ") else None
+        if entry is None:
+            return self.answer(401, b"authentication failed")
+        with entry["serial"]:
+            if entry["used"] >= entry["limit"]:
+                return self.answer(429, b'{"error":{"code":"budget_exceeded"}}')
+            host, _, upstream_port = models[json.loads(body)["model"]].partition(":")
+            upstream = http.client.HTTPConnection(host, int(upstream_port), timeout=30)
+            upstream.request("POST", self.path, body=body, headers={
+                "content-type": "application/json", "anthropic-version": "2023-06-01"})
+            response = upstream.getresponse()
+            answer = response.read()
+            found = {k.lower(): v for k, v in response.getheaders()}
+            upstream.close()
+            nanos = true_nanos(found.get("request-id") or found.get("x-request-id"))
+            answer_id = found.get("request-id") or found.get("x-request-id") or ""
+            answer_id = answer_id.replace("req_stub", "msg_stub" if self.path == "/v1/messages"
+                                          else "chatcmpl-stub")
+            with lock:
+                if nanos is not None:
+                    entry["used"] += round(nanos)
+                logs.append((response.status, None if nanos is None else float(nanos / 10**9),
+                             json.dumps({"gen_ai.response.id": answer_id,
+                                         "agw.api_key.name": entry["name"]})))
+        self.answer(response.status, answer)
+    def answer(self, status, body):
+        self.send_response(status)
+        self.send_header("content-type", "application/json")
+        self.send_header("content-length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+    def log_message(self, *a):
+        pass
+
+class Server(http.server.ThreadingHTTPServer):
+    daemon_threads = True
+    request_queue_size = 256
+
+def write(*_):
+    with lock:
+        db = sqlite3.connect(data / "agentgateway.db")
+        db.execute("CREATE TABLE budget_usage (budget_id TEXT, window_start INTEGER, "
+                   "window_end INTEGER, unit TEXT, used_amount INTEGER, updated_at INTEGER)")
+        for key, k in keys.items():
+            digest = hashlib.sha256(key.encode()).hexdigest()
+            budget_id = f"api-key:{len(digest)}:{digest}:{len(k['budget'])}:{k['budget']}"
+            if k["used"]:
+                db.execute("INSERT INTO budget_usage VALUES (?, 0, 0, 'USD', ?, 0)",
+                           (budget_id, k["used"]))
+        db.execute("CREATE TABLE request_logs (http_status INTEGER, cost REAL, "
+                   "attributes_json TEXT)")
+        db.executemany("INSERT INTO request_logs VALUES (?, ?, ?)", logs)
+        db.commit(); db.close()
+    os._exit(0)
+
+signal.signal(signal.SIGTERM, write)
+admin = Server(("127.0.0.1", int(os.environ["FAKE_AGW_ADMIN_PORT"])), Handler)
+admin.admin = True
+threading.Thread(target=admin.serve_forever, daemon=True).start()
+gateway = Server(("127.0.0.1", port), Handler)
+gateway.admin = False
+gateway.serve_forever()
+"""
+
+
+@contextlib.contextmanager
+def agentgateway_registered(work):
+    """`agentgateway` in audit.TARGETS made with the fake docker."""
+    folder = Path(work) / "fake-docker"
+    folder.mkdir()
+    (folder / "fake_agentgateway.py").write_text(FAKE_AGENTGATEWAY, encoding="utf-8")
+    docker = folder / "docker"
+    docker.write_text(f"#!{sys.executable} -I\n" + FAKE_DOCKER, encoding="utf-8")
+    docker.chmod(0o755)
+    made = []
+
+    def setup(_args):
+        def make(stub, work_dir, strategy, label):
+            admin_port = free_port()
+            target = AgentgatewayTarget(
+                docker, stub.url, work_dir, strategy, label, image="fake-agentgateway",
+                settled=0.2, write_interval=0.05, deadline=5, admin_port=admin_port,
+                environment={"FAKE_BIFROST_TRUTH": str(stub.truth),
+                             "FAKE_DOCKER_GATEWAY": "agentgateway",
+                             "FAKE_AGW_ADMIN_PORT": str(admin_port)})
+            made.append(target)
+            return target
+        return make, {"agentgateway": "fake"}
+
+    saved = audit.TARGETS["agentgateway"]
+    audit.TARGETS["agentgateway"] = {"setup": setup, "needs": ()}
+    try:
+        yield made, folder
+    finally:
+        audit.TARGETS["agentgateway"] = saved
+
+
+class AgentgatewayEndToEndTest(unittest.TestCase):
+    """`audit.py run --targets agentgateway` against the real stub with the
+    fake docker and agentgateway: keys and USD budgets from its config,
+    Bearer keys for both formats, refusals on 429, usage settled on its
+    admin API, and spend and per-request costs read from the database left
+    at stop, joined on the stub's answer IDs."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.temp = tempfile.TemporaryDirectory()
+        cls.out = Path(cls.temp.name) / "out"
+        argv = ["run", "--targets", "agentgateway", "--out", str(cls.out), "--scenarios",
+                "cache-heavy", "--strategies", "strict", "--burst", "80", "--steady", "12",
+                "--concurrency", "4", "--members", "3"]
+        with agentgateway_registered(cls.temp.name) as (cls.made, cls.docker), \
+                contextlib.redirect_stderr(io.StringIO()):
+            cls.status = audit.main(argv)
+        cls.lines = [json.loads(text) for text in
+                     (cls.out / "results.jsonl").read_text(encoding="utf-8").splitlines()]
+        cls.runs = [json.loads(path.read_text())
+                    for path in (cls.docker / "docker-state").glob("*.argv")]
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.temp.cleanup()
+
+    def line(self, kind, fmt):
+        return next(line for line in self.lines
+                    if line.get("kind") == kind and line.get("format") == fmt)
+
+    def test_the_run_succeeds_and_names_agentgateway_in_every_line(self):
+        self.assertEqual(self.status, 0)
+        self.assertEqual({line["target"] for line in self.lines[1:]}, {"agentgateway"})
+
+    def test_the_container_runs_as_this_user_with_its_secret_passed_by_name(self):
+        argv = self.runs[0]["argv"]
+        self.assertEqual(argv[argv.index("--user") + 1], f"{os.getuid()}:{os.getgid()}")
+        self.assertIn("STUB_PROVIDER_KEY", argv)
+        self.assertNotIn(STUB_PROVIDER_KEY, " ".join(argv))
+        self.assertEqual(argv[-3:], ["fake-agentgateway", "-f", "/data/config.yaml"])
+
+    def test_calibration_is_exact_in_both_formats(self):
+        for fmt in FORMATS:
+            self.assertTrue(self.line("calibration", fmt)["exact"], fmt)
+
+    def test_the_burst_is_refused_on_429_and_its_spend_read_back(self):
+        for fmt in FORMATS:
+            line = self.line("burst", fmt)
+            self.assertGreater(line["refused"], 0, line)
+            self.assertEqual((line["failed"], line["unjoined"]), (0, 0), line)
+            self.assertGreaterEqual(line["spent_micros"], line["cap_micros"], line)
+            self.assertEqual(line["recorded"], line["admitted"], line)
+
+    def test_steady_requests_join_and_are_exact(self):
+        for fmt in FORMATS:
+            line = self.line("steady", fmt)
+            self.assertEqual(line["unjoined"], 0, line)
+            self.assertEqual(line["exact"], line["joined"], line)
+
+    def test_its_data_directory_is_removed(self):
+        self.assertTrue(all(target.data_dir is None for target in self.made))
+
+
+class AgentgatewayPiecesTest(unittest.TestCase):
+    def test_the_image_is_pinned_by_digest(self):
+        self.assertRegex(AGENTGATEWAY_IMAGE, r"^ghcr\.io/agentgateway/agentgateway@sha256:[0-9a-f]{64}$")
+
+    def test_both_strategies_block_and_a_refusal_is_429(self):
+        self.assertEqual(AGENTGATEWAY_MODES["strict"], AGENTGATEWAY_MODES["loose"])
+        self.assertEqual(AGENTGATEWAY_REFUSAL_STATUSES, frozenset({429}))
+
+    def test_the_budget_id_is_derived_from_the_keys_sha256(self):
+        member = AgentgatewayMember("tiny", "1.00")
+        member.key = "sk-agw-tiny-0123456789abcdef"
+        self.assertEqual(agentgateway_budget_id(member), "api-key:64:14bc41c07f0784e020a0dc50acf406e2"
+                         "bbdb9c8f2c08b376610bb1a1feb92bab:5:daily")
+
+    def test_the_catalog_overlay_has_the_catalogs_rates_unconverted(self):
+        overlay = agentgateway_catalog()
+        self.assertNotIn("metadata", overlay)
+        claude = overlay["providers"]["anthropic"]["models"]["claude-opus-5-5"]["rates"]
+        entry = catalog_entry("anthropic_messages", "claude-opus-5-5")
+        self.assertEqual(claude, {"input": entry["input"], "output": entry["output"],
+                                  "cacheRead": entry["cache_read"],
+                                  "cacheWrite": entry["cache_write_5m"],
+                                  "cacheWriteDetails": {"1h": entry["cache_write_1h"]}})
+        self.assertIn("gpt-6-astra", overlay["providers"]["openai"]["models"])
+
+    def test_the_config_gives_every_member_a_daily_usd_budget_and_hides_the_stub_key(self):
+        alice = AgentgatewayMember("alice", "1.00")
+        config = agentgateway_config("127.0.0.1:9", 4321, [alice], "/data")
+        (key,) = config["llm"]["policies"]["apiKey"]["keys"]
+        self.assertEqual(key["budgets"], [{"name": "daily",
+                                           "limit": {"unit": "USD", "amount": 1.0},
+                                           "window": {"rolling": "24h"},
+                                           "onBudgetExceeded": "Block"}])
+        self.assertEqual(config["llm"]["policies"]["apiKey"]["mode"], "strict")
+        self.assertEqual(config["gateways"]["default"]["port"], 4321)
+        for model in config["llm"]["models"]:
+            self.assertEqual(model["params"], {"apiKey": "$STUB_PROVIDER_KEY",
+                                               "hostOverride": "127.0.0.1:9"})
+        self.assertNotIn(STUB_PROVIDER_KEY, json.dumps(config))
+
+    def test_request_logs_join_on_the_stub_answer_id_and_charge_the_keys_member(self):
+        alice = AgentgatewayMember("alice", "1.00")
+        def row(answer, cost, status=200, name="alice"):
+            return {"http_status": status, "cost": cost, "attributes_json": json.dumps(
+                {"gen_ai.response.id": answer, "agw.api_key.name": name})}
+        rows = [
+            row("msg_stub00000000000000000001", "0.000188"),
+            row("chatcmpl-stub00000000000000000002", "0.5", status=500),
+            row("chatcmpl-stub00000000000000000003", "0.25", name="someone"),
+            row("chatcmpl-stub00000000000000000004", "0.1"),
+            row("chatcmpl-stub00000000000000000004", "0.1"),
+            row("gateway-own-id", "1"),
+            {"http_status": 200, "cost": "1", "attributes_json": "not json"},
+        ]
+        self.assertEqual(agentgateway_recorded(rows, [alice]), {
+            "req_stub00000000000000000001": Recorded(188, [], "alice"),
+            "req_stub00000000000000000003": Recorded(250000, [], None),
+        })
+
+    def test_nano_dollars_read_as_micro_dollars_rounded_up(self):
+        self.assertEqual(agentgateway_nanos(1096000), 1096)
+        self.assertEqual(agentgateway_nanos(1096001), 1097)
+        self.assertEqual(agentgateway_nanos(0), 0)
+
+    def test_messages_keys_go_as_bearer_tokens_when_asked(self):
+        server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), BifrostRecordingHandler)
+        server.seen = []
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        client = HttpClient("127.0.0.1", server.server_address[1], {429},
+                            paths={"messages": "/anthropic/v1/messages"}, bearer_everywhere=True)
+        member = AgentgatewayMember("alice", "1.00")
+        try:
+            client.send(member, "messages", b"{}")
+        finally:
+            client.close()
+            server.shutdown()
+            server.server_close()
+        self.assertEqual(server.seen, [("/anthropic/v1/messages", None, f"Bearer {member.key}")])
 
 
 if __name__ == "__main__":
