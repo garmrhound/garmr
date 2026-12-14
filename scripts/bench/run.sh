@@ -27,6 +27,10 @@
 #   BENCH_DECISION_DAYS durable runs set [database] decision_retention_days,
 #                     so each request's decisions are stored (off, 0, by
 #                     default); empty leaves the default            []
+#   BENCH_CALLOUT     1: every run configures one `policy` callout,
+#                     scripts/bench/callout.py on loopback, which allows
+#                     every request; the label gains /callout, and the
+#                     run measures what a callout costs (5c task 4)  [0]
 #   BENCH_OUT         where the JSON lines go [target/bench/results-<time>.jsonl]
 #                     (each run's gateway log is kept beside it)
 #   BENCH_BUILD_FLAGS extra flags for the release build, such as
@@ -55,6 +59,8 @@ DELAY_MS="${BENCH_DELAY_MS:-0}"
 TWO_ZONE="${BENCH_TWO_ZONE:-0}"
 case "$TWO_ZONE" in 0 | 1) ;; *) echo "FAIL: BENCH_TWO_ZONE is 0 or 1" >&2; exit 1 ;; esac
 DECISION_DAYS="${BENCH_DECISION_DAYS:-}"
+CALLOUT="${BENCH_CALLOUT:-0}"
+case "$CALLOUT" in 0 | 1) ;; *) echo "FAIL: BENCH_CALLOUT is 0 or 1" >&2; exit 1 ;; esac
 [[ -z "$DECISION_DAYS" || "$DECISION_DAYS" =~ ^[0-9]{1,2}$ ]] \
   || { echo "FAIL: BENCH_DECISION_DAYS is empty or a whole number from 0 to 90" >&2; exit 1; }
 mkdir -p target/bench
@@ -63,6 +69,7 @@ OUT="${BENCH_OUT:-target/bench/results-$(date +%Y%m%dT%H%M%S).jsonl}"
 
 work="$(mktemp -d)"
 stub_pid=""
+callout_pid=""
 gateway_pid=""
 database=""
 
@@ -95,6 +102,7 @@ drop_database() {
 cleanup() {
   stop "$gateway_pid"
   stop "$stub_pid"
+  stop "$callout_pid"
   drop_database
   rm -r -- "$work"
 }
@@ -162,6 +170,21 @@ for _ in $(seq 100); do
 done
 [[ -n "$stub_port" ]] || fail "the stub did not start: $(cat "$work/stub.err")"
 stub="http://127.0.0.1:$stub_port"
+
+callout=""
+if [[ "$CALLOUT" == 1 ]]; then
+  echo "== starting the loopback callout"
+  python3 -I scripts/bench/callout.py --port 0 >"$work/callout.out" 2>"$work/callout.err" &
+  callout_pid=$!
+  callout_port=""
+  for _ in $(seq 100); do
+    callout_port="$(sed -n 's/^callout listening on 127\.0\.0\.1:\([0-9]*\)$/\1/p' "$work/callout.out")"
+    [[ -n "$callout_port" ]] && break
+    sleep 0.1
+  done
+  [[ -n "$callout_port" ]] || fail "the callout did not start: $(cat "$work/callout.err")"
+  callout="http://127.0.0.1:$callout_port/check"
+fi
 load_before="$(load_averages)"
 
 # A throwaway gateway key for this run, kept in a file (never in argv).
@@ -246,6 +269,12 @@ format = "openai_chat"
 base_url = "$stub/v1"
 catalog = "openai"
 EOF
+  # One metadata-only policy callout on loopback (http is allowed there for
+  # a metadata entry), with the bench's own generous timeout.
+  if [[ -n "$callout" ]]; then
+    printf '\n[[extensions]]\nname = "bench"\nslot = "policy"\nurl = "%s"\ntimeout_ms = 1000\n' \
+      "$callout" >>"$work/garmr.toml"
+  fi
   # Durable mode reads the seed from the config, ephemeral from GARMR_SEED_FILE.
   # Durable mode also serves the admin API, as a production gateway with
   # [admin] does. Decision storage is off by default (decision_retention_days
@@ -295,6 +324,9 @@ for mode in $MODES; do
     label="$mode/$strategy"
     if [[ "$TWO_ZONE" == 1 && "$mode" == durable ]]; then
       label="$label/two-zone"
+    fi
+    if [[ "$CALLOUT" == 1 ]]; then
+      label="$label/callout"
     fi
     for format in $FORMATS; do
       python3 scripts/bench/load.py measure --stub "$stub" \

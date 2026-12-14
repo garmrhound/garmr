@@ -1,0 +1,24 @@
+== building garmr (release)
+== starting the stub upstream
+== durable, strict
+decisions: 0 decision records stored
+== durable, loose
+decisions: 0 decision records stored
+== ephemeral, strict
+== ephemeral, loose
+== machine
+cpu:  Intel(R) Xeon(R) Processor @ 2.30GHz, 2 cores, Linux 6.18.44-fc-v1607
+garmr: 0.1.0, commit 6a85c8dc88af
+load averages before: 0.95, 0.87, 0.55
+load averages after:  2.41, 1.21, 0.67
+== results (docs/benchmarks/runs/2026-12-14-5c-task4-callout/1-off.jsonl)
+| run | format | stub p50 / p99 | gateway p50 / p99 | overhead p50 / p99 | failed | target p99 | met |
+|---|---|---|---|---|---|---|---|
+| durable/strict | messages | 0.49 / 1.35 | 6.08 / 11.80 | 5.59 / 10.44 | 0 | < 50 | yes |
+| durable/strict | chat | 0.50 / 2.19 | 6.21 / 12.56 | 5.71 / 10.37 | 0 | < 50 | yes |
+| durable/loose | messages | 0.66 / 2.18 | 1.65 / 4.87 | 0.99 / 2.69 | 0 | < 10 | yes |
+| durable/loose | chat | 0.50 / 1.56 | 1.38 / 4.47 | 0.87 / 2.91 | 0 | < 10 | yes |
+| ephemeral/strict | messages | 0.49 / 1.29 | 0.78 / 1.85 | 0.29 / 0.56 | 0 | < 50 | yes |
+| ephemeral/strict | chat | 0.46 / 1.26 | 0.77 / 1.85 | 0.31 / 0.60 | 0 | < 50 | yes |
+| ephemeral/loose | messages | 0.64 / 2.03 | 1.03 / 2.79 | 0.40 / 0.77 | 0 | < 10 | yes |
+| ephemeral/loose | chat | 0.48 / 1.31 | 0.74 / 1.85 | 0.26 / 0.54 | 0 | < 10 | yes |
