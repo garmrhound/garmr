@@ -138,7 +138,7 @@ impl MemoryBudgetGate {
         };
         let check = check_for(&rules, identity, at);
         let spent = lock(&self.spend).spent(&check.counters);
-        Ok(check.view(Enforcement::Loose, Charge::NOTHING, &spent))
+        Ok(check.view(Enforcement::Loose, Charge::ALL_NOTHING, &spent))
     }
 }
 

@@ -9,6 +9,7 @@ use sqlx::PgConnection;
 use time::Date;
 use uuid::Uuid;
 
+use super::check::SpendKind;
 use crate::{
     budget::{BudgetScope, rules::Limit},
     identity::Identity,
@@ -40,14 +41,17 @@ impl Spent {
         tool_calls: 0,
     };
 
-    /// Whether this spend has used up `limit` (loose mode's test).
-    pub(super) fn reaches(self, limit: &Limit) -> bool {
+    /// Whether this spend has used up a measure `kind` spends in `limit`
+    /// (loose mode's test).
+    pub(super) fn reaches(self, limit: &Limit, kind: SpendKind) -> bool {
         let micros = limit.micros.is_some_and(|cap| self.micros >= cap.get());
-        let tokens = limit.tokens.is_some_and(|cap| self.tokens >= stored(cap));
+        let tokens =
+            kind.spends_tokens() && limit.tokens.is_some_and(|cap| self.tokens >= stored(cap));
         #[cfg(feature = "mcp")]
-        let tool_calls = limit
-            .tool_calls
-            .is_some_and(|cap| self.tool_calls >= stored(cap));
+        let tool_calls = kind.spends_tool_calls()
+            && limit
+                .tool_calls
+                .is_some_and(|cap| self.tool_calls >= stored(cap));
         #[cfg(not(feature = "mcp"))]
         let tool_calls = false;
         micros || tokens || tool_calls
@@ -227,18 +231,20 @@ impl FromIterator<((Uuid, Period), Claimed)> for ClaimsBy {
 
 impl ClaimsBy {
     /// Whether some live claim on `subject`'s `period` counter is unbounded
-    /// in a measure `limit` caps: then the near zone can't tell how much
-    /// that gateway may admit there, and refuses for now (a retryable 503)
-    /// rather than pass the cap. The claim is resized at its gateway's next
-    /// renewal, or goes when its heartbeat lapses.
-    pub(super) fn unbounded(&self, subject: Uuid, limit: &Limit) -> bool {
+    /// in a measure `kind` spends and `limit` caps: then the near zone can't
+    /// tell how much that gateway may admit there, and refuses for now (a
+    /// retryable 503) rather than pass the cap. The claim is resized at its
+    /// gateway's next renewal, or goes when its heartbeat lapses.
+    pub(super) fn unbounded(&self, subject: Uuid, limit: &Limit, kind: SpendKind) -> bool {
         self.0.get(&(subject, limit.period)).is_some_and(|claimed| {
             #[cfg(feature = "mcp")]
-            let tool_calls = limit.tool_calls.is_some() && claimed.tool_calls.is_none();
+            let tool_calls = kind.spends_tool_calls()
+                && limit.tool_calls.is_some()
+                && claimed.tool_calls.is_none();
             #[cfg(not(feature = "mcp"))]
             let tool_calls = false;
             (limit.micros.is_some() && claimed.micros.is_none())
-                || (limit.tokens.is_some() && claimed.tokens.is_none())
+                || (kind.spends_tokens() && limit.tokens.is_some() && claimed.tokens.is_none())
                 || tool_calls
         })
     }

@@ -328,3 +328,165 @@ async fn loose_tool_call_refuses_only_an_already_used_up_budget(pool: PgPool) {
         })
     );
 }
+
+#[sqlx::test]
+async fn a_reached_or_zero_tool_calls_cap_never_refuses_model_calls(pool: PgPool) {
+    // Arrange: $100 + 1M tokens + 1 tool call (strict, then loose).
+    let mut conn = conn(&pool).await;
+    let t = tenant(&mut conn, "acme", ALICE_KEY).await;
+    let limit =
+        BudgetLimit::with_tool_calls(Some(Micros::new(100_000_000)), Some(1_000_000), Some(1))
+            .expect("valid limit");
+    admin::create_budget(
+        &mut conn,
+        &ctx(),
+        NewBudget {
+            org_id: t.org,
+            target: BudgetTarget::Developer(t.membership),
+            period: Period::Daily,
+            limit,
+            effective_from: Some(OffsetDateTime::UNIX_EPOCH),
+        },
+    )
+    .await
+    .expect("budget");
+    let strict_gate = gate(&pool).await;
+    let who = identity(&pool, ALICE_KEY).await;
+    let now = UtcDateTime::now();
+    let _first = admit_tool(
+        &strict_gate,
+        &who,
+        &RequestId::generate(),
+        "search",
+        "web",
+        None,
+        now,
+    )
+    .await
+    .expect("first tool call");
+    assert!(
+        admit_tool(
+            &strict_gate,
+            &who,
+            &RequestId::generate(),
+            "search",
+            "web",
+            None,
+            now
+        )
+        .await
+        .is_err()
+    );
+
+    // Act: admit a model call in strict mode after tool_calls is exhausted.
+    let strict_model = admit(&strict_gate, &who).await;
+
+    // Assert
+    assert!(
+        strict_model.is_ok(),
+        "strict: reached tool_calls cap must not refuse model call: {strict_model:?}"
+    );
+
+    // Act: switch to loose mode and verify model calls are still admitted.
+    admin::set_policy(
+        &mut conn,
+        &ctx(),
+        NewPolicy {
+            org_id: t.org,
+            team_id: None,
+            on_store_unavailable: None,
+            on_budget_exhausted: None,
+            on_unknown_model: None,
+            enforcement: Some(Enforcement::Loose),
+            effective_from: Some(OffsetDateTime::UNIX_EPOCH),
+        },
+    )
+    .await
+    .expect("loose policy");
+    let loose_gate = gate(&pool).await;
+    let loose_model = admit(&loose_gate, &who).await;
+
+    // Assert
+    assert!(
+        loose_model.is_ok(),
+        "loose: reached tool_calls cap must not refuse model call: {loose_model:?}"
+    );
+}
+
+#[sqlx::test]
+async fn a_zero_tokens_cap_never_refuses_tool_calls(pool: PgPool) {
+    // Arrange: $100 + 0 tokens + 50 tool calls.
+    let mut conn = conn(&pool).await;
+    let t = tenant(&mut conn, "acme", ALICE_KEY).await;
+    let limit = BudgetLimit::with_tool_calls(Some(Micros::new(100_000_000)), Some(0), Some(50))
+        .expect("valid limit");
+    admin::create_budget(
+        &mut conn,
+        &ctx(),
+        NewBudget {
+            org_id: t.org,
+            target: BudgetTarget::Developer(t.membership),
+            period: Period::Daily,
+            limit,
+            effective_from: Some(OffsetDateTime::UNIX_EPOCH),
+        },
+    )
+    .await
+    .expect("budget");
+    let strict_gate = gate(&pool).await;
+    let who = identity(&pool, ALICE_KEY).await;
+    let now = UtcDateTime::now();
+
+    // Act: model call is refused, tool call is admitted (strict).
+    assert!(admit(&strict_gate, &who).await.is_err());
+    let strict_tool = admit_tool(
+        &strict_gate,
+        &who,
+        &RequestId::generate(),
+        "search",
+        "web",
+        None,
+        now,
+    )
+    .await;
+
+    // Assert
+    assert!(
+        strict_tool.is_ok(),
+        "strict: zero tokens cap must not refuse tool call: {strict_tool:?}"
+    );
+
+    // Act: switch to loose mode and verify tool calls are still admitted.
+    admin::set_policy(
+        &mut conn,
+        &ctx(),
+        NewPolicy {
+            org_id: t.org,
+            team_id: None,
+            on_store_unavailable: None,
+            on_budget_exhausted: None,
+            on_unknown_model: None,
+            enforcement: Some(Enforcement::Loose),
+            effective_from: Some(OffsetDateTime::UNIX_EPOCH),
+        },
+    )
+    .await
+    .expect("loose policy");
+    let loose_gate = gate(&pool).await;
+    let loose_tool = admit_tool(
+        &loose_gate,
+        &who,
+        &RequestId::generate(),
+        "search",
+        "web",
+        None,
+        now,
+    )
+    .await;
+
+    // Assert
+    assert!(
+        loose_tool.is_ok(),
+        "loose: zero tokens cap must not refuse tool call: {loose_tool:?}"
+    );
+}

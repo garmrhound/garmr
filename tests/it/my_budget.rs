@@ -292,3 +292,51 @@ limit_tool_calls = 50
     assert_eq!(body["budgets"], json!([]));
     assert_eq!(body["tightest"], json!({"usd": null, "tokens": null}));
 }
+
+#[sqlx::test]
+async fn a_tool_calls_only_postgres_budget_is_omitted_from_my_budget(pool: sqlx::PgPool) {
+    // Arrange: a Postgres database holding an active tool_calls-only budget
+    // row (migration 0010 is always present), read by both default non-mcp and
+    // mcp builds.
+    let mut conn = pool.acquire().await.expect("conn");
+    let secret = "sk-garmr-tool-calls-only-pg-budget-alice";
+    let t = crate::control::fixtures::tenant(&mut conn, "acme", secret).await;
+    sqlx::query(
+        "INSERT INTO budgets
+             (org_id, scope, team_id, membership_id, period, limit_tool_calls,
+              enabled, effective_from, created_by)
+         VALUES ($1, 'developer', $2, $3, 'daily', 50, true, '1970-01-01T00:00:00Z', 'ops')",
+    )
+    .bind(t.org)
+    .bind(t.team)
+    .bind(t.membership)
+    .execute(&pool)
+    .await
+    .expect("insert tool_calls-only budget");
+
+    let store = garmr::store::PgStore::from_pool(pool);
+    let providers = crate::ephemeral::providers("http://127.0.0.1:9", "http://127.0.0.1:9");
+    let snapshot = store
+        .load_snapshot(&providers.catalogs())
+        .await
+        .expect("snapshot");
+    let cache = std::sync::Arc::new(garmr::control::ControlCache::new(snapshot));
+    let outage = std::sync::Arc::new(garmr::store::Outage::new(100));
+    let gate = std::sync::Arc::new(garmr::store::PgBudgetGate::new(
+        store,
+        cache.clone(),
+        10,
+        Duration::from_secs(5),
+        outage,
+    ));
+    let state = garmr::AppState::from_providers(cache, providers, gate);
+    let app = garmr::build_app(state);
+
+    // Act
+    let (status, _, body) = send(app, get(BUDGET, Some(secret))).await;
+
+    // Assert: default non-mcp and mcp builds alike emit no all-null ghost entry.
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["budgets"], json!([]));
+    assert_eq!(body["tightest"], json!({"usd": null, "tokens": null}));
+}

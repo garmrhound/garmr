@@ -1157,6 +1157,7 @@ mod tests {
             tokens: 0,
             #[cfg(feature = "mcp")]
             tool_calls: 0,
+            kind: super::super::check::SpendKind::ModelCall,
         }
     }
 
@@ -1351,6 +1352,7 @@ mod tests {
             tokens: 600,
             #[cfg(feature = "mcp")]
             tool_calls: 0,
+            kind: super::super::check::SpendKind::ModelCall,
         };
 
         // Act

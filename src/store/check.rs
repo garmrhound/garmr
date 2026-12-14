@@ -9,14 +9,46 @@ use crate::{
     policy::Enforcement,
 };
 
+/// Which measures a request (or budget read) is judged against.
+///
+/// Model calls spend dollars and tokens, never `tool_calls`; MCP `tools/call`
+/// requests spend dollars and `tool_calls`, never `tokens`. A budget read
+/// (`GET /garmr/v1/budget`) checks every measure for `over_limit`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum SpendKind {
+    ModelCall,
+    #[cfg(feature = "mcp")]
+    ToolCall,
+    #[cfg(feature = "mcp")]
+    All,
+}
+
+impl SpendKind {
+    pub(super) fn spends_tokens(self) -> bool {
+        match self {
+            Self::ModelCall => true,
+            #[cfg(feature = "mcp")]
+            Self::ToolCall => false,
+            #[cfg(feature = "mcp")]
+            Self::All => true,
+        }
+    }
+
+    #[cfg(feature = "mcp")]
+    pub(super) fn spends_tool_calls(self) -> bool {
+        matches!(self, Self::ToolCall | Self::All)
+    }
+}
+
 /// What a request holds: its estimated cost, tokens and (for MCP) tool calls
-/// (nothing in loose mode).
+/// (nothing in loose mode), together with which measures apply to it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) struct Charge {
     pub(super) micros: Micros,
     pub(super) tokens: u64,
     #[cfg(feature = "mcp")]
     pub(super) tool_calls: u64,
+    pub(super) kind: SpendKind,
 }
 
 impl Charge {
@@ -25,24 +57,56 @@ impl Charge {
         tokens: 0,
         #[cfg(feature = "mcp")]
         tool_calls: 0,
+        kind: SpendKind::ModelCall,
     };
 
-    /// Whether this charge doesn't fit `limit` given `spent`: the limit is
-    /// already reached (so a zero limit blocks everything), or adding the
-    /// charge would pass it.
+    #[cfg(feature = "mcp")]
+    pub(super) const TOOL_NOTHING: Self = Self {
+        micros: Micros::ZERO,
+        tokens: 0,
+        tool_calls: 0,
+        kind: SpendKind::ToolCall,
+    };
+
+    pub(super) const ALL_NOTHING: Self = Self {
+        micros: Micros::ZERO,
+        tokens: 0,
+        #[cfg(feature = "mcp")]
+        tool_calls: 0,
+        #[cfg(feature = "mcp")]
+        kind: SpendKind::All,
+        #[cfg(not(feature = "mcp"))]
+        kind: SpendKind::ModelCall,
+    };
+
+    pub(super) fn zeroed(self) -> Self {
+        Self {
+            micros: Micros::ZERO,
+            tokens: 0,
+            #[cfg(feature = "mcp")]
+            tool_calls: 0,
+            kind: self.kind,
+        }
+    }
+
+    /// Whether this charge doesn't fit `limit` given `spent`: a measure this
+    /// request spends is already reached (so a zero limit blocks requests
+    /// that spend it), or adding the charge would pass it.
     pub(super) fn exceeds(self, limit: &Limit, spent: Spent) -> bool {
         let over =
             |spent: i64, charge: i64, cap: i64| spent >= cap || spent.saturating_add(charge) > cap;
         let micros = limit
             .micros
             .is_some_and(|cap| over(spent.micros, self.micros.get(), cap.get()));
-        let tokens = limit
-            .tokens
-            .is_some_and(|cap| over(spent.tokens, self.tokens_stored(), stored(cap)));
+        let tokens = self.kind.spends_tokens()
+            && limit
+                .tokens
+                .is_some_and(|cap| over(spent.tokens, self.tokens_stored(), stored(cap)));
         #[cfg(feature = "mcp")]
-        let tool_calls = limit
-            .tool_calls
-            .is_some_and(|cap| over(spent.tool_calls, self.tool_calls_stored(), stored(cap)));
+        let tool_calls = self.kind.spends_tool_calls()
+            && limit
+                .tool_calls
+                .is_some_and(|cap| over(spent.tool_calls, self.tool_calls_stored(), stored(cap)));
         #[cfg(not(feature = "mcp"))]
         let tool_calls = false;
         micros || tokens || tool_calls
@@ -75,12 +139,13 @@ pub(super) struct Judged {
 
 impl Check {
     /// The first limit some live budget claim leaves unbounded in a
-    /// measure it caps ([`ClaimsBy::unbounded`]), if any.
-    pub(super) fn unbounded_by(&self, claims: &ClaimsBy) -> Option<&Limit> {
+    /// measure `kind` spends and `limit` caps ([`ClaimsBy::unbounded`]), if
+    /// any.
+    pub(super) fn unbounded_by(&self, claims: &ClaimsBy, kind: SpendKind) -> Option<&Limit> {
         self.limits
             .iter()
             .map(|(limit, _)| limit)
-            .find(|limit| claims.unbounded(self.counters.subject(limit.scope), limit))
+            .find(|limit| claims.unbounded(self.counters.subject(limit.scope), limit, kind))
     }
 
     /// Judges a request holding `charge` against `spent`, as [`Check::judge`],
@@ -129,43 +194,41 @@ impl Check {
         charge: Charge,
         spent: &SpentBy,
     ) -> BudgetView {
-        let shown: Vec<_> = self
+        let budgets = self
             .limits
             .iter()
-            .filter(|(limit, _)| {
-                let not_org = limit.scope != BudgetScope::Org;
-                #[cfg(feature = "mcp")]
-                {
-                    not_org && shows_in_view(limit)
-                }
-                #[cfg(not(feature = "mcp"))]
-                {
-                    not_org
-                }
-            })
-            .map(|(limit, alert)| {
+            .filter(|(limit, _)| limit.scope != BudgetScope::Org && shows_in_view(limit))
+            .map(|(limit, _)| {
                 let spent = spent.of(self.counters.subject(limit.scope), limit.period);
-                (limit, *alert, spent)
+                remaining(limit, charge, spent)
             })
             .collect();
+        let over_limit = self
+            .limits
+            .iter()
+            .filter(|(limit, _)| limit.scope != BudgetScope::Org)
+            .any(|(limit, alert)| {
+                *alert
+                    && refuses(
+                        enforcement,
+                        charge,
+                        limit,
+                        spent.of(self.counters.subject(limit.scope), limit.period),
+                    )
+            });
         BudgetView {
-            budgets: shown
-                .iter()
-                .map(|&(limit, _, spent)| remaining(limit, charge, spent))
-                .collect(),
-            over_limit: shown
-                .iter()
-                .any(|&(limit, alert, spent)| alert && refuses(enforcement, charge, limit, spent)),
+            budgets,
+            over_limit,
         }
     }
 }
 
 /// Whether `limit` caps a measure that [`BudgetView`] reports.
 ///
-/// Tool-call-only budgets are omitted until [`Remaining`] carries tool-call
-/// limits and remaining counts, so `/garmr/v1/budget` and `/garmr/v1/estimate/*`
-/// never emit an entry whose limit and remaining fields are all `null`.
-#[cfg(feature = "mcp")]
+/// Tool-call-only budgets are omitted in both `mcp` and default builds until
+/// [`Remaining`] carries tool-call limits and remaining counts, so
+/// `/garmr/v1/budget` and `/garmr/v1/estimate/*` never emit an entry whose
+/// limit and remaining fields are all `null`.
 fn shows_in_view(limit: &Limit) -> bool {
     limit.micros.is_some() || limit.tokens.is_some()
 }
@@ -176,7 +239,7 @@ fn shows_in_view(limit: &Limit) -> bool {
 fn refuses(enforcement: Enforcement, charge: Charge, limit: &Limit, spent: Spent) -> bool {
     match enforcement {
         Enforcement::Strict => charge.exceeds(limit, spent),
-        Enforcement::Loose => spent.reaches(limit),
+        Enforcement::Loose => spent.reaches(limit, charge.kind),
     }
 }
 
@@ -283,6 +346,7 @@ mod tests {
             tokens,
             #[cfg(feature = "mcp")]
             tool_calls: 0,
+            kind: SpendKind::ModelCall,
         }
     }
 
@@ -589,5 +653,70 @@ mod tests {
         assert_eq!(view.budgets[0].scope, BudgetScope::Developer);
         assert_eq!(view.budgets[0].period, Period::Monthly);
         assert_eq!(view.budgets[0].limit_micros, Some(usd(10)));
+    }
+
+    #[test]
+    fn a_limit_with_no_dollar_or_token_cap_is_omitted_from_the_view() {
+        // Arrange: a row loaded from a tool-calls-only budget in Postgres has
+        // neither micros nor tokens (even in a default non-mcp build).
+        let who = identity();
+        let tool_only = limit(BudgetScope::Developer, Period::Daily, None, None);
+        let check = check(&who, vec![(tool_only, false)]);
+
+        // Act
+        let view = check.view(Enforcement::Loose, Charge::NOTHING, &spent(&[]));
+
+        // Assert
+        assert!(
+            view.budgets.is_empty(),
+            "all-null ghost entry must not appear: {:?}",
+            view.budgets
+        );
+    }
+
+    #[cfg(feature = "mcp")]
+    #[test]
+    fn an_alert_tool_calls_only_budget_sets_over_limit_on_the_view() {
+        // Arrange: an alert-policy tool-calls-only member budget already at cap.
+        let who = identity();
+        let tool_only = Limit {
+            scope: BudgetScope::Developer,
+            period: Period::Daily,
+            micros: None,
+            tokens: None,
+            tool_calls: Some(5),
+        };
+        let check = check(&who, vec![(tool_only, true)]);
+        let spent: SpentBy = [(
+            (who.membership_id, Period::Daily),
+            Spent {
+                micros: 0,
+                tokens: 0,
+                tool_calls: 5,
+            },
+        )]
+        .into_iter()
+        .collect();
+
+        // Act: budget read (All) and tool call see over_limit; model call does not.
+        let read_view = check.view(Enforcement::Loose, Charge::ALL_NOTHING, &spent);
+        let tool_view = check.view(Enforcement::Loose, Charge::TOOL_NOTHING, &spent);
+        let model_view = check.view(Enforcement::Loose, Charge::NOTHING, &spent);
+
+        // Assert: hidden from `budgets`, but still reflected in `over_limit`
+        // for budget reads and tool calls (not model calls).
+        assert!(read_view.budgets.is_empty(), "{:?}", read_view.budgets);
+        assert!(
+            read_view.over_limit,
+            "exceeded alert tool-calls-only budget must set view.over_limit on budget read"
+        );
+        assert!(
+            tool_view.over_limit,
+            "exceeded alert tool-calls-only budget must set view.over_limit on tool call"
+        );
+        assert!(
+            !model_view.over_limit,
+            "tool-calls-only budget must not set view.over_limit on model call"
+        );
     }
 }

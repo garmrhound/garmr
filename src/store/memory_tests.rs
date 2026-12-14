@@ -639,4 +639,126 @@ mod tool_call_tests {
             })
         );
     }
+
+    fn combined_gate(
+        limit_micros: Option<Micros>,
+        limit_tokens: Option<u64>,
+        limit_tool_calls: Option<u64>,
+        enforcement: Enforcement,
+    ) -> (MemoryBudgetGate, MemorySink) {
+        let who = alice();
+        let rules = OrgRules {
+            budgets: vec![BudgetVersion {
+                target: Target::Developer(who.membership_id),
+                period: Period::Daily,
+                limit_micros,
+                limit_tokens,
+                limit_tool_calls,
+                enabled: true,
+                effective_from: AT,
+            }],
+            policies: vec![PolicyVersion {
+                team_id: None,
+                on_store_unavailable: None,
+                on_budget_exhausted: None,
+                on_unknown_model: None,
+                enforcement: Some(enforcement),
+                effective_from: AT,
+            }],
+            prices: PriceBooks::new([book()]),
+        };
+        let snapshot = ControlSnapshot::new([KeyRecord {
+            key_sha256: hash_key("sk-garmr-test-alice"),
+            identity: Arc::new(who.clone()),
+            expires_at: None,
+        }])
+        .with_rules(HashMap::from([(who.org_id, Arc::new(rules))]));
+        memory_store(Arc::new(ControlCache::new(snapshot)), 10)
+    }
+
+    async fn admit_model(gate: &MemoryBudgetGate) -> Result<Admission, AdmitError> {
+        let who = alice();
+        let id = RequestId::generate();
+        let body = br#"{"model":"claude-haiku-5-5","max_tokens":100}"#;
+        let facts = AdmitFacts::Messages(
+            crate::provider::anthropic::facts::RequestFacts::parse(body).expect("facts"),
+        );
+        gate.admit(AdmitRequest {
+            request_id: &id,
+            identity: &who,
+            provider: "anthropic",
+            facts: &facts,
+            body_len: body.len(),
+            started_at: AT,
+            forwarded: false,
+            alternates: &[],
+        })
+        .await
+    }
+
+    #[tokio::test]
+    async fn a_reached_or_zero_tool_calls_cap_never_refuses_model_calls() {
+        for enforcement in [Enforcement::Strict, Enforcement::Loose] {
+            // Arrange: $100 + 1M tokens + 1 tool call; exhaust the tool-call cap.
+            let (gate, sink) = combined_gate(
+                Some(Micros::new(100_000_000)),
+                Some(1_000_000),
+                Some(1),
+                enforcement,
+            );
+            let tool = admit_tool(&gate, None).await.expect("first tool call");
+            if enforcement == Enforcement::Loose {
+                sink.record(tool_record(tool, ToolCallOutcome::Complete));
+            }
+            assert!(admit_tool(&gate, None).await.is_err());
+
+            // Act: a model call does not spend tool_calls, so it must still be admitted.
+            let model = admit_model(&gate).await;
+
+            // Assert
+            assert!(
+                model.is_ok(),
+                "{enforcement:?}: reached tool_calls cap must not refuse model call: {model:?}"
+            );
+
+            // Arrange: zero tool-call cap blocks tools but never models.
+            let (zero_gate, _) = combined_gate(
+                Some(Micros::new(100_000_000)),
+                Some(1_000_000),
+                Some(0),
+                enforcement,
+            );
+            assert!(admit_tool(&zero_gate, None).await.is_err());
+
+            // Act & Assert
+            let zero_model = admit_model(&zero_gate).await;
+            assert!(
+                zero_model.is_ok(),
+                "{enforcement:?}: zero tool_calls cap must not refuse model call: {zero_model:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_reached_or_zero_tokens_cap_never_refuses_tool_calls() {
+        for enforcement in [Enforcement::Strict, Enforcement::Loose] {
+            // Arrange: $100 + 0 tokens + 50 tool calls.
+            let (gate, _) = combined_gate(
+                Some(Micros::new(100_000_000)),
+                Some(0),
+                Some(50),
+                enforcement,
+            );
+            assert!(admit_model(&gate).await.is_err());
+
+            // Act: a tool call does not spend tokens, so it must still be admitted.
+            let tool = admit_tool(&gate, None).await;
+
+            // Assert
+            assert!(
+                tool.is_ok(),
+                "{enforcement:?}: zero tokens cap must not refuse tool call: {tool:?}"
+            );
+        }
+    }
 }

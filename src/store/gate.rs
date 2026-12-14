@@ -50,7 +50,7 @@ use tokio::sync::Semaphore;
 
 use super::{
     Fault, PgStore, begin_with_timeouts,
-    check::{Charge, Check, Judged, exhausted},
+    check::{Charge, Check, Judged, SpendKind, exhausted},
     claims::Held,
     counters::{Counters, Delta, Spent, SpentBy},
     failpoint::{Failpoint, Failpoints},
@@ -201,7 +201,7 @@ impl PgBudgetGate {
             request.started_at,
             self.outage.spent(&check.counters),
         );
-        let view = check.view(Enforcement::Strict, Charge::NOTHING, &spent);
+        let view = check.view(Enforcement::Strict, charge.zeroed(), &spent);
         Some(Admission {
             far_zone: true,
             view,
@@ -267,11 +267,11 @@ impl PgBudgetGate {
             Enforcement::Loose if judge_in_memory || self.outage.resync_fresh() => check
                 .assess(
                     Enforcement::Loose,
-                    Charge::NOTHING,
+                    charge,
                     &self.outage.spent(&check.counters),
                 )
                 .map_err(Failure::Refused),
-            Enforcement::Loose => self.check_loosely(&check).await,
+            Enforcement::Loose => self.check_loosely(&check, charge).await,
         };
         match attempt {
             Ok(Judged { over_limit, view }) => Ok(Admission {
@@ -548,7 +548,7 @@ impl PgBudgetGate {
     }
 
     /// Loose: refuses only a budget already used up. Writes nothing.
-    async fn check_loosely(&self, check: &Check) -> Result<Judged, Failure> {
+    async fn check_loosely(&self, check: &Check, charge: Charge) -> Result<Judged, Failure> {
         if check.limits.is_empty() {
             return Ok(Judged::default());
         }
@@ -561,7 +561,7 @@ impl PgBudgetGate {
             Err(_) => return Err(Failure::Busy("the budget check timed out".into())),
         };
         check
-            .assess(Enforcement::Loose, Charge::NOTHING, &spent)
+            .assess(Enforcement::Loose, charge, &spent)
             .map_err(Failure::Refused)
     }
 }
@@ -585,7 +585,7 @@ impl PgBudgetGate {
         let check = check_for(&rules, identity, at);
         let spent = self.with_own_holds(identity, &check, at, self.outage.spent(&check.counters));
         Some(Ok(MemoryRead {
-            view: check.view(Enforcement::Loose, Charge::NOTHING, &spent),
+            view: check.view(Enforcement::Loose, Charge::ALL_NOTHING, &spent),
             as_of,
         }))
     }
@@ -615,7 +615,7 @@ impl PgBudgetGate {
         if self.outage.health() != Health::Up {
             let spent = self.outage.spent(&check.counters);
             let spent = self.with_own_holds(identity, &check, at, spent);
-            return Ok(check.view(Enforcement::Loose, Charge::NOTHING, &spent));
+            return Ok(check.view(Enforcement::Loose, Charge::ALL_NOTHING, &spent));
         }
         let spent = match self.read_spent(&check).await {
             Ok(spent) => spent,
@@ -631,7 +631,7 @@ impl PgBudgetGate {
             Err(failure) => return Err(read_failed(failure)),
         };
         let spent = self.with_own_holds(identity, &check, at, spent);
-        Ok(check.view(Enforcement::Loose, Charge::NOTHING, &spent))
+        Ok(check.view(Enforcement::Loose, Charge::ALL_NOTHING, &spent))
     }
 
     /// What [`Self::decide`] would decide now, holding, writing and
@@ -739,8 +739,9 @@ pub(super) fn plan(
                 micros: price.unwrap_or(crate::money::Micros::ZERO),
                 tokens: 0,
                 tool_calls: 1,
+                kind: SpendKind::ToolCall,
             },
-            Enforcement::Loose => Charge::NOTHING,
+            Enforcement::Loose => Charge::TOOL_NOTHING,
         };
         return Ok(Planned {
             check: check_for(&rules, identity, at),
@@ -830,6 +831,7 @@ pub(super) fn plan(
             tokens: dearest.tokens,
             #[cfg(feature = "mcp")]
             tool_calls: 0,
+            kind: SpendKind::ModelCall,
         },
         Enforcement::Loose => Charge::NOTHING,
     };
@@ -1082,11 +1084,20 @@ async fn prepare_reservation(
     in_memory: Option<&Outage>,
     failpoints: &Failpoints,
 ) -> Result<Prepared, Failure> {
+    #[cfg(feature = "mcp")]
+    let kind = if admission.tool_call.is_some() {
+        SpendKind::ToolCall
+    } else {
+        SpendKind::ModelCall
+    };
+    #[cfg(not(feature = "mcp"))]
+    let kind = SpendKind::ModelCall;
     let charge = Charge {
         micros: admission.held,
         tokens: admission.held_tokens,
         #[cfg(feature = "mcp")]
         tool_calls: admission.held_tool_calls,
+        kind,
     };
     failpoints.hit(Failpoint::AdmitLock)?;
     let locked = check.counters.lock(tx).await?;
@@ -1095,7 +1106,7 @@ async fn prepare_reservation(
     // and what is admitted here never pass a cap together (ADR 0007).
     failpoints.hit(Failpoint::AdmitClaims)?;
     let claims = check.counters.live_claims(tx).await?;
-    if let Some(limit) = check.unbounded_by(&claims) {
+    if let Some(limit) = check.unbounded_by(&claims, charge.kind) {
         tracing::warn!(
             scope = limit.scope.as_str(),
             period = limit.period.as_str(),
@@ -1167,6 +1178,7 @@ async fn hold_and_reserve(
         tokens: admission.held_tokens,
         #[cfg(feature = "mcp")]
         tool_calls: admission.held_tool_calls,
+        kind: SpendKind::ModelCall,
     };
     let (kinds, ids, periods, starts) = counters.keys();
     #[cfg(feature = "mcp")]
