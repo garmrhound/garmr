@@ -15,8 +15,8 @@ use serde_json::{Value, json};
 use sqlx::PgPool;
 
 use crate::stub_upstream::harness::{
-    database_url, free_port, python3_available, python3_reads_toml, scratch_dir, spawn_gateway,
-    spawn_stub, stub_refusal, wait_healthy, write_config,
+    database_url, python3_available, python3_reads_toml, scratch_dir, spawn_gateway, spawn_stub,
+    stub_refusal, wait_ready, write_config,
 };
 
 /// Every request below is this size: 1,000 prompt tokens at 4 bytes each.
@@ -773,15 +773,14 @@ async fn audited(pool: &PgPool, scenario: &str, client: &reqwest::Client) -> Aud
         ],
     );
     let key = GeneratedKey::generate().expect("key");
-    let port = free_port();
-    let config = write_config(&dir, stub_port, port, &seed(&key));
+    let config = write_config(&dir, stub_port, &seed(&key));
     let database: String = sqlx::query_scalar("SELECT current_database()")
         .fetch_one(pool)
         .await
         .expect("database name");
     let log = dir.join("gateway.log");
     let gateway = spawn_gateway(&config, &database_url(&database), &log);
-    wait_healthy(client, port, &log).await;
+    let port = wait_ready(client, &log).await;
     Audited {
         dir,
         stub,
