@@ -1194,5 +1194,264 @@ class BifrostPiecesTest(unittest.TestCase):
         self.assertIn("docker is needed to audit bifrost", errors.getvalue())
 
 
+# A stand-in for `docker` running Bifrost: `run -d` starts a fake Bifrost
+# (FAKE_BIFROST below) on APP_PORT with the mounted app directory, `stop`
+# sends it SIGTERM (it writes its SQLite stores then, as Bifrost's are
+# written by then), `logs` prints its log, `rm -f` kills it, and `run --rm`
+# (the cleanup) removes the app directory's files. Its state (pids, logs,
+# the argv of each run) is kept beside the script.
+FAKE_DOCKER = r"""
+import json, os, signal, subprocess, sys, time
+from pathlib import Path
+here = Path(sys.argv[0]).resolve().parent
+args = sys.argv[1:]
+state = here / "docker-state"
+state.mkdir(exist_ok=True)
+def value(flag):
+    return args[args.index(flag) + 1]
+if args[0] == "run" and "--rm" in args:
+    mount = value("-v").split(":")[0]
+    for child in Path(mount).iterdir():
+        child.unlink()
+    sys.exit(0)
+if args[0] == "run":
+    name = value("--name")
+    mount = value("-v").split(":")[0]
+    env = {}
+    for i, a in enumerate(args):
+        if a == "-e":
+            k, _, v = args[i + 1].partition("=")
+            env[k] = v if _ else os.environ[k]
+    (state / (name + ".argv")).write_text(json.dumps({"argv": args, "env_names": sorted(env)}))
+    log = open(state / (name + ".log"), "wb")
+    child = subprocess.Popen([sys.executable, "-I", str(here / "fake_bifrost.py"), mount],
+                             env={**os.environ, **env}, stdout=log, stderr=subprocess.STDOUT,
+                             start_new_session=True)
+    (state / (name + ".pid")).write_text(str(child.pid))
+    print("container-id")
+    sys.exit(0)
+name = args[-1]
+pid_file = state / (name + ".pid")
+if args[0] == "logs":
+    sys.stdout.write((state / (name + ".log")).read_text())
+    sys.exit(0)
+if args[0] in ("stop", "rm"):
+    if pid_file.exists():
+        pid = int(pid_file.read_text())
+        try:
+            os.kill(pid, signal.SIGTERM if args[0] == "stop" else signal.SIGKILL)
+            for _ in range(200):
+                os.kill(pid, 0)
+                time.sleep(0.05)
+        except ProcessLookupError:
+            pass
+        if args[0] == "rm":
+            pid_file.unlink()
+    sys.exit(0)
+sys.exit(1)
+"""
+
+# Bifrost as far as the target sees it: virtual keys and budgets from
+# config.json, a request refused with 402 once its key's usage reaches the
+# budget (checked before, charged after, as Bifrost documents), forwarded
+# to the stub and charged its true cost (FAKE_BIFROST_TRUTH), its own
+# request ID in x-bifrost-request-id, the budgets API behind the setup
+# token, and its SQLite stores written at SIGTERM.
+FAKE_BIFROST = r"""
+import http.client, http.server, json, os, signal, sqlite3, sys, threading, urllib.parse, uuid
+from fractions import Fraction
+from pathlib import Path
+app = Path(sys.argv[1])
+config = json.loads((app / "config.json").read_text())
+port = int(os.environ["APP_PORT"])
+assert os.environ["APP_HOST"] == "127.0.0.1"
+token = os.environ["BIFROST_SETUP_TOKEN"]
+truth = os.environ["FAKE_BIFROST_TRUTH"]
+base = urllib.parse.urlsplit(config["providers"]["openai"]["network_config"]["base_url"])
+assert config["providers"]["openai"]["keys"][0]["value"] == "env.STUB_PROVIDER_KEY"
+assert os.environ["STUB_PROVIDER_KEY"]
+keys = {k["value"]: k["id"] for k in config["governance"]["virtual_keys"]}
+budgets = {b["virtual_key_id"]: {"id": b["id"], "max": b["max_limit"], "used": 0.0}
+           for b in config["governance"]["budgets"]}
+logs, lock = [], threading.Lock()
+
+def true_cost(request_id):
+    for text in open(truth, encoding="utf-8"):
+        line = json.loads(text)
+        if line["request_id"] == request_id and line.get("cost_usd") is not None:
+            return float(Fraction(line["cost_usd"]))
+    return None
+
+class Handler(http.server.BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+    def do_GET(self):
+        if self.path == "/health":
+            return self.answer(200, b'{"status":"ok"}')
+        if self.path == "/api/governance/budgets":
+            if self.headers.get("x-bifrost-setup-token") != token:
+                return self.answer(401, b"{}")
+            with lock:
+                found = [{"id": b["id"], "current_usage": b["used"]} for b in budgets.values()]
+            return self.answer(200, json.dumps({"budgets": found}).encode())
+        self.answer(404, b"{}")
+    def do_POST(self):
+        body = self.rfile.read(int(self.headers.get("content-length", 0)))
+        routes = {"/anthropic/v1/messages": "/v1/messages",
+                  "/v1/chat/completions": "/v1/chat/completions"}
+        if self.path not in routes:
+            return self.answer(405, b"")
+        key = self.headers.get("x-api-key") or self.headers.get("authorization", "")[7:]
+        vk = keys.get(key)
+        if vk is None:
+            return self.answer(401, b'{"type":"virtual_key_required"}')
+        budget = budgets[vk]
+        with lock:
+            if budget["used"] >= budget["max"]:
+                return self.answer(402, b'{"type":"budget_exceeded"}')
+        upstream = http.client.HTTPConnection(base.hostname, base.port, timeout=30)
+        headers = {"content-type": "application/json", "anthropic-version": "2023-06-01"}
+        upstream.request("POST", routes[self.path], body=body, headers=headers)
+        response = upstream.getresponse()
+        answer = response.read()
+        found = {k.lower(): v for k, v in response.getheaders()}
+        upstream.close()
+        rid = str(uuid.uuid4())
+        cost = true_cost(found.get("request-id") or found.get("x-request-id"))
+        with lock:
+            if cost is not None:
+                budget["used"] += cost
+            logs.append((rid, repr(cost or 0.0), "success" if response.status == 200 else "error", vk))
+        self.answer(response.status, answer, rid)
+    def answer(self, status, body, rid=None):
+        self.send_response(status)
+        self.send_header("content-type", "application/json")
+        if rid:
+            self.send_header("x-bifrost-request-id", rid)
+        self.send_header("content-length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+    def log_message(self, *a):
+        pass
+
+class Server(http.server.ThreadingHTTPServer):
+    daemon_threads = True
+    request_queue_size = 256
+
+def write_stores(*_):
+    with lock:
+        db = sqlite3.connect(app / "config.db")
+        db.execute("CREATE TABLE governance_budgets (id TEXT, current_usage REAL)")
+        db.executemany("INSERT INTO governance_budgets VALUES (?, ?)",
+                       [(b["id"], b["used"]) for b in budgets.values()])
+        db.commit(); db.close()
+        db = sqlite3.connect(app / "logs.db")
+        db.execute("CREATE TABLE logs (id TEXT, cost REAL, status TEXT, virtual_key_id TEXT)")
+        db.executemany("INSERT INTO logs VALUES (?, ?, ?, ?)", logs)
+        db.commit(); db.close()
+    os._exit(0)
+
+signal.signal(signal.SIGTERM, write_stores)
+print("successfully started bifrost", flush=True)
+Server(("127.0.0.1", port), Handler).serve_forever()
+"""
+
+
+@contextlib.contextmanager
+def bifrost_registered(work):
+    """`bifrost` in audit.TARGETS made with the fake docker, which each
+    target's truth file reaches through FAKE_BIFROST_TRUTH."""
+    folder = Path(work) / "fake-docker"
+    folder.mkdir()
+    (folder / "fake_bifrost.py").write_text(FAKE_BIFROST, encoding="utf-8")
+    docker = folder / "docker"
+    docker.write_text(f"#!{sys.executable} -I\n" + FAKE_DOCKER, encoding="utf-8")
+    docker.chmod(0o755)
+    made = []
+
+    def setup(_args):
+        def make(stub, work_dir, strategy, label):
+            target = BifrostTarget(docker, stub.url, work_dir, strategy, label, image="fake-image",
+                                   settled=0.2, deadline=5,
+                                   environment={"FAKE_BIFROST_TRUTH": str(stub.truth)})
+            made.append(target)
+            return target
+        return make, {"bifrost": "fake"}
+
+    saved = audit.TARGETS["bifrost"]
+    audit.TARGETS["bifrost"] = {"setup": setup, "needs": ()}
+    try:
+        yield made, folder
+    finally:
+        audit.TARGETS["bifrost"] = saved
+
+
+class BifrostEndToEndTest(unittest.TestCase):
+    """`audit.py run --targets bifrost` against the real stub with the fake
+    docker and Bifrost: virtual keys and budgets from config.json,
+    refusals on 402, usage settled on the budgets API, and spend and
+    per-request costs read from the stores left at stop, joined through
+    Bifrost's own request IDs."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.temp = tempfile.TemporaryDirectory()
+        cls.out = Path(cls.temp.name) / "out"
+        argv = ["run", "--targets", "bifrost", "--out", str(cls.out), "--scenarios",
+                "cache-heavy", "--strategies", "strict", "--burst", "80", "--steady", "12",
+                "--concurrency", "4", "--members", "3"]
+        with bifrost_registered(cls.temp.name) as (cls.made, cls.docker), \
+                contextlib.redirect_stderr(io.StringIO()):
+            cls.status = audit.main(argv)
+        cls.lines = [json.loads(text) for text in
+                     (cls.out / "results.jsonl").read_text(encoding="utf-8").splitlines()]
+        cls.runs = [json.loads(path.read_text())
+                    for path in (cls.docker / "docker-state").glob("*.argv")]
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.temp.cleanup()
+
+    def line(self, kind, fmt):
+        return next(line for line in self.lines
+                    if line.get("kind") == kind and line.get("format") == fmt)
+
+    def test_the_run_succeeds_and_names_bifrost_in_every_line(self):
+        self.assertEqual(self.status, 0)
+        self.assertEqual({line["target"] for line in self.lines[1:]}, {"bifrost"})
+
+    def test_the_container_runs_on_loopback_with_its_secrets_passed_by_name(self):
+        self.assertEqual(len(self.runs), 1)
+        argv = self.runs[0]["argv"]
+        self.assertIn("APP_HOST=127.0.0.1", argv)
+        self.assertIn("STUB_PROVIDER_KEY", argv)
+        self.assertIn("BIFROST_SETUP_TOKEN", argv)
+        self.assertNotIn(STUB_PROVIDER_KEY, " ".join(argv))
+        self.assertEqual(argv[-1], "fake-image")
+
+    def test_calibration_is_exact_in_both_formats(self):
+        for fmt in FORMATS:
+            line = self.line("calibration", fmt)
+            self.assertTrue(line["exact"], line)
+
+    def test_the_burst_is_refused_on_402_and_its_spend_read_back(self):
+        for fmt in FORMATS:
+            line = self.line("burst", fmt)
+            self.assertGreater(line["refused"], 0, line)
+            self.assertEqual((line["failed"], line["unjoined"]), (0, 0), line)
+            self.assertGreaterEqual(line["spent_micros"], line["cap_micros"], line)
+            self.assertEqual(line["recorded"], line["admitted"], line)
+
+    def test_steady_requests_join_and_are_exact(self):
+        for fmt in FORMATS:
+            line = self.line("steady", fmt)
+            self.assertEqual(line["unjoined"], 0, line)
+            self.assertEqual(line["exact"], line["joined"], line)
+
+    def test_the_config_is_kept_and_the_app_directory_removed(self):
+        work = self.out / "work-bifrost-cache-heavy-strict"
+        self.assertTrue(list(work.glob("bifrost-config-*.json")))
+        self.assertTrue(all(target.app_dir is None for target in self.made))
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=1)

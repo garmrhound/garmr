@@ -266,8 +266,10 @@ class BifrostTarget(Target):
     BUDGETS = "SELECT id, CAST(current_usage AS TEXT) AS current_usage FROM governance_budgets"
 
     def __init__(self, docker, stub_url, work, strategy, label, image=BIFROST_IMAGE,
-                 settled=SETTLED_SECONDS, deadline=FLUSH_DEADLINE_SECONDS):
-        """`image`, `settled` and `deadline` are for the harness's tests."""
+                 settled=SETTLED_SECONDS, deadline=FLUSH_DEADLINE_SECONDS, environment=None):
+        """`image`, `settled`, `deadline` and `environment` (added to
+        `docker`'s) are for the harness's tests."""
+        self.extra_environment = dict(environment or {})
         self.docker, self.stub_url, self.work, self.label = docker, stub_url, work, label
         self.image, self.settled, self.deadline = image, settled, deadline
         self.mode = MODES[strategy]
@@ -309,7 +311,8 @@ class BifrostTarget(Target):
     def launch(self):
         """`docker run`, with the secrets passed by name from this process's
         environment, never on its command line."""
-        environment = {**os.environ, "STUB_PROVIDER_KEY": STUB_PROVIDER_KEY,
+        environment = {**os.environ, **self.extra_environment,
+                       "STUB_PROVIDER_KEY": STUB_PROVIDER_KEY,
                        "BIFROST_SETUP_TOKEN": self.setup_token}
         result = subprocess.run(
             [str(self.docker), "run", "-d", "--name", self.container, "--network", "host",
