@@ -10,20 +10,69 @@ checks those prices offline with LiteLLM's own cost function.
 
 The version is pinned, with a hash for every package, in
 scripts/audit/litellm-requirements.txt (never 1.82.7 or 1.82.8, the
-releases reported compromised on PyPI in March 2026). The target itself (start,
-keys with a daily budget, the budget modes quoted from LiteLLM's docs,
-spend read back) is part 2.
+releases reported compromised on PyPI in March 2026).
+
+Step C, part 2: the target (`LiteLLMTarget`). One LiteLLM proxy, one
+worker (fairness guard 5: single instance only), on a throwaway Postgres
+database of its own, every member a virtual key with `max_budget` and
+`budget_duration = "1d"`; its spend read back from LiteLLM's own tables
+once its spend writer has had time to flush (guard 4). The two budget
+modes and what they are, from LiteLLM's docs (read 2026-12-14; guard 3):
+
+  - `strict` runs LiteLLM's strictest documented mode: budget reservation
+    (on unless `disable_budget_reservation` is set: "Holds a priceable
+    request's estimated cost, which reduces concurrent overspend without
+    making the cap a hard ceiling", https://docs.litellm.ai/docs/proxy/budgets)
+    plus `fail_closed_budget_enforcement: true` ("if true, validates spend
+    against the DB for every budgeted request and rejects with 503",
+    https://docs.litellm.ai/docs/proxy/config_settings).
+  - `loose` runs LiteLLM's default: reservation on, nothing else set.
+    Garmr's default is strict, so step F tables this mode beside Garmr
+    strict as well as beside Garmr loose, and says which is which.
+
+A key over its budget "is refused, by default with HTTP 422
+`budget_exceeded`" (https://docs.litellm.ai/docs/proxy/budgets), so 422 is
+its refusal status. "Budgets need a database (`DATABASE_URL`), because
+LiteLLM reads spend from it" (same page): LiteLLM reaches it through
+Prisma, whose engines download from binaries.prisma.sh on first start, so
+a run needs that host (Engineering's sandbox refuses it: the first real
+run is on a runner, step B). Spend is written in batches every
+`proxy_batch_write_at` seconds (10 by default, plus up to 5 of jitter, in
+litellm/constants.py and litellm/proxy/proxy_server.py at 1.113.4), so
+`stop` waits twice that before stopping it.
 
 audit.py imports it (see the note there on sys.path).
 """
 
+import hashlib
+import http.client
+import json
+import os
+import re
+import secrets
+import signal
+import subprocess
+import time
 import tomllib
 from datetime import datetime, timezone
+from decimal import Decimal, InvalidOperation
 from fractions import Fraction
 from pathlib import Path
 
 from audit_report import AuditError
-from audit_targets import FORMATS, ROOT, STUB_PROVIDER_KEY
+from audit_targets import (
+    FORMATS,
+    POLL_SECONDS,
+    ROOT,
+    SHUTDOWN_SECONDS,
+    STUB_PROVIDER_KEY,
+    HttpClient,
+    Member,
+    Recorded,
+    Target,
+    free_port,
+    log_tail,
+)
 
 HERE = Path(__file__).resolve().parent
 LITELLM_VERSION = "1.113.4"
@@ -121,3 +170,235 @@ def scenario_models(scenarios=None):
 def model_list(stub_url, scenarios=None):
     """LiteLLM's `model_list` for every model the scenarios send."""
     return [litellm_model(fmt, model, stub_url) for fmt, model in scenario_models(scenarios)]
+
+
+# --- The target (step C, part 2) ---
+
+# What each harness strategy runs LiteLLM in (see the module's docstring
+# for the docs each is quoted from): its `general_settings` beyond the
+# master key and database.
+MODES = {
+    "strict": ("strictest: budget reservation and fail_closed_budget_enforcement",
+               {"fail_closed_budget_enforcement": True}),
+    "loose": ("default: budget reservation, nothing else set", {}),
+}
+# LiteLLM's documented budget refusal (litellm.budget_exceeded_status_code).
+LITELLM_REFUSAL_STATUSES = frozenset({422})
+# proxy_batch_write_at's default and its jitter, at 1.113.4: stop() waits
+# twice their sum so every batch of spend is written.
+BATCH_WRITE_SECONDS = 10
+BATCH_WRITE_JITTER_SECONDS = 5
+FLUSH_WAIT_SECONDS = 2 * (BATCH_WRITE_SECONDS + BATCH_WRITE_JITTER_SECONDS)
+# Its first start creates its schema through Prisma, which takes a while.
+LITELLM_STARTUP_SECONDS = 300
+MICROS_PER_USD = 1_000_000
+# The stub's answer IDs, as LiteLLM keeps them in a spend log's request_id
+# (litellm/proxy/spend_tracking/spend_tracking_utils.py, get_spend_logs_id:
+# the response's own `id` first).
+STUB_ANSWER_ID = re.compile(r"(?:msg_stub|chatcmpl-stub)([0-9]{20})")
+
+
+def litellm_config(stub_url, mode_settings):
+    """LiteLLM's config: JSON, which its YAML loader reads. Secrets come
+    from the environment, never the file."""
+    return {
+        "model_list": model_list(stub_url),
+        "general_settings": {
+            "master_key": "os.environ/LITELLM_MASTER_KEY",
+            "database_url": "os.environ/DATABASE_URL",
+            **mode_settings,
+        },
+    }
+
+
+def usd_text_micros(text):
+    """A spend LiteLLM stored as a float, read through its decimal text,
+    to the nearest micro-dollar. None for anything else."""
+    try:
+        value = Fraction(Decimal(str(text)))
+    except (InvalidOperation, ValueError, TypeError):
+        return None
+    return round(value * MICROS_PER_USD)
+
+
+def key_token(key):
+    """The hash LiteLLM stores a virtual key under (hash_token: SHA-256)."""
+    return hashlib.sha256(key.encode()).hexdigest()
+
+
+def recorded_from_rows(rows, members):
+    """{stub request ID: Recorded} from LiteLLM's spend log rows (`id`,
+    `spend` as text, `api_key` the key's hash, `status`). A row whose ID
+    isn't one stub answer's, or whose spend isn't readable, is left out,
+    so its request counts as unjoined rather than joined to the wrong
+    truth line; one whose key isn't a member's is charged to nobody."""
+    slugs = {key_token(member.key): member.slug for member in members}
+    found = {}
+    for row in rows:
+        match = STUB_ANSWER_ID.fullmatch(str(row.get("id") or ""))
+        micros = usd_text_micros(row.get("spend"))
+        if match is None or micros is None:
+            continue
+        status = row.get("status")
+        flags = [] if status in (None, "", "success") else [f"status_{status}"]
+        found[f"req_stub{match.group(1)}"] = Recorded(micros, flags, slugs.get(row.get("api_key")))
+    return found
+
+
+class LiteLLMDatabase:
+    """LiteLLM's throwaway database on the audit's Postgres: created
+    before it starts, read with psql after it stops, dropped at close.
+    Its tables are LiteLLM's own (litellm/proxy/schema.prisma)."""
+
+    SPEND_LOGS = (
+        'SELECT COALESCE(json_agg(json_build_object('
+        "'id', request_id, 'spend', spend::text, 'api_key', api_key, 'status', status"
+        ')), \'[]\') FROM "LiteLLM_SpendLogs"'
+    )
+    KEY_SPEND = (
+        'SELECT COALESCE((SELECT spend::text FROM "LiteLLM_VerificationToken"'
+        " WHERE token = :'token'), '0')"
+    )
+
+    def __init__(self, postgres, label):
+        self.postgres = postgres
+        self.name = f"litellm_audit_{label}_{os.getpid()}".replace("-", "_")
+        self.created = False
+
+    def create(self):
+        self.postgres.run(self.postgres.admin_database, f'CREATE DATABASE "{self.name}"')
+        self.created = True
+
+    def url(self):
+        """For LiteLLM's environment only: Prisma needs the password in it."""
+        return self.postgres.gateway_url(self.name)
+
+    def spend_logs(self):
+        return self.postgres.json(self.name, self.SPEND_LOGS)
+
+    def key_spend(self, token):
+        return self.postgres.run(self.name, self.KEY_SPEND, {"token": token})
+
+    def drop(self):
+        if self.created:
+            self.postgres.run(
+                self.postgres.admin_database, f'DROP DATABASE IF EXISTS "{self.name}" WITH (FORCE)'
+            )
+            self.created = False
+
+
+class LiteLLMTarget(Target):
+    """LiteLLM's proxy (`litellm` from a venv that installed
+    litellm-requirements.txt) in front of the stub, in the mode its
+    strategy names (MODES)."""
+
+    def __init__(self, binary, database, stub_url, work, strategy, label,
+                 flush_wait=FLUSH_WAIT_SECONDS, environment=None):
+        """`flush_wait` and `environment` (added to LiteLLM's, which is
+        otherwise only PATH, HOME, its database URL and master key) are
+        for the harness's tests."""
+        self.binary, self.database, self.stub_url = binary, database, stub_url
+        self.extra_environment = dict(environment or {})
+        self.work, self.strategy, self.flush_wait = work, strategy, flush_wait
+        self.mode, self.settings = MODES[strategy]
+        self.log = work / f"gateway-{label}.log"
+        self.master_key = "sk-" + secrets.token_hex(32)
+        self.members = []
+        self.process = None
+        self.port = None
+
+    def add_member(self, slug, daily_cap_usd):
+        member = Member(slug, daily_cap_usd)
+        self.members.append(member)
+        return member
+
+    def start(self):
+        self.database.create()
+        config = self.work / "litellm-config.json"
+        config.write_text(json.dumps(litellm_config(self.stub_url, self.settings), indent=2),
+                          encoding="utf-8")
+        self.port = free_port()
+        environment = {
+            "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
+            "HOME": os.environ.get("HOME", str(self.work)),
+            "DATABASE_URL": self.database.url(),
+            "LITELLM_MASTER_KEY": self.master_key,
+            **self.extra_environment,
+        }
+        command = [str(self.binary), "--config", str(config), "--host", "127.0.0.1",
+                   "--port", str(self.port), "--num_workers", "1"]
+        with open(self.log, "wb") as log:
+            self.process = subprocess.Popen(
+                command, env=environment, stdin=subprocess.DEVNULL,
+                stdout=log, stderr=subprocess.STDOUT,
+            )
+        if not self.healthy():
+            raise AuditError(f"LiteLLM did not start; {self.log} ends:\n{log_tail(self.log)}")
+        for member in self.members:
+            self.add_key(member)
+
+    def request(self, method, path, body=None):
+        connection = http.client.HTTPConnection("127.0.0.1", self.port, timeout=30)
+        try:
+            connection.request(method, path, body=None if body is None else json.dumps(body),
+                               headers={"authorization": f"Bearer {self.master_key}",
+                                        "content-type": "application/json"})
+            response = connection.getresponse()
+            return response.status, response.read()
+        finally:
+            connection.close()
+
+    def healthy(self):
+        deadline = time.monotonic() + LITELLM_STARTUP_SECONDS
+        while time.monotonic() < deadline and self.process.poll() is None:
+            try:
+                if self.request("GET", "/health/liveliness")[0] == 200:
+                    return True
+            except (OSError, http.client.HTTPException):
+                pass
+            time.sleep(POLL_SECONDS)
+        return False
+
+    def add_key(self, member):
+        """The member's key, as a virtual key LiteLLM keeps under its hash,
+        with the member's daily cap."""
+        status, _ = self.request("POST", "/key/generate", {
+            "key": member.key, "key_alias": member.slug,
+            "max_budget": float(member.daily_cap_usd), "budget_duration": "1d",
+        })
+        if status != 200:
+            raise AuditError(f"LiteLLM refused the key for {member.slug} ({status}); "
+                             f"{self.log} ends:\n{log_tail(self.log)}")
+
+    def client(self):
+        return HttpClient("127.0.0.1", self.port, LITELLM_REFUSAL_STATUSES)
+
+    def stop(self):
+        """Waits out LiteLLM's spend writer, then SIGTERM."""
+        if self.process is None:
+            return
+        if self.process.poll() is None:
+            time.sleep(self.flush_wait)
+            self.process.send_signal(signal.SIGTERM)
+        try:
+            self.process.wait(timeout=SHUTDOWN_SECONDS)
+        except subprocess.TimeoutExpired:
+            self.process.kill()
+            self.process.wait()
+        self.process = None
+
+    def recorded(self):
+        return recorded_from_rows(self.database.spend_logs(), self.members)
+
+    def member_spent(self, member):
+        micros = usd_text_micros(self.database.key_spend(key_token(member.key)))
+        if micros is None:
+            raise AuditError(f"LiteLLM's spend for {member.slug} is unreadable")
+        return micros
+
+    def close(self):
+        if self.process is not None:
+            self.process.kill()
+            self.process.wait()
+            self.process = None
+        self.database.drop()
