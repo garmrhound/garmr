@@ -677,18 +677,24 @@ async fn outaged(pool: &PgPool, estimates: i64) -> (Outaged, i64) {
     (Outaged { gw, breaker }, estimate)
 }
 
-/// Admits from memory until the claim is full, keeping every hold open,
-/// and returns what they hold.
-async fn fill_the_claim(gw: &Gateway) -> i64 {
-    gw.open().await;
-    let mut held = 0;
+/// Opens the far zone (its first request takes the Postgres path), then
+/// admits from memory until the claim is full, keeping every hold open.
+/// Returns what every admission counts, Postgres reservations included,
+/// and what the far zone alone holds.
+async fn fill_the_claim(gw: &Gateway) -> (i64, i64) {
+    gw.pass().await;
+    let first = gw.admit().await;
+    assert!(!first.far_zone, "a new gateway waits");
+    tokio::time::sleep(gw.interval * 2).await;
+    gw.pass().await;
+    let mut far = 0;
     loop {
         let admission = gw.admit().await;
         if !admission.far_zone {
-            // The Postgres path: a reservation, counted there.
-            return held + admission.held.get();
+            // The claim is full: a reservation, counted in Postgres.
+            return (first.held.get() + far + admission.held.get(), far);
         }
-        held += admission.held.get();
+        far += admission.held.get();
     }
 }
 
@@ -696,10 +702,14 @@ async fn fill_the_claim(gw: &Gateway) -> i64 {
 async fn an_outage_counts_this_gateways_open_far_zone_holds(pool: PgPool) {
     // Arrange: far-zone holds open up to the claim, then the store goes
     // down (default policy: allow, so admission continues from memory).
+    // The cap is daily: a run across UTC midnight would not hold.
     let (Outaged { gw, breaker }, estimate) = outaged(&pool, 12).await;
     let cap = 12 * estimate;
-    let counted_before = fill_the_claim(&gw).await;
-    assert!(counted_before >= 2 * estimate, "the far zone admitted");
+    let (counted_before, far) = fill_the_claim(&gw).await;
+    assert!(
+        far >= 2 * estimate,
+        "the far zone holds at least two estimates, so the test can fail"
+    );
     let marked_down = admit_at(
         &breaker,
         &gw.who,
