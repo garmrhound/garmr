@@ -27,6 +27,8 @@ fn record(request_id: &str) -> UsageRecord {
         admission: None,
         upstream_request_id: None,
         decisions: Vec::new(),
+        #[cfg(feature = "mcp")]
+        tool_call_outcome: None,
     }
 }
 
