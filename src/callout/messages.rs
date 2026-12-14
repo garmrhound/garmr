@@ -31,12 +31,13 @@ use crate::provider::json::{Name, is_lookalike};
 /// one of these (`Content`, `TEXT`, `tYpe`) would be what the upstream
 /// reads while a case-sensitive reader skipped it: it refuses the request
 /// instead, as `ChatFacts` does for top-level keys.
-const ANTHROPIC_BODY_KEYS: &[&str] = &["system", "messages"];
-const CHAT_BODY_KEYS: &[&str] = &["messages"];
+const ANTHROPIC_BODY_KEYS: &[&str] = &["system", "messages", "tools", "output_format"];
+const CHAT_BODY_KEYS: &[&str] = &["messages", "tools", "functions", "response_format"];
 const ANTHROPIC_MESSAGE_KEYS: &[&str] = &["role", "content"];
 const CHAT_MESSAGE_KEYS: &[&str] = &[
     "role",
     "content",
+    "name",
     "tool_calls",
     "function_call",
     "refusal",
@@ -171,7 +172,11 @@ struct Collected {
 
 impl Collected {
     fn omit(&mut self) {
-        self.omitted = self.omitted.saturating_add(1);
+        self.omit_n(1);
+    }
+
+    fn omit_n(&mut self, count: u64) {
+        self.omitted = self.omitted.saturating_add(count);
     }
 
     fn done(self) -> Messages {
@@ -243,18 +248,65 @@ fn push_content(
     }
 }
 
+/// Top-level definitions the model reads but a callout is never sent:
+/// tools (each counted), and a structured-output schema (counted once).
 #[derive(Deserialize)]
 struct AnthropicBody<'a> {
     #[serde(borrow, default)]
     system: Option<Content<'a>>,
     #[serde(borrow)]
     messages: Vec<&'a RawValue>,
+    #[serde(borrow, default)]
+    tools: Option<&'a RawValue>,
+    #[serde(borrow, default)]
+    output_format: Option<&'a RawValue>,
 }
 
 #[derive(Deserialize)]
 struct ChatBody<'a> {
     #[serde(borrow)]
     messages: Vec<&'a RawValue>,
+    #[serde(borrow, default)]
+    tools: Option<&'a RawValue>,
+    /// The legacy form of `tools`.
+    #[serde(borrow, default)]
+    functions: Option<&'a RawValue>,
+    #[serde(borrow, default)]
+    response_format: Option<&'a RawValue>,
+}
+
+/// A `response_format`: only whether it carries a schema matters.
+#[derive(Deserialize)]
+struct ResponseFormat<'a> {
+    #[serde(borrow, default)]
+    json_schema: Option<&'a RawValue>,
+}
+
+/// How many definitions a top-level list holds: each element of an array,
+/// one for any other value, none for `null` or a missing key.
+fn definitions(raw: Option<&RawValue>) -> Result<u64, MessagesError> {
+    let Some(raw) = raw.filter(|raw| raw.get().trim() != "null") else {
+        return Ok(0);
+    };
+    if raw.get().trim_start().starts_with('[') {
+        let items: Vec<&RawValue> =
+            serde_json::from_str(raw.get()).map_err(|_| MessagesError::Malformed)?;
+        return Ok(u64::try_from(items.len()).unwrap_or(u64::MAX));
+    }
+    Ok(1)
+}
+
+/// One for a `response_format` carrying a `json_schema`, else none.
+fn schema(raw: Option<&RawValue>) -> Result<u64, MessagesError> {
+    let Some(raw) = raw.filter(|raw| raw.get().trim_start().starts_with('{')) else {
+        return Ok(0);
+    };
+    let format: ResponseFormat<'_> = parse_checked(raw.get(), &["json_schema"])?;
+    Ok(u64::from(
+        format
+            .json_schema
+            .is_some_and(|schema| schema.get().trim() != "null"),
+    ))
 }
 
 #[derive(Deserialize)]
@@ -263,6 +315,10 @@ struct Message<'a> {
     role: Cow<'a, str>,
     #[serde(borrow, default)]
     content: Option<Content<'a>>,
+    /// A participant's name, which some templates render (vLLM, uncapped):
+    /// never sent, a non-empty one counted as omitted.
+    #[serde(borrow, default)]
+    name: Option<&'a RawValue>,
     /// OpenAI's assistant tool calls, the legacy `function_call`, a
     /// `refusal`, a reference to an earlier spoken answer (`audio`) and a
     /// prior turn's reasoning as self-hosted servers read it back
@@ -291,7 +347,12 @@ impl Message<'_> {
                 .len(),
             None => 0,
         };
-        let others = usize::from(self.function_call.is_some())
+        let named = self.name.is_some_and(|name| {
+            let name = name.get().trim();
+            name != "null" && name != "\"\""
+        });
+        let others = usize::from(named)
+            + usize::from(self.function_call.is_some())
             + usize::from(self.refusal.is_some())
             + usize::from(self.audio.is_some())
             + usize::from(self.reasoning.is_some())
@@ -301,10 +362,12 @@ impl Message<'_> {
 }
 
 /// The text of an Anthropic Messages body: `system` first, then the text
-/// blocks of each `user` and `assistant` message.
+/// blocks of each `user` and `assistant` message. Each tool definition and
+/// an `output_format` count in `omitted`, as the model reads them.
 pub fn from_messages_body(body: &[u8]) -> Result<Messages, MessagesError> {
     let body: AnthropicBody<'_> = parse_checked(body_text(body)?, ANTHROPIC_BODY_KEYS)?;
     let mut collected = Collected::default();
+    collected.omit_n(definitions(body.tools)? + definitions(body.output_format)?.min(1));
     if let Some(system) = body.system {
         push_content(&mut collected, Role::System, system)?;
     }
@@ -329,7 +392,10 @@ pub fn from_messages_body(body: &[u8]) -> Result<Messages, MessagesError> {
 /// `reasoning` and `reasoning_content` are not content: never sent, each
 /// counted in `omitted`. A body with a top-level key a self-hosted server
 /// renders into the prompt (`chat_template`, `chat_template_kwargs`,
-/// `documents`) is refused, naming it. A message's `name` is not read.
+/// `documents`) is refused, naming it. Each tool and legacy function
+/// definition, a `response_format` carrying a `json_schema`, and a
+/// message's non-empty `name` count in `omitted`: the model reads them,
+/// a callout doesn't.
 pub fn from_chat_body(body: &[u8]) -> Result<Messages, MessagesError> {
     let raw = body_text(body)?;
     let rendered = de::DeserializeSeed::deserialize(
@@ -342,6 +408,9 @@ pub fn from_chat_body(body: &[u8]) -> Result<Messages, MessagesError> {
     }
     let body: ChatBody<'_> = parse_checked(raw, CHAT_BODY_KEYS)?;
     let mut collected = Collected::default();
+    collected.omit_n(
+        definitions(body.tools)? + definitions(body.functions)? + schema(body.response_format)?,
+    );
     for message in body.messages {
         let message: Message<'_> = parse_checked(message.get(), CHAT_MESSAGE_KEYS)?;
         let role = match message.role.as_ref() {
