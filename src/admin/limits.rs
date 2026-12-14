@@ -33,13 +33,18 @@ use crate::{
 pub const MAX_LIMIT_MICROS: Micros = Micros::new(1_000_000_000_000_000);
 /// Largest token limit: 10^15.
 pub const MAX_LIMIT_TOKENS: u64 = 1_000_000_000_000_000;
+/// Largest tool-call limit: 10^15. Matches `budgets_limit_tool_calls_range`.
+#[cfg(feature = "mcp")]
+pub const MAX_LIMIT_TOOL_CALLS: u64 = 1_000_000_000_000_000;
 
-/// What a budget limits: dollars, tokens or both. Zero is allowed: it
-/// blocks all spending.
+/// What a budget limits: dollars, tokens, tool calls (with `mcp`), or any
+/// combination. Zero is allowed: it blocks all spending on that measure.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct BudgetLimit {
     micros: Option<i64>,
     tokens: Option<i64>,
+    #[cfg(feature = "mcp")]
+    tool_calls: Option<i64>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
@@ -50,13 +55,53 @@ pub enum LimitError {
     Dollars,
     #[error("a token limit must be at most 10^15")]
     Tokens,
+    #[cfg(feature = "mcp")]
+    #[error("a tool-call limit must be at most 10^15")]
+    ToolCalls,
 }
 
 impl BudgetLimit {
     /// # Errors
     /// No measure, or a limit outside its range.
     pub fn new(micros: Option<Micros>, tokens: Option<u64>) -> Result<Self, LimitError> {
-        if micros.is_none() && tokens.is_none() {
+        #[cfg(feature = "mcp")]
+        {
+            Self::with_tool_calls(micros, tokens, None)
+        }
+        #[cfg(not(feature = "mcp"))]
+        {
+            if micros.is_none() && tokens.is_none() {
+                return Err(LimitError::NoMeasure);
+            }
+            if micros.is_some_and(|limit| limit < Micros::ZERO || limit > MAX_LIMIT_MICROS) {
+                return Err(LimitError::Dollars);
+            }
+            let tokens = tokens
+                .map(|limit| {
+                    if limit > MAX_LIMIT_TOKENS {
+                        return Err(LimitError::Tokens);
+                    }
+                    i64::try_from(limit).map_err(|_| LimitError::Tokens)
+                })
+                .transpose()?;
+            Ok(Self {
+                micros: micros.map(Micros::get),
+                tokens,
+            })
+        }
+    }
+
+    /// Like [`Self::new`], also accepting an optional tool-call cap.
+    ///
+    /// # Errors
+    /// No measure, or a limit outside its range.
+    #[cfg(feature = "mcp")]
+    pub fn with_tool_calls(
+        micros: Option<Micros>,
+        tokens: Option<u64>,
+        tool_calls: Option<u64>,
+    ) -> Result<Self, LimitError> {
+        if micros.is_none() && tokens.is_none() && tool_calls.is_none() {
             return Err(LimitError::NoMeasure);
         }
         if micros.is_some_and(|limit| limit < Micros::ZERO || limit > MAX_LIMIT_MICROS) {
@@ -70,9 +115,18 @@ impl BudgetLimit {
                 i64::try_from(limit).map_err(|_| LimitError::Tokens)
             })
             .transpose()?;
+        let tool_calls = tool_calls
+            .map(|limit| {
+                if limit > MAX_LIMIT_TOOL_CALLS {
+                    return Err(LimitError::ToolCalls);
+                }
+                i64::try_from(limit).map_err(|_| LimitError::ToolCalls)
+            })
+            .transpose()?;
         Ok(Self {
             micros: micros.map(Micros::get),
             tokens,
+            tool_calls,
         })
     }
 
@@ -86,6 +140,13 @@ impl BudgetLimit {
     #[must_use]
     pub fn limit_tokens(self) -> Option<u64> {
         self.tokens.and_then(|tokens| u64::try_from(tokens).ok())
+    }
+
+    /// The tool-call limit, if any.
+    #[cfg(feature = "mcp")]
+    #[must_use]
+    pub fn limit_tool_calls(self) -> Option<u64> {
+        self.tool_calls.and_then(|calls| u64::try_from(calls).ok())
     }
 }
 
@@ -322,6 +383,7 @@ struct Version {
     effective_from: Option<OffsetDateTime>,
 }
 
+#[cfg(not(feature = "mcp"))]
 async fn insert_budget(
     conn: &mut PgConnection,
     ctx: &ChangeContext,
@@ -342,6 +404,36 @@ async fn insert_budget(
     .bind(version.period.as_str())
     .bind(limit.and_then(|limit| limit.micros))
     .bind(limit.and_then(|limit| limit.tokens))
+    .bind(limit.is_some())
+    .bind(version.effective_from)
+    .bind(&ctx.caller)
+    .fetch_one(conn)
+    .await?;
+    Ok(budget)
+}
+
+#[cfg(feature = "mcp")]
+async fn insert_budget(
+    conn: &mut PgConnection,
+    ctx: &ChangeContext,
+    version: Version,
+) -> Result<Budget, AdminError> {
+    let limit = version.limit;
+    let budget = sqlx::query_as(concat!(
+        "INSERT INTO budgets (org_id, scope, team_id, membership_id, period, limit_micros,
+                              limit_tokens, limit_tool_calls, enabled, effective_from, created_by)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, COALESCE($10, clock_timestamp()), $11)
+         RETURNING ",
+        budget_columns!()
+    ))
+    .bind(version.org_id)
+    .bind(version.target.scope())
+    .bind(version.target.team_id())
+    .bind(version.target.membership_id())
+    .bind(version.period.as_str())
+    .bind(limit.and_then(|limit| limit.micros))
+    .bind(limit.and_then(|limit| limit.tokens))
+    .bind(limit.and_then(|limit| limit.tool_calls))
     .bind(limit.is_some())
     .bind(version.effective_from)
     .bind(&ctx.caller)

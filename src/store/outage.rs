@@ -1100,6 +1100,8 @@ mod tests {
                     period: Period::Daily,
                     micros: Some(Micros::new(dollars * 1_000_000)),
                     tokens: None,
+                    #[cfg(feature = "mcp")]
+                    tool_calls: None,
                 },
                 false,
             )],
@@ -1280,6 +1282,8 @@ mod tests {
                     period: Period::Daily,
                     micros: None,
                     tokens: Some(1_000),
+                    #[cfg(feature = "mcp")]
+                    tool_calls: None,
                 },
                 false,
             )],

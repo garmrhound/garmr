@@ -32,6 +32,8 @@ fn dollars(micros: i64) -> Limit {
         period: Period::Daily,
         micros: Some(Micros::new(micros)),
         tokens: None,
+        #[cfg(feature = "mcp")]
+        tool_calls: None,
     }
 }
 

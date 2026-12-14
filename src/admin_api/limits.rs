@@ -95,6 +95,8 @@ pub async fn create_budget(
         LimitError::NoMeasure => ApiError::bad_request("a budget needs limit_usd or limit_tokens"),
         LimitError::Dollars => ApiError::bad_field("limit_usd", &error),
         LimitError::Tokens => ApiError::bad_field("limit_tokens", &error),
+        #[cfg(feature = "mcp")]
+        LimitError::ToolCalls => ApiError::bad_field("limit_tool_calls", &error),
     })?;
     let target = target(scope, new.team_id, new.membership_id)?;
     let mut conn = state.conn().await?;

@@ -42,6 +42,8 @@ pub struct BudgetVersion {
     /// `None`: no limit on this measure.
     pub limit_micros: Option<Micros>,
     pub limit_tokens: Option<u64>,
+    #[cfg(feature = "mcp")]
+    pub limit_tool_calls: Option<u64>,
     /// A disabled version removes the budget from its start on. A disabled
     /// developer budget hands the developer back to the team default.
     pub enabled: bool,
@@ -89,6 +91,8 @@ pub struct Limit {
     pub period: Period,
     pub micros: Option<Micros>,
     pub tokens: Option<u64>,
+    #[cfg(feature = "mcp")]
+    pub tool_calls: Option<u64>,
 }
 
 /// Everything admission needs about one org.
@@ -204,6 +208,8 @@ impl OrgRules {
                     period,
                     micros: budget.limit_micros,
                     tokens: budget.limit_tokens,
+                    #[cfg(feature = "mcp")]
+                    tool_calls: budget.limit_tool_calls,
                 })
             })
             .collect()
@@ -300,6 +306,8 @@ mod tests {
             period,
             limit_micros: Some(Micros::new(dollars * 1_000_000)),
             limit_tokens: None,
+            #[cfg(feature = "mcp")]
+            limit_tool_calls: None,
             enabled: true,
             effective_from: from,
         }
@@ -606,5 +614,66 @@ mod tests {
         assert_eq!(limits.len(), 1);
         assert_eq!(limits[0].micros, None);
         assert_eq!(limits[0].tokens, Some(1_000_000));
+    }
+
+    #[cfg(feature = "mcp")]
+    #[test]
+    fn a_tool_calls_budget_applies_alone_and_combined_with_other_measures() {
+        // Arrange: a tool-call-only org budget and a combined developer budget,
+        // plus a disabled team budget that must not apply.
+        let alice = alice();
+        let org_calls_only = BudgetVersion {
+            limit_micros: None,
+            limit_tokens: None,
+            limit_tool_calls: Some(500),
+            ..budget(Target::Org, Period::Daily, 0, JAN)
+        };
+        let dev_combined = BudgetVersion {
+            limit_micros: Some(Micros::new(25_000_000)),
+            limit_tokens: Some(100_000),
+            limit_tool_calls: Some(40),
+            ..budget(
+                Target::Developer(alice.membership_id),
+                Period::Weekly,
+                0,
+                JAN,
+            )
+        };
+        let team_default_calls = BudgetVersion {
+            limit_micros: None,
+            limit_tokens: None,
+            limit_tool_calls: Some(100),
+            ..budget(
+                Target::TeamDefaultDeveloper(alice.team_id),
+                Period::Daily,
+                0,
+                JAN,
+            )
+        };
+        let rules = rules(
+            vec![org_calls_only, dev_combined, team_default_calls],
+            Vec::new(),
+        );
+
+        // Act
+        let limits = rules.limits(&alice, FEB);
+
+        // Assert
+        assert_eq!(limits.len(), 3);
+        assert_eq!(limits[0].scope, BudgetScope::Org);
+        assert_eq!(limits[0].period, Period::Daily);
+        assert_eq!(limits[0].micros, None);
+        assert_eq!(limits[0].tokens, None);
+        assert_eq!(limits[0].tool_calls, Some(500));
+
+        assert_eq!(limits[1].scope, BudgetScope::Developer);
+        assert_eq!(limits[1].period, Period::Daily);
+        assert_eq!(limits[1].tool_calls, Some(100));
+
+        assert_eq!(limits[2].scope, BudgetScope::Developer);
+        assert_eq!(limits[2].period, Period::Weekly);
+        assert_eq!(limits[2].micros, Some(Micros::new(25_000_000)));
+        assert_eq!(limits[2].tokens, Some(100_000));
+        assert_eq!(limits[2].tool_calls, Some(40));
     }
 }
