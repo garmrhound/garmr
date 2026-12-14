@@ -502,7 +502,7 @@ Re-prioritised 2026-11-15 after persona reviews; the full table is in the PRD.
 15. Deployment and scale-out: optional separate gateway and admin images, multi-region and data-residency guidance
 16. Back-pricing forwarded usage recorded at $0 (`unpriced`) once its model has a price
 17. MCP gateway
-18. An extension SDK for Rust (`garmr-extension`), unstable until 1.0; until then, callouts (milestone 5) are how you add your own code
+18. *(dropped: an extension SDK for Rust; callouts (milestone 5) are how you add your own code)*
 
 Parked: semantic caching, prompt management, ID-JAG, A2A proxying, and the CLI beyond `init`, `check`, `version` and `callout test`.
 
