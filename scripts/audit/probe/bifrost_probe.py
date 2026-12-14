@@ -141,31 +141,37 @@ def main():
             break
         time.sleep(2)
     sh("docker", "logs", "bifrost", check=False)
-    vk = {"x-bf-vk": VK, "content-type": "application/json"}
     chat = {"messages": [{"role": "user", "content": "probe"}], "max_tokens": 16}
-    for model in (f"openai/{CHAT_MODEL}", CHAT_MODEL):
-        call("POST", "/v1/chat/completions", {**chat, "model": model}, vk)
-    call("POST", "/v1/chat/completions", {**chat, "model": f"openai/{CHAT_MODEL}"},
-         {"content-type": "application/json"})
     msg = {"model": MESSAGES_MODEL, "max_tokens": 16,
            "messages": [{"role": "user", "content": "probe"}]}
-    for path in ("/anthropic/v1/messages", "/v1/messages"):
-        call("POST", path, msg, {**vk, "anthropic-version": "2023-06-01"})
-    call("POST", "/v1/chat/completions",
-         {**chat, "model": f"anthropic/{MESSAGES_MODEL}"}, vk)
-    tiny = {"x-bf-vk": VK_TINY, "content-type": "application/json"}
-    for i in range(12):
-        status, _ = call("POST", "/v1/chat/completions",
-                         {**chat, "model": f"openai/{CHAT_MODEL}"}, tiny)
-        if status != 200:
-            break
-        time.sleep(0.5)
+    ids = []
+    for label, path, body, headers in [
+        ("chat-bearer", "/v1/chat/completions", {**chat, "model": CHAT_MODEL},
+         {"authorization": f"Bearer {VK}"}),
+        ("msg-x-api-key", "/anthropic/v1/messages", msg,
+         {"x-api-key": VK, "anthropic-version": "2023-06-01"}),
+        ("chat-stream", "/v1/chat/completions",
+         {**chat, "model": CHAT_MODEL, "stream": True, "stream_options": {"include_usage": True}},
+         {"authorization": f"Bearer {VK}"}),
+        ("msg-stream", "/anthropic/v1/messages", {**msg, "stream": True},
+         {"x-api-key": VK, "anthropic-version": "2023-06-01"}),
+    ]:
+        conn = http.client.HTTPConnection("127.0.0.1", BIFROST_PORT, timeout=30)
+        conn.request("POST", path, body=json.dumps(body),
+                     headers={**headers, "content-type": "application/json"})
+        resp = conn.getresponse()
+        data = resp.read()
+        conn.close()
+        rid = resp.getheader("x-bifrost-request-id")
+        print("REQ", label, resp.status, rid, data[:600].decode(errors="replace"), flush=True)
+        ids.append(rid)
+    print("IDS", ids, flush=True)
     setup = {"X-Bifrost-Setup-Token": SETUP}
     start = time.time()
     while time.time() - start < 150:
         status, body = call("GET", "/api/governance/budgets", headers=setup)
         print("T+%.0fs" % (time.time() - start), flush=True)
-        if b'"current_usage":0,' not in body and b'"current_usage":0}' not in body:
+        if b'"current_usage":0,' not in body and b'"current_usage":0}' not in body and time.time() - start > 15:
             break
         time.sleep(10)
     sh("docker", "stop", "-t", "20", "bifrost", check=False)
