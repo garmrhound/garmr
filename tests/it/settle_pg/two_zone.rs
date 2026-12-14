@@ -616,3 +616,126 @@ async fn the_budget_read_from_memory_counts_this_gateways_unsettled_far_zone_hol
         .get();
     assert_eq!(left, left_in_postgres - far.held.get());
 }
+
+/// One gateway's far zone and outage state, with a second gate on the same
+/// outage that fails its next connection: the way a test takes the store
+/// down without losing the far zone's open holds.
+struct Outaged {
+    gw: Gateway,
+    breaker: PgBudgetGate,
+}
+
+/// A strict org whose daily cap is `estimates` of this file's request, and
+/// [`Outaged`] on it. The estimate is learned from one request admitted
+/// yesterday, before any budget, so today's counters start at zero.
+async fn outaged(pool: &PgPool, estimates: i64) -> (Outaged, i64) {
+    let mut conn = conn(pool).await;
+    let org = tenant(&mut conn, "acme", ALICE_KEY).await.org;
+    let probe = gate(pool).await;
+    let who = identity(pool, ALICE_KEY).await;
+    let yesterday = UtcDateTime::now() - TimeDuration::days(1);
+    let estimate = admit_at(&probe, &who, &RequestId::generate(), yesterday)
+        .await
+        .expect("the probe is admitted")
+        .held
+        .get();
+    budget(pool, org, estimates * estimate).await;
+    let store = PgStore::from_pool(pool.clone());
+    let outage = fresh_outage();
+    let cache = cache(pool).await;
+    let two_zone = TwoZone::new(INTERVAL);
+    let resync = SpendResync::new(&store, Arc::clone(&outage), INTERVAL)
+        .with_two_zone(Arc::clone(&two_zone), Arc::clone(&cache))
+        .expect("one reload hook");
+    let gate = PgBudgetGate::new(
+        store.clone(),
+        Arc::clone(&cache),
+        10,
+        Duration::from_secs(5),
+        Arc::clone(&outage),
+    )
+    .with_two_zone(Arc::clone(&two_zone))
+    .expect("one far zone");
+    let breaker = PgBudgetGate::new(
+        store,
+        Arc::clone(&cache),
+        10,
+        Duration::from_secs(5),
+        outage,
+    )
+    .with_failpoints(garmr::store::Failpoints::once(&[
+        garmr::store::Failpoint::AdmitConnect,
+    ]));
+    let gw = Gateway {
+        gate,
+        resync,
+        two_zone,
+        cache,
+        who,
+        interval: INTERVAL,
+    };
+    (Outaged { gw, breaker }, estimate)
+}
+
+/// Admits from memory until the claim is full, keeping every hold open,
+/// and returns what they hold.
+async fn fill_the_claim(gw: &Gateway) -> i64 {
+    gw.open().await;
+    let mut held = 0;
+    loop {
+        let admission = gw.admit().await;
+        if !admission.far_zone {
+            // The Postgres path: a reservation, counted there.
+            return held + admission.held.get();
+        }
+        held += admission.held.get();
+    }
+}
+
+#[sqlx::test]
+async fn an_outage_counts_this_gateways_open_far_zone_holds(pool: PgPool) {
+    // Arrange: far-zone holds open up to the claim, then the store goes
+    // down (default policy: allow, so admission continues from memory).
+    let (Outaged { gw, breaker }, estimate) = outaged(&pool, 12).await;
+    let cap = 12 * estimate;
+    let counted_before = fill_the_claim(&gw).await;
+    assert!(counted_before >= 2 * estimate, "the far zone admitted");
+    let marked_down = admit_at(
+        &breaker,
+        &gw.who,
+        &RequestId::generate(),
+        UtcDateTime::now(),
+    )
+    .await
+    .expect("admitted from memory");
+    assert!(marked_down.during_outage, "the store is down");
+    let mut counted = counted_before + marked_down.held.get();
+
+    // Act: admit from memory until refused.
+    loop {
+        match admit_at(
+            &gw.gate,
+            &gw.who,
+            &RequestId::generate(),
+            UtcDateTime::now(),
+        )
+        .await
+        {
+            Ok(admission) => {
+                assert!(admission.during_outage);
+                counted += admission.held.get();
+            }
+            Err(AdmitError::Exhausted { .. }) => break,
+            Err(other) => panic!("refused for another reason: {other:?}"),
+        }
+        assert!(counted <= 3 * cap, "never refused");
+    }
+
+    // Assert: the open far-zone holds, the reservation and every outage
+    // hold together stay within the cap.
+    assert!(
+        counted <= cap,
+        "counted {counted} µ$ on a {cap} µ$ cap ({} estimates on 12)",
+        counted / estimate
+    );
+}
