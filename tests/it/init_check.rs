@@ -672,3 +672,63 @@ fn check_refuses_mcp_servers_when_built_without_mcp_feature() {
     assert!(stderr.contains("--features mcp"), "{stderr}");
     assert!(!stderr.contains("mcp-search.internal"), "{stderr}");
 }
+
+/// Two budgets for one org, target, period and start: the later replaces
+/// every limit of the earlier, so the dollar cap would vanish.
+const REPEATED_BUDGETS: &str = "[[orgs]]\nslug = \"acme\"\nname = \"Acme\"\n\n\
+     [[budgets]]\norg = \"acme\"\nscope = \"org\"\nperiod = \"daily\"\nlimit_usd = \"100.00\"\n\n\
+     [[budgets]]\norg = \"acme\"\nscope = \"org\"\nperiod = \"daily\"\nlimit_tokens = 500\n";
+
+fn assert_repeated_budgets_refused(output: &Output) {
+    let stderr = text(&output.stderr);
+    assert_eq!(output.status.code(), Some(1), "{stderr}");
+    assert!(stderr.contains("budgets[1] (acme org daily)"), "{stderr}");
+    assert!(
+        stderr.contains("as budgets[0] (acme org daily)"),
+        "{stderr}"
+    );
+    assert!(stderr.contains("put both limits in one entry"), "{stderr}");
+}
+
+#[test]
+fn check_refuses_a_durable_seed_with_two_budgets_for_one_target_and_period() {
+    // Arrange
+    let dir = scratch();
+    std::fs::write(dir.join("seed.toml"), REPEATED_BUDGETS).unwrap();
+    std::fs::write(
+        dir.join("garmr.toml"),
+        "[database]\nseed_file = \"seed.toml\"\n",
+    )
+    .unwrap();
+
+    // Act
+    let output = garmr(
+        &dir,
+        &["check", "--config", "garmr.toml"],
+        &[(DATABASE_URL_ENV, DATABASE_URL)],
+    );
+
+    // Assert
+    assert_repeated_budgets_refused(&output);
+}
+
+#[test]
+fn check_refuses_an_ephemeral_seed_with_two_budgets_for_one_target_and_period() {
+    // Arrange
+    let dir = scratch();
+    std::fs::write(dir.join("seed.toml"), REPEATED_BUDGETS).unwrap();
+
+    // Act
+    let output = garmr(
+        &dir,
+        &["check"],
+        &[
+            (ANTHROPIC_API_KEY_ENV, ANTHROPIC_KEY),
+            ("GARMR_SEED_FILE", "seed.toml"),
+            ("GARMR_ALLOW_EPHEMERAL", "1"),
+        ],
+    );
+
+    // Assert
+    assert_repeated_budgets_refused(&output);
+}

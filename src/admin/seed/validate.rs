@@ -1,8 +1,9 @@
 //! Checks every reference and value in a seed before anything is written.
 
-#[cfg(feature = "mcp")]
-use std::collections::HashMap;
-use std::{collections::HashSet, path::Path};
+use std::{
+    collections::{HashMap, HashSet},
+    path::Path,
+};
 
 use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 
@@ -114,7 +115,7 @@ impl std::fmt::Debug for KeyEntry {
     }
 }
 
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug, PartialEq, Eq, Hash)]
 pub(super) enum TargetRef {
     Org,
     Team(String),
@@ -362,6 +363,7 @@ impl Seed {
         let budgets = each(raw.budgets, |index, budget| {
             validate_budget(&known, &mut spellings, index, budget)
         })?;
+        refuse_repeated_budgets(&budgets)?;
         let policies = each(raw.policies, |index, policy| {
             validate_policy(&known, &mut spellings, index, policy)
         })?;
@@ -718,6 +720,33 @@ pub(super) fn validate_budget(
         period,
         limit,
     })
+}
+
+/// Refuses a second budget for one org, target, period and start. Budget
+/// versions replace each other whole, so the later of two such entries
+/// would silently drop every limit the earlier one set (a dollar cap
+/// beside a token cap, say), whatever the operator meant.
+fn refuse_repeated_budgets(budgets: &[BudgetEntry]) -> Result<(), SeedError> {
+    let mut seen = HashMap::new();
+    for budget in budgets {
+        let key = (
+            budget.org.as_str(),
+            &budget.target,
+            budget.period,
+            budget.effective_from,
+        );
+        if let Some(first) = seen.insert(key, budget.entry.as_str()) {
+            return Err(invalid(
+                &budget.entry,
+                format!(
+                    "has the same org, target, period and effective_from as {first}; \
+                     a later budget replaces every limit of the earlier one, so put \
+                     both limits in one entry"
+                ),
+            ));
+        }
+    }
+    Ok(())
 }
 
 /// The unpriced-model policy a seed names, noting which spellings of the
