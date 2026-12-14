@@ -628,6 +628,12 @@ class LiteLLMPricesTest(unittest.TestCase):
             self.assertRegex(requirement, r"^[a-z0-9._-]+(\[[a-z0-9,_-]+\])?==\S+ \\$",
                              "every requirement pinned exactly, its hashes below it")
         self.assertNotIn("--hash=sha256:\n", lock)
+        requirements = [line for line in lock.splitlines() if re.match(r"[a-z0-9]", line)]
+        found = re.findall(r"(?m)^([a-z0-9][^ \n]*) \\\n((?:    --hash=\S*(?: \\)?\n)*)", lock)
+        self.assertEqual(len(found), len(requirements))
+        for name, hashes in found:
+            self.assertRegex(hashes, r"--hash=sha256:[0-9a-f]{64}\b",
+                             f"{name} has at least one sha256 hash")
 
 
     def test_the_price_check_needs_litellms_python(self):
