@@ -149,7 +149,7 @@ What the hard cap no longer covers for these requests, which the Postgres path d
 - **A crash between admission and settlement.** The hold lived only in memory: the request leaves no ledger entry at all, where the Postgres path leaves a `reserve` that the hold reaper closes at its estimate. True spend can exceed what is recorded by up to the gateway's claims, per crashed gateway.
 - **A lowered budget.** Until the change reaches a gateway (its reload drops every claim), requests within claims it already holds can pass the new, lower cap by up to the sum of those claims.
 - **A gateway cut off from Postgres, or stalled for longer than its heartbeat window** (overloaded, paused, its resync starved). It stops admitting from memory once its resync is late, but requests it admitted before can still be streaming. When its heartbeat lapses the other gateways stop counting its claim and may admit up to the cap, and those requests settle on top: up to that gateway's claim over the cap, per such gateway.
-- **The outage path and the soft cap's copy.** The in-memory counters that `on_store_unavailable = "allow"` and the soft cap judge by don't include this gateway's unsettled far-zone holds until they settle.
+- **Other gateways' far-zone holds while the store is down.** The in-memory counters that `on_store_unavailable = "allow"` judges by count this gateway's own unsettled far-zone holds beside them, as the soft cap's checks and a reservation judged by memory while the store recovers do, so those holds and what the gateway admits never pass a cap together. Other gateways' open far-zone holds are not in them, as other gateways' outage spend never is.
 
 ### Failed calls
 
@@ -287,7 +287,7 @@ A body with more than 256 top-level fields (`request body has too many top-level
 
 Some upstreams match keys case-insensitively, the last match winning (Go's `encoding/json`, so Ollama): `{"max_tokens":1,"MAX_TOKENS":4096}` would reserve one token and generate 4,096. So a key that could be read as one of those fields, or as `stream_options.include_usage` or a tool's `type`, is a 400 (`request body spells a known field in another case`). The rule is wider than Unicode case folding: the same length in characters, each the same ASCII letter in any case or any non-ASCII character (the Kelvin sign `K` folds to `k`). Inside a message, such a spelling of `type`, `content` or `audio` counts as input from outside the body instead of being refused.
 
-`/v1/messages` follows the same rule (`provider::anthropic::facts`): another spelling of `model`, `max_tokens`, `tools`, `mcp_servers` or `container`, or of a tool's `type` or `max_uses`, is the same 400. In content, another spelling of `type` or `file_id` counts as input from outside the body, and another spelling of `input` is searched like any other field (only an exact `input`, a tool call's own arguments, is skipped).
+`/v1/messages` follows the same rule (`provider::anthropic::facts`): another spelling of `model`, `max_tokens`, `tools`, `mcp_servers` or `container`, or of a tool's `type` or `max_uses`, is the same 400. Elsewhere (content, and any other value the facts search, such as a structured-output schema), another spelling of `type` or `file_id` counts as input from outside the body, sizing the estimate at the whole context window rather than refusing, and another spelling of `input` is searched like any other field (only an exact `input`, a tool call's own arguments, is skipped).
 
 ### The OpenAI Chat body rewrite
 

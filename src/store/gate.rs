@@ -51,7 +51,7 @@ use tokio::sync::Semaphore;
 use super::{
     Fault, PgStore, begin_with_timeouts,
     check::{Charge, Check, Judged, exhausted},
-    claims::Held,
+    claims::{Held, HeldOn},
     counters::{Counters, Spent, SpentBy},
     failpoint::{Failpoint, Failpoints},
     fault, ledger,
@@ -207,11 +207,22 @@ impl PgBudgetGate {
         })
     }
 
+    /// This gateway's unsettled far-zone holds on `check`'s budgets: none
+    /// without a far zone.
+    fn own_holds(&self, identity: &Identity, check: &Check, at: UtcDateTime) -> Vec<HeldOn> {
+        self.two_zone
+            .as_ref()
+            .map(|two_zone| two_zone.own_holds(identity, &check.limits, at))
+            .unwrap_or_default()
+    }
+
     /// `spent` with this gateway's unsettled far-zone holds on `check`'s
     /// budgets added: neither Postgres nor the resync's copy counts them
     /// until their settlements commit, while a far-zone admission's headers
     /// do. The budget reads and the preview judge by it, so they show what
-    /// the real headers would. Unchanged without a far zone.
+    /// the real headers would; so does every admission judged without the
+    /// near zone's claims (from memory, or loose), so those holds and what
+    /// it admits never pass a cap together. Unchanged without a far zone.
     fn with_own_holds(
         &self,
         identity: &Identity,
@@ -266,10 +277,18 @@ impl PgBudgetGate {
                 .assess(
                     Enforcement::Loose,
                     Charge::NOTHING,
-                    &self.outage.spent(&check.counters),
+                    &self.with_own_holds(
+                        request.identity,
+                        &check,
+                        request.started_at,
+                        self.outage.spent(&check.counters),
+                    ),
                 )
                 .map_err(Failure::Refused),
-            Enforcement::Loose => self.check_loosely(&check).await,
+            Enforcement::Loose => {
+                self.check_loosely(&check, request.identity, request.started_at)
+                    .await
+            }
         };
         match attempt {
             Ok(Judged { over_limit, view }) => Ok(Admission {
@@ -339,12 +358,12 @@ impl PgBudgetGate {
             admission: admission.clone(),
         });
         let enforcement = admission.enforcement;
-        let Judged { over_limit, view } = match counted {
-            Counted::No => self.outage.admit(check, enforcement, charge, hold)?,
-            Counted::Yes => self
-                .outage
-                .admit_counted(check, enforcement, charge, hold)?,
-        };
+        // Memory's counters lack this gateway's open far-zone holds: they
+        // count beside them, or the two together could pass the cap.
+        let own = self.own_holds(request.identity, check, request.started_at);
+        let Judged { over_limit, view } =
+            self.outage
+                .admit_beside(check, enforcement, charge, hold, counted, &own)?;
         Ok(Admission {
             over_limit,
             view,
@@ -383,7 +402,16 @@ impl PgBudgetGate {
         // Waiting for a connection isn't part of that: it is bounded by the
         // pool's own acquire timeout, so a burst queues for connections
         // instead of failing with 503s.
-        let in_memory = judge_in_memory.then_some(&*self.outage);
+        // Judged by memory, this gateway's own far-zone holds count too: its
+        // claim, which covers them, may have lapsed while the store was down
+        // and so be missing from the live claims (counted twice otherwise,
+        // the safe side).
+        let own = if judge_in_memory {
+            self.own_holds(request.identity, check, request.started_at)
+        } else {
+            Vec::new()
+        };
+        let in_memory = judge_in_memory.then_some((&*self.outage, own.as_slice()));
         self.failpoints.hit(Failpoint::AdmitConnect)?;
         let mut conn = self.connection().await?;
         let failpoints = &self.failpoints;
@@ -539,7 +567,12 @@ impl PgBudgetGate {
     }
 
     /// Loose: refuses only a budget already used up. Writes nothing.
-    async fn check_loosely(&self, check: &Check) -> Result<Judged, Failure> {
+    async fn check_loosely(
+        &self,
+        check: &Check,
+        identity: &Identity,
+        at: UtcDateTime,
+    ) -> Result<Judged, Failure> {
         if check.limits.is_empty() {
             return Ok(Judged::default());
         }
@@ -551,6 +584,7 @@ impl PgBudgetGate {
             Ok(Err(error)) => return Err(Failure::from(error)),
             Err(_) => return Err(Failure::Busy("the budget check timed out".into())),
         };
+        let spent = self.with_own_holds(identity, check, at, spent);
         check
             .assess(Enforcement::Loose, Charge::NOTHING, &spent)
             .map_err(Failure::Refused)
@@ -1020,7 +1054,7 @@ async fn prepare_reservation(
     request: &AdmitRequest<'_>,
     admission: &Admission,
     check: &Check,
-    in_memory: Option<&Outage>,
+    in_memory: Option<(&Outage, &[HeldOn])>,
     failpoints: &Failpoints,
 ) -> Result<Prepared, Failure> {
     let charge = Charge {
@@ -1045,7 +1079,7 @@ async fn prepare_reservation(
         ));
     }
     let spent = match in_memory {
-        Some(outage) => outage.spent(&check.counters),
+        Some((outage, own)) => outage.spent(&check.counters).with_held(own.iter().copied()),
         None => locked,
     };
     // Claims judge the request but never show in its headers: a claim is

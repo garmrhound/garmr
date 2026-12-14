@@ -38,6 +38,10 @@ use uuid::Uuid;
 use super::{PgStore, begin_with_timeouts, counters::stored};
 use crate::budget::{BudgetScope, rules::Limit};
 
+/// A gateway's unsettled far-zone hold on one counter (subject and
+/// period), as `SpentBy::with_held` adds it.
+pub(super) type HeldOn = ((uuid::Uuid, crate::period::Period), Held);
+
 /// What a gateway still holds unsettled from memory against one budget.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct Held {
