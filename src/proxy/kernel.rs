@@ -177,9 +177,10 @@ impl<'a> Kernel<'a> {
         {
             Ok(recorder) => recorder,
             Err(refused) if matches!(refused.error, GatewayError::CalloutDenied { .. }) => {
-                drop(refused.recorder);
+                let Refused { recorder, error } = *refused;
+                drop(recorder);
                 return Ok(estimate::render(
-                    estimate::Answer::Callout(refused.error),
+                    estimate::Answer::Callout(error),
                     routed.provider.slug(),
                     facts.model_label(),
                     self.started_at,
@@ -629,7 +630,7 @@ impl<'a> Kernel<'a> {
         alternates: &[Alternate],
         later: &[Target<'a>],
         estimate: bool,
-    ) -> Result<UsageRecorder, Refused> {
+    ) -> Result<UsageRecorder, Box<Refused>> {
         let callouts = Arc::clone(&self.state.callouts);
         if callouts.is_empty() {
             return Ok(recorder);
@@ -642,7 +643,7 @@ impl<'a> Kernel<'a> {
                 Err(error) => {
                     Decision::refused(Phase::Admit, Some(provider), error.reason())
                         .write(&mut recorder);
-                    return Err(Refused { recorder, error });
+                    return Err(Box::new(Refused { recorder, error }));
                 }
             }
         } else {
@@ -725,7 +726,7 @@ impl<'a> Kernel<'a> {
                 .write(&mut recorder);
         }
         match refusal {
-            Some(error) => Err(Refused { recorder, error }),
+            Some(error) => Err(Box::new(Refused { recorder, error })),
             None => Ok(recorder),
         }
     }
@@ -814,7 +815,7 @@ struct Refused {
 impl Refused {
     /// The client's answer: nothing was held, so the record settles
     /// nothing.
-    fn fail(self) -> Box<Response> {
+    fn fail(self: Box<Self>) -> Box<Response> {
         Box::new(self.recorder.fail(self.error, None, false))
     }
 }
