@@ -152,7 +152,7 @@ sequenceDiagram
         H->>Rec: fail(413 or 400, upstream none, uncertain = false)
         Rec->>S: record (nothing was sent)
         H-->>C: 413 request_too_large
-    else body not one JSON object, max_tokens missing or not positive,<br/>a field repeated, or a tool max_uses over 1000
+    else body not one JSON object, max_tokens missing or not positive,<br/>a field repeated or spelled in another case,<br/>or a tool max_uses over 1000
         H->>Rec: fail(400, upstream none, uncertain = false)
         Rec->>S: record (no ticket, the gate is never asked)
         H-->>C: 400 invalid_request_error
@@ -358,7 +358,7 @@ A name in the config's `[aliases]` goes to its first target with `model` replace
 | Repeated or conflicting auth headers | 400 | none | no |
 | Key store unavailable (none in use: the control cache always answers) | 503, `x-should-retry: true` | none | no |
 | Body over 32 MiB | 413 `request_too_large` | none | yes |
-| Body not one JSON object; `max_tokens` missing or not positive; a field repeated (top level or in a tool); a tool's `max_uses` over 1000; nesting past 128 levels | 400 `invalid_request_error` | none | yes, no ticket |
+| Body not one JSON object; `max_tokens` missing or not positive; a field repeated, or a field Garmr reads spelled in another case (top level or in a tool); a tool's `max_uses` over 1000; nesting past 128 levels | 400 `invalid_request_error` | none | yes, no ticket |
 | A budget refuses | 403 `permission_error`, naming the period and whose budget; `x-should-retry: false`; `x-garmr-budget-exhausted` for a team or member budget, never the org's | none | yes, no ticket |
 | Model not priced, policy block | 403 `permission_error`, `x-should-retry: false` | none | yes, no ticket |
 | Estimate can't be priced | 500 `api_error`, `x-should-retry: false` | none | yes, no ticket |
