@@ -58,6 +58,8 @@ pub use directory::{
 pub use keys::{
     MAX_ACTIVE_KEYS_PER_MEMBERSHIP, create_key, import_key, revoke_key, set_key_expiry,
 };
+#[cfg(feature = "mcp")]
+pub use limits::MAX_LIMIT_TOOL_CALLS;
 pub use limits::{
     BudgetLimit, BudgetTarget, LimitError, MAX_LIMIT_MICROS, MAX_LIMIT_TOKENS, NewBudget,
     NewPolicy, NewPriceOverride, create_budget, create_price_override, disable_budget, set_policy,

@@ -212,6 +212,8 @@ mod tests {
             period,
             micros: dollars.map(usd),
             tokens,
+            #[cfg(feature = "mcp")]
+            tool_calls: None,
         }
     }
 

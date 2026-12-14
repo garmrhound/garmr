@@ -211,7 +211,10 @@ fn a_seed_with_a_malformed_value_names_the_entry_and_never_echoes_a_hash() {
         ),
         (
             budget(""),
+            #[cfg(not(feature = "mcp"))]
             "budgets[0] (acme org monthly): a budget needs limit_usd or limit_tokens",
+            #[cfg(feature = "mcp")]
+            "budgets[0] (acme org monthly): a budget needs limit_usd, limit_tokens or limit_tool_calls",
         ),
         (
             budget("limit_usd = \"1\"\nteam = \"payments\"\n"),
@@ -259,6 +262,27 @@ scope = \"org\"
 server = \"files\"
 kind = \"all\"
 name = \"*\"
+"
+    );
+
+    // Act
+    let error = Seed::parse(&source).expect_err("must fail without mcp feature");
+
+    // Assert
+    assert!(error.to_string().contains("--features mcp"), "{error}");
+}
+
+#[cfg(not(feature = "mcp"))]
+#[test]
+fn a_seed_with_limit_tool_calls_is_refused_without_the_mcp_feature() {
+    // Arrange
+    let source = format!(
+        "{MINIMAL}
+[[budgets]]
+org = \"acme\"
+scope = \"org\"
+period = \"daily\"
+limit_tool_calls = 100
 "
     );
 
@@ -486,4 +510,94 @@ name = "read"
         ci_grants.entries()[1].target,
         garmr::mcp::grants::Target::Mcp(garmr::mcp::grants::McpTarget::tool("files", "read"))
     );
+}
+
+#[cfg(feature = "mcp")]
+#[sqlx::test]
+async fn a_seed_with_limit_tool_calls_applies_and_loads_into_snapshot(pool: PgPool) {
+    // Arrange: a seed with a tool-call-only org budget and a combined member budget.
+    let secret = "sk-garmr-seed-tool-calls-alice";
+    let source = format!(
+        r#"
+[[orgs]]
+slug = "acme"
+name = "Acme"
+
+[[teams]]
+org = "acme"
+slug = "payments"
+name = "Payments"
+
+[[members]]
+org = "acme"
+slug = "alice"
+display_name = "Alice"
+
+[[memberships]]
+org = "acme"
+team = "payments"
+member = "alice"
+
+[[keys]]
+org = "acme"
+team = "payments"
+member = "alice"
+label = "laptop"
+key_sha256 = "{hash}"
+
+[[budgets]]
+org = "acme"
+scope = "org"
+period = "daily"
+limit_tool_calls = 300
+
+[[budgets]]
+org = "acme"
+scope = "member"
+team = "payments"
+member = "alice"
+period = "weekly"
+limit_usd = "12.50"
+limit_tokens = 250000
+limit_tool_calls = 75
+"#,
+        hash = hex::encode(garmr::identity::hash_key(secret)),
+    );
+    let seed = Seed::parse(&source).expect("parse");
+
+    // Act
+    let outcome = seed.apply(&pool).await.expect("apply");
+
+    // Assert
+    let SeedOutcome::Applied(summary) = outcome else {
+        panic!("expected seed to apply, got {outcome:?}");
+    };
+    assert_eq!(summary.budgets, 2);
+
+    let catalog = std::sync::Arc::new(garmr::pricing::Catalog::built_in().expect("catalog"));
+    let snapshot = garmr::store::PgStore::from_pool(pool)
+        .load_snapshot(&catalog)
+        .await
+        .expect("load snapshot");
+    let now = time::OffsetDateTime::now_utc();
+    let alice = snapshot
+        .lookup(&garmr::identity::hash_key(secret), now)
+        .expect("alice");
+    let rules = snapshot.rules(alice.org_id).expect("org rules");
+    let limits = rules.limits(&alice, now.to_utc());
+    assert_eq!(limits.len(), 2);
+    assert_eq!(limits[0].scope, garmr::budget::BudgetScope::Org);
+    assert_eq!(limits[0].period, garmr::period::Period::Daily);
+    assert_eq!(limits[0].micros, None);
+    assert_eq!(limits[0].tokens, None);
+    assert_eq!(limits[0].tool_calls, Some(300));
+
+    assert_eq!(limits[1].scope, garmr::budget::BudgetScope::Developer);
+    assert_eq!(limits[1].period, garmr::period::Period::Weekly);
+    assert_eq!(
+        limits[1].micros,
+        Some(garmr::money::Micros::new(12_500_000))
+    );
+    assert_eq!(limits[1].tokens, Some(250_000));
+    assert_eq!(limits[1].tool_calls, Some(75));
 }
