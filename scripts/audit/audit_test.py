@@ -22,11 +22,13 @@ import json
 import math
 import os
 import re
+import subprocess
 import sys
 import tempfile
 import threading
 import tomllib
 import unittest
+import unittest.mock
 import urllib.parse
 from fractions import Fraction
 from pathlib import Path
@@ -992,6 +994,9 @@ class LiteLLMEndToEndTest(unittest.TestCase):
         self.assertTrue(all(t.database.created and t.database.dropped for t in self.made))
 
 
+EXITED_EARLY_WAIT_SECONDS = 10
+
+
 class LiteLLMStopTest(unittest.TestCase):
     """stop() never reads a partial ledger: a LiteLLM gone early, or a spend
     writer that never settles, fails the run."""
@@ -1010,7 +1015,25 @@ class LiteLLMStopTest(unittest.TestCase):
             return status, errors.getvalue(), orphans
 
     def test_a_litellm_that_exited_early_fails_the_run(self):
-        status, errors, orphans = self.run_litellm(FAKE_LITELLM_DIE_AFTER_FIRST="1")
+        # The fake exits on its own thread just after answering. On a busy
+        # runner the harness could reach stop() before that thread ran, and
+        # before the fake's writer had written its tables: two unreadable
+        # reads looked settled, and the run failed later on a missing
+        # tables.json instead. "Exited early" is this test's premise, so
+        # stop() is entered only once the fake is gone (bounded; a fake that
+        # never exits still reaches stop() and fails the assertions).
+        stop = LiteLLMTarget.stop
+
+        def stop_once_exited(target):
+            if target.process is not None:
+                try:
+                    target.process.wait(timeout=EXITED_EARLY_WAIT_SECONDS)
+                except subprocess.TimeoutExpired:
+                    pass
+            return stop(target)
+
+        with unittest.mock.patch.object(LiteLLMTarget, "stop", stop_once_exited):
+            status, errors, orphans = self.run_litellm(FAKE_LITELLM_DIE_AFTER_FIRST="1")
         self.assertEqual(status, 1)
         self.assertIn("LiteLLM exited", errors)
         self.assertEqual(orphans, [])
