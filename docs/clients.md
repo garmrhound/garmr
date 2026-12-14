@@ -200,6 +200,8 @@ set_default_openai_api("chat_completions")
 set_tracing_disabled(True)
 ```
 
+<a id="codex"></a>**Codex** (OpenAI's coding agent, CLI and IDE extension). Codex speaks only OpenAI's Responses API: it no longer offers Chat Completions for a custom provider, so it can't be pointed at Garmr today; it gets a `404`. Garmr serves the Responses API from milestone 8's second slice. Meanwhile, Claude Code (Anthropic's Messages API) and clients that can use Chat Completions route through Garmr, as the entries above describe.
+
 **Claude Agent SDK** (`claude-agent-sdk`, `@anthropic-ai/claude-agent-sdk`). It runs Claude Code underneath, so it takes [Claude Code's variables](#claude-code), from the environment or from the options' `env`:
 
 ```python
