@@ -1,0 +1,187 @@
+# Gateway Audit Part Two (docs/audit.md, the PRD's stream F, step B): the
+# burst audit run against Garmr and the other gateways in `scripts/audit/`,
+# on one runner, in one job (fairness guard 6: nothing is compared across
+# machines). It never writes to the repository: the raw files are uploaded
+# as a run artifact and results.jsonl is also printed in the log, and
+# whoever publishes them commits them by pull request, the day they are
+# measured.
+#
+# It runs when started by hand (workflow_dispatch, from a branch where this
+# file exists) and on pushes to the branch `audit-part-two-run`, so it costs
+# nothing on other pull requests or on main, as demo-recording.yml does.
+# The push trigger is how a run happens before this file is on main: the
+# workflow comes from the pushed commit. A push run takes the defaults
+# below.
+#
+# No secret is read and no provider is called: every target sits in front
+# of scripts/stub-upstream.py, the audit's referee. The token is read-only.
+# LiteLLM is installed from scripts/audit/litellm-requirements.txt, every
+# package pinned with its hashes, under Python 3.13 (the version the file
+# was locked for), taken from the runner's own tool cache rather than a
+# setup action. On its first start LiteLLM fetches what its lock can't pin
+# (a Node runtime, the Prisma CLI, Prisma's engines from binaries.prisma.sh:
+# audit_litellm.py's header), which a runner's network allows.
+#
+# Exit status: the audit's own. 0 every Garmr criterion met, 2 one missed
+# (the raw files are uploaded either way), anything else a failure.
+#
+# Third-party actions are pinned by full commit SHA, the release in a comment.
+name: Audit Part Two
+
+on:
+  workflow_dispatch:
+    inputs:
+      targets:
+        description: "Gateways, comma-separated (audit.py's TARGETS: garmr, litellm)"
+        default: garmr,litellm
+        type: string
+      scenarios:
+        description: "Stub scenarios, comma-separated (scripts/audit/scenarios.toml)"
+        default: cache-heavy,reasoning,over-estimate,no-final-usage
+        type: string
+      strategies:
+        description: "strict and/or loose"
+        default: strict,loose
+        type: string
+      formats:
+        description: "messages and/or chat"
+        default: messages,chat
+        type: string
+      burst:
+        description: "Requests at once against the $1.00 cap"
+        default: "200"
+        type: string
+      steady:
+        description: "Requests in the steady load"
+        default: "1000"
+        type: string
+  push:
+    branches: [audit-part-two-run]
+
+permissions: {}
+
+# One audit at a time: two on one runner pool would not change the numbers,
+# but two uploads of one branch's results would be easy to confuse.
+concurrency:
+  group: audit-part-two-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: "0"
+  # The components rust-toolchain.toml asks for, as in ci.yml, so cargo
+  # finds the toolchain file's "stable" complete.
+  RUST_COMPONENTS: rustfmt,clippy,llvm-tools-preview
+
+jobs:
+  audit:
+    name: audit
+    runs-on: ubuntu-24.04
+    timeout-minutes: 240
+    permissions:
+      contents: read
+    services:
+      postgres:
+        # The same image as compose.yaml (tests/it/ci_images.rs checks it).
+        image: postgres:17-alpine@sha256:f9cf3e1f0066f0eb0c48707d864f0ac5941e9ff454a072077d97a4d278d07d73
+        env:
+          POSTGRES_USER: garmr
+          POSTGRES_PASSWORD: garmr-dev-only
+          POSTGRES_DB: garmr
+        ports:
+          - 127.0.0.1:5432:5432
+        options: >-
+          --health-cmd "pg_isready -U garmr -d garmr"
+          --health-interval 2s
+          --health-timeout 5s
+          --health-retries 30
+    env:
+      DATABASE_URL: postgres://garmr:garmr-dev-only@127.0.0.1:5432/garmr
+      # Inputs reach the script as environment variables, never spliced into
+      # it; audit.py checks every name and number itself. A push run has no
+      # inputs and takes these defaults.
+      AUDIT_TARGETS: ${{ inputs.targets || 'garmr,litellm' }}
+      AUDIT_SCENARIOS: ${{ inputs.scenarios || 'cache-heavy,reasoning,over-estimate,no-final-usage' }}
+      AUDIT_STRATEGIES: ${{ inputs.strategies || 'strict,loose' }}
+      AUDIT_FORMATS: ${{ inputs.formats || 'messages,chat' }}
+      AUDIT_BURST: ${{ inputs.burst || '200' }}
+      AUDIT_STEADY: ${{ inputs.steady || '1000' }}
+      AUDIT_OUT: target/audit/part-two
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install the toolchain
+        run: rustup toolchain install stable --profile minimal --component "$RUST_COMPONENTS"
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          # Only main writes the cache (ci.yml); this job only reads it.
+          save-if: false
+      - name: Build the release binary
+        run: cargo build --release --locked --bin garmr
+      - name: Find Python 3.13 in the runner's tool cache
+        run: |
+          python=""
+          for candidate in /opt/hostedtoolcache/Python/3.13.*/x64/bin/python3; do
+            [[ -x "$candidate" ]] && python="$candidate"
+          done
+          if [[ -z "$python" ]]; then
+            echo "::error::no Python 3.13 in /opt/hostedtoolcache/Python (the LiteLLM lock is for 3.13)"
+            exit 1
+          fi
+          "$python" --version
+          echo "AUDIT_PYTHON=$python" >> "$GITHUB_ENV"
+      - name: Install LiteLLM from its hash-pinned lock
+        if: contains(env.AUDIT_TARGETS, 'litellm')
+        run: |
+          "$AUDIT_PYTHON" -m venv "$RUNNER_TEMP/litellm"
+          "$RUNNER_TEMP/litellm/bin/pip" install --require-hashes --no-input \
+            -r scripts/audit/litellm-requirements.txt
+          "$RUNNER_TEMP/litellm/bin/pip" freeze | grep -i '^litellm=='
+          # LiteLLM's images generate its Prisma client at build time; a pip
+          # install doesn't (the lock's header).
+          schema="$("$RUNNER_TEMP/litellm/bin/python" -I -c 'import litellm.proxy, pathlib; print(pathlib.Path(litellm.proxy.__file__).parent / "schema.prisma")')"
+          PATH="$RUNNER_TEMP/litellm/bin:$PATH" "$RUNNER_TEMP/litellm/bin/prisma" generate --schema "$schema"
+      - name: Check LiteLLM's prices offline (fairness guard 1)
+        if: contains(env.AUDIT_TARGETS, 'litellm')
+        run: '"$RUNNER_TEMP/litellm/bin/python" -I scripts/audit/litellm_prices.py'
+      - name: Run the audit
+        run: |
+          args=(--garmr "$PWD/target/release/garmr")
+          if [[ ",$AUDIT_TARGETS," == *",litellm,"* ]]; then
+            args+=(--litellm "$RUNNER_TEMP/litellm/bin/litellm")
+          fi
+          "$AUDIT_PYTHON" -I scripts/audit/audit.py run --out "$AUDIT_OUT" \
+            --targets "$AUDIT_TARGETS" --scenarios "$AUDIT_SCENARIOS" \
+            --strategies "$AUDIT_STRATEGIES" --formats "$AUDIT_FORMATS" \
+            --burst "$AUDIT_BURST" --steady "$AUDIT_STEADY" "${args[@]}"
+      # Garmr's tables and criteria (other targets' lines stay in the file
+      # until step F's tables); exit 2 is a missed criterion, still reported.
+      - name: Report
+        run: '"$AUDIT_PYTHON" -I scripts/audit/audit.py report "$AUDIT_OUT/results.jsonl"'
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: audit-part-two
+          path: target/audit/part-two
+          if-no-files-found: warn
+          retention-days: 30
+      # The checksums tie committed files to this run. results.jsonl is
+      # printed whole for a reader who can fetch the job's log but not the
+      # artifact storage it redirects to (the sandbox that commits it); it
+      # holds counts and costs only, no prompt or key.
+      - name: Print the checksums, then results.jsonl
+        if: always()
+        run: |
+          if [[ ! -d "$AUDIT_OUT" ]]; then
+            echo "no results"
+            exit 0
+          fi
+          (cd "$AUDIT_OUT" && find . -type f -print0 | sort -z | xargs -0 sha256sum)
+          if [[ -f "$AUDIT_OUT/results.jsonl" ]]; then
+            echo "::group::results.jsonl"
+            echo "BEGIN-AUDIT-RESULTS"
+            cat "$AUDIT_OUT/results.jsonl"
+            echo "END-AUDIT-RESULTS"
+            echo "::endgroup::"
+          fi
