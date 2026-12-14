@@ -623,6 +623,7 @@ async fn the_budget_read_from_memory_counts_this_gateways_unsettled_far_zone_hol
 struct Outaged {
     gw: Gateway,
     breaker: PgBudgetGate,
+    outage: Arc<Outage>,
 }
 
 /// A strict org whose daily cap is `estimates` of this file's request, and
@@ -661,7 +662,7 @@ async fn outaged(pool: &PgPool, estimates: i64) -> (Outaged, i64) {
         Arc::clone(&cache),
         10,
         Duration::from_secs(5),
-        outage,
+        Arc::clone(&outage),
     )
     .with_failpoints(garmr::store::Failpoints::once(&[
         garmr::store::Failpoint::AdmitConnect,
@@ -674,7 +675,14 @@ async fn outaged(pool: &PgPool, estimates: i64) -> (Outaged, i64) {
         who,
         interval: INTERVAL,
     };
-    (Outaged { gw, breaker }, estimate)
+    (
+        Outaged {
+            gw,
+            breaker,
+            outage,
+        },
+        estimate,
+    )
 }
 
 /// Opens the far zone (its first request takes the Postgres path), then
@@ -703,7 +711,7 @@ async fn an_outage_counts_this_gateways_open_far_zone_holds(pool: PgPool) {
     // Arrange: far-zone holds open up to the claim, then the store goes
     // down (default policy: allow, so admission continues from memory).
     // The cap is daily: a run across UTC midnight would not hold.
-    let (Outaged { gw, breaker }, estimate) = outaged(&pool, 12).await;
+    let (Outaged { gw, breaker, .. }, estimate) = outaged(&pool, 12).await;
     let cap = 12 * estimate;
     let (counted_before, far) = fill_the_claim(&gw).await;
     assert!(
@@ -747,5 +755,115 @@ async fn an_outage_counts_this_gateways_open_far_zone_holds(pool: PgPool) {
         counted <= cap,
         "counted {counted} µ$ on a {cap} µ$ cap ({} estimates on 12)",
         counted / estimate
+    );
+}
+
+#[sqlx::test]
+async fn a_reservation_judged_by_memory_counts_this_gateways_open_far_zone_holds(pool: PgPool) {
+    // Arrange: far-zone holds open up to the claim; then the claim is gone
+    // (deleted as a lapsed gateway's would be) and the store is recovering,
+    // so reservations are judged by memory, which lacks those holds.
+    let (Outaged { gw, outage, .. }, estimate) = outaged(&pool, 12).await;
+    let cap = 12 * estimate;
+    let (mut counted, far) = fill_the_claim(&gw).await;
+    assert!(
+        far >= 2 * estimate,
+        "the far zone holds at least two estimates"
+    );
+    sqlx::query("DELETE FROM budget_claims")
+        .execute(&pool)
+        .await
+        .expect("claims gone");
+    outage.recovering_for_test();
+
+    // Act: reserve until refused.
+    loop {
+        match admit_at(
+            &gw.gate,
+            &gw.who,
+            &RequestId::generate(),
+            UtcDateTime::now(),
+        )
+        .await
+        {
+            Ok(admission) => {
+                assert!(!admission.far_zone && !admission.during_outage);
+                counted += admission.held.get();
+            }
+            Err(AdmitError::Exhausted { .. }) => break,
+            Err(other) => panic!("refused for another reason: {other:?}"),
+        }
+        assert!(counted <= 3 * cap, "never refused");
+    }
+
+    // Assert
+    assert!(
+        counted <= cap,
+        "counted {counted} µ$ on a {cap} µ$ cap ({} estimates on 12)",
+        counted / estimate
+    );
+}
+
+/// The org turned loose with its cap set to `micros`, and the gateway's
+/// snapshot reloaded (which voids its claims; its open holds stay).
+async fn loose_with_cap(pool: &PgPool, gw: &Gateway, micros: i64) {
+    loose(pool, gw.who.org_id).await;
+    let mut conn = conn(pool).await;
+    let limit = BudgetLimit::new(Some(Micros::new(micros)), None).expect("limit");
+    admin::create_budget(
+        &mut conn,
+        &ctx(),
+        NewBudget {
+            org_id: gw.who.org_id,
+            target: BudgetTarget::Org,
+            period: Period::Daily,
+            limit,
+            effective_from: Some(OffsetDateTime::now_utc() - TimeDuration::minutes(30)),
+        },
+    )
+    .await
+    .expect("the lower cap");
+    let snapshot = PgStore::from_pool(pool.clone())
+        .load_snapshot(&catalog())
+        .await
+        .expect("snapshot");
+    gw.cache.replace(snapshot);
+}
+
+#[sqlx::test]
+async fn loose_admission_counts_this_gateways_open_far_zone_holds(pool: PgPool) {
+    // Arrange: far-zone holds open, then the org turns loose with a cap
+    // that Postgres's spend plus those holds exactly uses up.
+    let (Outaged { gw, .. }, _) = outaged(&pool, 12).await;
+    let (counted, _far) = fill_the_claim(&gw).await;
+    loose_with_cap(&pool, &gw, counted).await;
+
+    // Act: judged by the resync's copy (fresh), then by a Postgres read
+    // once the copy is stale.
+    gw.pass().await;
+    let from_the_copy = admit_at(
+        &gw.gate,
+        &gw.who,
+        &RequestId::generate(),
+        UtcDateTime::now(),
+    )
+    .await;
+    tokio::time::sleep(INTERVAL * (garmr::store::STALE_AFTER + 1)).await;
+    let from_postgres = admit_at(
+        &gw.gate,
+        &gw.who,
+        &RequestId::generate(),
+        UtcDateTime::now(),
+    )
+    .await;
+
+    // Assert: the budget is used up either way.
+    assert!(
+        matches!(from_the_copy, Err(AdmitError::Exhausted { .. })),
+        "from the copy: {from_the_copy:?}"
+    );
+    assert!(
+        matches!(from_postgres, Err(AdmitError::Exhausted { .. })),
+        "from Postgres: {from_postgres:?}"
     );
 }

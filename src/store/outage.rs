@@ -490,6 +490,17 @@ impl Outage {
         self.lock().mirror.extend(spent);
     }
 
+    /// Puts the store in `Recovering`, as a buffered write would, without
+    /// a writer to replay it (tests only, the `failpoints` feature).
+    #[cfg(feature = "failpoints")]
+    #[doc(hidden)]
+    pub fn recovering_for_test(&self) {
+        let mut inner = self.lock();
+        inner.health = Health::Recovering;
+        inner.spoil_resync_read();
+        inner.down_since.get_or_insert_with(Instant::now);
+    }
+
     /// One in-memory counter's spend, as (micro-dollars, tokens): what
     /// admission judges by during an outage. Tests only, so the settlement
     /// guarantee's tests can check memory as well as Postgres.
