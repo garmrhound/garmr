@@ -710,6 +710,7 @@ dependencies = [
  "hyper",
  "hyper-util",
  "jsonschema",
+ "libc",
  "reqwest",
  "rustls",
  "serde",
