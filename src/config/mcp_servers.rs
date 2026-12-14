@@ -7,7 +7,7 @@
 //! any error names it.
 
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{BTreeMap, HashMap, HashSet},
     fmt,
     time::Duration,
 };
@@ -20,10 +20,17 @@ use super::{
     providers::{RESERVED_SLUGS, check_env_var_name},
     secret, timeouts, without_userinfo,
 };
-use crate::provider::{self, has_query_or_fragment, is_cleartext_remote};
+use crate::{
+    money::Micros,
+    provider::{self, has_query_or_fragment, is_cleartext_remote},
+};
 
-const PRICES_PLANNED: &str = "prices are not read yet: per-call and per-tool prices are added \
-     in milestone 17 slice 3; remove prices to start";
+/// The dearest configured per-call price accepted, matching model rates:
+/// $1,000 per call, to catch typos.
+const MAX_PRICE_PER_CALL: Micros = Micros::new(1_000 * 1_000_000);
+/// Longest MCP tool name accepted in `[mcp_servers.prices]`, matching grant
+/// target name validation.
+const MAX_TOOL_NAME_CHARS: usize = 2048;
 
 /// One declared remote MCP server, validated.
 /// `Debug` hides any `user:password` in the URL and redacts the credential.
@@ -43,6 +50,13 @@ pub struct McpServerConfig {
     pub connect_timeout: Duration,
     /// Longest silence from upstream.
     pub read_timeout: Duration,
+    /// Optional server-wide default price per `tools/call`, used when a tool
+    /// has no explicit entry in [`Self::prices`]. Explicit `$0` is distinct
+    /// from `None` (unpriced).
+    pub price_per_call: Option<Micros>,
+    /// Optional per-tool prices per `tools/call`, keyed by exact
+    /// case-sensitive tool name.
+    pub prices: BTreeMap<String, Micros>,
 }
 
 impl McpServerConfig {
@@ -50,6 +64,14 @@ impl McpServerConfig {
     #[must_use]
     pub fn is_cleartext_remote(&self) -> bool {
         is_cleartext_remote(&self.base_url)
+    }
+
+    /// The configured price for one `tools/call` to `tool`: the explicit
+    /// per-tool entry if present, otherwise the server default
+    /// ([`Self::price_per_call`]), otherwise `None` (unpriced).
+    #[must_use]
+    pub fn price_for_tool(&self, tool: &str) -> Option<Micros> {
+        self.prices.get(tool).copied().or(self.price_per_call)
     }
 }
 
@@ -63,6 +85,8 @@ impl fmt::Debug for McpServerConfig {
             .field("allowed_origins", &self.allowed_origins)
             .field("connect_timeout", &self.connect_timeout)
             .field("read_timeout", &self.read_timeout)
+            .field("price_per_call", &self.price_per_call)
+            .field("prices", &self.prices)
             .finish()
     }
 }
@@ -84,10 +108,12 @@ pub(super) struct FileMcpServer {
     allow_cleartext: bool,
     connect_timeout_secs: Option<u64>,
     read_timeout_secs: Option<u64>,
-    /// Read in milestone 17 slice 3; refused until then.
-    prices: Option<toml::Value>,
-    /// Read in milestone 17 slice 3; refused until then.
-    price_per_call: Option<toml::Value>,
+    /// Optional per-tool prices per `tools/call` (exact USD decimal strings).
+    #[serde(default)]
+    prices: BTreeMap<String, String>,
+    /// Optional server-wide default price per `tools/call` (exact USD decimal
+    /// string).
+    price_per_call: Option<String>,
 }
 
 /// Validates every `[[mcp_servers]]` entry in file order.
@@ -117,9 +143,6 @@ pub(super) fn validate(
         if !slugs.insert(raw.slug.clone()) {
             return Err(invalid(&entry, "the slug is already used"));
         }
-        if raw.prices.is_some() || raw.price_per_call.is_some() {
-            return Err(invalid(&entry, PRICES_PLANNED));
-        }
         if let Some(name) = &raw.credential_env {
             check_env_var_name(&entry, "credential_env", name, None)?;
             if let Some(owner) = key_owners.insert(name.clone(), entry.clone()) {
@@ -137,6 +160,8 @@ pub(super) fn validate(
         let (connect_timeout, read_timeout) =
             timeouts(raw.connect_timeout_secs, raw.read_timeout_secs)
                 .map_err(|problem| invalid(&entry, problem))?;
+        let (price_per_call, prices) =
+            validate_prices(&entry, raw.price_per_call.as_deref(), &raw.prices)?;
         let credential = raw
             .credential_env
             .as_deref()
@@ -150,6 +175,8 @@ pub(super) fn validate(
             allowed_origins,
             connect_timeout,
             read_timeout,
+            price_per_call,
+            prices,
         });
     }
     Ok(servers)
@@ -219,6 +246,59 @@ fn validate_allowed_origins(
         origins.push(canonical);
     }
     Ok(origins)
+}
+
+fn validate_prices(
+    entry: &str,
+    raw_default: Option<&str>,
+    raw_tools: &BTreeMap<String, String>,
+) -> Result<(Option<Micros>, BTreeMap<String, Micros>), ConfigError> {
+    let price_per_call = raw_default
+        .map(|raw| validate_price(entry, "price_per_call", raw))
+        .transpose()?;
+    let mut prices = BTreeMap::new();
+    for (tool, raw) in raw_tools {
+        validate_tool_name(entry, tool)?;
+        let field = format!("prices[\"{tool}\"]");
+        let micros = validate_price(entry, &field, raw)?;
+        prices.insert(tool.clone(), micros);
+    }
+    Ok((price_per_call, prices))
+}
+
+fn validate_price(entry: &str, field: &str, raw: &str) -> Result<Micros, ConfigError> {
+    let micros =
+        Micros::parse_usd(raw).map_err(|error| invalid(entry, format!("{field}: {error}")))?;
+    if micros > MAX_PRICE_PER_CALL {
+        return Err(invalid(
+            entry,
+            format!("{field} must be at most $1,000 per call"),
+        ));
+    }
+    Ok(micros)
+}
+
+fn validate_tool_name(entry: &str, name: &str) -> Result<(), ConfigError> {
+    if name == "*" {
+        return Err(invalid(
+            entry,
+            "prices tool name cannot be \"*\"; use price_per_call for a server default",
+        ));
+    }
+    let valid = !name.is_empty()
+        && name.trim() == name
+        && name.chars().count() <= MAX_TOOL_NAME_CHARS
+        && !name.bytes().any(|byte| byte.is_ascii_control());
+    if !valid {
+        return Err(invalid(
+            entry,
+            format!(
+                "prices tool name must be 1 to {MAX_TOOL_NAME_CHARS} characters with no leading \
+                 or trailing whitespace or ASCII control characters"
+            ),
+        ));
+    }
+    Ok(())
 }
 
 fn invalid_origin(entry: &str) -> ConfigError {

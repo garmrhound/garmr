@@ -13,7 +13,7 @@ use sqlx::PgPool;
 
 use super::harness::{
     database_url, free_port, python3_available, scratch_dir, spawn_gateway_with, spawn_stub,
-    wait_healthy, write_config,
+    wait_ready, write_config,
 };
 use super::{PROMPT_MARKER, seed, settles};
 
@@ -39,8 +39,7 @@ async fn one_request_then_sigterm(pool: &PgPool, store: Store) -> (String, i64, 
     let dir = scratch_dir();
     let (stub, stub_port) = spawn_stub(&dir.join("stub.log"), &[]);
     let key = GeneratedKey::generate().expect("key");
-    let gateway_port = free_port();
-    let config = write_config(&dir, stub_port, gateway_port, &seed(&key));
+    let config = write_config(&dir, stub_port, &seed(&key));
     let mut text = std::fs::read_to_string(&config).expect("config");
     // `write_config` ends inside `[database]`, so its keys go first.
     if !matches!(store, Store::Default) {
@@ -65,7 +64,7 @@ async fn one_request_then_sigterm(pool: &PgPool, store: Store) -> (String, i64, 
         &[("GARMR_ADMIN_TOKEN", ADMIN_TOKEN)],
     );
     let client = reqwest::Client::new();
-    wait_healthy(&client, gateway_port, &gateway_log).await;
+    let gateway_port = wait_ready(&client, &gateway_log).await;
 
     let response = client
         .post(format!("http://127.0.0.1:{gateway_port}/v1/messages"))
