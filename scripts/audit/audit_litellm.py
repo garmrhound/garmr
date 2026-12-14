@@ -34,9 +34,11 @@ A key over its budget "is refused, by default with HTTP 422
 `budget_exceeded`" (https://docs.litellm.ai/docs/proxy/budgets), so 422 is
 its refusal status. "Budgets need a database (`DATABASE_URL`), because
 LiteLLM reads spend from it" (same page): LiteLLM reaches it through
-Prisma, and on first start (litellm_proxy_extras/prisma_toolchain.py)
-installs a private Node runtime, npm-installs the Prisma CLI and
-downloads Prisma's engines from binaries.prisma.sh. Those downloads are
+Prisma: the lock adds the `prisma` package (its CLI), whose client must
+be generated once from LiteLLM's schema after install (the lock's header
+has the command; LiteLLM's images do it at build time), and on first start
+(litellm_proxy_extras/prisma_toolchain.py) installs a private Node runtime,
+the Prisma CLI's npm package and Prisma's engines from binaries.prisma.sh. Those downloads are
 not covered by the hash-pinned requirements file, and a run needs those
 hosts (Engineering's sandbox refuses binaries.prisma.sh: the first real
 run is on a runner, step B). Spend is written in batches every

@@ -1,6 +1,8 @@
 # LiteLLM for Gateway Audit Part Two (scripts/audit/audit_litellm.py), every
 # package pinned with its hashes: install with
 #   python3 -m venv VENV && VENV/bin/pip install --require-hashes -r scripts/audit/litellm-requirements.txt
+# then generate LiteLLM's Prisma client once, as LiteLLM's own images do at build time:
+#   VENV/bin/prisma generate --schema "$(VENV/bin/python -I -c 'import litellm.proxy, pathlib; print(pathlib.Path(litellm.proxy.__file__).parent / "schema.prisma")')"
 # Generated 2026-12-13 for Python 3.13 on x86_64 Linux by
 #   uv pip compile --generate-hashes --python-version 3.13 --python-platform x86_64-unknown-linux-gnu
 # from the one line `litellm[proxy]==1.113.4` (the latest release on PyPI that
