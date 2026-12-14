@@ -25,6 +25,8 @@ from audit_litellm import catalog_entry, model_info  # noqa: E402
 STUB_PORT = 8099
 BIFROST_PORT = 8080
 VK = "sk-bf-probe-0123456789abcdef"
+VK_TINY = "sk-bf-tiny-0123456789abcdef"
+SETUP = "probe-setup-token-0123456789abcdef"
 STUB_KEY = "sk-ant-stub-not-a-real-key"
 CHAT_MODEL = "gpt-6-astra"
 MESSAGES_MODEL = "claude-opus-5-5"
@@ -64,10 +66,20 @@ def config():
         "network_config": {"base_url": stub + path, "allow_private_network": True},
     }
     return {
-        "client": {"enforce_auth_on_inference": True, "drop_excess_requests": False},
+        "client": {"enforce_auth_on_inference": True, "drop_excess_requests": False,
+                   "compat": {"force_reasoning_only_models_to_responses": False,
+                              "convert_chat_to_responses": False}},
         "providers": {"openai": provider(""), "anthropic": provider("")},
         "governance": {
             "virtual_keys": [{
+                "id": "vk-tiny",
+                "name": "tiny",
+                "value": VK_TINY,
+                "provider_configs": [
+                    {"provider": "openai", "allowed_models": ["*"], "key_ids": ["*"]},
+                    {"provider": "anthropic", "allowed_models": ["*"], "key_ids": ["*"]},
+                ],
+            }, {
                 "id": "vk-probe",
                 "name": "probe",
                 "value": VK,
@@ -79,6 +91,9 @@ def config():
             "budgets": [{
                 "id": "budget-probe", "max_limit": 1.0, "reset_duration": "1d",
                 "virtual_key_id": "vk-probe",
+            }, {
+                "id": "budget-tiny", "max_limit": 0.0002, "reset_duration": "1d",
+                "virtual_key_id": "vk-tiny",
             }],
             "pricing_overrides": overrides,
         },
@@ -119,7 +134,7 @@ def main():
     (data / "config.json").write_text(json.dumps(config(), indent=1))
     print((data / "config.json").read_text(), flush=True)
     sh("docker", "run", "-d", "--name", "bifrost", "--network", "host",
-       "-e", f"STUB_KEY={STUB_KEY}", "-v", f"{data}:/app/data", image)
+       "-e", f"STUB_KEY={STUB_KEY}", "-e", f"BIFROST_SETUP_TOKEN={SETUP}", "-v", f"{data}:/app/data", image)
     for _ in range(60):
         status, _ = call("GET", "/health")
         if status == 200:
@@ -138,10 +153,40 @@ def main():
         call("POST", path, msg, {**vk, "anthropic-version": "2023-06-01"})
     call("POST", "/v1/chat/completions",
          {**chat, "model": f"anthropic/{MESSAGES_MODEL}"}, vk)
+    tiny = {"x-bf-vk": VK_TINY, "content-type": "application/json"}
+    for i in range(12):
+        status, _ = call("POST", "/v1/chat/completions",
+                         {**chat, "model": f"openai/{CHAT_MODEL}"}, tiny)
+        if status != 200:
+            break
+        time.sleep(0.5)
     time.sleep(5)
-    for path in ("/api/governance/virtual-keys", "/api/governance/budgets",
-                 "/api/governance/pricing-overrides", "/api/version", "/version"):
-        call("GET", path)
+    for headers in ({}, {"X-Bifrost-Setup-Token": SETUP}, {"Authorization": f"Bearer {SETUP}"}):
+        for path in ("/api/governance/virtual-keys", "/api/governance/budgets",
+                     "/api/governance/pricing-overrides"):
+            call("GET", path, headers=headers)
+    import shutil
+    import sqlite3
+    snap = Path(tempfile.mkdtemp())
+    for name in ("config.db", "config.db-wal", "logs.db", "logs.db-wal"):
+        if (data / name).exists():
+            shutil.copy(data / name, snap / name)
+    db = sqlite3.connect(snap / "config.db")
+    tables = [r[0] for r in db.execute("select name from sqlite_master where type='table'")]
+    print("TABLES", tables, flush=True)
+    for t in tables:
+        if "budget" in t or "virtual" in t or "pricing" in t or "usage" in t:
+            cols = [c[1] for c in db.execute(f"pragma table_info('{t}')")]
+            print("TABLE", t, cols, flush=True)
+            for row in db.execute(f"select * from '{t}' limit 10"):
+                print("  ", row, flush=True)
+    ldb = sqlite3.connect(snap / "logs.db")
+    for (t,) in ldb.execute("select name from sqlite_master where type='table'"):
+        cols = [c[1] for c in ldb.execute(f"pragma table_info('{t}')")]
+        print("LOGTABLE", t, cols, flush=True)
+        if "cost" in cols:
+            for row in ldb.execute(f"select * from '{t}' limit 30"):
+                print("  ", [str(v)[:200] for v in row], flush=True)
     sh("docker", "logs", "bifrost", check=False)
     sh("ls", "-la", str(data), check=False)
     stub.terminate()
