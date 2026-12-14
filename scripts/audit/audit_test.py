@@ -732,6 +732,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
                                  "/v1/messages" else "chatcmpl-stub"),
                                  "spend": repr(cost), "api_key": token, "status": "success"})
         self.answer(response.status, answer)
+        if os.environ.get("FAKE_LITELLM_DIE_AFTER_FIRST"):
+            os._exit(3)
     def answer(self, status, body):
         self.send_response(status)
         self.send_header("content-type", "application/json")
@@ -746,19 +748,35 @@ class Server(http.server.ThreadingHTTPServer):
     daemon_threads = True
     request_queue_size = 256
 
+def write():
+    with lock:
+        snapshot = {"logs": list(logs), "spend": {t: repr(e["spend"]) for t, e in keys.items()},
+                    "durations": sorted({e["duration"] for e in keys.values()})}
+        with open(tables + ".tmp", "w") as out:
+            json.dump(snapshot, out)
+        os.replace(tables + ".tmp", tables)
+
+def writer():
+    # LiteLLM's spend writer: a batch every interval, never at shutdown.
+    # FAKE_LITELLM_CHURN: every batch writes one more log, so it never settles.
+    import time
+    while True:
+        time.sleep(float(os.environ.get("FAKE_LITELLM_BATCH_SECONDS", "0.02")))
+        if os.environ.get("FAKE_LITELLM_CHURN"):
+            with lock:
+                logs.append({"id": "churn", "spend": "0", "api_key": "", "status": "success"})
+        write()
+
 server = Server(("127.0.0.1", port), Handler)
-def stop(*_):
-    with open(tables, "w") as out:
-        json.dump({"logs": logs, "spend": {t: repr(e["spend"]) for t, e in keys.items()},
-                   "durations": sorted({e["duration"] for e in keys.values()})}, out)
-    os._exit(0)
-signal.signal(signal.SIGTERM, stop)
+threading.Thread(target=writer, daemon=True).start()
+signal.signal(signal.SIGTERM, lambda *_: os._exit(int(os.environ.get("FAKE_LITELLM_EXIT", "0"))))
 server.serve_forever()
 """
 
 
 class FakeDatabase:
-    """LiteLLMDatabase's interface over the fake LiteLLM's tables file."""
+    """LiteLLMDatabase's interface over the fake LiteLLM's tables file,
+    which its spend writer rewrites every batch."""
 
     def __init__(self, tables):
         self.tables, self.created, self.dropped = tables, False, False
@@ -778,17 +796,27 @@ class FakeDatabase:
     def key_spend(self, token):
         return self.read()["spend"].get(token, "0")
 
+    def written(self, tokens):
+        try:
+            tables = self.read()
+        except (OSError, ValueError):
+            return None
+        return len(tables["logs"]), tuple(tables["spend"].get(t, "0") for t in tokens)
+
     def drop(self):
         self.dropped = True
 
 
 class LiteLLMPiecesTest(unittest.TestCase):
-    def test_a_float_spend_reads_to_the_nearest_micro_dollar_through_its_text(self):
+    def test_a_float_spend_reads_in_micro_dollars_rounded_up_past_its_noise(self):
         self.assertEqual(usd_text_micros("0.0013499999999999999"), 1350)
         self.assertEqual(usd_text_micros(repr(0.1 + 0.2)), 300000)
+        self.assertEqual(usd_text_micros("0.0013504"), 1351)
+        self.assertEqual(usd_text_micros("0.0013500000001"), 1350)
+        self.assertEqual(usd_text_micros("0.0013500011"), 1351)
         self.assertEqual(usd_text_micros("0"), 0)
-        self.assertIsNone(usd_text_micros("NaN-ish"))
-        self.assertIsNone(usd_text_micros(None))
+        for bad in ("NaN-ish", None, "Infinity", "-0.5"):
+            self.assertIsNone(usd_text_micros(bad), bad)
 
     def test_a_key_is_found_under_its_sha256_as_litellm_hashes_it(self):
         self.assertEqual(key_token("sk-abc"),
@@ -835,6 +863,22 @@ class LiteLLMPiecesTest(unittest.TestCase):
         self.assertIn('FROM "LiteLLM_VerificationToken" WHERE token = :\'token\'',
                       LiteLLMDatabase.KEY_SPEND)
 
+    def test_a_password_left_to_pgpassword_goes_into_litellms_url_only(self):
+        saved = os.environ.get("PGPASSWORD")
+        os.environ["PGPASSWORD"] = "p@ss word"
+        try:
+            pg = audit.Postgres("postgres://garmr@127.0.0.1:5432/garmr?sslmode=disable")
+        finally:
+            if saved is None:
+                del os.environ["PGPASSWORD"]
+            else:
+                os.environ["PGPASSWORD"] = saved
+        database = LiteLLMDatabase(pg, "x")
+        self.assertEqual(database.url(), "postgres://garmr:p%40ss%20word@127.0.0.1:5432/"
+                         f"{database.name}?sslmode=disable")
+        with_password = LiteLLMDatabase(audit.Postgres("postgres://u:pw@h/db"), "x")
+        self.assertEqual(with_password.url(), f"postgres://u:pw@h/{with_password.name}")
+
     def test_the_database_is_named_per_label_and_process_with_no_hyphen(self):
         class Fake:
             admin_database = "postgres"
@@ -844,7 +888,7 @@ class LiteLLMPiecesTest(unittest.TestCase):
 
 
 @contextlib.contextmanager
-def litellm_registered(work):
+def litellm_registered(work, **environment):
     """`litellm` in TARGETS, built on the fake LiteLLM and FakeDatabase,
     with no flush wait (the fake writes its tables when stopped)."""
     binary = Path(work) / "litellm"
@@ -856,9 +900,11 @@ def litellm_registered(work):
         def make(stub, target_work, strategy, label):
             tables = Path(target_work) / "tables.json"
             target = LiteLLMTarget(binary, FakeDatabase(tables), stub.url, Path(target_work),
-                                   strategy, label, flush_wait=0, environment={
+                                   strategy, label, flush_wait=0, settled=0.2,
+                                   deadline=5, environment={
                                        "FAKE_LITELLM_TABLES": str(tables),
-                                       "FAKE_LITELLM_TRUTH": str(stub.truth)})
+                                       "FAKE_LITELLM_TRUTH": str(stub.truth),
+                                       **environment})
             made.append(target)
             return target
         return make, {"litellm": LITELLM_VERSION}
@@ -937,6 +983,36 @@ class LiteLLMEndToEndTest(unittest.TestCase):
             (self.out / "work-litellm-cache-heavy-strict" / "tables.json").read_text())
         self.assertEqual(tables["durations"], ["1d"])
         self.assertTrue(all(t.database.created and t.database.dropped for t in self.made))
+
+
+class LiteLLMStopTest(unittest.TestCase):
+    """stop() never reads a partial ledger: a LiteLLM gone early, or a spend
+    writer that never settles, fails the run."""
+
+    def run_litellm(self, **environment):
+        with tempfile.TemporaryDirectory() as temp:
+            out = Path(temp) / "out"
+            argv = ["run", "--targets", "litellm", "--out", str(out), "--scenarios",
+                    "cache-heavy", "--strategies", "loose", "--formats", "chat", "--burst", "4",
+                    "--steady", "2", "--concurrency", "2", "--members", "1"]
+            errors = io.StringIO()
+            with litellm_registered(temp, **environment) as made, \
+                    contextlib.redirect_stderr(errors):
+                status = audit.main(argv)
+            orphans = [t for t in made if t.process is not None]
+            return status, errors.getvalue(), orphans
+
+    def test_a_litellm_that_exited_early_fails_the_run(self):
+        status, errors, orphans = self.run_litellm(FAKE_LITELLM_DIE_AFTER_FIRST="1")
+        self.assertEqual(status, 1)
+        self.assertIn("LiteLLM exited", errors)
+        self.assertEqual(orphans, [])
+
+    def test_a_spend_writer_that_never_settles_fails_the_run(self):
+        status, errors, _ = self.run_litellm(FAKE_LITELLM_BATCH_SECONDS="0.02",
+                                             FAKE_LITELLM_CHURN="1")
+        self.assertEqual(status, 1)
+        self.assertIn("still being written after 5 s", errors)
 
 
 if __name__ == "__main__":

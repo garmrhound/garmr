@@ -34,12 +34,18 @@ A key over its budget "is refused, by default with HTTP 422
 `budget_exceeded`" (https://docs.litellm.ai/docs/proxy/budgets), so 422 is
 its refusal status. "Budgets need a database (`DATABASE_URL`), because
 LiteLLM reads spend from it" (same page): LiteLLM reaches it through
-Prisma, whose engines download from binaries.prisma.sh on first start, so
-a run needs that host (Engineering's sandbox refuses it: the first real
+Prisma, and on first start (litellm_proxy_extras/prisma_toolchain.py)
+installs a private Node runtime, npm-installs the Prisma CLI and
+downloads Prisma's engines from binaries.prisma.sh. Those downloads are
+not covered by the hash-pinned requirements file, and a run needs those
+hosts (Engineering's sandbox refuses binaries.prisma.sh: the first real
 run is on a runner, step B). Spend is written in batches every
 `proxy_batch_write_at` seconds (10 by default, plus up to 5 of jitter, in
-litellm/constants.py and litellm/proxy/proxy_server.py at 1.113.4), so
-`stop` waits twice that before stopping it.
+litellm/constants.py and litellm/proxy/proxy_server.py at 1.113.4) and
+not flushed at shutdown, so `stop` waits until what LiteLLM has written
+stays the same for a whole interval, and fails the run past a deadline.
+LiteLLM's float spend is read in whole micro-dollars rounded up, as
+Garmr's ledger keeps money (`usd_text_micros`).
 
 audit.py imports it (see the note there on sys.path).
 """
@@ -54,6 +60,7 @@ import signal
 import subprocess
 import time
 import tomllib
+import urllib.parse
 from datetime import datetime, timezone
 from decimal import Decimal, InvalidOperation
 from fractions import Fraction
@@ -192,6 +199,14 @@ FLUSH_WAIT_SECONDS = 2 * (BATCH_WRITE_SECONDS + BATCH_WRITE_JITTER_SECONDS)
 # Its first start creates its schema through Prisma, which takes a while.
 LITELLM_STARTUP_SECONDS = 300
 MICROS_PER_USD = 1_000_000
+NANOS_PER_MICRO = 1_000
+# The spend writer is done when what it has written stays the same for a
+# whole batch interval, read after FLUSH_WAIT_SECONDS at least; past
+# FLUSH_DEADLINE_SECONDS the run fails rather than read a partial ledger
+# (LiteLLM's shutdown doesn't flush spend, and a failed write is retried
+# with up to 30 s of backoff: SPEND_LOG_QUEUE_MAX_BACKOFF_SECONDS).
+SETTLED_SECONDS = BATCH_WRITE_SECONDS + BATCH_WRITE_JITTER_SECONDS
+FLUSH_DEADLINE_SECONDS = 300
 # The stub's answer IDs, as LiteLLM keeps them in a spend log's request_id
 # (litellm/proxy/spend_tracking/spend_tracking_utils.py, get_spend_logs_id:
 # the response's own `id` first).
@@ -212,13 +227,21 @@ def litellm_config(stub_url, mode_settings):
 
 
 def usd_text_micros(text):
-    """A spend LiteLLM stored as a float, read through its decimal text,
-    to the nearest micro-dollar. None for anything else."""
+    """A spend LiteLLM stored as a float, read through its decimal text, in
+    whole micro-dollars the way Garmr's ledger keeps money: rounded up
+    (Garmr's `ceil_div`), after the float's noise below a nano-dollar is
+    rounded away, so a cost the float holds exactly is never pushed up a
+    micro-dollar by its last bit. The stub's truth can be a fraction of a
+    micro-dollar, and neither gateway is then counted below it for
+    rounding. None for anything that isn't a finite, non-negative amount."""
     try:
         value = Fraction(Decimal(str(text)))
-    except (InvalidOperation, ValueError, TypeError):
+    except (InvalidOperation, ValueError, TypeError, OverflowError):
         return None
-    return round(value * MICROS_PER_USD)
+    if value < 0:
+        return None
+    nanos = round(value * MICROS_PER_USD * NANOS_PER_MICRO)
+    return -(-nanos // NANOS_PER_MICRO)
 
 
 def key_token(key):
@@ -270,8 +293,22 @@ class LiteLLMDatabase:
         self.created = True
 
     def url(self):
-        """For LiteLLM's environment only: Prisma needs the password in it."""
-        return self.postgres.gateway_url(self.name)
+        """For LiteLLM's environment only. Prisma reads no PGPASSWORD, so a
+        password the audit's URL leaves to PGPASSWORD goes into this one."""
+        url = self.postgres.gateway_url(self.name)
+        if self.postgres.url_has_password or not self.postgres.password:
+            return url
+        parts = urllib.parse.urlsplit(url)
+        password = urllib.parse.quote(self.postgres.password, safe="")
+        host = parts.netloc.rpartition("@")[2]
+        user = parts.netloc.rpartition("@")[0]
+        return urllib.parse.urlunsplit(parts._replace(netloc=f"{user}:{password}@{host}"))
+
+    def written(self, tokens):
+        """What LiteLLM's spend writer has written so far: the spend log
+        count and each key's spend."""
+        logs = self.postgres.run(self.name, 'SELECT count(*) FROM "LiteLLM_SpendLogs"')
+        return logs, tuple(self.key_spend(token) for token in tokens)
 
     def spend_logs(self):
         return self.postgres.json(self.name, self.SPEND_LOGS)
@@ -293,10 +330,13 @@ class LiteLLMTarget(Target):
     strategy names (MODES)."""
 
     def __init__(self, binary, database, stub_url, work, strategy, label,
-                 flush_wait=FLUSH_WAIT_SECONDS, environment=None):
-        """`flush_wait` and `environment` (added to LiteLLM's, which is
-        otherwise only PATH, HOME, its database URL and master key) are
-        for the harness's tests."""
+                 flush_wait=FLUSH_WAIT_SECONDS, settled=SETTLED_SECONDS,
+                 deadline=FLUSH_DEADLINE_SECONDS, environment=None):
+        """`flush_wait`, `settled`, `deadline` and `environment` (added to
+        LiteLLM's, which is otherwise only PATH, HOME, its database URL,
+        master key and the local cost map switch) are for the harness's
+        tests."""
+        self.settled, self.deadline = settled, deadline
         self.binary, self.database, self.stub_url = binary, database, stub_url
         self.extra_environment = dict(environment or {})
         self.work, self.strategy, self.flush_wait = work, strategy, flush_wait
@@ -323,6 +363,10 @@ class LiteLLMTarget(Target):
             "HOME": os.environ.get("HOME", str(self.work)),
             "DATABASE_URL": self.database.url(),
             "LITELLM_MASTER_KEY": self.master_key,
+            # The cost map shipped in the pinned package, not one fetched
+            # from GitHub at start (litellm/litellm_core_utils/
+            # get_model_cost_map.py); the audit's prices are in the config.
+            "LITELLM_LOCAL_MODEL_COST_MAP": "True",
             **self.extra_environment,
         }
         command = [str(self.binary), "--config", str(config), "--host", "127.0.0.1",
@@ -330,7 +374,7 @@ class LiteLLMTarget(Target):
         with open(self.log, "wb") as log:
             self.process = subprocess.Popen(
                 command, env=environment, stdin=subprocess.DEVNULL,
-                stdout=log, stderr=subprocess.STDOUT,
+                stdout=log, stderr=subprocess.STDOUT, start_new_session=True,
             )
         if not self.healthy():
             raise AuditError(f"LiteLLM did not start; {self.log} ends:\n{log_tail(self.log)}")
@@ -374,18 +418,58 @@ class LiteLLMTarget(Target):
         return HttpClient("127.0.0.1", self.port, LITELLM_REFUSAL_STATUSES)
 
     def stop(self):
-        """Waits out LiteLLM's spend writer, then SIGTERM."""
+        """Waits until LiteLLM's spend writer has written everything (its
+        shutdown doesn't flush spend), then SIGTERM to its process group.
+        LiteLLM gone before then is a failed run, never a partial read."""
         if self.process is None:
             return
-        if self.process.poll() is None:
-            time.sleep(self.flush_wait)
-            self.process.send_signal(signal.SIGTERM)
+        if self.process.poll() is not None:
+            status, self.process = self.process.returncode, None
+            raise AuditError(f"LiteLLM exited early ({status}); {self.log} ends:\n"
+                             f"{log_tail(self.log)}")
+        self.wait_for_spend_writer()
+        self.signal_group(signal.SIGTERM)
         try:
             self.process.wait(timeout=SHUTDOWN_SECONDS)
         except subprocess.TimeoutExpired:
-            self.process.kill()
-            self.process.wait()
+            self.kill()
         self.process = None
+
+    def wait_for_spend_writer(self):
+        tokens = [key_token(member.key) for member in self.members]
+        time.sleep(self.flush_wait)
+        start = time.monotonic()
+        before = self.database.written(tokens)
+        while True:
+            time.sleep(self.settled)
+            now = self.database.written(tokens)
+            if now == before:
+                return
+            if time.monotonic() - start > self.deadline:
+                raise AuditError(f"LiteLLM's spend was still being written after "
+                                 f"{self.deadline} s; {self.log} ends:\n{log_tail(self.log)}")
+            if self.process.poll() is not None:
+                raise AuditError(f"LiteLLM exited while writing spend; {self.log} ends:\n"
+                                 f"{log_tail(self.log)}")
+            before = now
+
+    def signal_group(self, signum):
+        """LiteLLM runs in a session of its own (its Prisma engine is a
+        child; Prisma's CLI runs in groups of their own, inside it)."""
+        try:
+            os.killpg(self.process.pid, signum)
+        except ProcessLookupError:
+            pass
+
+    def kill(self):
+        """SIGKILL to everything in LiteLLM's session, then reap it."""
+        for pid in session_members(self.process.pid):
+            try:
+                os.kill(pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+        self.signal_group(signal.SIGKILL)
+        self.process.wait()
 
     def recorded(self):
         return recorded_from_rows(self.database.spend_logs(), self.members)
@@ -398,7 +482,19 @@ class LiteLLMTarget(Target):
 
     def close(self):
         if self.process is not None:
-            self.process.kill()
-            self.process.wait()
+            self.kill()
             self.process = None
         self.database.drop()
+
+
+def session_members(session):
+    """The processes in a session (Linux's /proc; none elsewhere)."""
+    found = []
+    for stat in Path("/proc").glob("[0-9]*/stat"):
+        try:
+            fields = stat.read_text().rpartition(")")[2].split()
+        except OSError:
+            continue
+        if len(fields) > 3 and fields[3] == str(session):
+            found.append(int(stat.parent.name))
+    return found
