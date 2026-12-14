@@ -616,14 +616,17 @@ async fn reap_window(
     .bind(HOLD_EXPIRED)
     .fetch_all(&mut *tx)
     .await?;
+    // The default build copies `tool_calls` too: migration 0010 gave every
+    // build the column, and in a fleet of both builds on one Postgres a
+    // default gateway may reap an `mcp` gateway's tool-call hold.
     #[cfg(not(feature = "mcp"))]
     let reaped = sqlx::query_as::<_, Reaped>(
         "INSERT INTO ledger_entries (request_id, kind, started_at, org_id, team_id,
-             membership_id, key_id, amount_micros, tokens, requested_model, catalog_version,
-             override_version, provider, enforcement, flags, outcome)
+             membership_id, key_id, amount_micros, tokens, tool_calls, requested_model,
+             catalog_version, override_version, provider, enforcement, flags, outcome)
          SELECT r.request_id, 'settle', r.started_at, r.org_id, r.team_id, r.membership_id,
-                r.key_id, r.amount_micros, r.tokens, r.requested_model, r.catalog_version,
-                r.override_version, r.provider, r.enforcement,
+                r.key_id, r.amount_micros, r.tokens, r.tool_calls, r.requested_model,
+                r.catalog_version, r.override_version, r.provider, r.enforcement,
                 array_append(array_remove(r.flags, $3::text), $3::text), $3
          FROM ledger_entries r
          WHERE r.kind = 'reserve' AND r.enforcement = 'strict' AND r.at >= $1 AND r.at < $2
