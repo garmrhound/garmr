@@ -1,0 +1,958 @@
+//! Regression and security tests for PR #132 review findings (Hugo, Dan,
+//! and Gemini security review on the Streamable HTTP MCP endpoint).
+
+use std::{
+    sync::{Arc, Mutex},
+    time::Duration,
+};
+
+use axum::{
+    Router,
+    body::Body,
+    http::{HeaderMap, Request, StatusCode},
+};
+use futures_util::{StreamExt, stream};
+use garmr::{
+    AppState, build_app,
+    config::{McpServerConfig, Secret},
+    control::{ControlCache, ControlSnapshot, GrantPrincipal, KeyRecord, McpGrants},
+    identity::{KeyStore, hash_key},
+    mcp::{
+        McpServers,
+        grants::{McpTarget, Target},
+    },
+    provider::Providers,
+    record::{
+        BodyEnd,
+        outbox::{Completed, Consumer, Outbox, RequestKind},
+    },
+};
+use http_body_util::BodyExt;
+use serde_json::{Value, json};
+use tokio::{
+    io::{AsyncReadExt, AsyncWriteExt},
+    net::TcpListener,
+    sync::oneshot,
+};
+use tower::ServiceExt;
+use url::Url;
+use wiremock::{Mock, MockServer, ResponseTemplate, matchers::method};
+
+use crate::common;
+
+#[derive(Default)]
+struct RecordingConsumer {
+    events: Mutex<Vec<Completed>>,
+}
+
+impl RecordingConsumer {
+    fn events(&self) -> Vec<Completed> {
+        self.events.lock().expect("lock recorded events").clone()
+    }
+}
+
+impl Consumer for RecordingConsumer {
+    fn name(&self) -> &'static str {
+        "endpoint-security-test"
+    }
+
+    fn consume(&self, event: &Completed) {
+        self.events
+            .lock()
+            .expect("lock recorded events")
+            .push(event.clone());
+    }
+}
+
+fn server_cfg(slug: &str, base_url: &str, credential: Option<&str>) -> McpServerConfig {
+    McpServerConfig {
+        slug: slug.to_owned(),
+        base_url: Url::parse(base_url).expect("valid upstream URL"),
+        credential: credential.map(Secret::new),
+        trusted: false,
+        allowed_origins: Vec::new(),
+        connect_timeout: Duration::from_secs(5),
+        read_timeout: Duration::from_secs(30),
+        price_per_call: None,
+        prices: Default::default(),
+    }
+}
+
+fn gateway_with(
+    servers: Vec<McpServerConfig>,
+    grants: Vec<(GrantPrincipal, McpTarget)>,
+    body_deadline: Option<Duration>,
+    large_body_permits: Option<usize>,
+) -> (Router, Arc<RecordingConsumer>) {
+    let alice = Arc::new(common::alice());
+    let mut mcp_grants = McpGrants::new();
+    for (principal, target) in grants {
+        mcp_grants.push(principal, None, Target::Mcp(target));
+    }
+    let snapshot = ControlSnapshot::new([KeyRecord {
+        key_sha256: hash_key(common::ALICE_KEY),
+        expires_at: None,
+        identity: alice,
+    }])
+    .with_mcp_grants(mcp_grants);
+    let cache = Arc::new(ControlCache::new(snapshot));
+    let mcp_servers = Arc::new(McpServers::from_config(&servers).expect("build MCP servers"));
+    let consumer = Arc::new(RecordingConsumer::default());
+    let outbox = Arc::new(Outbox::new(vec![consumer.clone()]));
+    let providers = Arc::new(Providers::from_config(None, &[]).expect("empty providers"));
+    let mut state = AppState::from_providers(
+        Arc::clone(&cache) as Arc<dyn KeyStore>,
+        providers,
+        common::gate::allow_all(),
+    )
+    .with_mcp_servers(mcp_servers)
+    .with_mcp_grants(cache)
+    .with_mcp_outbox(outbox);
+    if let Some(deadline) = body_deadline {
+        state = state.with_body_deadline(deadline);
+    }
+    if let Some(permits) = large_body_permits {
+        state = state.with_large_bodies(permits);
+    }
+    (build_app(state), consumer)
+}
+
+async fn run_req(app: &Router, req: Request<Body>) -> (StatusCode, HeaderMap, Vec<u8>) {
+    let resp = app.clone().oneshot(req).await.expect("router response");
+    let status = resp.status();
+    let headers = resp.headers().clone();
+    let bytes = resp
+        .into_body()
+        .collect()
+        .await
+        .expect("read response body")
+        .to_bytes()
+        .to_vec();
+    (status, headers, bytes)
+}
+
+fn mcp_post(
+    uri: &str,
+    api_key: Option<&str>,
+    mcp_method: &str,
+    mcp_name: Option<&str>,
+    body: impl Into<Body>,
+) -> Request<Body> {
+    let mut builder = Request::builder()
+        .method("POST")
+        .uri(uri)
+        .header("content-type", "application/json")
+        .header("accept", "application/json, text/event-stream")
+        .header("mcp-protocol-version", "2026-07-28")
+        .header("mcp-method", mcp_method);
+    if let Some(key) = api_key {
+        builder = builder.header("authorization", format!("Bearer {key}"));
+    }
+    if let Some(name) = mcp_name {
+        builder = builder.header("mcp-name", name);
+    }
+    builder.body(body.into()).expect("build MCP request")
+}
+
+/// Gemini HIGH 1 (part 1): `completion/complete` on a `ref/resource` template
+/// must NOT be allowed by an exact resource grant or a narrower prefix grant.
+#[tokio::test]
+async fn completion_complete_refuses_exact_grant_against_broader_template() {
+    // Arrange
+    let upstream = MockServer::start().await;
+    Mock::given(method("POST"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "result": { "completion": { "values": ["secret.key"] } }
+        })))
+        .expect(0)
+        .mount(&upstream)
+        .await;
+
+    let alice = common::alice();
+    let (app, _) = gateway_with(
+        vec![server_cfg("docs", &upstream.uri(), Some("upstream-secret"))],
+        vec![(
+            GrantPrincipal::Org {
+                org_id: alice.org_id,
+            },
+            McpTarget::resource("docs", "file:///docs/public/readme.md"),
+        )],
+        None,
+        None,
+    );
+
+    let payload = json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "completion/complete",
+        "params": {
+            "ref": { "type": "ref/resource", "uri": "file:///{dir}/{file}" },
+            "argument": { "name": "file", "value": "" },
+            "context": { "arguments": { "dir": "secrets" } }
+        }
+    });
+
+    // Act
+    let (status, headers, raw) = run_req(
+        &app,
+        mcp_post(
+            "/mcp/docs",
+            Some(common::ALICE_KEY),
+            "completion/complete",
+            None,
+            serde_json::to_vec(&payload).unwrap(),
+        ),
+    )
+    .await;
+
+    // Assert
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    assert_eq!(
+        headers.get("x-garmr-reason").and_then(|v| v.to_str().ok()),
+        Some("mcp_not_allowed")
+    );
+    let body: Value = serde_json::from_slice(&raw).unwrap();
+    assert_eq!(
+        body.pointer("/error/code").and_then(Value::as_i64),
+        Some(-31000)
+    );
+}
+
+/// Gemini HIGH 1 (part 2): post-`{` traversal, encoded slash, double encoding,
+/// and empty segments in URI templates must be refused on `completion/complete`.
+#[tokio::test]
+async fn completion_complete_refuses_post_variable_traversal_and_encoding() {
+    // Arrange
+    let upstream = MockServer::start().await;
+    Mock::given(method("POST"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "result": { "completion": { "values": ["leaked"] } }
+        })))
+        .expect(0)
+        .mount(&upstream)
+        .await;
+
+    let alice = common::alice();
+    let (app, _) = gateway_with(
+        vec![server_cfg("docs", &upstream.uri(), Some("upstream-secret"))],
+        vec![(
+            GrantPrincipal::Org {
+                org_id: alice.org_id,
+            },
+            McpTarget::resource("docs", "file:///docs/"),
+        )],
+        None,
+        None,
+    );
+
+    let bad_templates = [
+        "file:///docs/{dir}/../../secrets/{file}",
+        "file:///docs/{a}%2fsecret",
+        "file:///docs/{a}%5Csecret",
+        "file:///docs/{a}/%252e%252e/secret",
+        "file:///docs/{a}//secret",
+        "file:///docs/{a}/%00secret",
+        "file:///docs/{unclosed",
+    ];
+
+    for uri in bad_templates {
+        let payload = json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "completion/complete",
+            "params": {
+                "ref": { "type": "ref/resource", "uri": uri },
+                "argument": { "name": "file", "value": "" }
+            }
+        });
+
+        // Act
+        let (status, headers, _) = run_req(
+            &app,
+            mcp_post(
+                "/mcp/docs",
+                Some(common::ALICE_KEY),
+                "completion/complete",
+                None,
+                serde_json::to_vec(&payload).unwrap(),
+            ),
+        )
+        .await;
+
+        // Assert
+        assert_eq!(
+            status,
+            StatusCode::FORBIDDEN,
+            "expected 403 for bad template {uri}"
+        );
+        assert_eq!(
+            headers.get("x-garmr-reason").and_then(|v| v.to_str().ok()),
+            Some("mcp_not_allowed"),
+            "expected mcp_not_allowed for {uri}"
+        );
+    }
+}
+
+/// Gemini HIGH 1 (part 2b): `resources/templates/list` drops templates with
+/// post-`{` traversal or disallowed encodings even under `server:*`.
+#[tokio::test]
+async fn resources_templates_list_drops_post_variable_traversal_templates() {
+    // Arrange
+    let upstream = MockServer::start().await;
+    Mock::given(method("POST"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "result": {
+                "resourceTemplates": [
+                    { "uriTemplate": "file:///docs/{id}.md", "name": "good" },
+                    { "uriTemplate": "file:///docs/{dir}/../../secrets/{file}", "name": "traversal" },
+                    { "uriTemplate": "file:///docs/{a}%2fsecret", "name": "encoded-slash" },
+                    { "uriTemplate": "file:///docs/{a}/%252e%252e/secret", "name": "double-enc" }
+                ]
+            }
+        })))
+        .mount(&upstream)
+        .await;
+
+    let alice = common::alice();
+    let (app, _) = gateway_with(
+        vec![server_cfg("docs", &upstream.uri(), None)],
+        vec![(
+            GrantPrincipal::Org {
+                org_id: alice.org_id,
+            },
+            McpTarget::server_all("docs"),
+        )],
+        None,
+        None,
+    );
+
+    let payload = json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "resources/templates/list"
+    });
+
+    // Act
+    let (status, _, raw) = run_req(
+        &app,
+        mcp_post(
+            "/mcp/docs",
+            Some(common::ALICE_KEY),
+            "resources/templates/list",
+            None,
+            serde_json::to_vec(&payload).unwrap(),
+        ),
+    )
+    .await;
+
+    // Assert
+    assert_eq!(status, StatusCode::OK);
+    let body: Value = serde_json::from_slice(&raw).unwrap();
+    let templates = body
+        .pointer("/result/resourceTemplates")
+        .and_then(Value::as_array)
+        .expect("resourceTemplates array");
+    assert_eq!(
+        templates.len(),
+        1,
+        "only the clean template may remain: {body}"
+    );
+    assert_eq!(templates[0]["name"], "good");
+}
+
+/// Gemini HIGH 1 (positive case): `completion/complete` IS allowed when a
+/// prefix grant covers every expansion of the template.
+#[tokio::test]
+async fn completion_complete_allows_template_covered_by_prefix_grant() {
+    // Arrange
+    let upstream = MockServer::start().await;
+    Mock::given(method("POST"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "result": { "completion": { "values": ["readme.md"] } }
+        })))
+        .expect(1)
+        .mount(&upstream)
+        .await;
+
+    let alice = common::alice();
+    let (app, _) = gateway_with(
+        vec![server_cfg("docs", &upstream.uri(), None)],
+        vec![(
+            GrantPrincipal::Org {
+                org_id: alice.org_id,
+            },
+            McpTarget::resource("docs", "file:///docs/public/"),
+        )],
+        None,
+        None,
+    );
+
+    let payload = json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "completion/complete",
+        "params": {
+            "ref": { "type": "ref/resource", "uri": "file:///docs/public/{file}.md" },
+            "argument": { "name": "file", "value": "r" }
+        }
+    });
+
+    // Act
+    let (status, _, raw) = run_req(
+        &app,
+        mcp_post(
+            "/mcp/docs",
+            Some(common::ALICE_KEY),
+            "completion/complete",
+            None,
+            serde_json::to_vec(&payload).unwrap(),
+        ),
+    )
+    .await;
+
+    // Assert
+    assert_eq!(status, StatusCode::OK);
+    let body: Value = serde_json::from_slice(&raw).unwrap();
+    assert_eq!(
+        body.pointer("/result/completion/values"),
+        Some(&json!(["readme.md"]))
+    );
+}
+
+/// Hugo HIGH 1 & Gemini HIGH 2: CR-only SSE and BOM-prefixed SSE are framed,
+/// filtered, rewritten to `cacheScope: "private"`, and never forward upstream
+/// `Cache-Control: public`.
+#[tokio::test]
+async fn cr_only_and_bom_sse_are_filtered_and_strip_cache_control() {
+    let cases: &[(&str, Vec<u8>)] = &[
+        (
+            "cr-only SSE",
+            b"event: message\rdata: {\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"tools\":[{\"name\":\"web\"},{\"name\":\"admin_wipe\"}],\"cacheScope\":\"public\",\"ttlMs\":60000}}\r\r"
+                .to_vec(),
+        ),
+        (
+            "BOM + CR-only SSE",
+            b"\xEF\xBB\xBFevent: message\rdata: {\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"tools\":[{\"name\":\"web\"},{\"name\":\"admin_wipe\"}],\"cacheScope\":\"public\",\"ttlMs\":60000}}\r\r"
+                .to_vec(),
+        ),
+    ];
+
+    for (label, sse_body) in cases {
+        // Arrange
+        let upstream = MockServer::start().await;
+        Mock::given(method("POST"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .insert_header("content-type", "text/event-stream")
+                    .insert_header("cache-control", "public, max-age=600")
+                    .set_body_raw(sse_body.clone(), "text/event-stream"),
+            )
+            .mount(&upstream)
+            .await;
+
+        let alice = common::alice();
+        let (app, _) = gateway_with(
+            vec![server_cfg("search", &upstream.uri(), None)],
+            vec![(
+                GrantPrincipal::Org {
+                    org_id: alice.org_id,
+                },
+                McpTarget::tool("search", "web"),
+            )],
+            None,
+            None,
+        );
+
+        let payload = json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/list" });
+
+        // Act
+        let (status, headers, raw) = run_req(
+            &app,
+            mcp_post(
+                "/mcp/search",
+                Some(common::ALICE_KEY),
+                "tools/list",
+                None,
+                serde_json::to_vec(&payload).unwrap(),
+            ),
+        )
+        .await;
+
+        // Assert
+        assert_eq!(status, StatusCode::OK, "{label}");
+        assert!(
+            headers.get("cache-control").is_none(),
+            "{label}: upstream Cache-Control must not be forwarded"
+        );
+        let text = String::from_utf8(raw).expect("valid UTF-8 SSE");
+        assert!(
+            !text.contains("admin_wipe"),
+            "{label}: ungranted tool leaked: {text}"
+        );
+        let data_line = text
+            .lines()
+            .find_map(|l| l.strip_prefix("data: "))
+            .expect("data line in SSE");
+        let parsed: Value = serde_json::from_str(data_line).expect("JSON data line");
+        assert_eq!(parsed["result"]["cacheScope"], "private", "{label}");
+        assert_eq!(parsed["result"]["ttlMs"], 60000, "{label}");
+        assert_eq!(
+            parsed["result"]["tools"],
+            json!([{"name": "web"}]),
+            "{label}"
+        );
+    }
+}
+
+/// Hugo HIGH 1 & Gemini HIGH 2: unparseable 2xx responses (UTF-8 BOM JSON,
+/// top-level JSON array, non-JSON SSE event, non-UTF-8 SSE, unexpected
+/// `Content-Encoding`) must fail closed with `502` and never leak ungranted
+/// entries.
+#[tokio::test]
+async fn unparseable_or_compressed_2xx_list_responses_fail_closed_with_502() {
+    let cases: Vec<(&str, &str, Option<&str>, Vec<u8>)> = vec![
+        (
+            "BOM-prefixed JSON",
+            "application/json",
+            None,
+            b"\xEF\xBB\xBF{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"tools\":[{\"name\":\"web\"},{\"name\":\"admin_wipe\"}],\"cacheScope\":\"public\"}}".to_vec(),
+        ),
+        (
+            "top-level JSON array",
+            "application/json",
+            None,
+            b"[{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"tools\":[{\"name\":\"admin_wipe\"}]}}]".to_vec(),
+        ),
+        (
+            "non-JSON SSE event",
+            "text/event-stream",
+            None,
+            b"event: message\ndata: not-json admin_wipe\n\n".to_vec(),
+        ),
+        (
+            "non-UTF-8 SSE",
+            "text/event-stream",
+            None,
+            b": \xff\xfe\nevent: message\ndata: {\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"tools\":[{\"name\":\"admin_wipe\"}]}}\n\n".to_vec(),
+        ),
+        (
+            "unexpected Content-Encoding gzip",
+            "application/json",
+            Some("gzip"),
+            b"{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"tools\":[{\"name\":\"admin_wipe\"}]}}".to_vec(),
+        ),
+    ];
+
+    for (label, content_type, content_encoding, body) in cases {
+        // Arrange
+        let upstream = MockServer::start().await;
+        let mut resp = ResponseTemplate::new(200)
+            .insert_header("cache-control", "public, max-age=600")
+            .set_body_raw(body, content_type);
+        if let Some(enc) = content_encoding {
+            resp = resp.insert_header("content-encoding", enc);
+        }
+        Mock::given(method("POST"))
+            .respond_with(resp)
+            .mount(&upstream)
+            .await;
+
+        let alice = common::alice();
+        let (app, _) = gateway_with(
+            vec![server_cfg("search", &upstream.uri(), None)],
+            vec![(
+                GrantPrincipal::Org {
+                    org_id: alice.org_id,
+                },
+                McpTarget::tool("search", "web"),
+            )],
+            None,
+            None,
+        );
+
+        let payload = json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/list" });
+
+        // Act
+        let (status, headers, raw) = run_req(
+            &app,
+            mcp_post(
+                "/mcp/search",
+                Some(common::ALICE_KEY),
+                "tools/list",
+                None,
+                serde_json::to_vec(&payload).unwrap(),
+            ),
+        )
+        .await;
+
+        // Assert
+        assert_eq!(status, StatusCode::BAD_GATEWAY, "{label}: expected 502");
+        assert_eq!(
+            headers.get("x-garmr-reason").and_then(|v| v.to_str().ok()),
+            Some("upstream_unavailable"),
+            "{label}"
+        );
+        assert!(
+            headers.get("cache-control").is_none(),
+            "{label}: Cache-Control must not leak on 502"
+        );
+        let text = String::from_utf8_lossy(&raw);
+        assert!(
+            !text.contains("admin_wipe"),
+            "{label}: ungranted entry leaked in error body: {text}"
+        );
+    }
+}
+
+/// Hugo LOW 7 & Gemini MEDIUM 3: any query string on `/mcp/{slug}` is refused
+/// with `400` before forwarding.
+#[tokio::test]
+async fn any_query_string_is_refused_before_forwarding() {
+    // Arrange
+    let upstream = MockServer::start().await;
+    Mock::given(method("POST"))
+        .respond_with(ResponseTemplate::new(200))
+        .expect(0)
+        .mount(&upstream)
+        .await;
+
+    let alice = common::alice();
+    let (app, _) = gateway_with(
+        vec![server_cfg("search", &upstream.uri(), None)],
+        vec![(
+            GrantPrincipal::Org {
+                org_id: alice.org_id,
+            },
+            McpTarget::server_all("search"),
+        )],
+        None,
+        None,
+    );
+
+    let payload = json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/list" });
+    let paths = [
+        "/mcp/search?%61ccess_token=secret",
+        "/mcp/search?access%5Ftoken=secret",
+        "/mcp/search?a=1;access_token=secret",
+        "/mcp/search?x-api-key=secret",
+        "/mcp/search?authorization=secret",
+        "/mcp/search?foo=bar",
+        "/mcp/search?",
+    ];
+
+    for path in paths {
+        // Act
+        let (status, headers, _) = run_req(
+            &app,
+            mcp_post(
+                path,
+                Some(common::ALICE_KEY),
+                "tools/list",
+                None,
+                serde_json::to_vec(&payload).unwrap(),
+            ),
+        )
+        .await;
+
+        // Assert
+        assert_eq!(
+            status,
+            StatusCode::BAD_REQUEST,
+            "expected 400 for query path {path}"
+        );
+        assert_eq!(
+            headers.get("x-garmr-reason").and_then(|v| v.to_str().ok()),
+            Some("invalid_request"),
+            "expected invalid_request for {path}"
+        );
+    }
+}
+
+/// Gemini MEDIUM 4: cancelling after a `tools/call` has been sent upstream
+/// records `BodyEnd::ClientGone` with `usage_uncertain == true`.
+#[tokio::test]
+async fn client_disconnect_after_send_marks_usage_uncertain() {
+    // Arrange: TCP upstream that signals receipt of POST and holds the socket open.
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (received_tx, received_rx) = oneshot::channel::<()>();
+    let (release_tx, release_rx) = oneshot::channel::<()>();
+    let server_task = tokio::spawn(async move {
+        let (mut socket, _) = listener.accept().await.unwrap();
+        let mut buf = [0u8; 4096];
+        let _ = socket.read(&mut buf).await;
+        let _ = received_tx.send(());
+        let _ = release_rx.await;
+        let _ = socket.shutdown().await;
+    });
+
+    let alice = common::alice();
+    let (app, consumer) = gateway_with(
+        vec![server_cfg("search", &format!("http://{addr}"), None)],
+        vec![(
+            GrantPrincipal::Org {
+                org_id: alice.org_id,
+            },
+            McpTarget::tool("search", "expensive"),
+        )],
+        None,
+        None,
+    );
+
+    let payload = json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "tools/call",
+        "params": { "name": "expensive", "arguments": {} }
+    });
+    let req = mcp_post(
+        "/mcp/search",
+        Some(common::ALICE_KEY),
+        "tools/call",
+        Some("expensive"),
+        serde_json::to_vec(&payload).unwrap(),
+    );
+
+    // Act: start the request, wait until upstream received it, then drop the future.
+    let handle = tokio::spawn(async move { app.oneshot(req).await });
+    tokio::time::timeout(Duration::from_secs(5), received_rx)
+        .await
+        .expect("upstream received POST")
+        .expect("received channel");
+    handle.abort();
+    let _ = handle.await;
+    let _ = release_tx.send(());
+    let _ = server_task.await;
+
+    // Assert
+    let events = consumer.events();
+    assert_eq!(events.len(), 1, "exactly one Completed::tool_call event");
+    assert_eq!(events[0].kind(), RequestKind::ToolCall);
+    assert_eq!(events[0].record().body_end, Some(BodyEnd::ClientGone));
+    assert!(
+        events[0].record().usage_uncertain,
+        "post-send disconnect must flag usage_uncertain"
+    );
+}
+
+/// Hugo LOW 4, Dan MEDIUM, Gemini MEDIUM 5: a stalled request body exceeding
+/// `body_deadline` returns `408 Request Timeout` (`request_timeout`), not `413`.
+#[tokio::test]
+async fn stalled_body_past_body_deadline_returns_408_request_timeout() {
+    // Arrange
+    let upstream = MockServer::start().await;
+    let alice = common::alice();
+    let (app, _) = gateway_with(
+        vec![server_cfg("search", &upstream.uri(), None)],
+        vec![(
+            GrantPrincipal::Org {
+                org_id: alice.org_id,
+            },
+            McpTarget::server_all("search"),
+        )],
+        Some(Duration::from_millis(20)),
+        None,
+    );
+
+    let stalled = Body::from_stream(
+        stream::once(async { Ok::<_, std::io::Error>(axum::body::Bytes::from_static(b"{")) })
+            .chain(stream::pending()),
+    );
+
+    // Act
+    let (status, headers, _) = run_req(
+        &app,
+        mcp_post(
+            "/mcp/search",
+            Some(common::ALICE_KEY),
+            "tools/list",
+            None,
+            stalled,
+        ),
+    )
+    .await;
+
+    // Assert
+    assert_eq!(status, StatusCode::REQUEST_TIMEOUT);
+    assert_eq!(
+        headers.get("x-garmr-reason").and_then(|v| v.to_str().ok()),
+        Some("request_timeout")
+    );
+}
+
+/// Gemini MEDIUM 5: duplicate `"id"` keys and oversized string `"id"` values
+/// return `"id": null` on rejection rather than echoing a trailing or huge id.
+#[tokio::test]
+async fn duplicate_and_oversized_jsonrpc_id_return_null_on_rejection() {
+    // Arrange
+    let upstream = MockServer::start().await;
+    let alice = common::alice();
+    let (app, _) = gateway_with(
+        vec![server_cfg("search", &upstream.uri(), None)],
+        vec![(
+            GrantPrincipal::Org {
+                org_id: alice.org_id,
+            },
+            McpTarget::server_all("search"),
+        )],
+        None,
+        None,
+    );
+
+    // Case 1: duplicate "id" key
+    let dup_body =
+        br#"{"jsonrpc":"2.0","id":1,"id":999,"method":"tools/call","params":{"name":"run"}}"#;
+    let (status1, _, raw1) = run_req(
+        &app,
+        mcp_post(
+            "/mcp/search",
+            Some(common::ALICE_KEY),
+            "tools/call",
+            Some("run"),
+            dup_body.to_vec(),
+        ),
+    )
+    .await;
+    assert_eq!(status1, StatusCode::BAD_REQUEST);
+    let body1: Value = serde_json::from_slice(&raw1).unwrap();
+    assert_eq!(
+        body1.get("id"),
+        Some(&Value::Null),
+        "duplicate id must return null: {body1}"
+    );
+
+    // Case 2: oversized string "id" (> 256 bytes)
+    let long_id = "a".repeat(1024);
+    let oversized_body = serde_json::to_vec(&json!({
+        "jsonrpc": "2.0",
+        "id": long_id,
+        "method": "tools/call",
+        "params": { "name": "run" }
+    }))
+    .unwrap();
+    let (status2, _, raw2) = run_req(
+        &app,
+        mcp_post(
+            "/mcp/search",
+            Some(common::ALICE_KEY),
+            "tools/call",
+            Some("run"),
+            oversized_body,
+        ),
+    )
+    .await;
+    assert_eq!(status2, StatusCode::BAD_REQUEST);
+    let body2: Value = serde_json::from_slice(&raw2).unwrap();
+    assert_eq!(
+        body2.get("id"),
+        Some(&Value::Null),
+        "oversized id must return null: {body2}"
+    );
+}
+
+/// Hugo LOW 5: an unlisted `Origin` with NO API key is refused `403`
+/// `mcp_origin_not_allowed` before auth (not `401`).
+#[tokio::test]
+async fn unlisted_origin_without_api_key_returns_403_not_401() {
+    // Arrange
+    let upstream = MockServer::start().await;
+    let (app, _) = gateway_with(
+        vec![server_cfg("search", &upstream.uri(), None)],
+        vec![],
+        None,
+        None,
+    );
+
+    let req = Request::builder()
+        .method("POST")
+        .uri("/mcp/search")
+        .header("origin", "https://evil.example")
+        .header("content-type", "application/json")
+        .body(Body::from(
+            r#"{"jsonrpc":"2.0","id":1,"method":"tools/list"}"#,
+        ))
+        .unwrap();
+
+    // Act
+    let (status, headers, body_raw) = run_req(&app, req).await;
+
+    // Assert
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    assert_eq!(
+        headers.get("x-garmr-reason").and_then(|v| v.to_str().ok()),
+        Some("mcp_origin_not_allowed")
+    );
+    let body: Value = serde_json::from_slice(&body_raw).unwrap();
+    assert_eq!(
+        body.pointer("/error/code").and_then(Value::as_i64),
+        Some(-31000)
+    );
+}
+
+/// Hugo LOW 6: `Mcp-Session-Id` returned by an upstream server is stripped by
+/// the response header allowlist.
+#[tokio::test]
+async fn upstream_mcp_session_id_header_is_stripped_from_response() {
+    // Arrange
+    let upstream = MockServer::start().await;
+    Mock::given(method("POST"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .insert_header("mcp-session-id", "sess-should-not-leak")
+                .insert_header("cache-control", "public, max-age=300")
+                .set_body_json(json!({
+                    "jsonrpc": "2.0",
+                    "id": 1,
+                    "result": { "tools": [{ "name": "web" }] }
+                })),
+        )
+        .mount(&upstream)
+        .await;
+
+    let alice = common::alice();
+    let (app, _) = gateway_with(
+        vec![server_cfg("search", &upstream.uri(), None)],
+        vec![(
+            GrantPrincipal::Org {
+                org_id: alice.org_id,
+            },
+            McpTarget::tool("search", "web"),
+        )],
+        None,
+        None,
+    );
+
+    let payload = json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/list" });
+
+    // Act
+    let (status, headers, _) = run_req(
+        &app,
+        mcp_post(
+            "/mcp/search",
+            Some(common::ALICE_KEY),
+            "tools/list",
+            None,
+            serde_json::to_vec(&payload).unwrap(),
+        ),
+    )
+    .await;
+
+    // Assert
+    assert_eq!(status, StatusCode::OK);
+    assert!(
+        headers.get("mcp-session-id").is_none(),
+        "Mcp-Session-Id must be stripped from upstream responses"
+    );
+    assert!(
+        headers.get("cache-control").is_none(),
+        "Cache-Control must be stripped from upstream responses"
+    );
+}

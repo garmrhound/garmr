@@ -3,6 +3,7 @@
 //! Compiled only under `--features mcp` (off by default until milestone 17
 //! lands whole).
 
+mod endpoint_security;
 pub(crate) mod fixtures;
 mod scenarios;
 mod upstream;

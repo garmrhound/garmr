@@ -3,35 +3,39 @@
 //!
 //! Each declared `[[mcp_servers]]` entry is served at `/mcp/{slug}`:
 //! 1. Refuse unknown server slugs (404), unlisted `Origin` headers (403,
-//!    before anything else is read), and tokens in the URL query string (400).
+//!    before anything else is read), and any URL query string (400).
 //! 2. Authenticate the caller with a gateway key (401 with
 //!    `WWW-Authenticate: Bearer`; the client's token never leaves Garmr).
-//! 3. Validate the MCP `2026-07-28` wire contract (`mcp::wire::parse_request`).
+//! 3. Validate the MCP `2026-07-28` wire contract (`mcp::wire::parse_request`),
+//!    bounded by [`crate::proxy::LargeBodies`] for bodies over 1 MiB.
 //! 4. Evaluate the caller's allowlist grants (`mcp::grants::decide`, deny by
 //!    default; 403 `-31000` `mcp_not_allowed` with no `WWW-Authenticate`).
 //! 5. Forward to the server's fixed `base_url` with Garmr's own credential,
 //!    strict header allowlists in both directions, `Mcp-Param-*` forwarded as
-//!    one bounded family without logging, `Mcp-Session-Id` dropped, and the
-//!    request body verbatim (preserving `resources/read` URI spelling).
+//!    one bounded family without logging, `Mcp-Session-Id` and upstream
+//!    `Cache-Control` dropped, and the request body verbatim (preserving
+//!    `resources/read` URI spelling).
 //! 6. Filter list responses and rewrite `cacheScope` to `"private"` on every
-//!    forwarded answer that carries it (JSON and SSE).
+//!    forwarded 2xx answer that carries it (JSON and SSE), failing closed with
+//!    `502` when a 2xx response cannot be safely framed or parsed.
 //! 7. Emit exactly one `Completed::tool_call` event through the outbox per
 //!    authenticated request (never arguments, results, or `Mcp-Param-*` values;
 //!    no counting, holds, or dollars in slice 2).
 
 use std::{
+    net::SocketAddr,
     sync::Arc,
     time::{Duration, Instant},
 };
 
 use axum::{
     Extension,
-    body::{Body, Bytes, to_bytes},
-    extract::{Path, Request, State},
+    body::{Body, Bytes},
+    extract::{ConnectInfo, FromRequest, Path, Request, State, rejection::BytesRejection},
     http::{
         HeaderMap, HeaderName, HeaderValue, Method, StatusCode,
         header::{
-            ACCEPT, ALLOW, CACHE_CONTROL, CONTENT_TYPE, ORIGIN, RETRY_AFTER, WWW_AUTHENTICATE,
+            ACCEPT, ALLOW, CONTENT_ENCODING, CONTENT_TYPE, ORIGIN, RETRY_AFTER, WWW_AUTHENTICATE,
         },
     },
     response::{IntoResponse, Response},
@@ -39,7 +43,7 @@ use axum::{
 use serde_json::{Map, Value};
 
 use crate::{
-    AppState, auth,
+    AppState, auth, body_deadline,
     error::{GatewayError, REASON_HEADER, ReasonCode},
     identity::Identity,
     mcp::{
@@ -50,11 +54,11 @@ use crate::{
         wire::{
             HEADER_MCP_METHOD, HEADER_MCP_NAME, HEADER_PROTOCOL_VERSION, JSONRPC_GARMR_REFUSED,
             JSONRPC_INVALID_REQUEST, JsonRpcId, MCP_PARAM_HEADER_PREFIX, McpMethod,
-            McpRequestFacts, McpTarget, SUPPORTED_PROTOCOL_VERSION, WireRejection, parse_request,
+            McpRequestFacts, McpTarget, SUPPORTED_PROTOCOL_VERSION, WireRejection,
+            extract_jsonrpc_id, parse_request,
         },
     },
     model_name,
-    proxy::MAX_REQUEST_BODY_BYTES,
     record::{
         BodyEnd, UsageRecord,
         outbox::{Completed, Outbox},
@@ -69,21 +73,17 @@ const DEFAULT_ACCEPT: HeaderValue = HeaderValue::from_static("application/json, 
 const JSON_CONTENT_TYPE: HeaderValue = HeaderValue::from_static("application/json");
 const PROTOCOL_VERSION_VALUE: HeaderValue = HeaderValue::from_static(SUPPORTED_PROTOCOL_VERSION);
 const WWW_AUTH_BEARER: HeaderValue = HeaderValue::from_static("Bearer");
+const RETRY_AFTER_ONE: HeaderValue = HeaderValue::from_static("1");
 
 /// Maximum upstream MCP response body buffered for filtering/rewriting (16 MiB).
 const MAX_RESPONSE_BODY_BYTES: usize = 16 * 1024 * 1024;
-
-/// Query parameter names forbidden because MCP prohibits tokens in the URL
-/// query string (ADR 0009 section 2).
-const FORBIDDEN_QUERY_TOKEN_KEYS: &[&str] =
-    &["access_token", "token", "api_key", "apikey", "bearer"];
 
 /// Handles any HTTP request to `/mcp/{slug}`.
 pub async fn handle(
     State(state): State<AppState>,
     Path(slug): Path<String>,
     Extension(request_id): Extension<RequestId>,
-    request: Request,
+    mut request: Request,
 ) -> Response {
     let Some(server) = state.mcp_servers.get(&slug).cloned() else {
         return GatewayError::NotFound.into_response();
@@ -101,19 +101,22 @@ pub async fn handle(
             None,
             None,
             None,
+            None,
         );
     }
 
-    // 2. Refuse any token in the URL query string before auth or body read
-    // (ADR 0009 section 2).
-    if has_query_token(request.uri().query()) {
+    // 2. Refuse any URL query string before auth or body read (ADR 0009
+    // section 2: `/mcp/{slug}` takes no query parameters, and tokens must
+    // never be sent in the query string).
+    if request.uri().query().is_some() {
         return jsonrpc_error_response(
             StatusCode::BAD_REQUEST,
             JSONRPC_INVALID_REQUEST,
-            "access tokens must not be sent in the query string",
+            "query parameters are not allowed on MCP endpoints",
             ReasonCode::InvalidRequest,
             &request_id,
             Value::Null,
+            None,
             None,
             None,
             None,
@@ -123,8 +126,16 @@ pub async fn handle(
     // 3. Authenticate the caller (gateway key; never passed upstream).
     let identity = match auth::authenticate(&state, request.headers()).await {
         Ok(identity) => identity,
-        Err(error) => return auth_error_response(error, &request_id),
+        Err(error) => {
+            let peer = request
+                .extensions()
+                .get::<ConnectInfo<SocketAddr>>()
+                .map(|ConnectInfo(addr)| addr.ip());
+            auth::log_unauthenticated_rejection(peer, &error);
+            return auth_error_response(error, &request_id);
+        }
     };
+    auth::mark_credentials_sensitive(request.headers_mut());
 
     // Once authenticated, every exit path writes exactly one `Completed::tool_call`
     // event through the outbox (guard with `Drop` fallback).
@@ -151,21 +162,29 @@ pub async fn handle(
             Some("POST"),
             None,
             None,
+            None,
         );
     }
 
-    // 5. Read the bounded request body.
-    let body_bytes = match to_bytes(body, MAX_REQUEST_BODY_BYTES).await {
+    // 5. Read the bounded request body via `Bytes::from_request`, which
+    // enforces the router's `DefaultBodyLimit` (32 MiB) and distinguishes
+    // body-deadline timeout (408) from length limit (413) and mid-body I/O
+    // errors (400), matching `proxy::body_rejection`.
+    let method = parts.method.clone();
+    let client_headers = parts.headers.clone();
+    let body_bytes = match Bytes::from_request(Request::from_parts(parts, body), &state).await {
         Ok(bytes) => bytes,
-        Err(_) => {
-            recorder.finish(StatusCode::PAYLOAD_TOO_LARGE, None, false, None, false);
+        Err(rejection) => {
+            let (status, reason, message) = classify_body_rejection(&rejection);
+            recorder.finish(status, None, false, None, false);
             return jsonrpc_error_response(
-                StatusCode::PAYLOAD_TOO_LARGE,
+                status,
                 JSONRPC_INVALID_REQUEST,
-                "request body exceeds the gateway limit",
-                ReasonCode::RequestTooLarge,
+                message,
+                reason,
                 &request_id,
                 Value::Null,
+                None,
                 None,
                 None,
                 None,
@@ -173,18 +192,31 @@ pub async fn handle(
         }
     };
 
-    // 6. Validate the MCP 2026-07-28 wire contract.
-    let facts = match parse_request(
-        &parts.method,
-        &parts.headers,
-        &body_bytes,
-        server.allowed_origins(),
-    ) {
-        Ok(facts) => facts,
-        Err(rejection) => {
+    // 6. Validate the MCP 2026-07-28 wire contract, gated by `LargeBodies`
+    // when the request body exceeds `INLINE_PARSE_MAX_BYTES`.
+    let parse_method = method.clone();
+    let parse_headers = client_headers.clone();
+    let parse_body = body_bytes.clone();
+    let parse_origins = server.allowed_origins().to_vec();
+    let parse_outcome = state
+        .large_bodies
+        .run(body_bytes.len(), move || {
+            match parse_request(&parse_method, &parse_headers, &parse_body, &parse_origins) {
+                Ok(facts) => Ok(facts),
+                Err(rejection) => {
+                    let id = extract_jsonrpc_id(&parse_body);
+                    Err((rejection, id))
+                }
+            }
+        })
+        .await;
+
+    let facts = match parse_outcome {
+        Ok(Ok(facts)) => facts,
+        Ok(Err((rejection, id))) => {
             let status = rejection.http_status();
             let reason = rejection_reason(rejection);
-            let id = extract_jsonrpc_id(&body_bytes);
+            let id_value = id.as_ref().map_or(Value::Null, id_to_value);
             recorder.finish(status, None, false, None, false);
             return jsonrpc_error_response(
                 status,
@@ -192,11 +224,15 @@ pub async fn handle(
                 rejection.message(),
                 reason,
                 &request_id,
-                id,
+                id_value,
                 rejection.allow_header(),
                 rejection.supported_versions(),
                 None,
+                None,
             );
+        }
+        Err(error) => {
+            return large_body_error_response(error, &request_id, Value::Null, &mut recorder);
         }
     };
 
@@ -224,32 +260,37 @@ pub async fn handle(
             None,
             None,
             None,
+            None,
         );
     }
 
     // 8. Forward to the declared upstream server with Garmr's own credential.
     forward_to_upstream(
+        &state,
         &server,
-        &parts.headers,
+        &client_headers,
         body_bytes,
         &facts,
-        &principal_grants,
+        principal_grants,
         &request_id,
         recorder,
     )
     .await
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn forward_to_upstream(
+    state: &AppState,
     server: &McpServer,
     client_headers: &HeaderMap,
     body_bytes: Bytes,
     facts: &McpRequestFacts,
-    grants: &PrincipalGrants,
+    grants: PrincipalGrants,
     request_id: &RequestId,
     mut recorder: McpRecorder,
 ) -> Response {
     let upstream_headers = build_upstream_headers(client_headers, server);
+    recorder.mark_sent_upstream();
     let response = match server
         .client()
         .post(server.base_url().clone())
@@ -260,6 +301,8 @@ async fn forward_to_upstream(
     {
         Ok(resp) => resp,
         Err(error) => {
+            let error = error.without_url();
+            let maybe_delivered = !error.is_connect();
             let (status, reason, message) = if error.is_timeout() {
                 tracing::warn!(server = server.slug(), "MCP upstream request timed out");
                 (
@@ -275,7 +318,13 @@ async fn forward_to_upstream(
                     "upstream MCP server unavailable",
                 )
             };
-            recorder.finish(status, None, false, Some(BodyEnd::UpstreamFailed), true);
+            recorder.finish(
+                status,
+                None,
+                false,
+                Some(BodyEnd::UpstreamFailed),
+                maybe_delivered,
+            );
             return jsonrpc_error_response(
                 status,
                 JSONRPC_GARMR_REFUSED,
@@ -283,6 +332,7 @@ async fn forward_to_upstream(
                 reason,
                 request_id,
                 id_to_value(facts.id()),
+                None,
                 None,
                 None,
                 None,
@@ -317,14 +367,42 @@ async fn forward_to_upstream(
             None,
             None,
             None,
+            None,
         );
     }
 
     let resp_headers = response.headers().clone();
-    let is_sse = resp_headers
-        .get(CONTENT_TYPE)
-        .and_then(|v| v.to_str().ok())
-        .is_some_and(|ct| ct.to_ascii_lowercase().starts_with("text/event-stream"));
+    let content_kind = classify_content_type(&resp_headers);
+    let is_sse = matches!(content_kind, ResponseContentKind::Sse);
+
+    // Fail closed on unexpected Content-Encoding on 2xx responses: Garmr does
+    // not decompress upstream bodies, so forwarding compressed bytes would
+    // bypass list filtering and `cacheScope: "private"` rewriting.
+    if upstream_status.is_success() && has_unexpected_content_encoding(&resp_headers) {
+        tracing::warn!(
+            server = server.slug(),
+            "MCP upstream returned unexpected Content-Encoding on 2xx response"
+        );
+        recorder.finish(
+            StatusCode::BAD_GATEWAY,
+            Some(upstream_status),
+            is_sse,
+            Some(BodyEnd::Complete),
+            true,
+        );
+        return jsonrpc_error_response(
+            StatusCode::BAD_GATEWAY,
+            JSONRPC_GARMR_REFUSED,
+            "upstream MCP server response unreadable",
+            ReasonCode::UpstreamUnavailable,
+            request_id,
+            id_to_value(facts.id()),
+            None,
+            None,
+            None,
+            None,
+        );
+    }
 
     let raw_body = match read_bounded_body(response, MAX_RESPONSE_BODY_BYTES).await {
         Ok(bytes) => bytes,
@@ -350,12 +428,98 @@ async fn forward_to_upstream(
                 None,
                 None,
                 None,
+                None,
             );
         }
     };
 
     let transformed = if upstream_status.is_success() {
-        mcp_response::transform_body(&raw_body, is_sse, facts.method(), server.slug(), grants)
+        let allow_empty = raw_body.is_empty()
+            && !is_list_method(facts.method())
+            && matches!(
+                upstream_status,
+                StatusCode::ACCEPTED | StatusCode::NO_CONTENT
+            );
+        if allow_empty {
+            raw_body
+        } else {
+            let Some(is_sse_kind) = (match content_kind {
+                ResponseContentKind::Json => Some(false),
+                ResponseContentKind::Sse => Some(true),
+                ResponseContentKind::Other => None,
+            }) else {
+                tracing::warn!(
+                    server = server.slug(),
+                    "MCP upstream returned unsupported Content-Type on 2xx response"
+                );
+                recorder.finish(
+                    StatusCode::BAD_GATEWAY,
+                    Some(upstream_status),
+                    false,
+                    Some(BodyEnd::Complete),
+                    true,
+                );
+                return jsonrpc_error_response(
+                    StatusCode::BAD_GATEWAY,
+                    JSONRPC_GARMR_REFUSED,
+                    "upstream MCP server response unreadable",
+                    ReasonCode::UpstreamUnavailable,
+                    request_id,
+                    id_to_value(facts.id()),
+                    None,
+                    None,
+                    None,
+                    None,
+                );
+            };
+
+            let method = facts.method();
+            let slug = server.slug().to_owned();
+            let len = raw_body.len();
+            let transform_outcome = state
+                .large_bodies
+                .run(len, move || {
+                    mcp_response::transform_body(&raw_body, is_sse_kind, method, &slug, &grants)
+                })
+                .await;
+
+            match transform_outcome {
+                Ok(Ok(bytes)) => bytes,
+                Ok(Err(_)) => {
+                    tracing::warn!(
+                        server = server.slug(),
+                        "MCP upstream 2xx response could not be safely framed or parsed"
+                    );
+                    recorder.finish(
+                        StatusCode::BAD_GATEWAY,
+                        Some(upstream_status),
+                        is_sse,
+                        Some(BodyEnd::Complete),
+                        true,
+                    );
+                    return jsonrpc_error_response(
+                        StatusCode::BAD_GATEWAY,
+                        JSONRPC_GARMR_REFUSED,
+                        "upstream MCP server response unreadable",
+                        ReasonCode::UpstreamUnavailable,
+                        request_id,
+                        id_to_value(facts.id()),
+                        None,
+                        None,
+                        None,
+                        None,
+                    );
+                }
+                Err(error) => {
+                    return large_body_error_response(
+                        error,
+                        request_id,
+                        id_to_value(facts.id()),
+                        &mut recorder,
+                    );
+                }
+            }
+        }
     } else {
         raw_body
     };
@@ -368,14 +532,124 @@ async fn forward_to_upstream(
         false,
     );
 
+    // Strict response header allowlist: never forward `Cache-Control` (shared
+    // cache isolation under RFC 9111) or `Mcp-Session-Id` (removed in
+    // 2026-07-28).
     let mut out = Response::builder().status(upstream_status);
-    for name in [CONTENT_TYPE, CACHE_CONTROL, RETRY_AFTER, X_REQUEST_ID] {
+    for name in [CONTENT_TYPE, RETRY_AFTER, X_REQUEST_ID] {
         if let Some(value) = resp_headers.get(&name) {
             out = out.header(name, value);
         }
     }
     out.body(Body::from(transformed))
         .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ResponseContentKind {
+    Json,
+    Sse,
+    Other,
+}
+
+fn classify_content_type(headers: &HeaderMap) -> ResponseContentKind {
+    let Some(raw) = headers.get(CONTENT_TYPE) else {
+        return ResponseContentKind::Other;
+    };
+    let Ok(ct) = raw.to_str() else {
+        return ResponseContentKind::Other;
+    };
+    let media_type = ct.split(';').next().unwrap_or("").trim();
+    if media_type.eq_ignore_ascii_case("text/event-stream") {
+        ResponseContentKind::Sse
+    } else if media_type.eq_ignore_ascii_case("application/json") {
+        ResponseContentKind::Json
+    } else {
+        ResponseContentKind::Other
+    }
+}
+
+fn has_unexpected_content_encoding(headers: &HeaderMap) -> bool {
+    headers.get_all(CONTENT_ENCODING).iter().any(|value| {
+        value
+            .to_str()
+            .map(|s| !s.trim().eq_ignore_ascii_case("identity"))
+            .unwrap_or(true)
+    })
+}
+
+const fn is_list_method(method: McpMethod) -> bool {
+    matches!(
+        method,
+        McpMethod::ToolsList
+            | McpMethod::ResourcesList
+            | McpMethod::ResourcesTemplatesList
+            | McpMethod::PromptsList
+    )
+}
+
+fn classify_body_rejection(rejection: &BytesRejection) -> (StatusCode, ReasonCode, &'static str) {
+    if body_deadline::is_deadline(rejection) {
+        tracing::info!("MCP request body not received before the deadline");
+        (
+            StatusCode::REQUEST_TIMEOUT,
+            ReasonCode::RequestTimeout,
+            "request body was not received before the deadline",
+        )
+    } else if rejection.status() == StatusCode::PAYLOAD_TOO_LARGE {
+        (
+            StatusCode::PAYLOAD_TOO_LARGE,
+            ReasonCode::RequestTooLarge,
+            "request body exceeds the gateway limit",
+        )
+    } else {
+        tracing::info!(error = %rejection.body_text(), "cannot read MCP request body");
+        (
+            StatusCode::BAD_REQUEST,
+            ReasonCode::InvalidRequest,
+            "cannot read request body",
+        )
+    }
+}
+
+fn large_body_error_response(
+    error: GatewayError,
+    request_id: &RequestId,
+    id: Value,
+    recorder: &mut McpRecorder,
+) -> Response {
+    match error {
+        GatewayError::Busy => {
+            recorder.finish(StatusCode::SERVICE_UNAVAILABLE, None, false, None, false);
+            jsonrpc_error_response(
+                StatusCode::SERVICE_UNAVAILABLE,
+                JSONRPC_GARMR_REFUSED,
+                "gateway busy: too many large bodies",
+                ReasonCode::GatewayBusy,
+                request_id,
+                id,
+                None,
+                None,
+                None,
+                Some(RETRY_AFTER_ONE),
+            )
+        }
+        _ => {
+            recorder.finish(StatusCode::INTERNAL_SERVER_ERROR, None, false, None, false);
+            jsonrpc_error_response(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                JSONRPC_GARMR_REFUSED,
+                "internal gateway error",
+                ReasonCode::InternalError,
+                request_id,
+                id,
+                None,
+                None,
+                None,
+                None,
+            )
+        }
+    }
 }
 
 async fn read_bounded_body(mut response: reqwest::Response, limit: usize) -> Result<Vec<u8>, ()> {
@@ -394,7 +668,7 @@ async fn read_bounded_body(mut response: reqwest::Response, limit: usize) -> Res
 /// - `accept` (client's value, or `application/json, text/event-stream`)
 /// - `mcp-protocol-version: 2026-07-28`
 /// - `mcp-method`, `mcp-name` (as sent, preserving URI spelling / Base64 form)
-/// - `mcp-param-*` family (as sent; already bounded, never logged)
+/// - `mcp-param-*` family (as sent, marked sensitive; already bounded, never logged)
 /// - `traceparent`, `tracestate` (W3C trace context)
 /// - Garmr's own upstream `Authorization` header (marked sensitive), if configured.
 ///
@@ -422,7 +696,9 @@ fn build_upstream_headers(client_headers: &HeaderMap, server: &McpServer) -> Hea
     }
     for (name, value) in client_headers {
         if name.as_str().starts_with(MCP_PARAM_HEADER_PREFIX) {
-            out.append(name.clone(), value.clone());
+            let mut sensitive = value.clone();
+            sensitive.set_sensitive(true);
+            out.append(name.clone(), sensitive);
         }
     }
     if let Some((name, value)) = server.auth_header() {
@@ -445,18 +721,6 @@ fn origin_allowed(headers: &HeaderMap, allowed_origins: &[String]) -> bool {
     allowed_origins.iter().any(|allowed| allowed == origin)
 }
 
-fn has_query_token(query: Option<&str>) -> bool {
-    let Some(query) = query else {
-        return false;
-    };
-    query.split('&').any(|pair| {
-        let key = pair.split('=').next().unwrap_or("");
-        FORBIDDEN_QUERY_TOKEN_KEYS
-            .iter()
-            .any(|forbidden| key.eq_ignore_ascii_case(forbidden))
-    })
-}
-
 fn auth_error_response(error: GatewayError, request_id: &RequestId) -> Response {
     match error {
         GatewayError::MissingKey => jsonrpc_error_response(
@@ -469,6 +733,7 @@ fn auth_error_response(error: GatewayError, request_id: &RequestId) -> Response 
             None,
             None,
             Some(WWW_AUTH_BEARER),
+            None,
         ),
         GatewayError::InvalidKey => jsonrpc_error_response(
             StatusCode::UNAUTHORIZED,
@@ -480,6 +745,7 @@ fn auth_error_response(error: GatewayError, request_id: &RequestId) -> Response 
             None,
             None,
             Some(WWW_AUTH_BEARER),
+            None,
         ),
         GatewayError::BadRequest(msg) => jsonrpc_error_response(
             StatusCode::BAD_REQUEST,
@@ -488,6 +754,7 @@ fn auth_error_response(error: GatewayError, request_id: &RequestId) -> Response 
             ReasonCode::InvalidRequest,
             request_id,
             Value::Null,
+            None,
             None,
             None,
             None,
@@ -502,6 +769,7 @@ fn auth_error_response(error: GatewayError, request_id: &RequestId) -> Response 
             None,
             None,
             None,
+            None,
         ),
         _ => jsonrpc_error_response(
             StatusCode::INTERNAL_SERVER_ERROR,
@@ -510,6 +778,7 @@ fn auth_error_response(error: GatewayError, request_id: &RequestId) -> Response 
             ReasonCode::InternalError,
             request_id,
             Value::Null,
+            None,
             None,
             None,
             None,
@@ -582,20 +851,6 @@ fn id_to_value(id: &JsonRpcId) -> Value {
     }
 }
 
-/// Best-effort extraction of top-level JSON-RPC `id` for error responses when
-/// `parse_request` rejected the body. Returns `Value::Null` when absent
-/// (including client-to-server notifications) or not a valid string/integer.
-fn extract_jsonrpc_id(body: &[u8]) -> Value {
-    let Ok(Value::Object(map)) = serde_json::from_slice::<Value>(body) else {
-        return Value::Null;
-    };
-    match map.get("id") {
-        Some(Value::String(s)) => Value::String(s.clone()),
-        Some(Value::Number(n)) if n.is_i64() || n.is_u64() => Value::Number(n.clone()),
-        _ => Value::Null,
-    }
-}
-
 #[allow(clippy::too_many_arguments)]
 fn jsonrpc_error_response(
     status: StatusCode,
@@ -607,6 +862,7 @@ fn jsonrpc_error_response(
     allow: Option<&'static str>,
     supported_versions: Option<&'static [&'static str]>,
     www_authenticate: Option<HeaderValue>,
+    retry_after: Option<HeaderValue>,
 ) -> Response {
     let mut garmr = Map::new();
     garmr.insert(
@@ -653,6 +909,9 @@ fn jsonrpc_error_response(
     if let Some(www_auth) = www_authenticate {
         builder = builder.header(WWW_AUTHENTICATE, www_auth);
     }
+    if let Some(retry) = retry_after {
+        builder = builder.header(RETRY_AFTER, retry);
+    }
     builder
         .body(Body::from(body))
         .unwrap_or_else(|_| status.into_response())
@@ -671,6 +930,7 @@ struct McpRecordDraft {
     identity: Arc<Identity>,
     server: String,
     tool_label: Option<String>,
+    sent_upstream: bool,
     started_at: Instant,
 }
 
@@ -688,6 +948,7 @@ impl McpRecorder {
                 identity,
                 server,
                 tool_label: None,
+                sent_upstream: false,
                 started_at: Instant::now(),
             }),
         }
@@ -696,6 +957,14 @@ impl McpRecorder {
     fn set_tool(&mut self, name: &str) {
         if let Some(draft) = self.draft.as_mut() {
             draft.tool_label = Some(model_name::label(name));
+        }
+    }
+
+    /// Marks that the request is being sent to the upstream MCP server so a
+    /// subsequent client disconnect (`Drop`) flags `usage_uncertain`.
+    fn mark_sent_upstream(&mut self) {
+        if let Some(draft) = self.draft.as_mut() {
+            draft.sent_upstream = true;
         }
     }
 
@@ -724,7 +993,15 @@ impl McpRecorder {
 impl Drop for McpRecorder {
     fn drop(&mut self) {
         if let Some(draft) = self.draft.take() {
-            deliver_record(draft, None, None, false, Some(BodyEnd::ClientGone), false);
+            let uncertain = draft.sent_upstream;
+            deliver_record(
+                draft,
+                None,
+                None,
+                false,
+                Some(BodyEnd::ClientGone),
+                uncertain,
+            );
         }
     }
 }

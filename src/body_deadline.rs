@@ -42,12 +42,18 @@ pub async fn enforce(State(deadline): State<Duration>, request: Request, next: N
 /// Whether `rejection` came from a body that missed its deadline.
 #[must_use]
 pub fn is_deadline(rejection: &BytesRejection) -> bool {
-    let mut source: Option<&(dyn std::error::Error + 'static)> = Some(rejection);
-    while let Some(error) = source {
-        if error.is::<DeadlineExceeded>() {
+    is_deadline_error(rejection)
+}
+
+/// Whether `error` (or any error in its `source` chain) is [`DeadlineExceeded`].
+#[must_use]
+pub fn is_deadline_error(error: &(dyn std::error::Error + 'static)) -> bool {
+    let mut source: Option<&(dyn std::error::Error + 'static)> = Some(error);
+    while let Some(current) = source {
+        if current.is::<DeadlineExceeded>() {
             return true;
         }
-        source = error.source();
+        source = current.source();
     }
     false
 }

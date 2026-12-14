@@ -225,6 +225,11 @@ impl AppState {
     }
 
     /// Attaches the outbox receiving `Completed::tool_call` events.
+    ///
+    /// [`AppState::new`] and [`AppState::from_providers`] default to a log-only
+    /// MCP outbox, so tests that replace the LLM sink with
+    /// [`Self::with_usage_sink`] must also call `with_mcp_outbox` to observe
+    /// MCP tool calls.
     #[cfg(feature = "mcp")]
     #[must_use]
     pub fn with_mcp_outbox(self, mcp_outbox: Arc<record::outbox::Outbox>) -> Self {

@@ -150,13 +150,22 @@ impl ResourceGrant {
     pub fn matches_template(&self, template: &str) -> bool {
         matches_template(self, template)
     }
+
+    /// Whether this grant covers every possible expansion of `template`
+    /// (used for `completion/complete`).
+    #[must_use]
+    pub fn covers_template(&self, template: &str) -> bool {
+        covers_template(self, template)
+    }
 }
 
 /// Whether `template` stays in a filtered `resources/templates/list` answer
 /// for a caller holding `grant` (ADR 0009, section 3).
 ///
-/// A template with a variable (`{...}`) stays only if its normalised fixed
-/// prefix (up to the first `{`) has the same authority presence as `grant` and
+/// A template with a variable (`{...}`) stays only if every literal piece
+/// (before and after `{...}`) passes the URI refusal checks, its `{...}`
+/// expressions are balanced and non-empty, and its normalised fixed prefix
+/// (up to the first `{`) has the same authority presence as `grant` and
 /// either starts with a granted prefix, a granted prefix starts with it, or a
 /// granted exact URI starts with it. A template with no variable can expand
 /// only to itself and is matched as a literal URI.
@@ -167,20 +176,44 @@ impl ResourceGrant {
 /// dot-segment check.
 #[must_use]
 pub fn matches_template(grant: &ResourceGrant, template: &str) -> bool {
-    let Some((raw_prefix, _)) = template.split_once('{') else {
-        return ResourceUri::parse(template).is_ok_and(|uri| grant.matches(&uri));
-    };
-    let Ok(fixed) = validate_and_normalise(raw_prefix) else {
+    let Ok(parsed) = validate_template(template) else {
         return false;
     };
-    if fixed.has_authority != grant.has_authority {
-        return false;
+    match parsed {
+        ValidatedTemplate::Literal(uri) => grant.matches(&uri),
+        ValidatedTemplate::WithVariables(fixed) => {
+            if fixed.has_authority != grant.has_authority {
+                return false;
+            }
+            if grant.is_prefix {
+                fixed.text.starts_with(grant.normalised.as_str())
+                    || grant.normalised.starts_with(fixed.text.as_str())
+            } else {
+                grant.normalised.starts_with(fixed.text.as_str())
+            }
+        }
     }
-    if grant.is_prefix {
-        fixed.text.starts_with(grant.normalised.as_str())
-            || grant.normalised.starts_with(fixed.text.as_str())
-    } else {
-        grant.normalised.starts_with(fixed.text.as_str())
+}
+
+/// Whether `grant` covers every possible expansion of `template`, for
+/// `completion/complete` on a `ref/resource` template.
+///
+/// Unlike [`matches_template`], an exact grant or a narrower prefix grant
+/// never covers a template with variables: only a `/`-ended prefix grant whose
+/// normalised prefix is a prefix of the template's fixed prefix (with matching
+/// authority presence and clean post-`{` literals) is accepted.
+#[must_use]
+pub fn covers_template(grant: &ResourceGrant, template: &str) -> bool {
+    let Ok(parsed) = validate_template(template) else {
+        return false;
+    };
+    match parsed {
+        ValidatedTemplate::Literal(uri) => grant.matches(&uri),
+        ValidatedTemplate::WithVariables(fixed) => {
+            fixed.has_authority == grant.has_authority
+                && grant.is_prefix
+                && fixed.text.starts_with(grant.normalised.as_str())
+        }
     }
 }
 
@@ -195,10 +228,7 @@ impl crate::mcp::grants::ResourceMatcher for UriResourceMatcher {
     }
 
     fn is_admissible_template(&self, template: &str) -> bool {
-        match template.split_once('{') {
-            Some((raw_prefix, _)) => validate_and_normalise(raw_prefix).is_ok(),
-            None => ResourceUri::parse(template).is_ok(),
-        }
+        validate_template(template).is_ok()
     }
 
     fn matches(&self, grant: &str, uri: &str) -> bool {
@@ -217,6 +247,103 @@ impl crate::mcp::grants::ResourceMatcher for UriResourceMatcher {
         };
         parsed_grant.matches_template(template)
     }
+
+    fn covers_template(&self, grant: &str, template: &str) -> bool {
+        let Ok(parsed_grant) = ResourceGrant::parse(grant) else {
+            return false;
+        };
+        parsed_grant.covers_template(template)
+    }
+}
+
+enum ValidatedTemplate {
+    Literal(ResourceUri),
+    WithVariables(NormalisedUri),
+}
+
+fn validate_template(template: &str) -> Result<ValidatedTemplate, UriError> {
+    let Some((raw_prefix, rest)) = template.split_once('{') else {
+        return ResourceUri::parse(template).map(ValidatedTemplate::Literal);
+    };
+    let fixed = validate_and_normalise(raw_prefix)?;
+    validate_template_tail(rest, fixed.has_query_or_fragment)?;
+    Ok(ValidatedTemplate::WithVariables(fixed))
+}
+
+/// Validates everything after the first `{` in a URI template:
+/// - `{...}` expressions must be balanced, non-empty, without nested `{`, and
+///   composed of printable ASCII bytes.
+/// - Every literal segment between or after `{...}` expressions must pass the
+///   same encoding, empty-segment, and dot-segment refusal checks as a URI, on
+///   both its raw and normalised forms.
+fn validate_template_tail(tail: &str, starts_in_query_or_frag: bool) -> Result<(), UriError> {
+    let mut in_query_or_frag = starts_in_query_or_frag;
+    let mut remaining = tail;
+
+    loop {
+        let Some(close_idx) = remaining.find('}') else {
+            return Err(UriError::Unreadable);
+        };
+        let expr = &remaining[..close_idx];
+        if expr.is_empty()
+            || expr.contains('{')
+            || !expr.bytes().all(|b| (0x21..=0x7E).contains(&b))
+        {
+            return Err(UriError::Unreadable);
+        }
+        remaining = &remaining[close_idx + 1..];
+
+        let (literal, next) = match remaining.find('{') {
+            Some(open_idx) => (&remaining[..open_idx], Some(&remaining[open_idx + 1..])),
+            None => (remaining, None),
+        };
+        if literal.contains('}') {
+            return Err(UriError::Unreadable);
+        }
+        if !literal.is_empty() {
+            validate_template_literal(literal, &mut in_query_or_frag)?;
+        }
+        match next {
+            Some(after_open) => remaining = after_open,
+            None => return Ok(()),
+        }
+    }
+}
+
+fn validate_template_literal(literal: &str, in_query_or_frag: &mut bool) -> Result<(), UriError> {
+    if !literal.bytes().all(|b| (0x21..=0x7E).contains(&b)) {
+        return Err(UriError::Unreadable);
+    }
+
+    let (path_part, qf_part) = if *in_query_or_frag {
+        ("", Some(literal))
+    } else if let Some(idx) = literal.find(['?', '#']) {
+        *in_query_or_frag = true;
+        (&literal[..idx], Some(&literal[idx + 1..]))
+    } else {
+        (literal, None)
+    };
+
+    if !path_part.is_empty() {
+        validate_pct_and_chars(path_part, is_path_byte)?;
+    }
+    if let Some(qf) = qf_part {
+        validate_pct_and_chars(qf, is_query_or_frag_byte)?;
+    }
+    check_refusals(literal, path_part, qf_part, None)?;
+
+    let mut norm_path = String::with_capacity(path_part.len());
+    normalise_component(&mut norm_path, path_part, false);
+    let norm_qf = qf_part.map(|qf| {
+        let mut s = String::with_capacity(qf.len());
+        normalise_component(&mut s, qf, false);
+        s
+    });
+    let mut norm_full = String::with_capacity(literal.len());
+    normalise_component(&mut norm_full, literal, false);
+    check_refusals(&norm_full, &norm_path, norm_qf.as_deref(), None)?;
+
+    Ok(())
 }
 
 /// Parsed slices of an RFC 3986 URI before normalisation.

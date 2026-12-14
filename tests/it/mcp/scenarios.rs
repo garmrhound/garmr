@@ -118,6 +118,8 @@ fn mcp_server_cfg(slug: &str, base_url: &str, credential: Option<&str>) -> McpSe
         allowed_origins: Vec::new(),
         connect_timeout: Duration::from_secs(5),
         read_timeout: Duration::from_secs(30),
+        price_per_call: None,
+        prices: Default::default(),
     }
 }
 
