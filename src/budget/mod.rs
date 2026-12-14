@@ -177,29 +177,6 @@ impl AdmitRequest<'_> {
     }
 }
 
-/// Facts for a counted MCP `tools/call` (milestone 17, slice 3).
-#[cfg(feature = "mcp")]
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ToolCallFacts {
-    /// The tool name as a bounded, sanitised label (`model_name::label`),
-    /// for `ledger_entries.requested_model` and logs; never arguments.
-    pub tool: String,
-    /// The operator's configured price for this tool (or server), if any.
-    /// `None` means unpriced: counts 1 call and $0, flagged `unpriced`.
-    pub price: Option<Micros>,
-}
-
-/// What an MCP `tools/call` ticket carries in place of a model [`PriceBook`]:
-/// a tool server never enters the provider registry (ADR 0009 section 5).
-#[cfg(feature = "mcp")]
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ToolCallTicket {
-    /// The declared MCP server slug (stored in `ledger_entries.provider`).
-    pub server: String,
-    /// The operator's configured per-call price, or `None` if unpriced.
-    pub price: Option<Micros>,
-}
-
 /// A request's facts, in the wire format it arrived in. Admission sizes
 /// and prices it from these; nothing else about the format reaches it.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -208,9 +185,6 @@ pub enum AdmitFacts {
     Messages(RequestFacts),
     /// `POST /v1/chat/completions`.
     Chat(ChatFacts),
-    /// `POST /mcp/<server>` `tools/call` (milestone 17, slice 3).
-    #[cfg(feature = "mcp")]
-    ToolCall(ToolCallFacts),
 }
 
 impl AdmitFacts {
@@ -220,8 +194,6 @@ impl AdmitFacts {
         match self {
             Self::Messages(facts) => facts.model.as_deref(),
             Self::Chat(facts) => facts.model().map(RequestedModel::label),
-            #[cfg(feature = "mcp")]
-            Self::ToolCall(facts) => Some(facts.tool.as_str()),
         }
     }
 
@@ -240,16 +212,7 @@ impl AdmitFacts {
         match self {
             Self::Messages(facts) => estimate::cost(prices, facts, body_len, at, default_tool_uses),
             Self::Chat(facts) => estimate::cost_chat(prices, facts, body_len, at),
-            #[cfg(feature = "mcp")]
-            Self::ToolCall(_) => Err(Unpriced::UnknownModel),
         }
-    }
-}
-
-#[cfg(feature = "mcp")]
-impl From<ToolCallFacts> for AdmitFacts {
-    fn from(facts: ToolCallFacts) -> Self {
-        Self::ToolCall(facts)
     }
 }
 
@@ -286,10 +249,6 @@ pub struct Admission {
     /// The tokens held alongside it (the estimate's input and output),
     /// for token budgets; zero in loose mode.
     pub held_tokens: u64,
-    /// Tool calls held alongside `held` and `held_tokens`: 1 for a strict
-    /// MCP `tools/call`, 0 in loose mode or for model calls.
-    #[cfg(feature = "mcp")]
-    pub held_tool_calls: u64,
     /// The requested model is in the price catalog.
     pub model_listed: bool,
     /// Nothing prices the model (a forwarded unlisted OpenAI Chat model):
@@ -316,12 +275,8 @@ pub struct Admission {
     pub view: BudgetView,
     /// The prices in force at admission, used again to price the response,
     /// so settling never takes a lock or sees a later price change. Its
-    /// catalog names the provider. `None` for MCP tool calls, which carry
-    /// [`Self::tool_call`] instead.
-    pub prices: Option<Arc<PriceBook>>,
-    /// Present for an MCP `tools/call` ticket; `None` for model calls.
-    #[cfg(feature = "mcp")]
-    pub tool_call: Option<ToolCallTicket>,
+    /// catalog names the provider.
+    pub prices: Arc<PriceBook>,
     /// An alias's later targets, in order (5a slice 5, part 3c): what the
     /// request settles by if the target before one fails before the first
     /// byte and it answers instead ([`Admission::fall_back`]). Empty for
@@ -379,24 +334,10 @@ impl std::fmt::Debug for Fallback {
 }
 
 impl Admission {
-    /// The provider (or MCP server slug) the request was admitted for, such
-    /// as `anthropic` or `search`.
+    /// The provider the request was priced for, such as `anthropic`.
     #[must_use]
     pub fn provider(&self) -> &str {
-        #[cfg(feature = "mcp")]
-        if let Some(tool_call) = &self.tool_call {
-            return &tool_call.server;
-        }
-        self.prices
-            .as_ref()
-            .map_or("", |book| book.catalog().provider())
-    }
-
-    /// The price catalog version for model calls, or `None` for MCP tool
-    /// calls (which have no model catalog).
-    #[must_use]
-    pub fn catalog_version(&self) -> Option<&str> {
-        self.prices.as_ref().map(|book| book.catalog().version())
+        self.prices.catalog().provider()
     }
 
     /// The ticket of a request whose alias target `index` (0 is the
@@ -413,7 +354,7 @@ impl Admission {
             estimated_cost: target.estimated_cost,
             model_listed: target.model_listed,
             unpriced: false,
-            prices: Some(Arc::clone(&target.prices)),
+            prices: Arc::clone(&target.prices),
             ..self.clone()
         })
     }
@@ -422,17 +363,14 @@ impl Admission {
 /// Leaves out the price book, which is large and the same for every ticket.
 impl std::fmt::Debug for Admission {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let mut s = f.debug_struct("Admission");
-        s.field("enforcement", &self.enforcement)
+        f.debug_struct("Admission")
+            .field("enforcement", &self.enforcement)
             .field("started_at", &self.started_at)
             .field("estimate", &self.estimate)
             .field("estimated_cost", &self.estimated_cost)
             .field("held", &self.held)
-            .field("held_tokens", &self.held_tokens);
-        #[cfg(feature = "mcp")]
-        s.field("held_tool_calls", &self.held_tool_calls)
-            .field("tool_call", &self.tool_call);
-        s.field("model_listed", &self.model_listed)
+            .field("held_tokens", &self.held_tokens)
+            .field("model_listed", &self.model_listed)
             .field("unpriced", &self.unpriced)
             .field("over_limit", &self.over_limit)
             .field("during_outage", &self.during_outage)
@@ -445,29 +383,18 @@ impl std::fmt::Debug for Admission {
 /// Two tickets are equal when every field is, and they share one price book.
 impl PartialEq for Admission {
     fn eq(&self, other: &Self) -> bool {
-        let same_prices = match (&self.prices, &other.prices) {
-            (Some(a), Some(b)) => Arc::ptr_eq(a, b),
-            (None, None) => true,
-            _ => false,
-        };
-        #[cfg(feature = "mcp")]
-        let same_mcp =
-            self.held_tool_calls == other.held_tool_calls && self.tool_call == other.tool_call;
-        #[cfg(not(feature = "mcp"))]
-        let same_mcp = true;
         self.enforcement == other.enforcement
             && self.started_at == other.started_at
             && self.estimate == other.estimate
             && self.estimated_cost == other.estimated_cost
             && self.held == other.held
             && self.held_tokens == other.held_tokens
-            && same_mcp
             && self.model_listed == other.model_listed
             && self.unpriced == other.unpriced
             && self.over_limit == other.over_limit
             && self.during_outage == other.during_outage
             && self.view == other.view
-            && same_prices
+            && Arc::ptr_eq(&self.prices, &other.prices)
             && self.fallbacks == other.fallbacks
     }
 }
@@ -700,35 +627,6 @@ impl BudgetGate for AllowAll {
         &'a self,
         request: AdmitRequest<'a>,
     ) -> BoxFuture<'a, Result<Admission, AdmitError>> {
-        #[cfg(feature = "mcp")]
-        if let AdmitFacts::ToolCall(facts) = request.facts {
-            return Box::pin(std::future::ready(Ok(Admission {
-                enforcement: Enforcement::Loose,
-                started_at: request.started_at,
-                estimate: Estimate {
-                    input_tokens: 0,
-                    output_tokens: 0,
-                    web_searches: 0,
-                    web_fetches: 0,
-                },
-                estimated_cost: facts.price.unwrap_or(Micros::ZERO),
-                held: Micros::ZERO,
-                held_tokens: 0,
-                held_tool_calls: 0,
-                model_listed: facts.price.is_some(),
-                unpriced: facts.price.is_none(),
-                over_limit: false,
-                during_outage: false,
-                far_zone: false,
-                view: BudgetView::default(),
-                prices: None,
-                tool_call: Some(ToolCallTicket {
-                    server: request.provider.to_owned(),
-                    price: facts.price,
-                }),
-                fallbacks: Vec::new(),
-            })));
-        }
         if request.provider != self.prices.catalog().provider() {
             tracing::warn!(
                 provider = request.provider,
@@ -756,17 +654,13 @@ impl BudgetGate for AllowAll {
                 estimated_cost: costed.estimated_cost(),
                 held: Micros::ZERO,
                 held_tokens: 0,
-                #[cfg(feature = "mcp")]
-                held_tool_calls: 0,
                 model_listed: costed.model_listed,
                 unpriced: costed.unpriced,
                 over_limit: false,
                 during_outage: false,
                 far_zone: false,
                 view: BudgetView::default(),
-                prices: Some(Arc::clone(&self.prices)),
-                #[cfg(feature = "mcp")]
-                tool_call: None,
+                prices: Arc::clone(&self.prices),
                 fallbacks,
             })
             .map_err(|unpriced| {
@@ -830,20 +724,16 @@ pub(crate) mod test_support {
             estimated_cost: Micros::new(500_000),
             held: Micros::new(500_000),
             held_tokens: 164,
-            #[cfg(feature = "mcp")]
-            held_tool_calls: 0,
             model_listed: true,
             unpriced: false,
             over_limit: false,
             during_outage: false,
             far_zone: false,
             view: BudgetView::default(),
-            prices: Some(Arc::new(PriceBook::new(
+            prices: Arc::new(PriceBook::new(
                 Arc::new(Catalog::built_in().expect("catalog")),
                 Vec::new(),
-            ))),
-            #[cfg(feature = "mcp")]
-            tool_call: None,
+            )),
             fallbacks: Vec::new(),
         }
     }
@@ -902,7 +792,7 @@ mod tests {
             (moved.held, moved.held_tokens, moved.enforcement),
             (ticket.held, ticket.held_tokens, ticket.enforcement)
         );
-        assert!(Arc::ptr_eq(moved.prices.as_ref().expect("book"), &openai));
+        assert!(Arc::ptr_eq(&moved.prices, &openai));
         assert!(beyond.is_none());
     }
 
@@ -973,10 +863,7 @@ mod tests {
         assert!(admission.estimated_cost > Micros::ZERO);
         assert!(admission.model_listed);
         assert_eq!(admission.started_at, started_at);
-        assert!(Arc::ptr_eq(
-            admission.prices.as_ref().expect("book"),
-            &prices
-        ));
+        assert!(Arc::ptr_eq(&admission.prices, &prices));
     }
 
     #[tokio::test]

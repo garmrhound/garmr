@@ -122,8 +122,6 @@ impl TryFrom<BudgetRow> for BudgetVersion {
                 .ok_or_else(|| undecodable("an unknown budget period"))?,
             limit_micros: row.limit_micros.map(Micros::new),
             limit_tokens: tokens,
-            #[cfg(feature = "mcp")]
-            limit_tool_calls: None,
             enabled: row.enabled,
             effective_from: utc(row.effective_from),
         })
