@@ -35,6 +35,12 @@ updates:
     groups:
       actions:
         patterns: ["*"]
+    ignore:
+      # vhs-action v3 installs VHS v2, while demo-recording.yml pins VHS
+      # v0.12.1 and CI never runs that workflow. Moving to v3 is its own
+      # pull request with a green run of the workflow from a branch.
+      - dependency-name: charmbracelet/vhs-action
+        update-types: [version-update:semver-major]
 
   # The Dockerfile's builder and runtime images, pinned by digest.
   - package-ecosystem: docker
