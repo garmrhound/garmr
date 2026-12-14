@@ -323,9 +323,10 @@ async fn a_bad_field_is_a_400_naming_it_in_param() {
 async fn serde_json_s_reserved_key_is_a_400_that_never_goes_upstream() {
     // Arrange: since serde_json 1.0.157 (RUSTSEC-2026-0649) no raw value may
     // hold its private key as an object's first key. The facts skip values
-    // unread, so the rewrite, after admission, is where it shows: for a
+    // unread, so it shows where the body is parsed for the rewrite: for a
     // stream to an `inject` provider and for any request to a config-priced
-    // one.
+    // one. That parse runs before admission, so such a body never takes the
+    // counters' locks or writes a ledger row.
     let key = "$serde_json::private::RawValue";
     let openai = untouched().await;
     let ollama = untouched().await;
@@ -341,7 +342,8 @@ async fn serde_json_s_reserved_key_is_a_400_that_never_goes_upstream() {
         // Act
         let response = app.oneshot(chat(&body)).await.unwrap();
 
-        // Assert: the client's error, with static text, and the hold released.
+        // Assert: the client's error, with static text, refused before
+        // admission: no ticket, so nothing held or written.
         assert_eq!(response.status(), StatusCode::BAD_REQUEST, "{body}");
         assert_eq!(response.headers()["x-garmr-reason"], "invalid_request");
         let error: Value = serde_json::from_str(&text(response).await).unwrap();
@@ -352,9 +354,7 @@ async fn serde_json_s_reserved_key_is_a_400_that_never_goes_upstream() {
         );
         let records = sink.reports();
         assert_eq!(records.len(), 1);
-        let settled = budget_spend(&records[0]).expect("settled");
-        assert_eq!(settled.outcome, SettleOutcome::NotSent);
-        assert_eq!(settled.amount, Micros::ZERO);
+        assert!(records[0].admission.is_none(), "{body}: admitted");
     }
 }
 

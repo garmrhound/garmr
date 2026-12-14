@@ -10,16 +10,20 @@ use crate::provider::headers as shared;
 const UPSTREAM_REQUEST_ID: HeaderName = HeaderName::from_static("request-id");
 pub(crate) const ANTHROPIC_BETA: HeaderName = HeaderName::from_static("anthropic-beta");
 
-/// Client headers forwarded to Anthropic. Everything else is dropped.
-const FORWARDED_REQUEST_HEADERS: [HeaderName; 4] = [
-    header::CONTENT_TYPE,
+/// Client headers forwarded to Anthropic. Everything else is dropped;
+/// `content-type` is always `application/json`, never the client's.
+const FORWARDED_REQUEST_HEADERS: [HeaderName; 3] = [
     header::ACCEPT,
     HeaderName::from_static("anthropic-version"),
     ANTHROPIC_BETA,
 ];
 
-/// Anthropic headers returned to the client, plus any rate-limit header
-/// (`anthropic-ratelimit-*`), which SDKs use for backoff.
+/// The one `content-type` sent upstream: the body was read as JSON.
+const JSON: HeaderValue = HeaderValue::from_static("application/json");
+
+/// Anthropic headers returned to the client, plus up to 16 rate-limit
+/// headers (`anthropic-ratelimit-*`) of up to 256 bytes, which SDKs use for
+/// backoff.
 /// `content-encoding` is returned because the body is passed through as-is
 /// (reqwest has no decompression features enabled).
 const RETURNED_RESPONSE_HEADERS: [HeaderName; 5] = [
@@ -38,12 +42,13 @@ pub(crate) fn upstream_request_id(headers: &HeaderMap) -> Option<String> {
     shared::upstream_request_id(headers, &UPSTREAM_REQUEST_ID)
 }
 
-/// The allowlisted client headers, plus the operator's key.
+/// The allowlisted client headers, `content-type: application/json`, and
+/// the operator's key.
 pub(crate) fn upstream_request_headers(
     client_headers: &HeaderMap,
     auth: Option<(&HeaderName, &HeaderValue)>,
 ) -> HeaderMap {
-    let mut headers = HeaderMap::new();
+    let mut headers = HeaderMap::from_iter([(header::CONTENT_TYPE, JSON)]);
     for name in &FORWARDED_REQUEST_HEADERS {
         for value in client_headers.get_all(name) {
             headers.append(name, value.clone());
@@ -56,7 +61,7 @@ pub(crate) fn upstream_request_headers(
 }
 
 pub(crate) fn client_response_headers(upstream_headers: &HeaderMap) -> HeaderMap {
-    shared::allowlisted(
+    shared::allowlisted_capped(
         upstream_headers,
         &RETURNED_RESPONSE_HEADERS,
         RATE_LIMIT_HEADER_PREFIX,
@@ -141,6 +146,56 @@ mod tests {
         let returned = client_response_headers(&upstream);
 
         assert_eq!(returned.len(), 1);
+        assert_eq!(returned["request-id"], "req_1");
+    }
+
+    #[test]
+    fn content_type_upstream_is_always_json_whatever_the_client_sent() {
+        // Arrange
+        let mut odd = HeaderMap::new();
+        odd.insert(header::CONTENT_TYPE, HeaderValue::from_static("text/plain"));
+        odd.append(
+            header::CONTENT_TYPE,
+            HeaderValue::from_static("application/x-www-form-urlencoded"),
+        );
+
+        // Act
+        let from_odd = upstream_request_headers(&odd, None);
+        let from_none = upstream_request_headers(&HeaderMap::new(), None);
+
+        // Assert
+        for forwarded in [from_odd, from_none] {
+            let values: Vec<_> = forwarded.get_all(header::CONTENT_TYPE).iter().collect();
+            assert_eq!(values, ["application/json"]);
+        }
+    }
+
+    #[test]
+    fn rate_limit_headers_are_capped_in_number_and_length() {
+        // Arrange: 20 rate-limit headers, one too long, one at the limit.
+        let mut upstream = HeaderMap::new();
+        for i in 0..20 {
+            upstream.insert(
+                HeaderName::try_from(format!("anthropic-ratelimit-h{i:02}")).unwrap(),
+                HeaderValue::from_static("1"),
+            );
+        }
+        upstream.insert(
+            "anthropic-ratelimit-long",
+            HeaderValue::from_str(&"9".repeat(257)).unwrap(),
+        );
+        upstream.insert("request-id", HeaderValue::from_static("req_1"));
+
+        // Act
+        let returned = client_response_headers(&upstream);
+
+        // Assert
+        let rate_limits = returned
+            .keys()
+            .filter(|name| name.as_str().starts_with(RATE_LIMIT_HEADER_PREFIX))
+            .count();
+        assert_eq!(rate_limits, 16);
+        assert!(returned.get("anthropic-ratelimit-long").is_none());
         assert_eq!(returned["request-id"], "req_1");
     }
 }

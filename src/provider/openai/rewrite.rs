@@ -331,6 +331,19 @@ fn with_usage_only() -> Out<'static> {
     Out::Object(vec![(Cow::Borrowed(INCLUDE_USAGE), Out::True)])
 }
 
+/// Whether `body` can be read the way [`ChatRewrite::apply_now`] reads it:
+/// one JSON object whose values serde_json will hold raw. The proxy asks
+/// before admission whenever a rewrite will change the body, so a body only
+/// the rewrite can refuse (serde_json's reserved key, which the facts never
+/// look for) is refused before it holds or writes anything.
+///
+/// # Errors
+/// [`RewriteError::ReservedKey`] for serde_json's reserved key;
+/// [`RewriteError::NotParsedBody`] for anything else it can't read.
+pub fn check_body(body: &[u8]) -> Result<(), RewriteError> {
+    parse_object(body).map(|_| ())
+}
+
 /// At most one `name`, and no other spelling of it.
 fn check_unique(entries: &[(Name<'_>, &RawValue)], name: &str) -> Result<(), RewriteError> {
     let exact = entries.iter().filter(|(Name(key), _)| key == name).count();

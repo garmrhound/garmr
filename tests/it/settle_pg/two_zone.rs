@@ -616,3 +616,254 @@ async fn the_budget_read_from_memory_counts_this_gateways_unsettled_far_zone_hol
         .get();
     assert_eq!(left, left_in_postgres - far.held.get());
 }
+
+/// One gateway's far zone and outage state, with a second gate on the same
+/// outage that fails its next connection: the way a test takes the store
+/// down without losing the far zone's open holds.
+struct Outaged {
+    gw: Gateway,
+    breaker: PgBudgetGate,
+    outage: Arc<Outage>,
+}
+
+/// A strict org whose daily cap is `estimates` of this file's request, and
+/// [`Outaged`] on it. The estimate is learned from one request admitted
+/// yesterday, before any budget, so today's counters start at zero.
+async fn outaged(pool: &PgPool, estimates: i64) -> (Outaged, i64) {
+    let mut conn = conn(pool).await;
+    let org = tenant(&mut conn, "acme", ALICE_KEY).await.org;
+    let probe = gate(pool).await;
+    let who = identity(pool, ALICE_KEY).await;
+    let yesterday = UtcDateTime::now() - TimeDuration::days(1);
+    let estimate = admit_at(&probe, &who, &RequestId::generate(), yesterday)
+        .await
+        .expect("the probe is admitted")
+        .held
+        .get();
+    budget(pool, org, estimates * estimate).await;
+    let store = PgStore::from_pool(pool.clone());
+    let outage = fresh_outage();
+    let cache = cache(pool).await;
+    let two_zone = TwoZone::new(INTERVAL);
+    let resync = SpendResync::new(&store, Arc::clone(&outage), INTERVAL)
+        .with_two_zone(Arc::clone(&two_zone), Arc::clone(&cache))
+        .expect("one reload hook");
+    let gate = PgBudgetGate::new(
+        store.clone(),
+        Arc::clone(&cache),
+        10,
+        Duration::from_secs(5),
+        Arc::clone(&outage),
+    )
+    .with_two_zone(Arc::clone(&two_zone))
+    .expect("one far zone");
+    let breaker = PgBudgetGate::new(
+        store,
+        Arc::clone(&cache),
+        10,
+        Duration::from_secs(5),
+        Arc::clone(&outage),
+    )
+    .with_failpoints(garmr::store::Failpoints::once(&[
+        garmr::store::Failpoint::AdmitConnect,
+    ]));
+    let gw = Gateway {
+        gate,
+        resync,
+        two_zone,
+        cache,
+        who,
+        interval: INTERVAL,
+    };
+    (
+        Outaged {
+            gw,
+            breaker,
+            outage,
+        },
+        estimate,
+    )
+}
+
+/// Opens the far zone (its first request takes the Postgres path), then
+/// admits from memory until the claim is full, keeping every hold open.
+/// Returns what every admission counts, Postgres reservations included,
+/// and what the far zone alone holds.
+async fn fill_the_claim(gw: &Gateway) -> (i64, i64) {
+    gw.pass().await;
+    let first = gw.admit().await;
+    assert!(!first.far_zone, "a new gateway waits");
+    tokio::time::sleep(gw.interval * 2).await;
+    gw.pass().await;
+    let mut far = 0;
+    loop {
+        let admission = gw.admit().await;
+        if !admission.far_zone {
+            // The claim is full: a reservation, counted in Postgres.
+            return (first.held.get() + far + admission.held.get(), far);
+        }
+        far += admission.held.get();
+    }
+}
+
+#[sqlx::test]
+async fn an_outage_counts_this_gateways_open_far_zone_holds(pool: PgPool) {
+    // Arrange: far-zone holds open up to the claim, then the store goes
+    // down (default policy: allow, so admission continues from memory).
+    // The cap is daily: a run across UTC midnight would not hold.
+    let (Outaged { gw, breaker, .. }, estimate) = outaged(&pool, 12).await;
+    let cap = 12 * estimate;
+    let (counted_before, far) = fill_the_claim(&gw).await;
+    assert!(
+        far >= 2 * estimate,
+        "the far zone holds at least two estimates, so the test can fail"
+    );
+    let marked_down = admit_at(
+        &breaker,
+        &gw.who,
+        &RequestId::generate(),
+        UtcDateTime::now(),
+    )
+    .await
+    .expect("admitted from memory");
+    assert!(marked_down.during_outage, "the store is down");
+    let mut counted = counted_before + marked_down.held.get();
+
+    // Act: admit from memory until refused.
+    loop {
+        match admit_at(
+            &gw.gate,
+            &gw.who,
+            &RequestId::generate(),
+            UtcDateTime::now(),
+        )
+        .await
+        {
+            Ok(admission) => {
+                assert!(admission.during_outage);
+                counted += admission.held.get();
+            }
+            Err(AdmitError::Exhausted { .. }) => break,
+            Err(other) => panic!("refused for another reason: {other:?}"),
+        }
+        assert!(counted <= 3 * cap, "never refused");
+    }
+
+    // Assert: the open far-zone holds, the reservation and every outage
+    // hold together stay within the cap.
+    assert!(
+        counted <= cap,
+        "counted {counted} µ$ on a {cap} µ$ cap ({} estimates on 12)",
+        counted / estimate
+    );
+}
+
+#[sqlx::test]
+async fn a_reservation_judged_by_memory_counts_this_gateways_open_far_zone_holds(pool: PgPool) {
+    // Arrange: far-zone holds open up to the claim; then the claim is gone
+    // (deleted as a lapsed gateway's would be) and the store is recovering,
+    // so reservations are judged by memory, which lacks those holds.
+    let (Outaged { gw, outage, .. }, estimate) = outaged(&pool, 12).await;
+    let cap = 12 * estimate;
+    let (mut counted, far) = fill_the_claim(&gw).await;
+    assert!(
+        far >= 2 * estimate,
+        "the far zone holds at least two estimates"
+    );
+    sqlx::query("DELETE FROM budget_claims")
+        .execute(&pool)
+        .await
+        .expect("claims gone");
+    outage.recovering_for_test();
+
+    // Act: reserve until refused.
+    loop {
+        match admit_at(
+            &gw.gate,
+            &gw.who,
+            &RequestId::generate(),
+            UtcDateTime::now(),
+        )
+        .await
+        {
+            Ok(admission) => {
+                assert!(!admission.far_zone && !admission.during_outage);
+                counted += admission.held.get();
+            }
+            Err(AdmitError::Exhausted { .. }) => break,
+            Err(other) => panic!("refused for another reason: {other:?}"),
+        }
+        assert!(counted <= 3 * cap, "never refused");
+    }
+
+    // Assert
+    assert!(
+        counted <= cap,
+        "counted {counted} µ$ on a {cap} µ$ cap ({} estimates on 12)",
+        counted / estimate
+    );
+}
+
+/// The org turned loose with its cap set to `micros`, and the gateway's
+/// snapshot reloaded (which voids its claims; its open holds stay).
+async fn loose_with_cap(pool: &PgPool, gw: &Gateway, micros: i64) {
+    loose(pool, gw.who.org_id).await;
+    let mut conn = conn(pool).await;
+    let limit = BudgetLimit::new(Some(Micros::new(micros)), None).expect("limit");
+    admin::create_budget(
+        &mut conn,
+        &ctx(),
+        NewBudget {
+            org_id: gw.who.org_id,
+            target: BudgetTarget::Org,
+            period: Period::Daily,
+            limit,
+            effective_from: Some(OffsetDateTime::now_utc() - TimeDuration::minutes(30)),
+        },
+    )
+    .await
+    .expect("the lower cap");
+    let snapshot = PgStore::from_pool(pool.clone())
+        .load_snapshot(&catalog())
+        .await
+        .expect("snapshot");
+    gw.cache.replace(snapshot);
+}
+
+#[sqlx::test]
+async fn loose_admission_counts_this_gateways_open_far_zone_holds(pool: PgPool) {
+    // Arrange: far-zone holds open, then the org turns loose with a cap
+    // that Postgres's spend plus those holds exactly uses up.
+    let (Outaged { gw, .. }, _) = outaged(&pool, 12).await;
+    let (counted, _far) = fill_the_claim(&gw).await;
+    loose_with_cap(&pool, &gw, counted).await;
+
+    // Act: judged by the resync's copy (fresh), then by a Postgres read
+    // once the copy is stale.
+    gw.pass().await;
+    let from_the_copy = admit_at(
+        &gw.gate,
+        &gw.who,
+        &RequestId::generate(),
+        UtcDateTime::now(),
+    )
+    .await;
+    tokio::time::sleep(INTERVAL * (garmr::store::STALE_AFTER + 1)).await;
+    let from_postgres = admit_at(
+        &gw.gate,
+        &gw.who,
+        &RequestId::generate(),
+        UtcDateTime::now(),
+    )
+    .await;
+
+    // Assert: the budget is used up either way.
+    assert!(
+        matches!(from_the_copy, Err(AdmitError::Exhausted { .. })),
+        "from the copy: {from_the_copy:?}"
+    );
+    assert!(
+        matches!(from_postgres, Err(AdmitError::Exhausted { .. })),
+        "from Postgres: {from_postgres:?}"
+    );
+}
