@@ -117,7 +117,17 @@ impl Check {
         let shown: Vec<_> = self
             .limits
             .iter()
-            .filter(|(limit, _)| limit.scope != BudgetScope::Org)
+            .filter(|(limit, _)| {
+                let not_org = limit.scope != BudgetScope::Org;
+                #[cfg(feature = "mcp")]
+                {
+                    not_org && shows_in_view(limit)
+                }
+                #[cfg(not(feature = "mcp"))]
+                {
+                    not_org
+                }
+            })
             .map(|(limit, alert)| {
                 let spent = spent.of(self.counters.subject(limit.scope), limit.period);
                 (limit, *alert, spent)
@@ -133,6 +143,16 @@ impl Check {
                 .any(|&(limit, alert, spent)| alert && refuses(enforcement, charge, limit, spent)),
         }
     }
+}
+
+/// Whether `limit` caps a measure that [`BudgetView`] reports.
+///
+/// Tool-call-only budgets are omitted until [`Remaining`] carries tool-call
+/// limits and remaining counts, so `/garmr/v1/budget` and `/garmr/v1/estimate/*`
+/// never emit an entry whose limit and remaining fields are all `null`.
+#[cfg(feature = "mcp")]
+fn shows_in_view(limit: &Limit) -> bool {
+    limit.micros.is_some() || limit.tokens.is_some()
 }
 
 /// Whether `limit` turns away a request holding `charge`: strict refuses a
@@ -494,5 +514,51 @@ mod tests {
         assert!(!below, "a zero charge fits while the cap is not reached");
         assert!(at, "a reached cap refuses a zero charge");
         assert!(past, "a passed cap refuses a zero charge");
+    }
+
+    #[cfg(feature = "mcp")]
+    #[test]
+    fn tool_calls_only_budgets_are_omitted_from_the_view() {
+        // Arrange: tool-calls-only team and developer budgets alongside a
+        // combined dollar + tool-calls budget.
+        let who = identity();
+        let team_tool_only = Limit {
+            scope: BudgetScope::Team,
+            period: Period::Daily,
+            micros: None,
+            tokens: None,
+            tool_calls: Some(50),
+        };
+        let member_tool_only = Limit {
+            scope: BudgetScope::Developer,
+            period: Period::Daily,
+            micros: None,
+            tokens: None,
+            tool_calls: Some(20),
+        };
+        let combined = Limit {
+            scope: BudgetScope::Developer,
+            period: Period::Monthly,
+            micros: Some(usd(10)),
+            tokens: None,
+            tool_calls: Some(100),
+        };
+        let check = check(
+            &who,
+            vec![
+                (team_tool_only, false),
+                (member_tool_only, false),
+                (combined, false),
+            ],
+        );
+
+        // Act
+        let view = check.view(Enforcement::Strict, Charge::NOTHING, &spent(&[]));
+
+        // Assert: only the budget with a dollar/token measure appears.
+        assert_eq!(view.budgets.len(), 1, "{:?}", view.budgets);
+        assert_eq!(view.budgets[0].scope, BudgetScope::Developer);
+        assert_eq!(view.budgets[0].period, Period::Monthly);
+        assert_eq!(view.budgets[0].limit_micros, Some(usd(10)));
     }
 }

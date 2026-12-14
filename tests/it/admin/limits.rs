@@ -534,3 +534,99 @@ async fn versions_written_together_without_a_start_get_distinct_starts(pool: PgP
     let second = second.expect("second");
     assert!(second.effective_from > first.effective_from);
 }
+
+#[test]
+fn limit_error_no_measure_names_the_available_measures() {
+    // Act
+    #[cfg(feature = "mcp")]
+    let error = BudgetLimit::with_tool_calls(None, None, None).unwrap_err();
+    #[cfg(not(feature = "mcp"))]
+    let error = BudgetLimit::new(None, None).unwrap_err();
+
+    // Assert
+    #[cfg(feature = "mcp")]
+    assert_eq!(
+        error.to_string(),
+        "a budget needs a dollar limit, a token limit or a tool-call limit"
+    );
+    #[cfg(not(feature = "mcp"))]
+    assert_eq!(
+        error.to_string(),
+        "a budget needs a dollar limit, a token limit or both"
+    );
+}
+
+#[cfg(feature = "mcp")]
+#[sqlx::test]
+async fn a_tool_calls_budget_records_limit_tool_calls_in_audit_on_create_update_and_disable(
+    pool: PgPool,
+) {
+    // Arrange
+    let mut conn = conn(&pool).await;
+    let t = tenant(&mut conn, "acme").await;
+    let first = BudgetLimit::with_tool_calls(None, None, Some(300)).expect("first limit");
+    let second = BudgetLimit::with_tool_calls(None, None, Some(500)).expect("second limit");
+
+    // Act: create 300, update to 500, then disable.
+    let created = admin::create_budget(&mut conn, &ctx(), monthly(t.org, BudgetTarget::Org, first))
+        .await
+        .expect("create");
+    let mut updated_req = monthly(t.org, BudgetTarget::Org, second);
+    updated_req.effective_from = Some(datetime!(2026-11-15 00:00 UTC));
+    let updated = admin::create_budget(&mut conn, &ctx(), updated_req)
+        .await
+        .expect("update");
+    let disabled = admin::disable_budget(
+        &mut conn,
+        &ctx(),
+        t.org,
+        BudgetTarget::Org,
+        Period::Monthly,
+        Some(datetime!(2026-11-20 00:00 UTC)),
+    )
+    .await
+    .expect("disable");
+
+    // Assert: returned Budgets preserve limit_tool_calls.
+    assert_eq!(created.limit_tool_calls, Some(300));
+    assert_eq!(updated.limit_tool_calls, Some(500));
+    assert_eq!(disabled.limit_tool_calls, None);
+    assert!(!disabled.enabled);
+
+    // Assert: every budget audit row carries limit_tool_calls in before/after.
+    let rows: Vec<_> = audit_rows(&mut conn)
+        .await
+        .into_iter()
+        .filter(|row| row.action == "budget.create" || row.action == "budget.disable")
+        .collect();
+    assert_eq!(rows.len(), 3);
+
+    assert_eq!(rows[0].action, "budget.create");
+    assert_eq!(rows[0].before, None);
+    assert_eq!(
+        rows[0].after.as_ref().expect("create after")["limit_tool_calls"],
+        300
+    );
+
+    assert_eq!(rows[1].action, "budget.create");
+    assert_eq!(
+        rows[1].before.as_ref().expect("update before")["limit_tool_calls"],
+        300
+    );
+    assert_eq!(
+        rows[1].after.as_ref().expect("update after")["limit_tool_calls"],
+        500
+    );
+
+    assert_eq!(rows[2].action, "budget.disable");
+    assert_eq!(
+        rows[2].before.as_ref().expect("disable before")["limit_tool_calls"],
+        500
+    );
+    let disable_after = rows[2].after.as_ref().expect("disable after");
+    assert_eq!(disable_after["enabled"], false);
+    assert_eq!(
+        disable_after.get("limit_tool_calls"),
+        Some(&serde_json::Value::Null)
+    );
+}

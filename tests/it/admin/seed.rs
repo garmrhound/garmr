@@ -601,3 +601,61 @@ limit_tool_calls = 75
     assert_eq!(limits[1].tokens, Some(250_000));
     assert_eq!(limits[1].tool_calls, Some(75));
 }
+
+#[cfg(feature = "mcp")]
+#[sqlx::test]
+async fn a_seed_with_limit_tool_calls_records_limit_tool_calls_in_audit(pool: PgPool) {
+    // Arrange
+    let source = r#"
+[[orgs]]
+slug = "acme"
+name = "Acme"
+
+[[teams]]
+org = "acme"
+slug = "payments"
+name = "Payments"
+
+[[members]]
+org = "acme"
+slug = "alice"
+display_name = "Alice"
+
+[[memberships]]
+org = "acme"
+team = "payments"
+member = "alice"
+
+[[budgets]]
+org = "acme"
+scope = "org"
+period = "daily"
+limit_tool_calls = 300
+
+[[budgets]]
+org = "acme"
+scope = "member"
+team = "payments"
+member = "alice"
+period = "weekly"
+limit_usd = "12.50"
+limit_tokens = 250000
+limit_tool_calls = 75
+"#;
+    let seed = Seed::parse(source).expect("parse");
+
+    // Act
+    let outcome = seed.apply(&pool).await.expect("apply");
+    assert!(matches!(outcome, SeedOutcome::Applied(_)));
+
+    // Assert
+    let afters: Vec<serde_json::Value> = sqlx::query_scalar(
+        "SELECT after FROM admin_audit WHERE action = 'budget.create' ORDER BY id",
+    )
+    .fetch_all(&pool)
+    .await
+    .expect("audit rows");
+    assert_eq!(afters.len(), 2);
+    assert_eq!(afters[0]["limit_tool_calls"], 300);
+    assert_eq!(afters[1]["limit_tool_calls"], 75);
+}
