@@ -1570,6 +1570,7 @@ async fn s19_rate_limit_on_uncounted_requests() {
 async fn s20_resource_uri_matching() {
     // Arrange
     let allowed = fixtures::load("resources_read_docs.json");
+    let allowed_single_dot_query = fixtures::load("resources_read_docs.json");
     let templates = fixtures::load("resources_templates_list_docs.json");
     assert_eq!(
         allowed.request.header("mcp-name"),
@@ -1590,6 +1591,9 @@ async fn s20_resource_uri_matching() {
         "file:///docs/%25%32%46secrets",
         "file:///docs/a.md?p=..%2Fsecrets",
         "file:///docs/a.md?p=../secrets",
+        "file:///docs/a.md?p=..%3Bx/secrets",
+        "file:///docs/a.md?p=..%20/secrets",
+        "file:///docs/a.md?p=..+/secrets",
         "file:///docs//etc/passwd",
         "file:///docs/..;/secrets",
         "file:///docs/..%20/secrets",
@@ -1597,7 +1601,7 @@ async fn s20_resource_uri_matching() {
     ];
     let allowed_req = clone_request(&allowed.request);
     let templates_req = clone_request(&templates.request);
-    let upstream = ScriptedUpstream::sequence([allowed, templates]).await;
+    let upstream = ScriptedUpstream::sequence([allowed, allowed_single_dot_query, templates]).await;
     let alice = common::alice();
     let (app, _events) = mcp_gateway(
         vec![mcp_server_cfg("docs", upstream.url(), None)],
@@ -1611,6 +1615,20 @@ async fn s20_resource_uri_matching() {
 
     // Act
     let (allowed_status, _, _) = send_mcp(&app, "/mcp/docs", common::ALICE_KEY, &allowed_req).await;
+    let (single_dot_status, _, _) = send_json_rpc(
+        &app,
+        "/mcp/docs",
+        common::ALICE_KEY,
+        "resources/read",
+        Some("file:///docs/a.md?dir=."),
+        json!({
+            "jsonrpc": "2.0",
+            "id": 199,
+            "method": "resources/read",
+            "params": { "uri": "file:///docs/a.md?dir=." }
+        }),
+    )
+    .await;
     let mut refused_results = Vec::with_capacity(refused_uris.len());
     for (idx, uri) in refused_uris.iter().enumerate() {
         let (status, body, _) = send_json_rpc(
@@ -1634,6 +1652,7 @@ async fn s20_resource_uri_matching() {
 
     // Assert
     assert_eq!(allowed_status, StatusCode::OK);
+    assert_eq!(single_dot_status, StatusCode::OK);
     assert_eq!(templates_status, StatusCode::OK);
     assert_eq!(
         templates_body
@@ -1649,7 +1668,7 @@ async fn s20_resource_uri_matching() {
         .filter_map(|t| t.get("uriTemplate").and_then(Value::as_str))
         .collect();
     assert_eq!(kept_templates, vec!["file:///docs/{name}"]);
-    assert_eq!(upstream.received_count(), 2);
+    assert_eq!(upstream.received_count(), 3);
     for (uri, status, body) in refused_results {
         let is_not_allowed = body
             .pointer("/error/data/garmr/reason")

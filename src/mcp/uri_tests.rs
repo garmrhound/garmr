@@ -835,13 +835,16 @@ fn non_parent_dots_in_query_or_fragment_are_allowed() {
     let allowed = [
         "file:///docs/a.md?q=a..b",
         "file:///docs/a.md#v1..v2",
+        "file:///docs/a.md?dir=.",
         "file:///docs/a.md?page=.",
         "file:///docs/a.md#.",
+        "file:///docs/a.md?p=.%20",
+        "file:///docs/a.md?p=.+",
+        "file:///docs/a.md?p=%20%20",
+        "file:///docs/a.md?p=+++",
         "file:///docs/a.md?p=file.txt",
         "file:///docs/a.md?p=..foo",
         "file:///docs/a.md?p=foo..",
-        "file:///docs/a.md?q=...",
-        "file:///docs/a.md#...",
     ];
 
     // Act + Assert
@@ -849,6 +852,105 @@ fn non_parent_dots_in_query_or_fragment_are_allowed() {
         assert!(
             ResourceUri::parse(raw).is_ok(),
             "expected Ok for non-parent dots in query/fragment: {raw}"
+        );
+    }
+}
+
+// --- Product ruling (14 Dec): query/fragment %3B split & 2+ dots with spaces ---
+
+#[test]
+fn query_and_fragment_pieces_of_two_or_more_dots_and_spaces_or_encoded_semicolon_are_refused() {
+    // Arrange
+    let refused = [
+        "file:///docs/a.md?p=..%3Bx/secrets",
+        "file:///docs/a.md?p=..%3bx/secrets",
+        "file:///docs/a.md?a=1%3B..%3Bb=2",
+        "file:///docs/a.md?p=..%20/secrets",
+        "file:///docs/a.md?p=..+/secrets",
+        "file:///docs/a.md?p=.%20./secrets",
+        "file:///docs/a.md?p=.+./secrets",
+        "file:///docs/a.md?p=%20..%20/secrets",
+        "file:///docs/a.md?p=+..+/secrets",
+        "file:///docs/a.md?p=%2e%2e%20/secrets",
+        "file:///docs/a.md?p=%2E%2e+/secrets",
+        "file:///docs/a.md?q=...",
+        "file:///docs/a.md?q=...%20",
+        "file:///docs/a.md?q=..%20%3Bx",
+        "file:///docs/a.md#...",
+        "file:///docs/a.md#..%3Bx",
+        "file:///docs/a.md#..%3bx",
+        "file:///docs/a.md#..%20",
+        "file:///docs/a.md#..+",
+        "file:///docs/a.md#.+.",
+    ];
+
+    // Act + Assert
+    for raw in refused {
+        let err = ResourceUri::parse(raw).unwrap_err();
+        assert_eq!(err, UriError::DotSegment, "expected DotSegment for {raw}");
+        assert_eq!(err.rule(), "dot_segment");
+    }
+    assert_eq!(
+        ResourceGrant::parse("file:///docs/a.md?p=..%3Bx/secrets"),
+        Err(UriError::DotSegment)
+    );
+    assert_eq!(
+        ResourceGrant::parse("file:///docs/a.md?p=..%20/secrets"),
+        Err(UriError::DotSegment)
+    );
+    assert_eq!(
+        ResourceGrant::parse("file:///docs/a.md?p=..+/secrets"),
+        Err(UriError::DotSegment)
+    );
+    assert_eq!(
+        ResourceGrant::parse("file:///docs/a.md#..%20"),
+        Err(UriError::DotSegment)
+    );
+}
+
+#[test]
+fn templates_with_fragment_after_query_are_accepted_and_second_hash_is_refused() {
+    // Arrange
+    use crate::mcp::grants::ResourceMatcher;
+    let matcher = UriResourceMatcher;
+    let grant = ResourceGrant::parse("https://docs.example.com/").unwrap();
+    let valid = [
+        "https://docs.example.com/items/{id}?format=md#summary",
+        "https://docs.example.com/search?q={term}#results",
+        "https://docs.example.com/items/{id}?a={a}&b=1#{sec}",
+        "https://docs.example.com/items/{id}#summary",
+    ];
+    let invalid = [
+        "https://docs.example.com/items/{id}?format=md#a#b",
+        "https://docs.example.com/items/{id}#a/{other}#b",
+        "https://docs.example.com/a#sec{id}#two",
+        "https://docs.example.com/items/{id}?p=..%20#summary",
+        "https://docs.example.com/items/{id}?format=md#..%3Bx",
+    ];
+
+    // Act + Assert
+    for tmpl in valid {
+        assert!(
+            matcher.is_admissible_template(tmpl),
+            "expected admissible template: {tmpl}"
+        );
+        assert!(
+            grant.covers_template(tmpl),
+            "expected grant to cover template: {tmpl}"
+        );
+        assert!(
+            grant.matches_template(tmpl),
+            "expected grant to match template: {tmpl}"
+        );
+    }
+    for tmpl in invalid {
+        assert!(
+            !matcher.is_admissible_template(tmpl),
+            "expected template to be rejected: {tmpl}"
+        );
+        assert!(
+            !grant.covers_template(tmpl),
+            "expected grant not to cover invalid template: {tmpl}"
         );
     }
 }
