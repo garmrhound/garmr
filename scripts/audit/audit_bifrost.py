@@ -64,6 +64,13 @@ the logs table's `id`), which `BifrostClient` keeps beside each answer's
 stub ID. Floats are read as whole micro-dollars rounded up
 (`usd_text_micros`), as for LiteLLM.
 
+Network. On start Bifrost downloads its pricing datasheet from
+getbifrost.ai (the overrides above take precedence for the audit's
+models), and its `telemetry` plugin reports as active in its log; neither
+carries anything but the stub's synthetic traffic, and a runner's network
+allows both. Whether telemetry can be turned off in config.json isn't on
+the docs pages read; step F's text says it was on.
+
 audit.py imports it (see the note there on sys.path).
 """
 
