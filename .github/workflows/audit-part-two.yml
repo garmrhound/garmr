@@ -21,4 +21,4 @@ jobs:
         with:
           persist-credentials: false
       - name: Probe Bifrost
-        run: python3 -I scripts/audit/probe/bifrost_probe.py maximhq/bifrost:latest
+        run: python3 -I scripts/audit/probe/agw_probe.py ghcr.io/agentgateway/agentgateway@sha256:d6298255637ec9712b02287d7eb097dc419dd2093b0946567714b51838b9b695
