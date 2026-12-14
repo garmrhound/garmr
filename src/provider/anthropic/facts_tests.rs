@@ -409,3 +409,88 @@ fn the_deep_input_advisory_s_own_shape_never_reaches_the_facts() {
         ]
     );
 }
+
+#[test]
+fn an_odd_case_spelling_of_a_top_level_field_garmr_reads_is_refused() {
+    // Arrange: an upstream matching keys case-insensitively (Go's
+    // encoding/json, last match wins) would read each odd spelling as the
+    // field Garmr reads, so the two could see different values.
+    let bodies = [
+        r#"{"model":"m","Model":"n","max_tokens":1}"#,
+        r#"{"max_tokens":1,"MAX_TOKENS":100000}"#,
+        r#"{"max_tokens":1,"Max_Tokens":100000}"#,
+        r#"{"max_tokens":1,"max_toKens":100000}"#,
+        r#"{"max_tokens":1,"Tools":[{"type":"web_search_20260209"}]}"#,
+        r#"{"max_tokens":1,"MCP_Servers":[]}"#,
+        r#"{"max_tokens":1,"Container":"c"}"#,
+    ];
+
+    for body in bodies {
+        // Act
+        let facts = parse(body);
+
+        // Assert
+        assert_eq!(facts, Err(FactsError::OddCaseField), "{body}");
+    }
+}
+
+#[test]
+fn an_odd_case_spelling_of_a_tool_field_garmr_reads_is_refused() {
+    let bodies = [
+        r#"{"max_tokens":1,"tools":[{"type":"custom","Type":"web_search_20260209"}]}"#,
+        r#"{"max_tokens":1,"tools":[{"type":"web_search_20260209","max_uses":1,"Max_Uses":900}]}"#,
+        r#"{"max_tokens":1,"tools":[{"name":"t","ſype":"x"}]}"#,
+    ];
+
+    for body in bodies {
+        // Act
+        let facts = parse(body);
+
+        // Assert
+        assert_eq!(facts, Err(FactsError::OddCaseField), "{body}");
+    }
+}
+
+#[test]
+fn an_odd_case_source_field_in_content_is_assumed_external() {
+    // Arrange: content is the client's own shape at any depth, so an odd
+    // spelling there is sized as the worst case rather than refused.
+    let bodies = [
+        r#"{"max_tokens":1,"messages":[{"role":"user","content":[{"type":"text","Type":"url"}]}]}"#,
+        r#"{"max_tokens":1,"messages":[{"role":"user","content":[{"type":"document","source":{"TYPE":"base64"}}]}]}"#,
+        r#"{"max_tokens":1,"messages":[{"role":"user","content":[{"type":"image","source":{"File_Id":"f"}}]}]}"#,
+    ];
+
+    for body in bodies {
+        // Act
+        let facts = parse(body).unwrap();
+
+        // Assert
+        assert!(facts.external_input, "{body}");
+    }
+}
+
+#[test]
+fn an_odd_case_input_is_searched_like_any_other_field() {
+    // Arrange: only an exact `input` is a tool call's own arguments.
+    let body = r#"{"max_tokens":1,"messages":[{"role":"assistant","content":[{"type":"tool_use","Input":{"source":{"type":"url"}}}]}]}"#;
+
+    // Act
+    let facts = parse(body).unwrap();
+
+    // Assert
+    assert!(facts.external_input);
+}
+
+#[test]
+fn exact_spellings_and_unrelated_keys_still_pass() {
+    // Arrange: same letters but a different length, or a different word.
+    let body = r#"{"model":"m","max_tokens":1,"models":"x","max_token":5,"tool":[],"messages":[{"role":"user","content":[{"type":"text","text":"hi","types":"url"}]}]}"#;
+
+    // Act
+    let facts = parse(body).unwrap();
+
+    // Assert
+    assert_eq!(facts.max_tokens, 1);
+    assert!(!facts.external_input);
+}

@@ -115,7 +115,6 @@ enum Kept {
 }
 
 /// A ledger write waiting for Postgres.
-#[cfg_attr(feature = "mcp", allow(clippy::large_enum_variant))]
 pub(super) enum Buffered {
     Hold(OutageHold),
     Settle(Box<Pending>),
@@ -1112,8 +1111,6 @@ mod tests {
                     period: Period::Daily,
                     micros: Some(Micros::new(dollars * 1_000_000)),
                     tokens: None,
-                    #[cfg(feature = "mcp")]
-                    tool_calls: None,
                 },
                 false,
             )],
@@ -1170,15 +1167,11 @@ mod tests {
                 admission: Some(admission.clone()),
                 upstream_request_id: None,
                 decisions: Vec::new(),
-                #[cfg(feature = "mcp")]
-                tool_call_outcome: None,
             },
             admission,
             settlement: Settlement {
                 amount: Micros::new(amount),
                 tokens: 0,
-                #[cfg(feature = "mcp")]
-                tool_calls: 0,
                 outcome: SettleOutcome::Completed,
                 flags: Vec::new(),
                 override_version: None,
@@ -1332,8 +1325,6 @@ mod tests {
                     period: Period::Daily,
                     micros: None,
                     tokens: Some(1_000),
-                    #[cfg(feature = "mcp")]
-                    tool_calls: None,
                 },
                 false,
             )],

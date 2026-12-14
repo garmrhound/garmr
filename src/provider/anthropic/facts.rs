@@ -8,6 +8,15 @@
 //! to the prompt. Such a request can't be sized from its bytes, so its
 //! estimate assumes the whole context window. Keys and values are compared
 //! after JSON unescaping, so `"file_id"` is seen as `file_id`.
+//!
+//! An upstream may match keys case-insensitively, as Go's `encoding/json`
+//! does (last match wins), so a key Garmr reads spelled another way
+//! (`provider::json::is_lookalike`) could be what the upstream reads. At the
+//! top level and in a tool definition, whose fields Anthropic fixes, such a
+//! spelling is refused, as on `/v1/chat/completions`. In content, which is
+//! the client's own shape at any depth, an odd-case `type` or `file_id` is
+//! sized as input from outside the body, and an odd-case `input` is searched
+//! like any other field.
 
 use std::fmt;
 
@@ -19,7 +28,7 @@ use serde::{
 use crate::{
     error::GatewayError,
     model_name,
-    provider::json::{Name, is_too_deep},
+    provider::json::{Name, is_lookalike, is_too_deep},
 };
 
 /// Tool types billed per use, by prefix (`web_search_20260209`, …).
@@ -34,6 +43,22 @@ const EXTERNAL_INPUT_FIELDS: [&str; 2] = ["mcp_servers", "container"];
 /// Content sources whose bytes aren't in the body.
 const EXTERNAL_SOURCE_TYPES: [&str; 2] = ["url", "file"];
 const FILE_ID_FIELD: &str = "file_id";
+const TYPE_FIELD: &str = "type";
+const INPUT_FIELD: &str = "input";
+const MODEL_FIELD: &str = "model";
+const MAX_TOKENS_FIELD: &str = "max_tokens";
+const TOOLS_FIELD: &str = "tools";
+const MAX_USES_FIELD: &str = "max_uses";
+/// The top-level fields Garmr reads.
+const TOP_LEVEL_FIELDS: [&str; 5] = [
+    MODEL_FIELD,
+    MAX_TOKENS_FIELD,
+    TOOLS_FIELD,
+    EXTERNAL_INPUT_FIELDS[0],
+    EXTERNAL_INPUT_FIELDS[1],
+];
+/// The tool fields Garmr reads.
+const TOOL_FIELDS: [&str; 2] = [TYPE_FIELD, MAX_USES_FIELD];
 /// The most `max_uses` a request may give one kind of server tool.
 pub const MAX_TOOL_USES: u64 = 1_000;
 
@@ -80,6 +105,10 @@ pub enum FactsError {
     /// Garmr and Anthropic might read different copies of a repeated field.
     #[error("request body repeats a field")]
     RepeatedField,
+    /// A top-level or tool field Garmr reads, spelled another way: an
+    /// upstream matching keys case-insensitively might read it instead.
+    #[error("request body spells a known field in another case")]
+    OddCaseField,
     #[error("tool max_uses is too large")]
     TooManyToolUses,
     /// Past serde_json's 128 levels of nesting.
@@ -93,6 +122,7 @@ impl From<FactsError> for GatewayError {
             FactsError::NotJson => "request body is not a JSON object",
             FactsError::MaxTokens => "max_tokens is required and must be a positive integer",
             FactsError::RepeatedField => "request body repeats a field",
+            FactsError::OddCaseField => "request body spells a known field in another case",
             FactsError::TooManyToolUses => "tool max_uses must be at most 1000",
             FactsError::TooDeep => "request body is nested too deeply",
         })
@@ -103,6 +133,7 @@ impl RequestFacts {
     /// # Errors
     /// [`FactsError::NotJson`] unless the body is one JSON object;
     /// [`FactsError::RepeatedField`] for a repeated top-level or tool field;
+    /// [`FactsError::OddCaseField`] for another spelling of one;
     /// [`FactsError::MaxTokens`] unless `max_tokens` is a positive integer;
     /// [`FactsError::TooManyToolUses`] past [`MAX_TOOL_USES`].
     pub fn parse(body: &[u8]) -> Result<Self, FactsError> {
@@ -119,6 +150,9 @@ impl RequestFacts {
             })?;
         if top.repeated {
             return Err(FactsError::RepeatedField);
+        }
+        if top.odd_case || top.tools.is_some_and(|tools| tools.odd_case) {
+            return Err(FactsError::OddCaseField);
         }
         let max_tokens = top.max_tokens.flatten().ok_or(FactsError::MaxTokens)?;
         let tools = top.tools.unwrap_or_default();
@@ -179,6 +213,8 @@ struct Top {
     tools: Option<Tools>,
     external_input: bool,
     repeated: bool,
+    /// Another spelling of a top-level field Garmr reads.
+    odd_case: bool,
 }
 
 struct TopVisitor;
@@ -194,16 +230,16 @@ impl<'de> Visitor<'de> for TopVisitor {
         let mut top = Top::default();
         while let Some(Name(key)) = map.next_key()? {
             match key.as_ref() {
-                "model" => {
+                MODEL_FIELD => {
                     let Label(model) = map.next_value()?;
                     top.repeated |= top.model.replace(model).is_some();
                 }
-                "max_tokens" => {
+                MAX_TOKENS_FIELD => {
                     let Count(max_tokens) = map.next_value()?;
                     let positive = max_tokens.filter(|&count| count > 0);
                     top.repeated |= top.max_tokens.replace(positive).is_some();
                 }
-                "tools" => {
+                TOOLS_FIELD => {
                     let tools: Tools = map.next_value()?;
                     top.repeated |= tools.repeated;
                     top.repeated |= top.tools.replace(tools).is_some();
@@ -211,6 +247,13 @@ impl<'de> Visitor<'de> for TopVisitor {
                 key if EXTERNAL_INPUT_FIELDS.contains(&key) => {
                     map.next_value::<IgnoredAny>()?;
                     top.external_input = true;
+                }
+                key if TOP_LEVEL_FIELDS
+                    .iter()
+                    .any(|field| is_lookalike(key, field)) =>
+                {
+                    map.next_value::<IgnoredAny>()?;
+                    top.odd_case = true;
                 }
                 _ => {
                     let Scan(external) = map.next_value()?;
@@ -326,6 +369,8 @@ struct Tools {
     /// One tool's own `max_uses` is over the cap (checked per tool, so an
     /// unlimited tool beside it can't hide it).
     oversized: bool,
+    /// Another spelling of a tool field Garmr reads.
+    odd_case: bool,
 }
 
 impl Default for Tools {
@@ -336,6 +381,7 @@ impl Default for Tools {
             other_server: false,
             repeated: false,
             oversized: false,
+            odd_case: false,
         }
     }
 }
@@ -352,6 +398,7 @@ impl<'de> Deserialize<'de> for Tools {
                 let mut tools = Tools::default();
                 while let Some(tool) = seq.next_element::<Tool>()? {
                     tools.repeated |= tool.repeated;
+                    tools.odd_case |= tool.odd_case;
                     tools.oversized |= tool.max_uses.is_some_and(|uses| uses > MAX_TOOL_USES);
                     // A tool without a type is a client tool. Tool
                     // definitions aren't searched for external input: none
@@ -405,6 +452,8 @@ struct Tool {
     /// `None`: missing or unusable, so unlimited.
     max_uses: Option<u64>,
     repeated: bool,
+    /// Another spelling of `type` or `max_uses`.
+    odd_case: bool,
 }
 
 impl<'de> Deserialize<'de> for Tool {
@@ -420,17 +469,19 @@ impl<'de> Deserialize<'de> for Tool {
                 let mut seen_max_uses = false;
                 while let Some(Name(key)) = map.next_key()? {
                     match key.as_ref() {
-                        "type" => {
+                        TYPE_FIELD => {
                             let ToolType(kind) = map.next_value()?;
                             tool.repeated |= tool.kind.replace(kind).is_some();
                         }
-                        "max_uses" => {
+                        MAX_USES_FIELD => {
                             let Count(uses) = map.next_value()?;
                             tool.repeated |= seen_max_uses;
                             seen_max_uses = true;
                             tool.max_uses = uses;
                         }
-                        _ => {
+                        key => {
+                            tool.odd_case |=
+                                TOOL_FIELDS.iter().any(|field| is_lookalike(key, field));
                             map.next_value::<IgnoredAny>()?;
                         }
                     }
@@ -467,7 +518,8 @@ impl<'de> Deserialize<'de> for Tool {
 }
 
 /// Any value, searched for input from outside the body: an object with a
-/// `file_id`, or with a `type` of `url` or `file`.
+/// `file_id`, or with a `type` of `url` or `file`, or with another spelling
+/// of either key (an upstream might read it: assume the worst).
 struct Scan(bool);
 
 impl<'de> Deserialize<'de> for Scan {
@@ -486,12 +538,20 @@ impl<'de> Deserialize<'de> for Scan {
                             map.next_value::<IgnoredAny>()?;
                             true
                         }
-                        "type" => map.next_value::<ExternalType>()?.0,
+                        TYPE_FIELD => map.next_value::<ExternalType>()?.0,
                         // A tool call's arguments are the client's own JSON,
                         // not content: `{"type":"file"}` there is no file.
-                        "input" => {
+                        // Only the exact spelling: an odd-case `input` is
+                        // searched below like any other field.
+                        INPUT_FIELD => {
                             map.next_value::<IgnoredAny>()?;
                             false
+                        }
+                        key if is_lookalike(key, TYPE_FIELD)
+                            || is_lookalike(key, FILE_ID_FIELD) =>
+                        {
+                            map.next_value::<IgnoredAny>()?;
+                            true
                         }
                         _ => map.next_value::<Scan>()?.0,
                     };

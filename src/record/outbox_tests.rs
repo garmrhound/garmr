@@ -27,8 +27,6 @@ fn record(request_id: &str) -> UsageRecord {
         admission: None,
         upstream_request_id: None,
         decisions: Vec::new(),
-        #[cfg(feature = "mcp")]
-        tool_call_outcome: None,
     }
 }
 
@@ -235,6 +233,54 @@ fn log_usage_sink_logs_a_tool_call_with_kind_tool_call() {
     let text = String::from_utf8(captured.lock().unwrap().clone()).unwrap();
     assert!(text.contains(r#""request_id":"req_tool""#), "{text}");
     assert!(text.contains(r#""kind":"tool_call""#), "{text}");
+}
+
+#[cfg(feature = "mcp")]
+#[test]
+fn the_gateway_outbox_delivers_tool_calls_to_metrics_log_and_decisions_and_never_to_money() {
+    // Arrange
+    let (mut named, seen) = noting(&["metrics", "money", "decisions"]);
+    let decisions = named.pop().unwrap();
+    let money = named.pop().unwrap();
+    let metrics = named.pop().unwrap();
+    let outbox = Outbox::gateway(Some(metrics), money).then(decisions);
+    let captured = Arc::new(Mutex::new(Vec::<u8>::new()));
+    let writer = Arc::clone(&captured);
+    let subscriber = tracing_subscriber::fmt()
+        .json()
+        .with_writer(move || Captured(Arc::clone(&writer)))
+        .finish();
+
+    // Act
+    tracing::subscriber::with_default(subscriber, || {
+        outbox.deliver(&Completed::tool_call(record("req_tool")));
+        outbox.deliver(&Completed::model_call(record("req_model")));
+    });
+
+    // Assert: tool_call reaches metrics, log, and decisions, never money;
+    // model_call still reaches metrics, log, money, and decisions in order.
+    let seen = seen.lock().unwrap();
+    assert_eq!(
+        seen.iter()
+            .map(|(name, id, kind)| (*name, id.as_str(), *kind))
+            .collect::<Vec<_>>(),
+        [
+            ("metrics", "req_tool", RequestKind::ToolCall),
+            ("decisions", "req_tool", RequestKind::ToolCall),
+            ("metrics", "req_model", RequestKind::ModelCall),
+            ("money", "req_model", RequestKind::ModelCall),
+            ("decisions", "req_model", RequestKind::ModelCall),
+        ]
+    );
+    let text = String::from_utf8(captured.lock().unwrap().clone()).unwrap();
+    assert!(
+        text.contains(r#""request_id":"req_tool""#) && text.contains(r#""kind":"tool_call""#),
+        "usage log line missing tool_call: {text}"
+    );
+    assert!(
+        text.contains(r#""request_id":"req_model""#) && text.contains(r#""kind":"model_call""#),
+        "usage log line missing model_call: {text}"
+    );
 }
 
 /// Collects what a tracing subscriber writes.

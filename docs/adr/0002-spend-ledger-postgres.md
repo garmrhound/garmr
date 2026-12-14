@@ -52,3 +52,5 @@ What happens when Postgres is unavailable is a policy setting: [ADR 0004](0004-f
 | A memory-only development mode | A second copy of every store (keys, budgets, admins, audit, ledger) that drifts from Postgres. Admin changes lost on restart |
 | Redis counters | Not a ledger, so a database is still needed for audit. Adds a second piece of infrastructure |
 | Postgres with a database write per request and no leases | The team row becomes a bottleneck at high request rates. Acceptable for one instance (2a), replaced by leases in milestone 4 |
+
+> **Note (2026-12-14, the board's architecture decision `board-20261214-split-architecture`):** the ledger, the spend counters, the outage buffer and its writer, the spend resync and its heartbeats, the hold reaper and budget claims belong to the model gateway ([ADR 0009](0009-mcp-gateway.md) section 8). Garmr builds and starts them only when a model provider is configured, so an MCP-only gateway runs none of them. Their tables stay in the core migration set, since merged migrations are never moved. A tool call never enters them (ADR 0009 section 4).

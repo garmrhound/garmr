@@ -204,6 +204,10 @@ async fn a_bad_body_is_a_400_and_never_reaches_the_gate() {
             max_tokens,
         ),
         ("not json", "request body is not a JSON object"),
+        (
+            r#"{"model":"claude-sonnet-5-5","max_tokens":1,"MAX_TOKENS":4096}"#,
+            "request body spells a known field in another case",
+        ),
     ];
     for (body, message) in cases {
         let upstream = anthropic(0).await;

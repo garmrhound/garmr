@@ -6,7 +6,8 @@
 //! and the outbox wraps it with the request's [`RequestKind`] and delivers
 //! it to each [`Consumer`] in a fixed order: metrics (when configured), the
 //! usage log line, then the money consumer (the ledger in durable mode, the
-//! memory counters in ephemeral mode).
+//! memory counters in ephemeral mode; model calls only — MCP `tool_call`
+//! events never reach the money consumer).
 //!
 //! Delivery is synchronous, in the thread that finished the request (a
 //! `Drop` or a stream poll), so a consumer must never block or panic, as
@@ -110,29 +111,57 @@ pub trait Consumer: Send + Sync {
     fn consume(&self, event: &Completed);
 }
 
+struct Entry {
+    consumer: Arc<dyn Consumer>,
+    model_calls_only: bool,
+}
+
 /// Delivers each request's [`Completed`] event to its consumers, in order.
 pub struct Outbox {
-    consumers: Vec<Arc<dyn Consumer>>,
+    consumers: Vec<Entry>,
 }
 
 impl Outbox {
     /// An outbox delivering to `consumers` in the order given.
     #[must_use]
     pub fn new(consumers: Vec<Arc<dyn Consumer>>) -> Self {
-        Self { consumers }
+        Self {
+            consumers: consumers
+                .into_iter()
+                .map(|consumer| Entry {
+                    consumer,
+                    model_calls_only: false,
+                })
+                .collect(),
+        }
     }
 
     /// The gateway's outbox, as `main` builds it in both modes: `metrics`
     /// when the metrics listener is configured, then the usage log line,
     /// then `money` (the ledger, or the memory counters), the order the
     /// sinks ran in before the outbox.
+    ///
+    /// `money` receives [`RequestKind::ModelCall`] events only: MCP
+    /// `tool_call` events carry no price or cost (ADR 0009) and are delivered
+    /// only to the non-money consumers.
     #[must_use]
     pub fn gateway(metrics: Option<Arc<dyn Consumer>>, money: Arc<dyn Consumer>) -> Self {
-        let mut consumers: Vec<Arc<dyn Consumer>> = Vec::with_capacity(3);
-        consumers.extend(metrics);
-        consumers.push(Arc::new(LogUsageSink));
-        consumers.push(money);
-        Self::new(consumers)
+        let mut consumers = Vec::with_capacity(3);
+        if let Some(metrics) = metrics {
+            consumers.push(Entry {
+                consumer: metrics,
+                model_calls_only: false,
+            });
+        }
+        consumers.push(Entry {
+            consumer: Arc::new(LogUsageSink),
+            model_calls_only: false,
+        });
+        consumers.push(Entry {
+            consumer: money,
+            model_calls_only: true,
+        });
+        Self { consumers }
     }
 
     /// The same outbox with `consumer` delivered to last: durable mode's
@@ -140,7 +169,10 @@ impl Outbox {
     /// is always queued before its decisions.
     #[must_use]
     pub fn then(mut self, consumer: Arc<dyn Consumer>) -> Self {
-        self.consumers.push(consumer);
+        self.consumers.push(Entry {
+            consumer,
+            model_calls_only: false,
+        });
         self
     }
 
@@ -149,17 +181,21 @@ impl Outbox {
     pub fn names(&self) -> Vec<&'static str> {
         self.consumers
             .iter()
-            .map(|consumer| consumer.name())
+            .map(|entry| entry.consumer.name())
             .collect()
     }
 
-    /// Delivers `event` to every consumer. One that panics is logged and
+    /// Delivers `event` to every eligible consumer (skipping model-call-only
+    /// consumers for non-model events). One that panics is logged and
     /// skipped; the later ones still get the event.
     pub fn deliver(&self, event: &Completed) {
-        for consumer in &self.consumers {
-            if catch_unwind(AssertUnwindSafe(|| consumer.consume(event))).is_err() {
+        for entry in &self.consumers {
+            if entry.model_calls_only && event.kind() != RequestKind::ModelCall {
+                continue;
+            }
+            if catch_unwind(AssertUnwindSafe(|| entry.consumer.consume(event))).is_err() {
                 tracing::error!(
-                    consumer = consumer.name(),
+                    consumer = entry.consumer.name(),
                     request_id = event.record.request_id.as_str(),
                     kind = event.kind.as_str(),
                     "a completed-event consumer panicked; the others still got the event"
