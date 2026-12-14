@@ -13,10 +13,7 @@ async fn admit_tool(
     price: Option<Micros>,
     at: UtcDateTime,
 ) -> Result<Admission, AdmitError> {
-    let facts = AdmitFacts::ToolCall(ToolCallFacts {
-        tool: tool.to_owned(),
-        price,
-    });
+    let facts = AdmitFacts::ToolCall(ToolCallFacts::new(tool, price));
     gate.admit(AdmitRequest {
         request_id: id,
         identity: who,
@@ -327,4 +324,40 @@ async fn loose_tool_call_refuses_only_an_already_used_up_budget(pool: PgPool) {
             period: Period::Daily,
         })
     );
+}
+
+#[sqlx::test]
+async fn strict_tool_call_with_invalid_tool_name_is_sanitised_for_ledger_reserve(pool: PgPool) {
+    // Arrange: an MCP tool name containing spaces that would fail
+    // ledger_entries_models_format (23514) if not sanitised by ToolCallFacts::new.
+    let mut conn = conn(&pool).await;
+    tenant(&mut conn, "acme", ALICE_KEY).await;
+    let gate = gate(&pool).await;
+    let who = identity(&pool, ALICE_KEY).await;
+    let now = UtcDateTime::now();
+    let id = RequestId::generate();
+
+    // Act
+    let ticket = admit_tool(
+        &gate,
+        &who,
+        &id,
+        "search",
+        "search tools",
+        Some(Micros::new(10_000)),
+        now,
+    )
+    .await
+    .expect("sanitised tool name must be admitted");
+
+    // Assert
+    assert_eq!(ticket.held_tool_calls, 1);
+    let requested_model: Option<String> = sqlx::query_scalar(
+        "SELECT requested_model FROM ledger_entries WHERE request_id = $1 AND kind = 'reserve'",
+    )
+    .bind(id.as_str())
+    .fetch_one(&pool)
+    .await
+    .expect("reserve row");
+    assert_eq!(requested_model.as_deref(), Some("invalid"));
 }

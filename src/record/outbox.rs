@@ -90,6 +90,15 @@ impl Completed {
         }
     }
 
+    /// Wraps `record` with its [`UsageRecord::request_kind`].
+    #[must_use]
+    pub fn from_record(record: UsageRecord) -> Self {
+        Self {
+            kind: record.request_kind(),
+            record,
+        }
+    }
+
     #[must_use]
     pub fn kind(&self) -> RequestKind {
         self.kind
@@ -171,7 +180,7 @@ impl Outbox {
 
 impl UsageSink for Outbox {
     fn record(&self, record: UsageRecord) {
-        self.deliver(&Completed::model_call(record));
+        self.deliver(&Completed::from_record(record));
     }
 }
 

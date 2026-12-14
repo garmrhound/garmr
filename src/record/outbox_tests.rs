@@ -237,6 +237,139 @@ fn log_usage_sink_logs_a_tool_call_with_kind_tool_call() {
     assert!(text.contains(r#""kind":"tool_call""#), "{text}");
 }
 
+#[cfg(feature = "mcp")]
+#[test]
+fn a_usage_recorder_tool_call_is_delivered_as_tool_call_and_logs_held_tool_calls() {
+    // Arrange
+    let (mut consumers, seen) = noting(&["money"]);
+    let money = consumers.pop().unwrap();
+    let outbox = Arc::new(Outbox::new(vec![Arc::new(LogUsageSink), money]));
+    let captured = Arc::new(Mutex::new(Vec::<u8>::new()));
+    let writer = Arc::clone(&captured);
+    let subscriber = tracing_subscriber::fmt()
+        .json()
+        .with_writer(move || Captured(Arc::clone(&writer)))
+        .finish();
+    let ticket = crate::budget::Admission {
+        enforcement: crate::policy::Enforcement::Strict,
+        started_at: time::UtcDateTime::UNIX_EPOCH,
+        estimate: crate::pricing::Estimate {
+            input_tokens: 0,
+            output_tokens: 0,
+            web_searches: 0,
+            web_fetches: 0,
+        },
+        estimated_cost: crate::money::Micros::ZERO,
+        held: crate::money::Micros::ZERO,
+        held_tokens: 0,
+        held_tool_calls: 1,
+        model_listed: false,
+        unpriced: true,
+        prices: None,
+        tool_call: Some(crate::budget::ToolCallTicket {
+            server: "search".into(),
+            price: None,
+        }),
+        over_limit: false,
+        during_outage: false,
+        far_zone: false,
+        view: crate::budget::BudgetView::default(),
+        fallbacks: Vec::new(),
+    };
+
+    // Act: drop a UsageRecorder carrying a tool-call ticket + outcome.
+    tracing::subscriber::with_default(subscriber, || {
+        let recorder = crate::record::UsageRecorder::start(
+            outbox,
+            crate::request_id::RequestId::generate(),
+            alice(),
+        )
+        .with_provider("search")
+        .with_model(Some("web".into()))
+        .with_admission(ticket)
+        .with_tool_call_outcome(crate::record::ToolCallOutcome::Complete);
+        drop(recorder);
+    });
+
+    // Assert
+    let seen = seen.lock().unwrap();
+    assert_eq!(seen.len(), 1);
+    assert_eq!(
+        seen[0].2,
+        RequestKind::ToolCall,
+        "UsageRecorder tool_call must deliver as RequestKind::ToolCall"
+    );
+    let text = String::from_utf8(captured.lock().unwrap().clone()).unwrap();
+    assert!(text.contains(r#""kind":"tool_call""#), "{text}");
+    assert!(text.contains(r#""held_tool_calls":1"#), "{text}");
+}
+
+#[cfg(feature = "mcp")]
+#[test]
+fn a_usage_recorder_tool_call_counts_under_garmr_tool_calls_total_not_requests_total() {
+    // Arrange
+    let metrics = Arc::new(crate::metrics::Metrics::new(false));
+    let metrics_sink = Arc::new(
+        crate::metrics::MetricsSink::new(
+            Arc::clone(&metrics),
+            Arc::new(crate::metrics::ModelLabels::default()),
+        )
+        .with_tool_labels(Arc::new(crate::metrics::ToolLabels::new(["search"]))),
+    );
+    let (mut consumers, _) = noting(&["money"]);
+    let money = consumers.pop().unwrap();
+    let outbox = Arc::new(Outbox::gateway(Some(metrics_sink), money));
+    let ticket = crate::budget::Admission {
+        enforcement: crate::policy::Enforcement::Strict,
+        started_at: time::UtcDateTime::UNIX_EPOCH,
+        estimate: crate::pricing::Estimate {
+            input_tokens: 0,
+            output_tokens: 0,
+            web_searches: 0,
+            web_fetches: 0,
+        },
+        estimated_cost: crate::money::Micros::ZERO,
+        held: crate::money::Micros::ZERO,
+        held_tokens: 0,
+        held_tool_calls: 1,
+        model_listed: false,
+        unpriced: true,
+        prices: None,
+        tool_call: Some(crate::budget::ToolCallTicket {
+            server: "search".into(),
+            price: None,
+        }),
+        over_limit: false,
+        during_outage: false,
+        far_zone: false,
+        view: crate::budget::BudgetView::default(),
+        fallbacks: Vec::new(),
+    };
+
+    // Act
+    let recorder = crate::record::UsageRecorder::start(
+        outbox,
+        crate::request_id::RequestId::generate(),
+        alice(),
+    )
+    .with_provider("search")
+    .with_model(Some("web".into()))
+    .with_admission(ticket)
+    .with_tool_call_outcome(crate::record::ToolCallOutcome::Complete);
+    drop(recorder);
+
+    // Assert
+    let rendered = crate::metrics::render(&metrics, &crate::metrics::Gauges::default());
+    assert!(
+        rendered.contains(r#"garmr_tool_calls_total{server="search","#),
+        "{rendered}"
+    );
+    assert!(
+        !rendered.contains("garmr_requests_total{"),
+        "tool calls must not increment garmr_requests_total:\n{rendered}"
+    );
+}
+
 /// Collects what a tracing subscriber writes.
 struct Captured(Arc<Mutex<Vec<u8>>>);
 

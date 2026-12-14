@@ -686,6 +686,22 @@ fn abandoned(outage: &Outage, entry: &Buffered, why: &'static str) {
             outage.event(Metric::SettlementLost);
             let identity = &hold.identity;
             let admission = &hold.admission;
+            #[cfg(feature = "mcp")]
+            tracing::error!(
+                request_id = hold.request_id.as_str(),
+                org_id = %identity.org_id,
+                team_id = %identity.team_id,
+                membership_id = %identity.membership_id,
+                key_id = %identity.key_id,
+                started_at = %admission.started_at,
+                provider = admission.provider(),
+                held_micros = admission.held.get(),
+                held_tokens = admission.held_tokens,
+                held_tool_calls = admission.held_tool_calls,
+                "{why}: a strict hold taken during the outage is not counted, nor is its \
+                 settlement (which needs the hold's reserve entry)"
+            );
+            #[cfg(not(feature = "mcp"))]
             tracing::error!(
                 request_id = hold.request_id.as_str(),
                 org_id = %identity.org_id,
@@ -843,5 +859,72 @@ mod tests {
         // Assert
         assert!(drained.is_err(), "the drain was cut off");
         assert!(signalled.elapsed() <= Duration::from_millis(9_500));
+    }
+
+    #[cfg(feature = "mcp")]
+    #[test]
+    fn abandoned_tool_call_hold_logs_held_tool_calls() {
+        use std::sync::Mutex;
+
+        struct Captured(Arc<Mutex<Vec<u8>>>);
+        impl std::io::Write for Captured {
+            fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().unwrap().extend_from_slice(bytes);
+                Ok(bytes.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+
+        // Arrange: a buffered outage hold for an unpriced tool call (1 call, $0).
+        let outage = Outage::new(10);
+        let admission = crate::budget::Admission {
+            enforcement: crate::policy::Enforcement::Strict,
+            started_at: time::UtcDateTime::UNIX_EPOCH,
+            estimate: crate::pricing::Estimate {
+                input_tokens: 0,
+                output_tokens: 0,
+                web_searches: 0,
+                web_fetches: 0,
+            },
+            estimated_cost: crate::money::Micros::ZERO,
+            held: crate::money::Micros::ZERO,
+            held_tokens: 0,
+            held_tool_calls: 1,
+            model_listed: false,
+            unpriced: true,
+            prices: None,
+            tool_call: Some(crate::budget::ToolCallTicket {
+                server: "search".into(),
+                price: None,
+            }),
+            over_limit: false,
+            during_outage: true,
+            far_zone: false,
+            view: crate::budget::BudgetView::default(),
+            fallbacks: Vec::new(),
+        };
+        let hold = super::super::outage::OutageHold {
+            request_id: "req_abandoned_hold".into(),
+            identity: crate::record::test_support::alice(),
+            model: Some("web".into()),
+            admission,
+        };
+        let captured = Arc::new(Mutex::new(Vec::<u8>::new()));
+        let writer = Arc::clone(&captured);
+        let subscriber = tracing_subscriber::fmt()
+            .json()
+            .with_writer(move || Captured(Arc::clone(&writer)))
+            .finish();
+
+        // Act
+        tracing::subscriber::with_default(subscriber, || {
+            abandoned(&outage, &Buffered::Hold(Box::new(hold)), "test abandoned");
+        });
+
+        // Assert
+        let text = String::from_utf8(captured.lock().unwrap().clone()).unwrap();
+        assert!(text.contains(r#""held_tool_calls":1"#), "{text}");
     }
 }

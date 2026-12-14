@@ -181,6 +181,25 @@ pub struct UsageRecord {
     pub tool_call_outcome: Option<ToolCallOutcome>,
 }
 
+impl UsageRecord {
+    /// What kind of request this record describes: [`RequestKind::ToolCall`]
+    /// when it carries a tool-call ticket or outcome, otherwise
+    /// [`RequestKind::ModelCall`].
+    #[must_use]
+    pub fn request_kind(&self) -> RequestKind {
+        #[cfg(feature = "mcp")]
+        if self.tool_call_outcome.is_some()
+            || self
+                .admission
+                .as_ref()
+                .is_some_and(|admission| admission.tool_call.is_some())
+        {
+            return RequestKind::ToolCall;
+        }
+        RequestKind::ModelCall
+    }
+}
+
 /// Where usage records go: a log line today, budget accounting in M2.
 /// Called from `Drop` and stream polls, so it must never block or panic.
 pub trait UsageSink: Send + Sync {
@@ -191,6 +210,60 @@ pub trait UsageSink: Send + Sync {
 /// `main` keeps that target enabled whatever `RUST_LOG` says.
 pub struct LogUsageSink;
 
+#[cfg(feature = "mcp")]
+macro_rules! log_usage_record {
+    ($level:ident, $kind:expr, $record:expr) => {{
+        let record = $record;
+        let kind: RequestKind = $kind;
+        let usage = record.usage.unwrap_or($crate::usage::Usage::ANTHROPIC_ZERO);
+        // The Anthropic-only fields are 0 or absent for other formats.
+        let anthropic = usage
+            .anthropic()
+            .copied()
+            .unwrap_or($crate::usage::AnthropicUsage::ZERO);
+        tracing::$level!(
+            target: "usage",
+            request_id = record.request_id.as_str(),
+            kind = kind.as_str(),
+            org = record.identity.org.as_str(),
+            team = record.identity.team.as_str(),
+            member = record.identity.developer.as_str(),
+            key_id = %record.identity.key_id,
+            key_label = record.identity.key_label.as_str(),
+            provider = record.provider.as_deref(),
+            model = record.model.as_deref(),
+            alias = record.alias.as_deref(),
+            response_model = record.response_model.as_deref(),
+            status = record.status.map(|status| status.as_u16()),
+            upstream_status = record.upstream_status.map(|status| status.as_u16()),
+            stream = record.stream,
+            outcome = record.outcome.map(StreamOutcome::as_str),
+            body_end = record.body_end.map(BodyEnd::as_str),
+            usage_known = record.usage.is_some(),
+            usage_uncertain = record.usage_uncertain,
+            input_tokens = usage.input_tokens,
+            output_tokens = usage.output_tokens,
+            cache_creation_input_tokens = usage.cache_write_tokens,
+            cache_read_input_tokens = usage.cache_read_tokens,
+            cache_creation_5m_input_tokens = anthropic.cache_creation_5m_input_tokens,
+            cache_creation_1h_input_tokens = anthropic.cache_creation_1h_input_tokens,
+            web_search_requests = anthropic.web_search_requests,
+            web_fetch_requests = anthropic.web_fetch_requests,
+            service_tier = anthropic.service_tier.map($crate::usage::ServiceTier::as_str),
+            inference_geo = anthropic.inference_geo.map($crate::usage::InferenceGeo::as_str),
+            speed = anthropic.speed.map($crate::usage::Speed::as_str),
+            latency_ms = u64::try_from(record.latency.as_millis()).unwrap_or(u64::MAX),
+            upstream_request_id = record.upstream_request_id.as_deref(),
+            enforcement = record.admission.as_ref().map(|admission| admission.enforcement.as_str()),
+            estimated_cost_micros = record.admission.as_ref().map(|admission| admission.estimated_cost.get()),
+            held_micros = record.admission.as_ref().map(|admission| admission.held.get()),
+            held_tool_calls = record.admission.as_ref().map(|admission| admission.held_tool_calls),
+            "usage"
+        )
+    }};
+}
+
+#[cfg(not(feature = "mcp"))]
 macro_rules! log_usage_record {
     ($level:ident, $kind:expr, $record:expr) => {{
         let record = $record;
@@ -254,7 +327,7 @@ impl LogUsageSink {
 
 impl UsageSink for LogUsageSink {
     fn record(&self, record: UsageRecord) {
-        Self::log(RequestKind::ModelCall, &record);
+        Self::log(record.request_kind(), &record);
     }
 }
 

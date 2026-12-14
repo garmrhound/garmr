@@ -275,9 +275,11 @@ impl LedgerSink {
                 return;
             }
         };
+        let mut record = record.clone();
+        record.model = record.model.as_deref().map(crate::model_name::label);
         self.queued.fetch_add(1, Ordering::SeqCst);
         if let Err(error) = self.queue.try_send(Box::new(Pending {
-            record: record.clone(),
+            record,
             admission,
             settlement,
         })) {
@@ -311,6 +313,28 @@ pub(super) fn lost(outage: &Outage, pending: &Pending, why: &'static str) {
     outage.event(Event::SettlementLost);
     let identity = &pending.record.identity;
     let admission = &pending.admission;
+    #[cfg(feature = "mcp")]
+    tracing::error!(
+        request_id = pending.record.request_id.as_str(),
+        org_id = %identity.org_id,
+        team_id = %identity.team_id,
+        membership_id = %identity.membership_id,
+        key_id = %identity.key_id,
+        started_at = %admission.started_at,
+        enforcement = admission.enforcement.as_str(),
+        provider = admission.provider(),
+        held_micros = admission.held.get(),
+        held_tokens = admission.held_tokens,
+        held_tool_calls = admission.held_tool_calls,
+        far_zone = admission.far_zone,
+        amount_micros = pending.settlement.amount.get(),
+        tokens = pending.settlement.tokens,
+        tool_calls = pending.settlement.tool_calls,
+        outcome = pending.settlement.outcome.as_str(),
+        "{why}: a strict hold stays at its estimate, and a loose request's spend is \
+         not counted"
+    );
+    #[cfg(not(feature = "mcp"))]
     tracing::error!(
         request_id = pending.record.request_id.as_str(),
         org_id = %identity.org_id,
@@ -358,6 +382,15 @@ pub(super) async fn write(
     let spent = counters.lock(&mut tx).await?;
     let delta = pending.delta();
     if spent.would_go_negative(delta) {
+        #[cfg(feature = "mcp")]
+        tracing::error!(
+            request_id = pending.record.request_id.as_str(),
+            micros = delta.micros,
+            tokens = delta.tokens,
+            tool_calls = delta.tool_calls,
+            "a settlement would take a spend counter below zero; stopping it at zero"
+        );
+        #[cfg(not(feature = "mcp"))]
         tracing::error!(
             request_id = pending.record.request_id.as_str(),
             micros = delta.micros,
@@ -570,4 +603,112 @@ async fn insert_settle(
 /// A count as stored: at most the ledger's cap.
 pub(super) fn capped(count: u64) -> i64 {
     i64::try_from(count).unwrap_or(i64::MAX).min(LEDGER_MAX)
+}
+
+#[cfg(all(test, feature = "mcp"))]
+mod tool_call_log_tests {
+    use std::{
+        sync::{Arc, Mutex},
+        time::Duration,
+    };
+
+    use super::*;
+    use crate::{
+        budget::{BudgetView, ToolCallTicket, settle::SettleOutcome},
+        money::Micros,
+        pricing::Estimate,
+        record::{ToolCallOutcome, test_support::alice},
+    };
+
+    struct Captured(Arc<Mutex<Vec<u8>>>);
+    impl std::io::Write for Captured {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(bytes);
+            Ok(bytes.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn lost_tool_call_settlement_logs_held_tool_calls_and_tool_calls() {
+        // Arrange: an unpriced tool-call settlement (held 1 call, settled 1 call, $0).
+        let outage = Outage::new(10);
+        let admission = Admission {
+            enforcement: Enforcement::Strict,
+            started_at: time::UtcDateTime::UNIX_EPOCH,
+            estimate: Estimate {
+                input_tokens: 0,
+                output_tokens: 0,
+                web_searches: 0,
+                web_fetches: 0,
+            },
+            estimated_cost: Micros::ZERO,
+            held: Micros::ZERO,
+            held_tokens: 0,
+            held_tool_calls: 1,
+            model_listed: false,
+            unpriced: true,
+            prices: None,
+            tool_call: Some(ToolCallTicket {
+                server: "search".into(),
+                price: None,
+            }),
+            over_limit: false,
+            during_outage: false,
+            far_zone: false,
+            view: BudgetView::default(),
+            fallbacks: Vec::new(),
+        };
+        let record = UsageRecord {
+            request_id: "req_lost_tool".into(),
+            identity: alice(),
+            provider: Some("search".into()),
+            model: Some("web".into()),
+            alias: None,
+            response_model: None,
+            status: None,
+            upstream_status: None,
+            stream: false,
+            usage: None,
+            outcome: None,
+            body_end: None,
+            usage_uncertain: false,
+            latency: Duration::from_millis(1),
+            admission: Some(admission.clone()),
+            upstream_request_id: None,
+            decisions: Vec::new(),
+            tool_call_outcome: Some(ToolCallOutcome::Complete),
+        };
+        let pending = Pending {
+            record,
+            admission,
+            settlement: Settlement {
+                amount: Micros::ZERO,
+                tokens: 0,
+                tool_calls: 1,
+                override_version: None,
+                outcome: SettleOutcome::Completed,
+                flags: Vec::new(),
+                notes: crate::pricing::PriceNotes::default(),
+            },
+        };
+        let captured = Arc::new(Mutex::new(Vec::<u8>::new()));
+        let writer = Arc::clone(&captured);
+        let subscriber = tracing_subscriber::fmt()
+            .json()
+            .with_writer(move || Captured(Arc::clone(&writer)))
+            .finish();
+
+        // Act
+        tracing::subscriber::with_default(subscriber, || {
+            lost(&outage, &pending, "test lost");
+        });
+
+        // Assert
+        let text = String::from_utf8(captured.lock().unwrap().clone()).unwrap();
+        assert!(text.contains(r#""held_tool_calls":1"#), "{text}");
+        assert!(text.contains(r#""tool_calls":1"#), "{text}");
+    }
 }

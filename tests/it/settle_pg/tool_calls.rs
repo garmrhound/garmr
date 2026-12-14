@@ -17,10 +17,7 @@ async fn admit_tool(
     price: Option<Micros>,
     at: UtcDateTime,
 ) -> Admission {
-    let facts = AdmitFacts::ToolCall(ToolCallFacts {
-        tool: tool.to_owned(),
-        price,
-    });
+    let facts = AdmitFacts::ToolCall(ToolCallFacts::new(tool, price));
     gate.admit(AdmitRequest {
         request_id: id,
         identity: who,
@@ -256,4 +253,64 @@ async fn budget_claims_write_and_sum_claim_tool_calls(pool: PgPool) {
     assert_eq!(claim.micros, None);
     assert_eq!(claim.tokens, None);
     assert_eq!(total.tool_calls, Some(25));
+}
+
+#[sqlx::test]
+async fn an_invalid_tool_name_is_sanitised_for_loose_settlement_and_never_drops_the_row(
+    pool: PgPool,
+) {
+    // Arrange: loose policy so admission does not touch Postgres; the record
+    // carries a raw MCP tool name with a space ("search tools") that would
+    // violate ledger_entries_models_format (23514) if not sanitised.
+    let mut conn = conn(&pool).await;
+    let t = tenant(&mut conn, "acme", ALICE_KEY).await;
+    admin::set_policy(
+        &mut conn,
+        &ctx(),
+        NewPolicy {
+            org_id: t.org,
+            team_id: None,
+            on_store_unavailable: None,
+            on_budget_exhausted: None,
+            on_unknown_model: None,
+            enforcement: Some(Enforcement::Loose),
+            effective_from: Some(OffsetDateTime::UNIX_EPOCH),
+        },
+    )
+    .await
+    .expect("loose policy");
+    let gate = gate(&pool).await;
+    let who = Arc::new(identity(&pool, ALICE_KEY).await);
+    let now = UtcDateTime::now();
+    let (sink, writer) = ledger(PgStore::from_pool(pool.clone()), 32, fresh_outage());
+    let id = RequestId::generate();
+    let ticket = admit_tool(
+        &gate,
+        &who,
+        &id,
+        "search",
+        "web",
+        Some(Micros::new(10_000)),
+        now,
+    )
+    .await;
+    let mut rec = tool_record(&who, &id, ticket, ToolCallOutcome::Complete);
+    rec.model = Some("search tools".into());
+
+    // Act
+    sink.record(rec);
+    writer.finish(Duration::from_secs(5)).await;
+
+    // Assert: the row is written with the sanitised label and the counter moves.
+    let (requested_model, tool_calls): (Option<String>, i64) = sqlx::query_as(
+        "SELECT requested_model, tool_calls FROM ledger_entries
+         WHERE request_id = $1 AND kind = 'settle'",
+    )
+    .bind(id.as_str())
+    .fetch_one(&pool)
+    .await
+    .expect("settlement must not be dropped");
+    assert_eq!(requested_model.as_deref(), Some("invalid"));
+    assert_eq!(tool_calls, 1);
+    assert_eq!(counter_of(&pool, &who, now).await, (10_000, 1));
 }

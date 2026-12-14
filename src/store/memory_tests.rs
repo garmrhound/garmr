@@ -508,10 +508,7 @@ mod tool_call_tests {
     ) -> Result<Admission, AdmitError> {
         let who = alice();
         let id = RequestId::generate();
-        let facts = AdmitFacts::ToolCall(ToolCallFacts {
-            tool: "web".into(),
-            price,
-        });
+        let facts = AdmitFacts::ToolCall(ToolCallFacts::new("web", price));
         gate.admit(AdmitRequest {
             request_id: &id,
             identity: &who,

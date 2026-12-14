@@ -183,10 +183,30 @@ impl AdmitRequest<'_> {
 pub struct ToolCallFacts {
     /// The tool name as a bounded, sanitised label (`model_name::label`),
     /// for `ledger_entries.requested_model` and logs; never arguments.
-    pub tool: String,
+    tool: String,
     /// The operator's configured price for this tool (or server), if any.
     /// `None` means unpriced: counts 1 call and $0, flagged `unpriced`.
     pub price: Option<Micros>,
+}
+
+#[cfg(feature = "mcp")]
+impl ToolCallFacts {
+    /// Builds tool-call admission facts, sanitising `raw_tool` through
+    /// [`crate::model_name::label`] so it can never fail the ledger's
+    /// `ledger_entries_models_format` check.
+    #[must_use]
+    pub fn new(raw_tool: &str, price: Option<Micros>) -> Self {
+        Self {
+            tool: crate::model_name::label(raw_tool),
+            price,
+        }
+    }
+
+    /// The bounded, sanitised tool label.
+    #[must_use]
+    pub fn tool(&self) -> &str {
+        &self.tool
+    }
 }
 
 /// What an MCP `tools/call` ticket carries in place of a model [`PriceBook`]:
