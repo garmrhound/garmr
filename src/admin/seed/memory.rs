@@ -159,8 +159,6 @@ impl Seed {
                 period: budget.period,
                 limit_micros: budget.limit.limit_micros(),
                 limit_tokens: budget.limit.limit_tokens(),
-                #[cfg(feature = "mcp")]
-                limit_tool_calls: budget.limit.limit_tool_calls(),
                 enabled: true,
                 effective_from: starts(budget.effective_from),
             };

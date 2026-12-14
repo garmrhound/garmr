@@ -145,8 +145,6 @@ async fn strict_admits_from_memory_within_its_claim_once_the_far_zone_opens(pool
         garmr::store::Held {
             micros: admission.held.get(),
             tokens: i64::try_from(admission.held_tokens).expect("tokens"),
-            #[cfg(feature = "mcp")]
-            tool_calls: i64::try_from(admission.held_tool_calls).expect("tool_calls"),
         }
     );
 }

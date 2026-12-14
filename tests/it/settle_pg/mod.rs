@@ -20,8 +20,6 @@ mod reaper;
 mod resync;
 mod settle_failpoints;
 mod three_gateways;
-#[cfg(feature = "mcp")]
-mod tool_calls;
 mod two_zone;
 mod unpriced;
 
@@ -140,8 +138,6 @@ fn completed(
         admission: Some(admission),
         upstream_request_id: Some("req_011CUpstream".into()),
         decisions: Vec::new(),
-        #[cfg(feature = "mcp")]
-        tool_call_outcome: None,
     }
 }
 
@@ -157,8 +153,6 @@ fn usage(input: u64, output: u64) -> Usage {
 fn actual(admission: &Admission, usage: &Usage) -> i64 {
     match admission
         .prices
-        .as_ref()
-        .expect("book")
         .price(Some(MODEL), usage, admission.started_at)
     {
         Priced::Cost { amount, .. } => amount.get(),

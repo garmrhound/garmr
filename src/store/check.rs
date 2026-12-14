@@ -9,22 +9,18 @@ use crate::{
     policy::Enforcement,
 };
 
-/// What a request holds: its estimated cost, tokens and (for MCP) tool calls
-/// (nothing in loose mode).
+/// What a request holds: its estimated cost and tokens (nothing in loose
+/// mode).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) struct Charge {
     pub(super) micros: Micros,
     pub(super) tokens: u64,
-    #[cfg(feature = "mcp")]
-    pub(super) tool_calls: u64,
 }
 
 impl Charge {
     pub(super) const NOTHING: Self = Self {
         micros: Micros::ZERO,
         tokens: 0,
-        #[cfg(feature = "mcp")]
-        tool_calls: 0,
     };
 
     /// Whether this charge doesn't fit `limit` given `spent`: the limit is
@@ -39,22 +35,11 @@ impl Charge {
         let tokens = limit
             .tokens
             .is_some_and(|cap| over(spent.tokens, self.tokens_stored(), stored(cap)));
-        #[cfg(feature = "mcp")]
-        let tool_calls = limit
-            .tool_calls
-            .is_some_and(|cap| over(spent.tool_calls, self.tool_calls_stored(), stored(cap)));
-        #[cfg(not(feature = "mcp"))]
-        let tool_calls = false;
-        micros || tokens || tool_calls
+        micros || tokens
     }
 
     pub(super) fn tokens_stored(self) -> i64 {
         stored(self.tokens)
-    }
-
-    #[cfg(feature = "mcp")]
-    pub(super) fn tool_calls_stored(self) -> i64 {
-        stored(self.tool_calls)
     }
 }
 
@@ -132,17 +117,7 @@ impl Check {
         let shown: Vec<_> = self
             .limits
             .iter()
-            .filter(|(limit, _)| {
-                let not_org = limit.scope != BudgetScope::Org;
-                #[cfg(feature = "mcp")]
-                {
-                    not_org && shows_in_view(limit)
-                }
-                #[cfg(not(feature = "mcp"))]
-                {
-                    not_org
-                }
-            })
+            .filter(|(limit, _)| limit.scope != BudgetScope::Org)
             .map(|(limit, alert)| {
                 let spent = spent.of(self.counters.subject(limit.scope), limit.period);
                 (limit, *alert, spent)
@@ -158,16 +133,6 @@ impl Check {
                 .any(|&(limit, alert, spent)| alert && refuses(enforcement, charge, limit, spent)),
         }
     }
-}
-
-/// Whether `limit` caps a measure that [`BudgetView`] reports.
-///
-/// Tool-call-only budgets are omitted until [`Remaining`] carries tool-call
-/// limits and remaining counts, so `/garmr/v1/budget` and `/garmr/v1/estimate/*`
-/// never emit an entry whose limit and remaining fields are all `null`.
-#[cfg(feature = "mcp")]
-fn shows_in_view(limit: &Limit) -> bool {
-    limit.micros.is_some() || limit.tokens.is_some()
 }
 
 /// Whether `limit` turns away a request holding `charge`: strict refuses a
@@ -247,8 +212,6 @@ mod tests {
             period,
             micros: dollars.map(usd),
             tokens,
-            #[cfg(feature = "mcp")]
-            tool_calls: None,
         }
     }
 
@@ -269,8 +232,6 @@ mod tests {
                 let spent = Spent {
                     micros: usd(dollars).get(),
                     tokens,
-                    #[cfg(feature = "mcp")]
-                    tool_calls: 0,
                 };
                 ((subject, period), spent)
             })
@@ -281,8 +242,6 @@ mod tests {
         Charge {
             micros: usd(dollars),
             tokens,
-            #[cfg(feature = "mcp")]
-            tool_calls: 0,
         }
     }
 
@@ -505,12 +464,7 @@ mod tests {
     fn a_zero_charge_fits_below_a_dollar_cap_and_is_refused_at_or_past_it() {
         // Arrange: a $1 cap.
         let cap = limit(BudgetScope::Developer, Period::Daily, Some(1), None);
-        let micros = |micros: i64| Spent {
-            micros,
-            tokens: 0,
-            #[cfg(feature = "mcp")]
-            tool_calls: 0,
-        };
+        let micros = |micros: i64| Spent { micros, tokens: 0 };
 
         // Act
         let below = Charge::NOTHING.exceeds(&cap, micros(999_999));
@@ -527,12 +481,7 @@ mod tests {
     fn a_zero_charge_fits_below_a_token_cap_and_is_refused_at_or_past_it() {
         // Arrange: a 1,000-token cap.
         let cap = limit(BudgetScope::Developer, Period::Daily, None, Some(1_000));
-        let tokens = |tokens: i64| Spent {
-            micros: 0,
-            tokens,
-            #[cfg(feature = "mcp")]
-            tool_calls: 0,
-        };
+        let tokens = |tokens: i64| Spent { micros: 0, tokens };
 
         // Act
         let below = Charge::NOTHING.exceeds(&cap, tokens(999));
@@ -543,51 +492,5 @@ mod tests {
         assert!(!below, "a zero charge fits while the cap is not reached");
         assert!(at, "a reached cap refuses a zero charge");
         assert!(past, "a passed cap refuses a zero charge");
-    }
-
-    #[cfg(feature = "mcp")]
-    #[test]
-    fn tool_calls_only_budgets_are_omitted_from_the_view() {
-        // Arrange: tool-calls-only team and developer budgets alongside a
-        // combined dollar + tool-calls budget.
-        let who = identity();
-        let team_tool_only = Limit {
-            scope: BudgetScope::Team,
-            period: Period::Daily,
-            micros: None,
-            tokens: None,
-            tool_calls: Some(50),
-        };
-        let member_tool_only = Limit {
-            scope: BudgetScope::Developer,
-            period: Period::Daily,
-            micros: None,
-            tokens: None,
-            tool_calls: Some(20),
-        };
-        let combined = Limit {
-            scope: BudgetScope::Developer,
-            period: Period::Monthly,
-            micros: Some(usd(10)),
-            tokens: None,
-            tool_calls: Some(100),
-        };
-        let check = check(
-            &who,
-            vec![
-                (team_tool_only, false),
-                (member_tool_only, false),
-                (combined, false),
-            ],
-        );
-
-        // Act
-        let view = check.view(Enforcement::Strict, Charge::NOTHING, &spent(&[]));
-
-        // Assert: only the budget with a dollar/token measure appears.
-        assert_eq!(view.budgets.len(), 1, "{:?}", view.budgets);
-        assert_eq!(view.budgets[0].scope, BudgetScope::Developer);
-        assert_eq!(view.budgets[0].period, Period::Monthly);
-        assert_eq!(view.budgets[0].limit_micros, Some(usd(10)));
     }
 }
