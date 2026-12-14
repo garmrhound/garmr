@@ -49,7 +49,14 @@ pub struct BudgetLimit {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 pub enum LimitError {
-    #[error("a budget needs a dollar limit, a token limit or both")]
+    #[cfg_attr(
+        not(feature = "mcp"),
+        error("a budget needs a dollar limit, a token limit or both")
+    )]
+    #[cfg_attr(
+        feature = "mcp",
+        error("a budget needs a dollar limit, a token limit or a tool-call limit")
+    )]
     NoMeasure,
     #[error("a dollar limit must be from $0 to $1,000,000,000")]
     Dollars,
