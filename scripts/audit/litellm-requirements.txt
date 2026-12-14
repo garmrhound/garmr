@@ -5,6 +5,12 @@
 #   uv pip compile --generate-hashes --python-version 3.13 --python-platform x86_64-unknown-linux-gnu
 # from the one line `litellm[proxy]==1.113.4` (the latest release on PyPI that
 # day). Never 1.82.7 or 1.82.8, reported compromised on PyPI in March 2026.
+# 2026-12-14: plus the line `prisma>=0.11.0,<1.0` (the range LiteLLM's
+# `extra_proxy` extra asks for), every other pin kept: LiteLLM exits at start
+# when a database URL is set and the Prisma CLI is neither on PATH nor
+# importable (litellm/proxy/proxy_cli.py), and `litellm[proxy]` alone doesn't
+# bring it. Only `prisma` is added, not the whole `extra_proxy` (Azure, Google
+# Cloud, Redis and other clients the audit never uses).
 aiohappyeyeballs==2.7.1 \
     --hash=sha256:065665c041c42a5938ed220bdcd7230f22527fbec085e1853d2402c8a3615d9d \
     --hash=sha256:9243213661e29250eb41368e5daa826fc017156c3b8a11440826b2e3ed376472
@@ -687,6 +693,7 @@ click==8.5.1 \
     #   granian
     #   huggingface-hub
     #   litellm
+    #   prisma
     #   rq
     #   uvicorn
 croniter==7.0.0 \
@@ -1427,6 +1434,7 @@ httpx==0.29.0 \
     # via
     #   fastapi-sso
     #   litellm
+    #   prisma
 httpx2==2.18.1 \
     --hash=sha256:72412b3d2491b60287ed0d261b197e3b1b884212a2054925cc486a8f3d878372 \
     --hash=sha256:f88c9d269efd0b6ee4a8e646a58d2729e91deca8573c99b735de5c9623cb58d6
@@ -1470,7 +1478,9 @@ isodate==0.7.2 \
 jinja2==3.1.6 \
     --hash=sha256:0137fb05990d35f1275a587e9aee6d56da821fc83491a0fb838183be43f66d6d \
     --hash=sha256:85ece4451f492d0c13c5dd7c13a64681a86afae63a5f347908daf103ce6d2f67
-    # via litellm
+    # via
+    #   litellm
+    #   prisma
 jiter==0.19.0 \
     --hash=sha256:0282eae10bbccfabcb6001ced6a20abc5e05e26c6316e7729c8fc1510bd3b8e1 \
     --hash=sha256:050dd505e407c028aa76b9b4a379a06f79f484c3b256d99a7fea118d863c9a79 \
@@ -2032,6 +2042,10 @@ multidict==7.2.1 \
     # via
     #   aiohttp
     #   yarl
+nodeenv==1.12.0 \
+    --hash=sha256:4ea7f88339310afebc3253f2c7a91b94bacf97d73a36a5c108962abdfaca501e \
+    --hash=sha256:80644d65c10cc2be12e3e4b54b3367ff288c7ad24ae75c2dcc65454fc7449d4d
+    # via prisma
 numpy==2.5.5 \
     --hash=sha256:08f1b9abf1707fa89c125aaa17e78389c063fb20ce37a141b47821e996f4a1db \
     --hash=sha256:095113ee2ceab6a9501b184eff5ea806973d3a63d74a8cbc15e4911e754da9c1 \
@@ -2221,6 +2235,10 @@ polars-runtime-32==1.44.2 \
     --hash=sha256:d51040d3ab40157f6db3c62be59cab5b80fb3c8d158924769c4982a1c8eef730 \
     --hash=sha256:e0fd43720c8222ae39919c8ff891636d53b352706087120e62f83544dd3ff782
     # via polars
+prisma==0.15.0 \
+    --hash=sha256:5cd6402aa8322625db3fc1152040404e7fc471fe7f8fa3a314fa8a99529ca107 \
+    --hash=sha256:de949cc94d3d91243615f22ff64490aa6e2d7cb81aabffce53d92bd3977c09a4
+    # via -r in.txt
 prompt-toolkit==3.0.53 \
     --hash=sha256:01c0891d7f9237d5e339f7d3e42cdae80b7534abb1c7c0e3352efba6231492f2 \
     --hash=sha256:9ec8a0ad96d5c56148b3f914aa79c1564c3fde5d2e6b876e7bc327e353cf8fa6
@@ -2473,6 +2491,7 @@ pydantic==2.14.4 \
     #   mcp
     #   mcp-types
     #   openai
+    #   prisma
     #   pydantic-settings
 pydantic-core==2.50.5 \
     --hash=sha256:004c784d4642bd1112a9fa9a022543aa17793fd32004f7e903ee97df2086bad4 \
@@ -2676,6 +2695,7 @@ python-dotenv==1.2.4 \
     --hash=sha256:f0d53e69935a851c0dcc78f3ab7aaccd8cabef0b92382b576b824212902873c0
     # via
     #   litellm
+    #   prisma
     #   pydantic-settings
 python-multipart==0.0.34 \
     --hash=sha256:b998ae90ca6e1e363261ce2e0e230281b8af53867b757970abd69ee9edcd843a \
@@ -3241,7 +3261,9 @@ tokenizers==0.23.3 \
 tomlkit==0.15.3 \
     --hash=sha256:a83ce6de3b648e68dd9b50aabadad749ba823eb58b1d026f3c0a283c4767a9c1 \
     --hash=sha256:b3c3020ec1a4bd469d12e31fb4da938e7f6ba758cdbec3fd9047db63120eaf81
-    # via litellm
+    # via
+    #   litellm
+    #   prisma
 tqdm==4.70.1 \
     --hash=sha256:c293e525e6fef9c20e8728fd4612df02a0aa31bb5fe91ecd93e123b1b7bffa73 \
     --hash=sha256:cefd0eca11b2a37a3aee776544d4f4ae913f02688135b5556b8788dfa474afc4
@@ -3274,6 +3296,7 @@ typing-extensions==4.16.0 \
     #   opentelemetry-exporter-otlp-proto-http
     #   opentelemetry-sdk
     #   opentelemetry-semantic-conventions
+    #   prisma
     #   pydantic
     #   pydantic-core
     #   pydantic-settings

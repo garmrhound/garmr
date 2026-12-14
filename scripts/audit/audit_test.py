@@ -647,6 +647,13 @@ class LiteLLMPricesTest(unittest.TestCase):
             self.assertRegex(hashes, r"--hash=sha256:[0-9a-f]{64}\b",
                              f"{name} has at least one sha256 hash")
 
+    def test_the_lock_has_the_prisma_cli_litellms_database_needs(self):
+        # LiteLLM 1.113.4 exits at start when DATABASE_URL is set and the
+        # Prisma CLI is neither on PATH nor importable (proxy_cli.py,
+        # prisma_cli_available): `litellm[proxy]` alone doesn't bring it.
+        lock = LOCK_FILE.read_text(encoding="utf-8")
+        self.assertRegex(lock, r"(?m)^prisma==\S+ \\$")
+
 
     def test_the_price_check_needs_litellms_python(self):
         import subprocess
