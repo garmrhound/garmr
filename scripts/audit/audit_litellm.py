@@ -443,6 +443,11 @@ class LiteLLMTarget(Target):
             raise AuditError(f"LiteLLM exited early ({status}); {self.log} ends:\n"
                              f"{log_tail(self.log)}")
         self.wait_for_spend_writer()
+        if self.process.poll() is not None:
+            # Gone while the writer looked settled: what it wrote is partial.
+            status, self.process = self.process.returncode, None
+            raise AuditError(f"LiteLLM exited before it was stopped ({status}); "
+                             f"{self.log} ends:\n{log_tail(self.log)}")
         self.signal_group(signal.SIGTERM)
         try:
             self.process.wait(timeout=SHUTDOWN_SECONDS)

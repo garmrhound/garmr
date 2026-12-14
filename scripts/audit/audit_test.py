@@ -738,9 +738,12 @@ class Handler(http.server.BaseHTTPRequestHandler):
                     logs.append({"id": request_id.replace("req_stub", "msg_stub" if path ==
                                  "/v1/messages" else "chatcmpl-stub"),
                                  "spend": repr(cost), "api_key": token, "status": "success"})
-        self.answer(response.status, answer)
         if os.environ.get("FAKE_LITELLM_DIE_AFTER_FIRST"):
+            # Gone before answering, so the client sees the failure only once
+            # the process is exiting: its death happens before stop(), never
+            # in a race with it (answering first raced a busy runner, #157).
             os._exit(3)
+        self.answer(response.status, answer)
     def answer(self, status, body):
         self.send_response(status)
         self.send_header("content-type", "application/json")
@@ -1051,6 +1054,30 @@ class LiteLLMStopTest(unittest.TestCase):
         self.assertEqual(status, 1)
         self.assertIn("LiteLLM exited", errors)
         self.assertEqual(orphans, [])
+
+    def test_a_litellm_gone_while_its_writer_looked_settled_fails_the_stop(self):
+        class Settled:
+            def written(self, _tokens):
+                return 0, ()
+
+        class DiesDuringTheWait:
+            pid, returncode, polls, signalled = 0, None, 0, False
+
+            def poll(self):
+                self.polls += 1
+                if self.polls > 1:
+                    self.returncode = 3
+                return self.returncode
+
+        with tempfile.TemporaryDirectory() as temp:
+            target = LiteLLMTarget("litellm", Settled(), "http://127.0.0.1:9", Path(temp),
+                                   "loose", "x", flush_wait=0, settled=0, deadline=1)
+            target.process = process = DiesDuringTheWait()
+            target.signal_group = lambda _signum: setattr(process, "signalled", True)
+            with self.assertRaisesRegex(AuditError, r"exited before it was stopped \(3\)"):
+                target.stop()
+        self.assertFalse(process.signalled)
+        self.assertIsNone(target.process)
 
     def test_a_spend_writer_that_never_settles_fails_the_run(self):
         status, errors, _ = self.run_litellm(FAKE_LITELLM_BATCH_SECONDS="0.02",
