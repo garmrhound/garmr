@@ -89,6 +89,15 @@ pub async fn require_admin(
     }
 }
 
+/// Whether `request` could log in: it presents the bootstrap token, or a
+/// token shaped like an admin key (which only the database can check).
+/// Anything else is refused by [`require_admin`] without a lookup, so it
+/// needs no in-flight slot and can't take one from a caller who can log in.
+pub(super) fn may_log_in(state: &AdminState, request: &Request) -> bool {
+    presented(request)
+        .is_some_and(|token| state.token.matches(token) || admin::is_admin_key_shaped(token))
+}
+
 /// Who `presented` belongs to: the bootstrap admin, an active admin key, or
 /// no one.
 async fn identify(
