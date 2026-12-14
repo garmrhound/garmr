@@ -42,7 +42,7 @@ use crate::{
     policy::Enforcement,
     record::{
         UsageRecord, UsageSink,
-        outbox::{Completed, Consumer},
+        outbox::{Completed, Consumer, RequestKind},
     },
 };
 
@@ -207,6 +207,9 @@ impl Consumer for MemorySink {
     }
 
     fn consume(&self, event: &Completed) {
+        if event.kind() != RequestKind::ModelCall {
+            return;
+        }
         self.settle(event.record());
     }
 }

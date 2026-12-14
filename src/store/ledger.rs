@@ -56,7 +56,7 @@ use crate::{
     policy::Enforcement,
     record::{
         UsageRecord, UsageSink,
-        outbox::{Completed, Consumer},
+        outbox::{Completed, Consumer, RequestKind},
     },
     usage::Usage,
 };
@@ -234,6 +234,9 @@ impl Consumer for LedgerSink {
     }
 
     fn consume(&self, event: &Completed) {
+        if event.kind() != RequestKind::ModelCall {
+            return;
+        }
         self.settle(event.record());
     }
 }
@@ -570,4 +573,62 @@ async fn insert_settle(
 /// A count as stored: at most the ledger's cap.
 pub(super) fn capped(count: u64) -> i64 {
     i64::try_from(count).unwrap_or(i64::MAX).min(LEDGER_MAX)
+}
+
+#[cfg(all(test, feature = "mcp"))]
+mod tests {
+    use std::time::Duration;
+
+    use axum::http::StatusCode;
+    use tokio::sync::mpsc::error::TryRecvError;
+
+    use super::*;
+    use crate::{
+        budget::test_support::admission, identity::test_support::alice, record::BodyEnd,
+        usage::StreamOutcome,
+    };
+
+    #[test]
+    fn consume_ignores_tool_call_events_even_with_an_admission() {
+        // Arrange
+        let (queue, mut receiver) = mpsc::channel(4);
+        let queued = Arc::new(AtomicUsize::new(0));
+        let outage = Arc::new(Outage::new(4));
+        let sink = LedgerSink {
+            queue,
+            queued: Arc::clone(&queued),
+            outage,
+        };
+        let record = UsageRecord {
+            request_id: "req_garmr_tool_1".into(),
+            identity: Arc::new(alice()),
+            provider: Some("anthropic".into()),
+            model: Some("claude-sonnet-5-5".into()),
+            alias: None,
+            response_model: Some("claude-sonnet-5-5".into()),
+            status: Some(StatusCode::OK),
+            upstream_status: Some(StatusCode::OK),
+            stream: false,
+            usage: Some(Usage {
+                input_tokens: 100,
+                output_tokens: 20,
+                ..Usage::ANTHROPIC_ZERO
+            }),
+            outcome: Some(StreamOutcome::Completed),
+            body_end: Some(BodyEnd::Complete),
+            usage_uncertain: false,
+            latency: Duration::from_millis(5),
+            admission: Some(admission()),
+            upstream_request_id: None,
+            decisions: Vec::new(),
+            tool_call_outcome: None,
+        };
+
+        // Act
+        sink.consume(&Completed::tool_call(record));
+
+        // Assert: defence in depth — no settlement queued and no ledger row written.
+        assert_eq!(queued.load(Ordering::SeqCst), 0);
+        assert!(matches!(receiver.try_recv(), Err(TryRecvError::Empty)));
+    }
 }
