@@ -21,8 +21,18 @@ Two independent settings, managed through the control plane ([ADR 0003](0003-con
 
 | Setting | Values | Default |
 |---|---|---|
-| `on_store_unavailable` | `allow`: requests continue, checked against the in-memory counters; ledger writes are buffered and replayed. `block`: requests fail with 503 | `allow` |
+| `on_store_unavailable` | `allow`: requests continue, checked against the in-memory counters; ledger writes are buffered and replayed. `block`: requests fail with 503 | `allow` with one live gateway; `block` with more than one (amended 2026-12-14, below) |
 | `on_budget_exhausted` | `block`: the request fails with 403 and a clear message, so SDKs don't retry. `alert`: the request goes through, and the overrun is logged and flagged (the PRD's soft limit) | `block` |
+
+> **Amended 2026-12-14 (the board's decision `board-20261214-multi-instance-outage`, from the architecture review of the same day):** `allow` as a **default** is safe for one gateway only. During an outage each gateway admits from its own in-memory counters, which leave out the others' spend, so N gateways on one database could each spend a whole cap: up to N times the cap. So the default depends on how many gateways share the database:
+>
+> - **The rule.** When more than one gateway is live on the database, an org whose policies set no `on_store_unavailable` is treated as `block`. A team under it can still only tighten, so a team's `allow` does not loosen it. One live gateway keeps the old default, `allow`, unchanged.
+> - **Live gateways** are counted from `gateway_heartbeats` as budget claims count them (a heartbeat within its own window, this gateway included), read at startup before the gateway serves and again by every spend resync. During an outage the count last read stands; an outage cannot raise or lower it.
+> - **An explicit `allow` still allows**, with more than one live gateway too: the operator chose it. Garmr then logs a warning at startup and again periodically while it holds (naming the orgs by slug), and exposes a metric of how many orgs allow it and how many gateways are live, so the choice is never silent.
+> - **What the admin API shows.** The policies read says what this gateway enforces now (as it always has): `block` for an org that set nothing while more than one gateway is live.
+> - **Durable mode only.** Ephemeral mode never applies `on_store_unavailable`.
+>
+> Engineering builds it (pulled forward from milestone 7, where the PRD listed "the safe multi-instance default for `on_store_unavailable`"); the docs that describe the default (`docs/operations.md`, `docs/admin-api.md`) change in the same pull request.
 
 **Rules that no setting changes:**
 
