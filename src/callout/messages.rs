@@ -46,6 +46,48 @@ const CHAT_MESSAGE_KEYS: &[&str] = &[
 ];
 const PART_KEYS: &[&str] = &["type", "text"];
 
+/// Top-level Chat Completions keys a self-hosted server renders into the
+/// prompt (vLLM's chat template inputs and RAG documents) that this reader
+/// doesn't read. `ChatFacts` and `ChatRewrite` pass them on untouched, so a
+/// body carrying one, in any spelling an upstream might read as it, is
+/// refused: a `read_prompt` callout would otherwise judge a prompt with
+/// text missing from it.
+const CHAT_RENDERED_UNREAD_KEYS: &[&str] = &["chat_template", "chat_template_kwargs", "documents"];
+
+/// The first key of an object that is, or could be read as, one in `names`.
+struct FindsKey(&'static [&'static str]);
+
+impl<'de> de::DeserializeSeed<'de> for FindsKey {
+    type Value = Option<&'static str>;
+
+    fn deserialize<D: Deserializer<'de>>(self, deserializer: D) -> Result<Self::Value, D::Error> {
+        deserializer.deserialize_map(self)
+    }
+}
+
+impl<'de> Visitor<'de> for FindsKey {
+    type Value = Option<&'static str>;
+
+    fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("an object")
+    }
+
+    fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+        let mut found = None;
+        while let Some(Name(key)) = map.next_key::<Name<'de>>()? {
+            map.next_value::<IgnoredAny>()?;
+            if found.is_none() {
+                found = self
+                    .0
+                    .iter()
+                    .find(|name| key == **name || is_lookalike(&key, name))
+                    .copied();
+            }
+        }
+        Ok(found)
+    }
+}
+
 /// Whether an object has a key that is a lookalike of one in `read`.
 /// Values are skipped unread; anything but an object is not this check's
 /// business (the typed parse after it refuses it).
@@ -110,6 +152,13 @@ pub enum MessagesError {
     /// The messages aren't in the shape the format defines.
     #[error("the messages could not be read")]
     Malformed,
+    /// A top-level key a self-hosted server renders into the prompt but
+    /// that a callout can't be shown ([`CHAT_RENDERED_UNREAD_KEYS`]).
+    #[error("the body has a field rendered into the prompt that a callout can't be sent")]
+    RenderedUnread {
+        /// The key as Garmr names it, never as the client spelled it.
+        field: &'static str,
+    },
 }
 
 /// Collects text parts, stopping at the cap.
@@ -278,9 +327,20 @@ pub fn from_messages_body(body: &[u8]) -> Result<Messages, MessagesError> {
 /// and `function` messages are tool results and are left out; an
 /// assistant's `tool_calls`, `function_call`, `refusal`, `audio`,
 /// `reasoning` and `reasoning_content` are not content: never sent, each
-/// counted in `omitted`.
+/// counted in `omitted`. A body with a top-level key a self-hosted server
+/// renders into the prompt (`chat_template`, `chat_template_kwargs`,
+/// `documents`) is refused, naming it. A message's `name` is not read.
 pub fn from_chat_body(body: &[u8]) -> Result<Messages, MessagesError> {
-    let body: ChatBody<'_> = parse_checked(body_text(body)?, CHAT_BODY_KEYS)?;
+    let raw = body_text(body)?;
+    let rendered = de::DeserializeSeed::deserialize(
+        FindsKey(CHAT_RENDERED_UNREAD_KEYS),
+        &mut serde_json::Deserializer::from_str(raw),
+    )
+    .map_err(|_| MessagesError::Malformed)?;
+    if let Some(field) = rendered {
+        return Err(MessagesError::RenderedUnread { field });
+    }
+    let body: ChatBody<'_> = parse_checked(raw, CHAT_BODY_KEYS)?;
     let mut collected = Collected::default();
     for message in body.messages {
         let message: Message<'_> = parse_checked(message.get(), CHAT_MESSAGE_KEYS)?;

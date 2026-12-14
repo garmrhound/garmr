@@ -54,7 +54,7 @@ Each entry declares the most it may receive with `data_classification`: `metadat
 | `messages_omitted` | `content` | Always sent with `messages`, never without it: how many parts and messages were left out of them. See the warning below. Needs `read_prompt`. |
 <!-- request-fields:end -->
 
-**What `messages` can't show you.** The client decides what it marks as a tool result, an image or a tool call, and Garmr leaves those out of `messages`, but the model still reads them. A client can put text in a fake tool result that your callout never sees. If your policy must judge everything the model reads, deny when `messages_omitted` is above 0.
+**What `messages` can't show you.** The client decides what it marks as a tool result, an image or a tool call, and Garmr leaves those out of `messages`, but the model still reads them. A client can put text in a fake tool result that your callout never sees. If your policy must judge everything the model reads, deny when `messages_omitted` is above 0. Some self-hosted servers also render top-level fields into the prompt (vLLM's `chat_template`, `chat_template_kwargs` and `documents`); `messages` can't show those, so while any entry has `read_prompt`, a Chat Completions request carrying one is refused with a `400` naming the field, before any entry is called. A message's `name` is not read.
 
 ## What your service answers
 

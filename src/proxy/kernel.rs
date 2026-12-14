@@ -761,6 +761,10 @@ impl<'a> Kernel<'a> {
                 message: "the messages could not be read",
                 param: "messages",
             }),
+            Err(MessagesError::RenderedUnread { field }) => Err(GatewayError::InvalidField {
+                message: "this field is rendered into the prompt, which a callout reading the prompt can't be shown",
+                param: field,
+            }),
         }
     }
 

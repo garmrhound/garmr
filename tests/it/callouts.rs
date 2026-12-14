@@ -493,3 +493,49 @@ async fn an_unknown_role_is_refused_before_any_entry_is_called() {
     let body = json_body(response).await;
     assert_eq!(body["error"]["param"], "messages");
 }
+
+#[tokio::test]
+async fn a_key_rendered_into_the_prompt_is_refused_naming_it_when_an_entry_reads_the_prompt() {
+    // Arrange: vLLM renders `documents` into the prompt; the callout could
+    // not be shown it, so the request is refused before any entry is called.
+    let openai = untouched().await;
+    let check = callout(allow(), 0).await;
+    let (app, sink) = chat_app(
+        &openai,
+        None,
+        vec![entry("reader", &check, OnFailure::Skip, READ_ALL)],
+    );
+    let mut body = chat_body();
+    body["documents"] = json!([{"title": "notes", "text": "unseen by the callout"}]);
+
+    // Act
+    let response = app.oneshot(chat(&body)).await.unwrap();
+
+    // Assert
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    let body = json_body(response).await;
+    assert_eq!(body["error"]["param"], "documents");
+    assert!(!body.to_string().contains("unseen by the callout"));
+    assert!(only_record(&sink).admission.is_none());
+}
+
+#[tokio::test]
+async fn a_key_rendered_into_the_prompt_is_not_read_when_no_entry_reads_the_prompt() {
+    // Arrange: a metadata entry never reads the messages, so the body is
+    // not judged by the message reader at all.
+    let openai = untouched().await;
+    let check = callout(deny("model_banned"), 1).await;
+    let (app, _sink) = chat_app(
+        &openai,
+        None,
+        vec![entry("bans", &check, OnFailure::Skip, Grants::default())],
+    );
+    let mut body = chat_body();
+    body["chat_template"] = json!("{{ messages }}");
+
+    // Act
+    let response = app.oneshot(chat(&body)).await.unwrap();
+
+    // Assert: the entry was called and answered.
+    assert_eq!(response.status(), StatusCode::FORBIDDEN);
+}

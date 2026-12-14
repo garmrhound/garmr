@@ -441,3 +441,48 @@ fn an_assistant_audio_answer_is_counted_as_omitted() {
     );
     assert_eq!(messages.omitted, 1, "the audio answer");
 }
+
+#[test]
+fn a_chat_body_with_a_key_a_self_hosted_server_renders_into_the_prompt_is_refused_naming_it() {
+    // Arrange: vLLM renders these into the prompt, but the reader doesn't
+    // read them, so a `read_prompt` callout would judge text without them.
+    let cases = [
+        (r#""chat_template": "{{ 'hidden' }}""#, "chat_template"),
+        (
+            r#""chat_template_kwargs": {"extra": "hidden"}"#,
+            "chat_template_kwargs",
+        ),
+        (r#""documents": [{"text": "hidden"}]"#, "documents"),
+        (r#""Chat_Template": "{{ 'hidden' }}""#, "chat_template"),
+        (r#""documents": []"#, "documents"),
+    ];
+
+    for (field, named) in cases {
+        let body = format!(
+            r#"{{"model": "m", {field}, "messages": [{{"role": "user", "content": "hi"}}]}}"#
+        );
+
+        // Act
+        let read = from_chat_body(body.as_bytes());
+
+        // Assert
+        assert_eq!(
+            read,
+            Err(MessagesError::RenderedUnread { field: named }),
+            "{field}"
+        );
+    }
+}
+
+#[test]
+fn a_chat_body_without_those_keys_reads_as_before() {
+    // Arrange: a key that merely contains one of the names is not one.
+    let body = br#"{"model": "m", "documents_count": 1, "template": "x",
+        "messages": [{"role": "user", "content": "hi"}]}"#;
+
+    // Act
+    let messages = from_chat_body(body).unwrap();
+
+    // Assert
+    assert_eq!(messages.parts, [text(Role::User, "hi")]);
+}
