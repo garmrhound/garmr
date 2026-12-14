@@ -45,6 +45,8 @@ member = "alice"
 # without their own budget) or member (needs team and member).
 # period is daily, weekly (from Monday) or monthly, in UTC. Give limit_usd,
 # limit_tokens or both. effective_from (with a UTC offset) defaults to now.
+# One entry per org, target, period and effective_from: a later budget
+# replaces every limit of an earlier one, so a second entry is refused.
 [[budgets]]
 org = "acme"
 scope = "org"
