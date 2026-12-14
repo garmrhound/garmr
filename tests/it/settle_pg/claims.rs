@@ -32,6 +32,8 @@ fn dollars(micros: i64) -> Limit {
         period: Period::Daily,
         micros: Some(Micros::new(micros)),
         tokens: None,
+        #[cfg(feature = "mcp")]
+        tool_calls: None,
     }
 }
 
@@ -105,7 +107,9 @@ async fn a_first_claim_far_from_the_cap_is_half_the_headroom_over_the_live_gatew
         Claim {
             micros: Some(CAP / 4),
             tokens: None,
-            open: true
+            #[cfg(feature = "mcp")]
+            tool_calls: None,
+            open: true,
         }
     );
     assert_eq!(committed(&pool, budget).await, CAP / 4);
@@ -215,6 +219,8 @@ async fn a_renewal_that_does_not_fit_shrinks_to_the_holds_and_closes_the_far_zon
             Held {
                 micros: 3_000_000,
                 tokens: 0,
+                #[cfg(feature = "mcp")]
+                tool_calls: 0,
             },
         )
         .await
@@ -226,7 +232,9 @@ async fn a_renewal_that_does_not_fit_shrinks_to_the_holds_and_closes_the_far_zon
         Claim {
             micros: Some(3_000_000),
             tokens: None,
-            open: false
+            #[cfg(feature = "mcp")]
+            tool_calls: None,
+            open: false,
         }
     );
 }
@@ -273,6 +281,8 @@ async fn a_gateway_whose_own_heartbeat_is_stale_gets_no_room_beyond_its_holds(po
             Held {
                 micros: 2,
                 tokens: 0,
+                #[cfg(feature = "mcp")]
+                tool_calls: 0,
             },
         )
         .await

@@ -266,6 +266,8 @@ pub fn dev_snapshot(
             period: Period::Daily,
             limit_micros: Some(daily_limit),
             limit_tokens: None,
+            #[cfg(feature = "mcp")]
+            limit_tool_calls: None,
             enabled: true,
             effective_from: UtcDateTime::MIN,
         }],

@@ -63,6 +63,8 @@ pub struct BudgetView {
     period: String,
     limit_micros: Option<i64>,
     limit_tokens: Option<i64>,
+    #[cfg(feature = "mcp")]
+    limit_tool_calls: Option<i64>,
     enabled: bool,
     #[serde(with = "time::serde::rfc3339")]
     effective_from: OffsetDateTime,
@@ -92,6 +94,8 @@ impl From<Budget> for BudgetView {
             period: budget.period,
             limit_micros: budget.limit_micros,
             limit_tokens: budget.limit_tokens,
+            #[cfg(feature = "mcp")]
+            limit_tool_calls: budget.limit_tool_calls,
             enabled: budget.enabled,
             effective_from: budget.effective_from,
             created_at: budget.created_at,
@@ -278,6 +282,8 @@ mod tests {
             period: "monthly".to_owned(),
             limit_micros: Some(12_500_000),
             limit_tokens: None,
+            #[cfg(feature = "mcp")]
+            limit_tool_calls: None,
             enabled: true,
             effective_from: datetime!(2026-11-16 12:00 UTC),
             created_at: datetime!(2026-11-16 12:00:01 UTC),
@@ -374,25 +380,62 @@ mod tests {
         let view = json_of(&BudgetView::from(budget("developer")));
 
         // Assert
-        assert_eq!(
-            view,
-            json!({
-                "id": id(1),
-                "org_id": id(2),
-                "scope": "member",
-                "team_id": null,
-                "membership_id": id(3),
-                "period": "monthly",
-                "limit_micros": 12_500_000,
-                "limit_tokens": null,
-                "enabled": true,
-                "effective_from": "2026-11-16T12:00:00Z",
-                "created_at": "2026-11-16T12:00:01Z",
-                "created_by": "bootstrap-admin",
-                "limit_usd": "12.50",
-            })
-        );
+        #[cfg(not(feature = "mcp"))]
+        let expected = json!({
+            "id": id(1),
+            "org_id": id(2),
+            "scope": "member",
+            "team_id": null,
+            "membership_id": id(3),
+            "period": "monthly",
+            "limit_micros": 12_500_000,
+            "limit_tokens": null,
+            "enabled": true,
+            "effective_from": "2026-11-16T12:00:00Z",
+            "created_at": "2026-11-16T12:00:01Z",
+            "created_by": "bootstrap-admin",
+            "limit_usd": "12.50",
+        });
+        #[cfg(feature = "mcp")]
+        let expected = json!({
+            "id": id(1),
+            "org_id": id(2),
+            "scope": "member",
+            "team_id": null,
+            "membership_id": id(3),
+            "period": "monthly",
+            "limit_micros": 12_500_000,
+            "limit_tokens": null,
+            "limit_tool_calls": null,
+            "enabled": true,
+            "effective_from": "2026-11-16T12:00:00Z",
+            "created_at": "2026-11-16T12:00:01Z",
+            "created_by": "bootstrap-admin",
+            "limit_usd": "12.50",
+        });
+        assert_eq!(view, expected);
         assert_eq!(BudgetView::from(budget("org")).id(), id(1));
+    }
+
+    #[cfg(feature = "mcp")]
+    #[test]
+    fn a_tool_calls_only_budget_shows_its_limit_tool_calls() {
+        // Arrange
+        let tool_calls_only = Budget {
+            limit_micros: None,
+            limit_tokens: None,
+            limit_tool_calls: Some(300),
+            ..budget("org")
+        };
+
+        // Act
+        let view = json_of(&BudgetView::from(tool_calls_only));
+
+        // Assert
+        assert_eq!(view["limit_usd"], Value::Null);
+        assert_eq!(view["limit_micros"], Value::Null);
+        assert_eq!(view["limit_tokens"], Value::Null);
+        assert_eq!(view["limit_tool_calls"], 300);
     }
 
     #[test]
@@ -800,6 +843,8 @@ mod tests {
         let row = Budget {
             team_id: Some(id(5)),
             limit_tokens: Some(1_000),
+            #[cfg(feature = "mcp")]
+            limit_tool_calls: Some(50),
             ..budget("developer")
         };
 

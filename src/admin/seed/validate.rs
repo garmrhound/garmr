@@ -1,8 +1,9 @@
 //! Checks every reference and value in a seed before anything is written.
 
-#[cfg(feature = "mcp")]
-use std::collections::HashMap;
-use std::{collections::HashSet, path::Path};
+use std::{
+    collections::{HashMap, HashSet},
+    path::Path,
+};
 
 use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 
@@ -40,6 +41,11 @@ const WHOLE_SEED: &str = "seed";
 const MCP_GRANTS_DISABLED: &str = "[[mcp_grants]] requires the `mcp` Cargo feature, which is \
      not enabled in this build. Rebuild with `--features mcp` or remove the [[mcp_grants]] \
      entries";
+
+#[cfg(not(feature = "mcp"))]
+const LIMIT_TOOL_CALLS_DISABLED: &str = "limit_tool_calls requires the `mcp` Cargo feature, \
+     which is not enabled in this build. Rebuild with `--features mcp` or remove \
+     limit_tool_calls";
 
 #[cfg(feature = "mcp")]
 const MAX_GRANT_NAME_CHARS: usize = 2048;
@@ -109,7 +115,7 @@ impl std::fmt::Debug for KeyEntry {
     }
 }
 
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug, PartialEq, Eq, Hash)]
 pub(super) enum TargetRef {
     Org,
     Team(String),
@@ -357,6 +363,7 @@ impl Seed {
         let budgets = each(raw.budgets, |index, budget| {
             validate_budget(&known, &mut spellings, index, budget)
         })?;
+        refuse_repeated_budgets(&budgets)?;
         let policies = each(raw.policies, |index, policy| {
             validate_policy(&known, &mut spellings, index, policy)
         })?;
@@ -658,6 +665,7 @@ pub(super) fn validate_budget(
         period,
         limit_usd,
         limit_tokens,
+        limit_tool_calls,
         effective_from,
     } = budget;
     let scope = scope.resolve_noting(spellings);
@@ -675,6 +683,10 @@ pub(super) fn validate_budget(
         scope,
         period,
     );
+    #[cfg(not(feature = "mcp"))]
+    if limit_tool_calls.is_some() {
+        return Err(invalid(&entry, LIMIT_TOOL_CALLS_DISABLED));
+    }
     known.org(&entry, &org)?;
     let target = budget_target(known, &entry, &org, scope, team, member)?;
     let micros = limit_usd
@@ -682,10 +694,22 @@ pub(super) fn validate_budget(
         .map(Micros::parse_usd)
         .transpose()
         .map_err(|error| invalid(&entry, format!("limit_usd: {error}")))?;
+    #[cfg(not(feature = "mcp"))]
     let limit = BudgetLimit::new(micros, limit_tokens).map_err(|error| match error {
         LimitError::NoMeasure => invalid(&entry, "a budget needs limit_usd or limit_tokens"),
         other => invalid(&entry, other.to_string()),
     })?;
+    #[cfg(feature = "mcp")]
+    let limit =
+        BudgetLimit::with_tool_calls(micros, limit_tokens, limit_tool_calls).map_err(|error| {
+            match error {
+                LimitError::NoMeasure => invalid(
+                    &entry,
+                    "a budget needs limit_usd, limit_tokens or limit_tool_calls",
+                ),
+                other => invalid(&entry, other.to_string()),
+            }
+        })?;
     Ok(BudgetEntry {
         effective_from: effective_from
             .map(|at| parse_datetime(&entry, &at))
@@ -696,6 +720,33 @@ pub(super) fn validate_budget(
         period,
         limit,
     })
+}
+
+/// Refuses a second budget for one org, target, period and start. Budget
+/// versions replace each other whole, so the later of two such entries
+/// would silently drop every limit the earlier one set (a dollar cap
+/// beside a token cap, say), whatever the operator meant.
+fn refuse_repeated_budgets(budgets: &[BudgetEntry]) -> Result<(), SeedError> {
+    let mut seen = HashMap::new();
+    for budget in budgets {
+        let key = (
+            budget.org.as_str(),
+            &budget.target,
+            budget.period,
+            budget.effective_from,
+        );
+        if let Some(first) = seen.insert(key, budget.entry.as_str()) {
+            return Err(invalid(
+                &budget.entry,
+                format!(
+                    "has the same org, target, period and effective_from as {first}; \
+                     a later budget replaces every limit of the earlier one, so put \
+                     both limits in one entry"
+                ),
+            ));
+        }
+    }
+    Ok(())
 }
 
 /// The unpriced-model policy a seed names, noting which spellings of the

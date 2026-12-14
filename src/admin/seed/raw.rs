@@ -99,6 +99,12 @@ pub(super) struct RawBudget {
     pub(super) period: Period,
     pub(super) limit_usd: Option<String>,
     pub(super) limit_tokens: Option<u64>,
+    /// Only so a build without `--features mcp` gives a pointer to the `mcp`
+    /// Cargo feature instead of "unknown field". Never read.
+    #[cfg(not(feature = "mcp"))]
+    pub(super) limit_tool_calls: Option<toml::Value>,
+    #[cfg(feature = "mcp")]
+    pub(super) limit_tool_calls: Option<u64>,
     pub(super) effective_from: Option<toml::value::Datetime>,
 }
 

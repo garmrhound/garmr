@@ -1056,4 +1056,163 @@ name = \"x://Host/a%7Eb\"
         );
         assert!(!message.contains("a%7Eb"), "{message}");
     }
+
+    #[test]
+    fn a_budget_with_limit_tool_calls_parses_alone_and_combined_and_checks_bounds() {
+        // Arrange: tool-call limit alone, zero (blocks all calls), max (10^15), and combined.
+        let source = format!(
+            "{TENANT_WITH_KEY}
+[[budgets]]
+org = \"acme\"
+scope = \"org\"
+period = \"daily\"
+limit_tool_calls = 500
+
+[[budgets]]
+org = \"acme\"
+scope = \"team\"
+team = \"payments\"
+period = \"weekly\"
+limit_tool_calls = 0
+
+[[budgets]]
+org = \"acme\"
+scope = \"team_default_member\"
+team = \"payments\"
+period = \"monthly\"
+limit_tool_calls = 1000000000000000
+
+[[budgets]]
+org = \"acme\"
+scope = \"member\"
+team = \"payments\"
+member = \"alice\"
+period = \"daily\"
+limit_usd = \"10.00\"
+limit_tokens = 100000
+limit_tool_calls = 25
+"
+        );
+
+        // Act
+        let seed = Seed::parse(&source).expect("valid tool_calls budgets");
+
+        // Assert
+        assert_eq!(seed.budgets.len(), 4);
+        assert_eq!(seed.budgets[0].limit.limit_micros(), None);
+        assert_eq!(seed.budgets[0].limit.limit_tokens(), None);
+        assert_eq!(seed.budgets[0].limit.limit_tool_calls(), Some(500));
+        assert_eq!(seed.budgets[1].limit.limit_tool_calls(), Some(0));
+        assert_eq!(
+            seed.budgets[2].limit.limit_tool_calls(),
+            Some(1_000_000_000_000_000)
+        );
+        assert_eq!(
+            seed.budgets[3].limit.limit_micros(),
+            Some(Micros::new(10_000_000))
+        );
+        assert_eq!(seed.budgets[3].limit.limit_tokens(), Some(100_000));
+        assert_eq!(seed.budgets[3].limit.limit_tool_calls(), Some(25));
+
+        // Out of range: 10^15 + 1.
+        let over_max = format!(
+            "{TENANT_WITH_KEY}\n[[budgets]]\norg = \"acme\"\nscope = \"org\"\nperiod = \"daily\"\n\
+             limit_tool_calls = 1000000000000001\n"
+        );
+        let message = problem(&over_max);
+        assert!(
+            message.contains("a tool-call limit must be at most 10^15"),
+            "{message}"
+        );
+
+        // No measure at all names limit_tool_calls too.
+        let no_measure = format!(
+            "{TENANT_WITH_KEY}\n[[budgets]]\norg = \"acme\"\nscope = \"org\"\nperiod = \"daily\"\n"
+        );
+        let message = problem(&no_measure);
+        assert!(
+            message.contains("a budget needs limit_usd, limit_tokens or limit_tool_calls"),
+            "{message}"
+        );
+    }
+}
+
+#[cfg(not(feature = "mcp"))]
+#[test]
+fn a_budget_with_limit_tool_calls_is_refused_without_the_mcp_feature() {
+    // Arrange
+    let source = format!(
+        "{ORG}[[budgets]]\norg = \"acme\"\nscope = \"org\"\nperiod = \"daily\"\n\
+         limit_tool_calls = 100\n"
+    );
+
+    // Act
+    let error = Seed::parse(&source).expect_err("must fail without mcp feature");
+
+    // Assert
+    assert!(
+        matches!(error, SeedError::Invalid { .. }),
+        "expected SeedError::Invalid, got {error:?}"
+    );
+    assert!(error.to_string().contains("--features mcp"), "{error}");
+}
+
+#[test]
+fn two_budgets_for_one_target_period_and_start_are_refused_naming_both() {
+    // Arrange: a version replaces every measure of the one before it, so
+    // these two would leave only the token cap.
+    let budget = |limit: &str, start: &str| {
+        format!(
+            "[[budgets]]\norg = \"acme\"\nscope = \"org\"\nperiod = \"daily\"\n{limit}\n{start}"
+        )
+    };
+    let source = format!(
+        "{ORG}{}{}",
+        budget("limit_usd = \"100.00\"", ""),
+        budget("limit_tokens = 500", "")
+    );
+
+    // Act
+    let message = problem(&source);
+
+    // Assert
+    assert_eq!(
+        message,
+        "invalid seed file: budgets[1] (acme org daily): has the same org, target, period \
+         and effective_from as budgets[0] (acme org daily); a later budget replaces every \
+         limit of the earlier one, so put both limits in one entry"
+    );
+}
+
+#[test]
+fn budgets_for_one_target_differ_by_period_scope_or_start() {
+    // Arrange: each pair differs in exactly one of the key's parts.
+    let budget =
+        |fields: &str| format!("[[budgets]]\norg = \"acme\"\nlimit_usd = \"1\"\n{fields}\n");
+    let cases = [
+        (
+            "scope = \"org\"\nperiod = \"daily\"",
+            "scope = \"org\"\nperiod = \"weekly\"",
+        ),
+        (
+            "scope = \"team\"\nteam = \"payments\"\nperiod = \"daily\"",
+            "scope = \"team_default_member\"\nteam = \"payments\"\nperiod = \"daily\"",
+        ),
+        (
+            "scope = \"org\"\nperiod = \"daily\"",
+            "scope = \"org\"\nperiod = \"daily\"\neffective_from = 2026-01-01T00:00:00Z",
+        ),
+        (
+            "scope = \"org\"\nperiod = \"daily\"\neffective_from = 2026-01-01T00:00:00Z",
+            "scope = \"org\"\nperiod = \"daily\"\neffective_from = 2026-02-01T00:00:00Z",
+        ),
+    ];
+
+    for (first, second) in cases {
+        // Act
+        let parsed = Seed::parse(&format!("{ORG}{}{}", budget(first), budget(second)));
+
+        // Assert
+        assert!(parsed.is_ok(), "{first} / {second}: {parsed:?}");
+    }
 }
