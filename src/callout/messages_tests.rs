@@ -377,3 +377,44 @@ fn an_assistants_top_level_audio_is_counted_not_sent() {
     assert_eq!(messages.parts, [text(Role::Assistant, "Said aloud.")]);
     assert_eq!(messages.omitted, 1);
 }
+
+#[test]
+fn an_assistants_reasoning_fields_are_counted_not_sent_and_their_odd_case_refused() {
+    // Arrange: the review of #137's fix. Self-hosted servers read a prior
+    // turn's reasoning back (Ollama's `reasoning`, vLLM's
+    // `reasoning_content`), so it is text the model sees and the callout
+    // doesn't: counted in `messages_omitted`.
+    let body = br#"{"messages": [
+        {"role": "assistant", "content": "ok", "reasoning": "hidden", "reasoning_content": "hidden"}
+    ]}"#;
+
+    // Act
+    let messages = from_chat_body(body).unwrap();
+
+    // Assert
+    assert_eq!(messages.parts, [text(Role::Assistant, "ok")]);
+    assert_eq!(messages.omitted, 2);
+    for key in ["Reasoning", "REASONING_CONTENT"] {
+        let body =
+            format!(r#"{{"messages": [{{"role": "assistant", "content": "ok", "{key}": "x"}}]}}"#);
+        assert_malformed(from_chat_body, &body);
+    }
+}
+
+#[test]
+fn an_escaped_lookalike_or_an_exact_repeat_of_a_read_key_is_refused() {
+    // Arrange: keys are compared after JSON unescaping, and serde refuses
+    // an exact repeat; pinned so a refactor can't lose either.
+    let bodies = [
+        r#"{"messages": [{"role": "user", "content": "hi", "Content": "FORBIDDEN"}]}"#,
+        r#"{"messages": [{"role": "user", "content": "hi", "content": "FORBIDDEN"}]}"#,
+        r#"{"messages": [{"role": "user", "content": [{"type": "text", "text": "hi", "text": "FORBIDDEN"}]}]}"#,
+        r#"{"messages": [{"role": "user", "content": [{"type": "text", "text": "hi", "text": "FORBIDDEN"}]}]}"#,
+    ];
+
+    for body in bodies {
+        // Act and assert
+        assert_malformed(from_chat_body, body);
+        assert_malformed(from_messages_body, body);
+    }
+}

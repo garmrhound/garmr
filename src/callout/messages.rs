@@ -41,6 +41,8 @@ const CHAT_MESSAGE_KEYS: &[&str] = &[
     "function_call",
     "refusal",
     "audio",
+    "reasoning",
+    "reasoning_content",
 ];
 const PART_KEYS: &[&str] = &["type", "text"];
 
@@ -213,8 +215,10 @@ struct Message<'a> {
     #[serde(borrow, default)]
     content: Option<Content<'a>>,
     /// OpenAI's assistant tool calls, the legacy `function_call`, a
-    /// `refusal` and a reference to an earlier spoken answer (`audio`):
-    /// never sent, only counted as omitted.
+    /// `refusal`, a reference to an earlier spoken answer (`audio`) and a
+    /// prior turn's reasoning as self-hosted servers read it back
+    /// (Ollama's `reasoning`, vLLM's `reasoning_content`): never sent, only
+    /// counted as omitted.
     #[serde(borrow, default)]
     tool_calls: Option<&'a RawValue>,
     #[serde(borrow, default)]
@@ -223,6 +227,10 @@ struct Message<'a> {
     refusal: Option<&'a RawValue>,
     #[serde(borrow, default)]
     audio: Option<&'a RawValue>,
+    #[serde(borrow, default)]
+    reasoning: Option<&'a RawValue>,
+    #[serde(borrow, default)]
+    reasoning_content: Option<&'a RawValue>,
 }
 
 impl Message<'_> {
@@ -236,7 +244,9 @@ impl Message<'_> {
         };
         let others = usize::from(self.function_call.is_some())
             + usize::from(self.refusal.is_some())
-            + usize::from(self.audio.is_some());
+            + usize::from(self.audio.is_some())
+            + usize::from(self.reasoning.is_some())
+            + usize::from(self.reasoning_content.is_some());
         Ok(u64::try_from(calls + others).unwrap_or(u64::MAX))
     }
 }
@@ -266,8 +276,9 @@ pub fn from_messages_body(body: &[u8]) -> Result<Messages, MessagesError> {
 /// The text of an OpenAI Chat Completions body: the text parts of each
 /// `system`, `developer`, `user` and `assistant` message, in order. `tool`
 /// and `function` messages are tool results and are left out; an
-/// assistant's `tool_calls`, `function_call`, `refusal` and `audio` are
-/// not content: never sent, each counted in `omitted`.
+/// assistant's `tool_calls`, `function_call`, `refusal`, `audio`,
+/// `reasoning` and `reasoning_content` are not content: never sent, each
+/// counted in `omitted`.
 pub fn from_chat_body(body: &[u8]) -> Result<Messages, MessagesError> {
     let body: ChatBody<'_> = parse_checked(body_text(body)?, CHAT_BODY_KEYS)?;
     let mut collected = Collected::default();
