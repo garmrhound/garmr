@@ -142,6 +142,8 @@ fn at_second(ticket: &Admission, usage: &Usage) -> i64 {
     let moved = ticket.fall_back(0).expect("priced");
     match moved
         .prices
+        .as_ref()
+        .expect("book")
         .price(Some(SECOND_MODEL), usage, moved.started_at)
     {
         Priced::Cost { amount, .. } => amount.get(),
@@ -319,7 +321,12 @@ async fn an_alias_that_fell_back_twice_settles_under_the_third_target_at_its_boo
     let held = ticket.held.get();
     let used = chat_usage(40, 12);
     let third = ticket.fall_back(1).expect("the third target is priced");
-    let cost = match third.prices.price(Some(THIRD_MODEL), &used, now) {
+    let cost = match third
+        .prices
+        .as_ref()
+        .expect("book")
+        .price(Some(THIRD_MODEL), &used, now)
+    {
         Priced::Cost { amount, .. } => amount.get(),
         Priced::Unpriced(why) => panic!("unpriced: {why:?}"),
     };

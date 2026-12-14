@@ -43,6 +43,8 @@ use crate::budget::{BudgetScope, rules::Limit};
 pub struct Held {
     pub micros: i64,
     pub tokens: i64,
+    #[cfg(feature = "mcp")]
+    pub tool_calls: i64,
 }
 
 /// The claim a gateway holds on one budget after [`BudgetClaims::claim`].
@@ -51,6 +53,8 @@ pub struct Held {
 pub struct Claim {
     pub micros: Option<i64>,
     pub tokens: Option<i64>,
+    #[cfg(feature = "mcp")]
+    pub tool_calls: Option<i64>,
     /// Whether the claim leaves room beyond what is held in every capped
     /// measure: if not, this budget takes the Postgres path on this gateway.
     pub open: bool,
@@ -63,6 +67,8 @@ pub struct Claim {
 pub struct ClaimTotal {
     pub micros: Option<i64>,
     pub tokens: Option<i64>,
+    #[cfg(feature = "mcp")]
+    pub tool_calls: Option<i64>,
 }
 
 /// One budget: the counter a [`Limit`] is checked against.
@@ -207,13 +213,21 @@ impl BudgetClaims {
     ) -> Result<Claim, sqlx::Error> {
         let micros_cap = limit.micros.map(crate::money::Micros::get);
         let tokens_cap = limit.tokens.map(stored);
-        if micros_cap.is_none() && tokens_cap.is_none() {
+        #[cfg(feature = "mcp")]
+        let tool_calls_cap = limit.tool_calls.map(stored);
+        #[cfg(feature = "mcp")]
+        let uncapped = micros_cap.is_none() && tokens_cap.is_none() && tool_calls_cap.is_none();
+        #[cfg(not(feature = "mcp"))]
+        let uncapped = micros_cap.is_none() && tokens_cap.is_none();
+        if uncapped {
             // A cap removed since the claim was written: the row would only
             // keep others from room they may use.
             self.remove_alone(key).await?;
             return Ok(Claim {
                 micros: None,
                 tokens: None,
+                #[cfg(feature = "mcp")]
+                tool_calls: None,
                 open: true,
             });
         }
@@ -236,43 +250,89 @@ impl BudgetClaims {
                 }
             })
         };
-        let micros = measure(micros_cap, spent.0, seen.others.micros, held.micros);
-        let tokens = measure(tokens_cap, spent.1, seen.others.tokens, held.tokens);
+        let micros = measure(micros_cap, spent.micros, seen.others.micros, held.micros);
+        let tokens = measure(tokens_cap, spent.tokens, seen.others.tokens, held.tokens);
+        #[cfg(feature = "mcp")]
+        let tool_calls = measure(
+            tool_calls_cap,
+            spent.tool_calls,
+            seen.others.tool_calls,
+            held.tool_calls,
+        );
+        #[cfg(feature = "mcp")]
+        let tool_calls_open = tool_calls.is_none_or(|claim| claim > held.tool_calls);
+        #[cfg(not(feature = "mcp"))]
+        let tool_calls_open = true;
         let open = own_live
             && micros.is_none_or(|claim| claim > held.micros)
-            && tokens.is_none_or(|claim| claim > held.tokens);
-        let nothing =
-            micros.is_none_or(|claim| claim == 0) && tokens.is_none_or(|claim| claim == 0);
+            && tokens.is_none_or(|claim| claim > held.tokens)
+            && tool_calls_open;
+        #[cfg(feature = "mcp")]
+        let tool_calls_nothing = tool_calls.is_none_or(|claim| claim == 0);
+        #[cfg(not(feature = "mcp"))]
+        let tool_calls_nothing = true;
+        let nothing = micros.is_none_or(|claim| claim == 0)
+            && tokens.is_none_or(|claim| claim == 0)
+            && tool_calls_nothing;
         // A gateway that isn't live keeps no row: its claim is void, and
         // others may already be using its room.
         let written = !nothing && own_live;
         if !written {
             self.remove(&mut tx, key).await?;
         } else {
-            sqlx::query(
-                "INSERT INTO budget_claims
-                     (gateway_id, subject_kind, subject_id, period, period_start,
-                      claim_micros, claim_tokens)
-                 VALUES ($1, $2, $3, $4, $5, $6, $7)
-                 ON CONFLICT (gateway_id, subject_kind, subject_id, period, period_start)
-                 DO UPDATE SET claim_micros = EXCLUDED.claim_micros,
-                               claim_tokens = EXCLUDED.claim_tokens,
-                               written_at = now()",
-            )
-            .bind(self.gateway)
-            .bind(key.kind())
-            .bind(key.subject)
-            .bind(key.period.as_str())
-            .bind(key.start)
-            .bind(micros)
-            .bind(tokens)
-            .execute(&mut *tx)
-            .await?;
+            #[cfg(feature = "mcp")]
+            {
+                sqlx::query(
+                    "INSERT INTO budget_claims
+                         (gateway_id, subject_kind, subject_id, period, period_start,
+                          claim_micros, claim_tokens, claim_tool_calls)
+                     VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
+                     ON CONFLICT (gateway_id, subject_kind, subject_id, period, period_start)
+                     DO UPDATE SET claim_micros = EXCLUDED.claim_micros,
+                                   claim_tokens = EXCLUDED.claim_tokens,
+                                   claim_tool_calls = EXCLUDED.claim_tool_calls,
+                                   written_at = now()",
+                )
+                .bind(self.gateway)
+                .bind(key.kind())
+                .bind(key.subject)
+                .bind(key.period.as_str())
+                .bind(key.start)
+                .bind(micros)
+                .bind(tokens)
+                .bind(tool_calls)
+                .execute(&mut *tx)
+                .await?;
+            }
+            #[cfg(not(feature = "mcp"))]
+            {
+                sqlx::query(
+                    "INSERT INTO budget_claims
+                         (gateway_id, subject_kind, subject_id, period, period_start,
+                          claim_micros, claim_tokens)
+                     VALUES ($1, $2, $3, $4, $5, $6, $7)
+                     ON CONFLICT (gateway_id, subject_kind, subject_id, period, period_start)
+                     DO UPDATE SET claim_micros = EXCLUDED.claim_micros,
+                                   claim_tokens = EXCLUDED.claim_tokens,
+                                   written_at = now()",
+                )
+                .bind(self.gateway)
+                .bind(key.kind())
+                .bind(key.subject)
+                .bind(key.period.as_str())
+                .bind(key.start)
+                .bind(micros)
+                .bind(tokens)
+                .execute(&mut *tx)
+                .await?;
+            }
         }
         tx.commit().await?;
         Ok(Claim {
             micros,
             tokens,
+            #[cfg(feature = "mcp")]
+            tool_calls,
             open: open && written,
         })
     }
@@ -371,7 +431,10 @@ async fn clear_dead(conn: &mut PgConnection, key: BudgetKey) -> Result<(), sqlx:
 
 /// Creates the budget's counter if missing, then locks it as admission and
 /// settlement do (`FOR NO KEY UPDATE`), and returns its spend.
-async fn lock_counter(conn: &mut PgConnection, key: BudgetKey) -> Result<(i64, i64), sqlx::Error> {
+async fn lock_counter(
+    conn: &mut PgConnection,
+    key: BudgetKey,
+) -> Result<super::counters::Spent, sqlx::Error> {
     sqlx::query(
         "INSERT INTO spend_counters (subject_kind, subject_id, period, period_start)
          VALUES ($1, $2, $3, $4) ON CONFLICT DO NOTHING",
@@ -382,17 +445,40 @@ async fn lock_counter(conn: &mut PgConnection, key: BudgetKey) -> Result<(i64, i
     .bind(key.start)
     .execute(&mut *conn)
     .await?;
-    sqlx::query_as(
-        "SELECT spent_micros, spent_tokens FROM spend_counters
-         WHERE subject_kind = $1 AND subject_id = $2 AND period = $3 AND period_start = $4
-         FOR NO KEY UPDATE",
-    )
-    .bind(key.kind())
-    .bind(key.subject)
-    .bind(key.period.as_str())
-    .bind(key.start)
-    .fetch_one(conn)
-    .await
+    #[cfg(feature = "mcp")]
+    {
+        let (micros, tokens, tool_calls): (i64, i64, i64) = sqlx::query_as(
+            "SELECT spent_micros, spent_tokens, spent_tool_calls FROM spend_counters
+             WHERE subject_kind = $1 AND subject_id = $2 AND period = $3 AND period_start = $4
+             FOR NO KEY UPDATE",
+        )
+        .bind(key.kind())
+        .bind(key.subject)
+        .bind(key.period.as_str())
+        .bind(key.start)
+        .fetch_one(conn)
+        .await?;
+        Ok(super::counters::Spent {
+            micros,
+            tokens,
+            tool_calls,
+        })
+    }
+    #[cfg(not(feature = "mcp"))]
+    {
+        let (micros, tokens): (i64, i64) = sqlx::query_as(
+            "SELECT spent_micros, spent_tokens FROM spend_counters
+             WHERE subject_kind = $1 AND subject_id = $2 AND period = $3 AND period_start = $4
+             FOR NO KEY UPDATE",
+        )
+        .bind(key.kind())
+        .bind(key.subject)
+        .bind(key.period.as_str())
+        .bind(key.start)
+        .fetch_one(conn)
+        .await?;
+        Ok(super::counters::Spent { micros, tokens })
+    }
 }
 
 /// The live claims on `key`, leaving out `except`'s, summed per measure.
@@ -401,12 +487,22 @@ async fn live_claims(
     key: BudgetKey,
     except: Option<Uuid>,
 ) -> Result<ClaimTotal, sqlx::Error> {
-    let (micros, micros_unbounded, tokens, tokens_unbounded): (i64, bool, i64, bool) =
-        sqlx::query_as(
+    #[cfg(feature = "mcp")]
+    {
+        let (
+            micros,
+            micros_unbounded,
+            tokens,
+            tokens_unbounded,
+            tool_calls,
+            tool_calls_unbounded,
+        ): (i64, bool, i64, bool, i64, bool) = sqlx::query_as(
             "SELECT LEAST(coalesce(sum(c.claim_micros), 0), 9223372036854775807)::bigint,
                     coalesce(bool_or(c.claim_micros IS NULL), false),
                     LEAST(coalesce(sum(c.claim_tokens), 0), 9223372036854775807)::bigint,
-                    coalesce(bool_or(c.claim_tokens IS NULL), false)
+                    coalesce(bool_or(c.claim_tokens IS NULL), false),
+                    LEAST(coalesce(sum(c.claim_tool_calls), 0), 9223372036854775807)::bigint,
+                    coalesce(bool_or(c.claim_tool_calls IS NULL), false)
              FROM budget_claims c JOIN gateway_heartbeats h USING (gateway_id)
              WHERE c.subject_kind = $1 AND c.subject_id = $2 AND c.period = $3
                AND c.period_start = $4
@@ -420,10 +516,38 @@ async fn live_claims(
         .bind(except)
         .fetch_one(conn)
         .await?;
-    Ok(ClaimTotal {
-        micros: (!micros_unbounded).then_some(micros),
-        tokens: (!tokens_unbounded).then_some(tokens),
-    })
+        Ok(ClaimTotal {
+            micros: (!micros_unbounded).then_some(micros),
+            tokens: (!tokens_unbounded).then_some(tokens),
+            tool_calls: (!tool_calls_unbounded).then_some(tool_calls),
+        })
+    }
+    #[cfg(not(feature = "mcp"))]
+    {
+        let (micros, micros_unbounded, tokens, tokens_unbounded): (i64, bool, i64, bool) =
+            sqlx::query_as(
+                "SELECT LEAST(coalesce(sum(c.claim_micros), 0), 9223372036854775807)::bigint,
+                        coalesce(bool_or(c.claim_micros IS NULL), false),
+                        LEAST(coalesce(sum(c.claim_tokens), 0), 9223372036854775807)::bigint,
+                        coalesce(bool_or(c.claim_tokens IS NULL), false)
+                 FROM budget_claims c JOIN gateway_heartbeats h USING (gateway_id)
+                 WHERE c.subject_kind = $1 AND c.subject_id = $2 AND c.period = $3
+                   AND c.period_start = $4
+                   AND ($5::uuid IS NULL OR c.gateway_id <> $5)
+                   AND h.live_for_ms IS NOT NULL AND h.last_seen >= now() - h.live_for_ms * interval '1 millisecond'",
+            )
+            .bind(key.kind())
+            .bind(key.subject)
+            .bind(key.period.as_str())
+            .bind(key.start)
+            .bind(except)
+            .fetch_one(conn)
+            .await?;
+        Ok(ClaimTotal {
+            micros: (!micros_unbounded).then_some(micros),
+            tokens: (!tokens_unbounded).then_some(tokens),
+        })
+    }
 }
 
 #[cfg(test)]
