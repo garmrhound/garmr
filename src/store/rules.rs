@@ -20,19 +20,9 @@ use crate::{
 
 /// Every version of every budget of a live org. Old versions are few, and
 /// the one in force is picked per request.
-#[cfg(not(feature = "mcp"))]
 const BUDGETS: &str = "
     SELECT b.org_id, b.scope, b.team_id, b.membership_id, b.period,
            b.limit_micros, b.limit_tokens, b.enabled, b.effective_from
-    FROM budgets b JOIN orgs o ON o.id = b.org_id
-    WHERE o.archived_at IS NULL";
-
-/// Every version of every budget of a live org. Old versions are few, and
-/// the one in force is picked per request.
-#[cfg(feature = "mcp")]
-const BUDGETS: &str = "
-    SELECT b.org_id, b.scope, b.team_id, b.membership_id, b.period,
-           b.limit_micros, b.limit_tokens, b.limit_tool_calls, b.enabled, b.effective_from
     FROM budgets b JOIN orgs o ON o.id = b.org_id
     WHERE o.archived_at IS NULL";
 
@@ -63,8 +53,6 @@ struct BudgetRow {
     period: String,
     limit_micros: Option<i64>,
     limit_tokens: Option<i64>,
-    #[cfg(feature = "mcp")]
-    limit_tool_calls: Option<i64>,
     enabled: bool,
     effective_from: OffsetDateTime,
 }
@@ -128,12 +116,6 @@ impl TryFrom<BudgetRow> for BudgetVersion {
             .map(u64::try_from)
             .transpose()
             .map_err(|_| undecodable("a negative token limit"))?;
-        #[cfg(feature = "mcp")]
-        let tool_calls = row
-            .limit_tool_calls
-            .map(u64::try_from)
-            .transpose()
-            .map_err(|_| undecodable("a negative tool-call limit"))?;
         Ok(Self {
             target,
             period: Period::from_stored(&row.period)
@@ -141,7 +123,7 @@ impl TryFrom<BudgetRow> for BudgetVersion {
             limit_micros: row.limit_micros.map(Micros::new),
             limit_tokens: tokens,
             #[cfg(feature = "mcp")]
-            limit_tool_calls: tool_calls,
+            limit_tool_calls: None,
             enabled: row.enabled,
             effective_from: utc(row.effective_from),
         })

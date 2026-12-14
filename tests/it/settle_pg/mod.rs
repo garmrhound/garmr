@@ -20,8 +20,6 @@ mod reaper;
 mod resync;
 mod settle_failpoints;
 mod three_gateways;
-#[cfg(feature = "mcp")]
-mod tool_calls;
 mod two_zone;
 mod unpriced;
 

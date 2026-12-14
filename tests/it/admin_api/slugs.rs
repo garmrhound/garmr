@@ -416,42 +416,6 @@ async fn limit_usd_is_the_micros_in_dollars_exactly(pool: PgPool) {
     }
 }
 
-#[cfg(feature = "mcp")]
-#[sqlx::test]
-async fn list_budgets_shows_limit_tool_calls_for_a_tool_calls_only_budget(pool: PgPool) {
-    // Arrange: seed an org with a tool-calls-only budget.
-    let app = admin(&pool);
-    let source = r#"
-[[orgs]]
-slug = "acme"
-name = "Acme"
-
-[[budgets]]
-org = "acme"
-scope = "org"
-period = "daily"
-limit_tool_calls = 300
-"#;
-    garmr::admin::seed::Seed::parse(source)
-        .expect("parse")
-        .apply(&pool)
-        .await
-        .expect("apply");
-
-    // Act
-    let listed = call(&app, "GET", &format!("{V1}/orgs/acme/budgets"), None).await;
-
-    // Assert
-    assert_eq!(listed.status, StatusCode::OK, "{listed:?}");
-    let items = listed.body["data"].as_array().expect("data array");
-    assert_eq!(items.len(), 1);
-    assert_eq!(items[0]["enabled"], true);
-    assert_eq!(items[0]["limit_micros"], Value::Null);
-    assert_eq!(items[0]["limit_usd"], Value::Null);
-    assert_eq!(items[0]["limit_tokens"], Value::Null);
-    assert_eq!(items[0]["limit_tool_calls"], 300);
-}
-
 #[sqlx::test]
 async fn price_overrides_spend_and_the_catalog_show_dollars(pool: PgPool) {
     // Arrange

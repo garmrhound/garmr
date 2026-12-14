@@ -355,8 +355,9 @@ impl Writer {
             Ok(new) => {
                 for (pending, new) in batch.iter().zip(new) {
                     if new {
+                        let (micros, tokens) = pending.delta();
                         self.outage
-                            .counted_since(mark, &pending.counters(), pending.delta());
+                            .counted_since(mark, &pending.counters(), micros, tokens);
                     }
                     self.outage
                         .settlement_committed(&pending.admission, &pending.record.request_id);
@@ -453,8 +454,9 @@ impl Writer {
         {
             Ok(counted) => {
                 if counted {
+                    let (micros, tokens) = pending.delta();
                     self.outage
-                        .counted_since(mark, &pending.counters(), pending.delta());
+                        .counted_since(mark, &pending.counters(), micros, tokens);
                 }
                 self.outage
                     .settlement_committed(&pending.admission, &pending.record.request_id);
