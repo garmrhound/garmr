@@ -143,14 +143,17 @@ struct Message<'a> {
     role: Cow<'a, str>,
     #[serde(borrow, default)]
     content: Option<Content<'a>>,
-    /// OpenAI's assistant tool calls, the legacy `function_call` and a
-    /// `refusal`: never sent, only counted as omitted.
+    /// OpenAI's assistant tool calls, the legacy `function_call`, a
+    /// `refusal` and an earlier audio answer (`audio`, an ID): never sent,
+    /// only counted as omitted.
     #[serde(borrow, default)]
     tool_calls: Option<&'a RawValue>,
     #[serde(borrow, default)]
     function_call: Option<&'a RawValue>,
     #[serde(borrow, default)]
     refusal: Option<&'a RawValue>,
+    #[serde(borrow, default)]
+    audio: Option<&'a RawValue>,
 }
 
 impl Message<'_> {
@@ -162,8 +165,9 @@ impl Message<'_> {
                 .len(),
             None => 0,
         };
-        let others =
-            usize::from(self.function_call.is_some()) + usize::from(self.refusal.is_some());
+        let others = usize::from(self.function_call.is_some())
+            + usize::from(self.refusal.is_some())
+            + usize::from(self.audio.is_some());
         Ok(u64::try_from(calls + others).unwrap_or(u64::MAX))
     }
 }

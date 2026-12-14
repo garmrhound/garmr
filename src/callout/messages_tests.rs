@@ -240,3 +240,26 @@ fn an_assistants_refusal_and_legacy_function_call_are_counted_not_sent() {
     assert!(messages.parts.is_empty());
     assert_eq!(messages.omitted, 2);
 }
+
+#[test]
+fn an_assistant_audio_answer_is_counted_as_omitted() {
+    // Arrange: an earlier audio answer, referenced by ID beside its text.
+    let body = br#"{
+        "model": "gpt-4o-audio-preview",
+        "messages": [
+            {"role": "user", "content": "Say hello."},
+            {"role": "assistant", "content": null, "audio": {"id": "audio_abc123"}},
+            {"role": "user", "content": "Again."}
+        ]
+    }"#;
+
+    // Act
+    let messages = from_chat_body(body).unwrap();
+
+    // Assert
+    assert_eq!(
+        messages.parts,
+        [text(Role::User, "Say hello."), text(Role::User, "Again.")]
+    );
+    assert_eq!(messages.omitted, 1, "the audio answer");
+}
