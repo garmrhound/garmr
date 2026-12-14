@@ -111,12 +111,7 @@ async fn insert_own_reserves(
     let models: Vec<Option<&str>> = own.iter().map(|(p, _)| p.record.model.as_deref()).collect();
     let catalogs: Vec<&str> = own
         .iter()
-        .map(|(p, _)| {
-            p.admission
-                .prices
-                .as_deref()
-                .map_or("", |prices| prices.catalog().version())
-        })
+        .map(|(p, _)| p.admission.prices.catalog().version())
         .collect();
     let providers: Vec<&str> = own.iter().map(|(p, _)| p.admission.provider()).collect();
     let flags: Vec<String> = own.iter().map(|(_, r)| joined(&r.flags)).collect();
@@ -244,12 +239,7 @@ impl<'a> SettleColumns<'a> {
         self.amounts.push(settlement.amount.get().min(LEDGER_MAX));
         self.tokens.push(capped(settlement.tokens));
         self.models.push(record.model.as_deref());
-        self.catalogs.push(
-            admission
-                .prices
-                .as_deref()
-                .map_or("", |prices| prices.catalog().version()),
-        );
+        self.catalogs.push(admission.prices.catalog().version());
         self.providers.push(admission.provider());
         self.enforcements.push(admission.enforcement.as_str());
         self.overrides.push(settlement.override_version);

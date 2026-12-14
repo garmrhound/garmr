@@ -42,6 +42,7 @@ mod kernel;
 mod layout;
 #[cfg(feature = "mcp")]
 mod mcp;
+mod mcp_boundary;
 mod metering;
 mod metrics;
 mod models;
