@@ -197,7 +197,9 @@ fn the_scan_covers_the_pages_and_leaves_the_adrs_alone() {
         "the ADRs are not edited: {paths:?}"
     );
     assert!(
-        paths.iter().all(|path| !path.starts_with("docs/benchmarks/runs/")),
+        paths
+            .iter()
+            .all(|path| !path.starts_with("docs/benchmarks/runs/")),
         "benchmark runs' notes are kept as measured: {paths:?}"
     );
 }
