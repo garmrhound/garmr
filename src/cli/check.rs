@@ -23,7 +23,7 @@ use crate::{
     config::{
         CONFIG_PATH_ENV, Config, ConfigError, ConfigLocation, DATABASE_URL_ENV,
         DEPRECATED_CONFIG_PATH_ENV, DatabaseConfig, DecisionStorage, ExtensionConfig, StoreConfig,
-        extensions::NOT_CALLED_YET, probe_default_file,
+        probe_default_file,
     },
     control::dev::{self, EphemeralSource},
     provider::{Provider, Providers, WireFormat},
@@ -248,7 +248,7 @@ pub fn check(
 /// Each callout accepted without authentication beyond loopback, then,
 /// while the `policy` slot isn't wired, that `serve` refuses them.
 fn callout_warnings(callouts: &[ExtensionConfig]) -> Vec<String> {
-    let mut warnings: Vec<String> = callouts
+    callouts
         .iter()
         .filter(|callout| callout.is_unauthenticated_remote())
         .map(|callout| {
@@ -259,13 +259,7 @@ fn callout_warnings(callouts: &[ExtensionConfig]) -> Vec<String> {
                 callout.name
             )
         })
-        .collect();
-    if !callouts.is_empty() {
-        warnings.push(format!(
-            "this check passes, but serve will not start with these callouts: {NOT_CALLED_YET}"
-        ));
-    }
-    warnings
+        .collect()
 }
 
 /// What `check` reports of the store: its mode, where keys come from, and the
