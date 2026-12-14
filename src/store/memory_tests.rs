@@ -47,8 +47,6 @@ fn gate(limit: Micros, enforcement: Enforcement) -> (MemoryBudgetGate, MemorySin
             period: Period::Daily,
             limit_micros: Some(limit),
             limit_tokens: None,
-            #[cfg(feature = "mcp")]
-            limit_tool_calls: None,
             enabled: true,
             effective_from: UtcDateTime::MIN,
         }],

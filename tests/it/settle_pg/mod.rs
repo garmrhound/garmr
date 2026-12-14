@@ -155,8 +155,6 @@ fn usage(input: u64, output: u64) -> Usage {
 fn actual(admission: &Admission, usage: &Usage) -> i64 {
     match admission
         .prices
-        .as_ref()
-        .expect("book")
         .price(Some(MODEL), usage, admission.started_at)
     {
         Priced::Cost { amount, .. } => amount.get(),

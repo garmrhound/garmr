@@ -31,10 +31,10 @@ fn unpriced_ticket() -> Admission {
         held_tokens: 1_016,
         model_listed: false,
         unpriced: true,
-        prices: Some(Arc::new(PriceBook::new(
+        prices: Arc::new(PriceBook::new(
             Arc::new(Catalog::built_in_named("openai").expect("catalog")),
             Vec::new(),
-        ))),
+        )),
         ..admission()
     }
 }

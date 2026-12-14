@@ -713,9 +713,7 @@ mod tests {
             estimate: crate::budget::test_support::admission().estimate,
             estimated_cost: crate::money::Micros::new(7),
             model_listed: true,
-            prices: crate::budget::test_support::admission()
-                .prices
-                .expect("book"),
+            prices: crate::budget::test_support::admission().prices,
         };
         let ticket = Admission {
             fallbacks: vec![later],
