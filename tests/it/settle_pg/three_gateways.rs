@@ -90,6 +90,7 @@ struct Rig {
     gateways: Vec<Arc<Gateway>>,
     writers: Vec<LedgerWriter>,
     tally: Arc<Tally>,
+    heartbeats: HeartbeatWatch,
 }
 
 /// After every gateway stopped and its writer flushed.
@@ -98,6 +99,111 @@ struct Totals {
     counted: i64,
     /// Settled above estimates (see [`Tally::above_estimate`]).
     above: i64,
+    /// Each gateway's heartbeat as the watch saw it (see [`HeartbeatWatch`]).
+    heartbeats: Heartbeats,
+}
+
+/// How often [`HeartbeatWatch`] reads the heartbeats: a fifth of the
+/// resync interval, so a window of five intervals is read many times over.
+const WATCH_EVERY: Duration = Duration::from_millis(20);
+
+/// Watches every gateway's heartbeat while a test runs, on Postgres's
+/// clock, as the claims judge liveness (`store::claims`). A gateway whose
+/// heartbeat is older than its window counts as dead to the others, who
+/// then stop counting its claim while its far-zone holds may still be
+/// open: ADR 0007's documented gap for a gateway cut off from Postgres or
+/// stalled past its window. A cap assertion that fails names what the
+/// watch saw, so that gap can be told from a broken bound.
+struct HeartbeatWatch {
+    stop: Arc<AtomicBool>,
+    task: tokio::task::JoinHandle<Heartbeats>,
+}
+
+/// Per gateway: the oldest its heartbeat was seen, its window, and how
+/// many reads found it past the window.
+#[derive(Debug, Default)]
+struct Heartbeats {
+    seen: std::collections::BTreeMap<Uuid, Seen>,
+    /// Reads that failed (the watch's own connection starved), so a report
+    /// with none lapsed but many misses is read with care.
+    failed_reads: u32,
+}
+
+#[derive(Debug, Default, Clone, Copy)]
+struct Seen {
+    oldest_ms: i64,
+    window_ms: i64,
+    lapsed_reads: u32,
+}
+
+impl Heartbeats {
+    fn any_lapsed(&self) -> bool {
+        self.seen.values().any(|s| s.lapsed_reads > 0)
+    }
+}
+
+impl std::fmt::Display for Heartbeats {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let verdict = if self.any_lapsed() {
+            "a heartbeat lapsed: ADR 0007's documented gap (a gateway stalled past its window), not a broken bound"
+        } else {
+            "no heartbeat lapsed: the bound itself broke (a HIGH)"
+        };
+        write!(f, "{verdict};")?;
+        for (gateway, s) in &self.seen {
+            write!(
+                f,
+                " {}: oldest {} ms of a {} ms window, {} reads past it;",
+                &gateway.simple().to_string()[..8],
+                s.oldest_ms,
+                s.window_ms,
+                s.lapsed_reads
+            )?;
+        }
+        write!(f, " {} reads failed", self.failed_reads)
+    }
+}
+
+impl HeartbeatWatch {
+    fn start(pool: &PgPool) -> Self {
+        let stop = Arc::new(AtomicBool::new(false));
+        let task = tokio::spawn(Self::watch(pool.clone(), Arc::clone(&stop)));
+        Self { stop, task }
+    }
+
+    async fn watch(pool: PgPool, stop: Arc<AtomicBool>) -> Heartbeats {
+        let mut beats = Heartbeats::default();
+        while !stop.load(Ordering::Relaxed) {
+            let rows: Result<Vec<(Uuid, i64, i64)>, _> = sqlx::query_as(
+                "SELECT gateway_id,
+                        (extract(epoch FROM now() - last_seen) * 1000)::bigint,
+                        live_for_ms
+                 FROM gateway_heartbeats WHERE live_for_ms IS NOT NULL",
+            )
+            .fetch_all(&pool)
+            .await;
+            match rows {
+                Ok(rows) => {
+                    for (gateway, age_ms, window_ms) in rows {
+                        let s = beats.seen.entry(gateway).or_default();
+                        s.oldest_ms = s.oldest_ms.max(age_ms);
+                        s.window_ms = window_ms;
+                        if age_ms > window_ms {
+                            s.lapsed_reads += 1;
+                        }
+                    }
+                }
+                Err(_) => beats.failed_reads += 1,
+            }
+            tokio::time::sleep(WATCH_EVERY).await;
+        }
+        beats
+    }
+
+    async fn finish(self) -> Heartbeats {
+        self.stop.store(true, Ordering::Relaxed);
+        self.task.await.expect("heartbeat watch")
+    }
 }
 
 async fn gateway(pool: &PgPool, tally: &Arc<Tally>) -> (Gateway, LedgerWriter) {
@@ -167,6 +273,7 @@ async fn rig_with_cap(pool: &PgPool, cap: i64) -> Rig {
         gateways,
         writers,
         tally,
+        heartbeats: HeartbeatWatch::start(pool),
     };
     rig.open().await;
     rig
@@ -313,7 +420,9 @@ impl Rig {
             gateways,
             writers,
             tally,
+            heartbeats,
         } = self;
+        let heartbeats = heartbeats.finish().await;
         for gw in gateways {
             drop(Arc::into_inner(gw).expect("no task still holds a gateway"));
         }
@@ -337,6 +446,7 @@ impl Rig {
         Totals {
             counted,
             above: tally.above_estimate.load(Ordering::Relaxed),
+            heartbeats,
         }
     }
 }
@@ -381,13 +491,20 @@ async fn a_burst_split_across_three_gateways_never_passes_the_cap(pool: PgPool) 
     }
     let far = seen.iter().filter(|o| **o == Outcome::Far).count();
     let refused = seen.iter().filter(|o| **o == Outcome::Refused).count();
-    let Totals { counted, above } = rig.finish().await;
+    let Totals {
+        counted,
+        above,
+        heartbeats,
+    } = rig.finish().await;
 
     // Assert
     assert!(far >= 3, "the far zone took part ({far} from memory)");
     assert!(refused > 0, "the burst reached the cap");
     assert_eq!(above, 0, "every request settled within its estimate");
-    assert!(counted <= CAP, "counted {counted} µ$ passed the cap {CAP}");
+    assert!(
+        counted <= CAP,
+        "counted {counted} µ$ passed the cap {CAP}: {heartbeats}"
+    );
 }
 
 #[sqlx::test]
@@ -440,12 +557,19 @@ async fn a_quiet_window_then_a_burst_at_the_largest_estimate_never_passes_the_ca
         sender.await.expect("sender");
     }
     let far_during = rig.far_admitted() - far_before;
-    let Totals { counted, above } = rig.finish().await;
+    let Totals {
+        counted,
+        above,
+        heartbeats,
+    } = rig.finish().await;
 
     // Assert
     assert!(far_during > 0, "the burst was admitted from memory too");
     assert_eq!(above, 0, "every request settled within its estimate");
-    assert!(counted <= CAP, "counted {counted} µ$ passed the cap {CAP}");
+    assert!(
+        counted <= CAP,
+        "counted {counted} µ$ passed the cap {CAP}: {heartbeats}"
+    );
 }
 
 #[sqlx::test]
@@ -516,7 +640,11 @@ async fn streams_held_open_on_one_gateway_keep_the_others_below_the_cap(pool: Pg
         holder.settle(&id, admission, ORDINARY);
     }
     drop(holder);
-    let Totals { counted, above } = rig.finish().await;
+    let Totals {
+        counted,
+        above,
+        heartbeats,
+    } = rig.finish().await;
 
     // Assert
     assert!(
@@ -543,10 +671,13 @@ async fn streams_held_open_on_one_gateway_keep_the_others_below_the_cap(pool: Pg
     assert!(
         counted_while_open + open_holds <= CAP,
         "while the streams were open: counted {counted_while_open} µ$ plus their holds \
-         {open_holds} passed the cap {CAP}"
+         {open_holds} passed the cap {CAP}: {heartbeats}"
     );
     assert_eq!(above, 0, "every request settled within its estimate");
-    assert!(counted <= CAP, "counted {counted} µ$ passed the cap {CAP}");
+    assert!(
+        counted <= CAP,
+        "counted {counted} µ$ passed the cap {CAP}: {heartbeats}"
+    );
 }
 
 #[sqlx::test]
@@ -614,7 +745,11 @@ async fn steady_traffic_across_many_renewals_never_passes_the_cap(pool: PgPool) 
     watcher.await.expect("watcher");
     let far = rig.far_admitted();
     let over_estimate = sent_total.load(Ordering::Relaxed) / 40;
-    let Totals { counted, above } = rig.finish().await;
+    let Totals {
+        counted,
+        above,
+        heartbeats,
+    } = rig.finish().await;
 
     // Assert: the slack is bounded from outside the code under test, by
     // the catalog's dearest output rate for this model ($0.50 per million
@@ -634,6 +769,7 @@ async fn steady_traffic_across_many_renewals_never_passes_the_cap(pool: PgPool) 
     );
     assert!(
         counted <= STEADY_CAP + slack,
-        "counted {counted} µ$ passed the cap {STEADY_CAP} plus usage above estimates {slack}"
+        "counted {counted} µ$ passed the cap {STEADY_CAP} plus usage above estimates {slack}: \
+         {heartbeats}"
     );
 }
