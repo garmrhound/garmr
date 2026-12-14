@@ -87,7 +87,7 @@ async fn run(
     m: &Metrics,
 ) -> Verdict {
     callouts
-        .run(&view(estimate), &identity(), messages, m)
+        .run(&view(estimate), &identity(), Prompt::Text(messages), m)
         .await
 }
 
@@ -332,4 +332,48 @@ fn no_entries_means_the_slot_does_nothing() {
 
     assert!(callouts.is_empty());
     assert!(!callouts.needs_prompt());
+}
+
+#[tokio::test]
+async fn text_too_large_refuses_at_the_first_entry_that_reads_it_after_calling_those_before() {
+    // Arrange: a metadata entry that allows, then one that reads the text.
+    let first = answering(allow(), 1).await;
+    let reader = answering(allow(), 0).await;
+    let callouts = PolicyCallouts::from_entries(vec![
+        entry("first", &first, OnFailure::Skip, Grants::default()),
+        entry(
+            "reader",
+            &reader,
+            OnFailure::Skip,
+            Grants {
+                identity: false,
+                prompt: true,
+            },
+        ),
+    ]);
+    let m = metrics(&["first", "reader"]);
+
+    // Act
+    let verdict = callouts
+        .run(&view(false), &identity(), Prompt::TooLarge, &m)
+        .await;
+
+    // Assert: the first was called; the reader refused under `skip` too,
+    // with nothing sent to it.
+    assert!(matches!(
+        verdict.refusal,
+        Some(GatewayError::CalloutRequestTooLarge { ref callout }) if &**callout == "reader"
+    ));
+    assert_eq!(
+        verdict
+            .records
+            .iter()
+            .map(|r| (&*r.name, r.outcome))
+            .collect::<Vec<_>>(),
+        [
+            ("first", CallOutcome::Allowed),
+            ("reader", CallOutcome::TooLarge)
+        ]
+    );
+    assert_eq!(calls(&m, "reader", "too_large"), "1");
 }

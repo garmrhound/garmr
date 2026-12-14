@@ -92,6 +92,9 @@ pub struct AppState {
     /// How long the gateway's routes give a request's body
     /// ([`body_deadline`]).
     body_deadline: std::time::Duration,
+    /// The `policy` callouts (5c), called after prepare and before the
+    /// budget gate; none by default, and then the slot does nothing.
+    callouts: Arc<callout::policy::PolicyCallouts>,
 }
 
 impl AppState {
@@ -128,6 +131,17 @@ impl AppState {
             readiness: Readiness::default(),
             body_deadline: accept::BODY_DEADLINE,
             store_mode: StoreMode::default(),
+            callouts: Arc::default(),
+        }
+    }
+
+    /// Calls `callouts` for every proxied and estimated request, after
+    /// prepare and before the budget gate (5c).
+    #[must_use]
+    pub fn with_callouts(self, callouts: callout::policy::PolicyCallouts) -> Self {
+        Self {
+            callouts: Arc::new(callouts),
+            ..self
         }
     }
 

@@ -13,7 +13,9 @@
 //! - A denial ends the run, a malformed one included (shown as
 //!   `invalid_reason`), whatever `on_failure` says.
 //! - A projection over the cap is refused (`413`) before anything is sent,
-//!   under either `on_failure`: the client sized it.
+//!   under either `on_failure`: the client sized it. So is message text
+//!   that alone passes the cap ([`Prompt::TooLarge`]), at the first entry
+//!   that would receive it.
 //! - A failure refuses (`503`) under `deny` and is skipped, counted and
 //!   flagged under `skip`.
 //! - Calls made for the estimate routes count as `estimate`.
@@ -101,6 +103,17 @@ impl CallRecord {
     }
 }
 
+/// The message text the run may send to `read_prompt` entries.
+#[derive(Debug, Clone, Copy)]
+pub enum Prompt<'a> {
+    /// The text, read from the client's body (empty when no entry reads it).
+    Text(&'a Messages),
+    /// The text alone was over the projection's cap: the first entry
+    /// granted `read_prompt` that the run reaches refuses with `413`, as an
+    /// oversized projection does; entries before it are still called.
+    TooLarge,
+}
+
 /// What the slot decided for one request.
 #[derive(Debug, Default)]
 pub struct Verdict {
@@ -161,13 +174,24 @@ impl PolicyCallouts {
         &self,
         view: &RequestView<'_>,
         identity: &Identity,
-        messages: &Messages,
+        prompt: Prompt<'_>,
         metrics: &Metrics,
     ) -> Verdict {
+        let none = Messages::default();
+        let (messages, text_too_large) = match prompt {
+            Prompt::Text(messages) => (messages, false),
+            Prompt::TooLarge => (&none, true),
+        };
         let mut verdict = Verdict::default();
         for entry in &self.entries {
-            let projection = Projection::policy(view, identity, messages, entry.grants);
-            let Ok(body) = projection.to_bytes() else {
+            let body = if text_too_large && entry.grants.prompt {
+                None
+            } else {
+                Projection::policy(view, identity, messages, entry.grants)
+                    .to_bytes()
+                    .ok()
+            };
+            let Some(body) = body else {
                 let record = record(entry, CallOutcome::TooLarge, None);
                 count(
                     metrics,
