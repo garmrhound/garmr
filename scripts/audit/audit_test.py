@@ -738,12 +738,9 @@ class Handler(http.server.BaseHTTPRequestHandler):
                     logs.append({"id": request_id.replace("req_stub", "msg_stub" if path ==
                                  "/v1/messages" else "chatcmpl-stub"),
                                  "spend": repr(cost), "api_key": token, "status": "success"})
-        if os.environ.get("FAKE_LITELLM_DIE_AFTER_FIRST"):
-            # Gone before answering, so the client sees the failure only once
-            # the process is exiting: its death happens before stop(), never
-            # in a race with it (answering first raced a busy runner, #157).
-            os._exit(3)
         self.answer(response.status, answer)
+        if os.environ.get("FAKE_LITELLM_DIE_AFTER_FIRST"):
+            os._exit(3)
     def answer(self, status, body):
         self.send_response(status)
         self.send_header("content-type", "application/json")
