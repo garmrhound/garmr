@@ -7,7 +7,7 @@ use std::collections::HashMap;
 
 use time::UtcDateTime;
 
-use super::counters::{CounterKey, Counters, Delta, Spent, SpentBy};
+use super::counters::{CounterKey, Counters, Spent, SpentBy};
 use crate::period::PeriodStarts;
 
 /// How many counter changes between sweeps of past periods' counters.
@@ -37,10 +37,11 @@ impl SpendCounters {
             .collect()
     }
 
-    /// Moves all nine by `delta`, never below zero, as the database does.
-    pub(super) fn add(&mut self, counters: &Counters, delta: Delta) {
+    /// Moves all nine by `micros` and `tokens`, never below zero, as the
+    /// database does.
+    pub(super) fn add(&mut self, counters: &Counters, micros: i64, tokens: i64) {
         for key in counters.entries() {
-            self.add_to(*key, delta);
+            self.add_to(*key, micros, tokens);
         }
         self.changes += 1;
         if self.changes >= PRUNE_EVERY {
@@ -48,14 +49,12 @@ impl SpendCounters {
         }
     }
 
-    /// Moves one counter by `delta`, never below zero.
-    pub(super) fn add_to(&mut self, key: CounterKey, delta: Delta) {
+    /// Moves one counter by `micros` and `tokens`, never below zero.
+    pub(super) fn add_to(&mut self, key: CounterKey, micros: i64, tokens: i64) {
         let spent = self.spent.entry(key).or_default();
         *spent = Spent {
-            micros: spent.micros.saturating_add(delta.micros).max(0),
-            tokens: spent.tokens.saturating_add(delta.tokens).max(0),
-            #[cfg(feature = "mcp")]
-            tool_calls: spent.tool_calls.saturating_add(delta.tool_calls).max(0),
+            micros: spent.micros.saturating_add(micros).max(0),
+            tokens: spent.tokens.saturating_add(tokens).max(0),
         };
     }
 
@@ -115,25 +114,9 @@ mod tests {
         let mut spend = SpendCounters::default();
 
         // Act
-        spend.add(
-            &counters(),
-            Delta {
-                micros: 700,
-                tokens: 7,
-                #[cfg(feature = "mcp")]
-                tool_calls: 0,
-            },
-        );
+        spend.add(&counters(), 700, 7);
         let after_add = spend.spent(&counters());
-        spend.add(
-            &counters(),
-            Delta {
-                micros: -900,
-                tokens: -9,
-                #[cfg(feature = "mcp")]
-                tool_calls: 0,
-            },
-        );
+        spend.add(&counters(), -900, -9);
         let after_refund = spend.spent(&counters());
 
         // Assert
@@ -159,8 +142,6 @@ mod tests {
         let five = Spent {
             micros: 5,
             tokens: 1,
-            #[cfg(feature = "mcp")]
-            tool_calls: 0,
         };
         spend.extend([
             ((counted, Period::Daily, today), five),
@@ -170,8 +151,6 @@ mod tests {
         let read = Spent {
             micros: 40,
             tokens: 4,
-            #[cfg(feature = "mcp")]
-            tool_calls: 0,
         };
 
         // Act: Postgres says `counted` spent 40 today, and says nothing of
@@ -201,8 +180,6 @@ mod tests {
             Spent {
                 micros: 5,
                 tokens: 0,
-                #[cfg(feature = "mcp")]
-                tool_calls: 0,
             },
         )]);
 

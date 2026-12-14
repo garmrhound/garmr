@@ -673,6 +673,30 @@ fn check_refuses_mcp_servers_when_built_without_mcp_feature() {
     assert!(!stderr.contains("mcp-search.internal"), "{stderr}");
 }
 
+#[test]
+fn check_exits_1_when_a_callouts_client_certificate_cannot_be_read_and_names_no_path() {
+    // Arrange
+    let dir = scratch();
+    std::fs::write(
+        dir.join("garmr.toml"),
+        "[[extensions]]\nname = \"mtls\"\nslot = \"policy\"\n\
+         url = \"https://policy.example/check\"\ntimeout_ms = 50\n\
+         tls_client_cert_file = \"/nonexistent/recognisable-cert.pem\"\n\
+         tls_client_key_file = \"/nonexistent/recognisable-key.pem\"\n",
+    )
+    .unwrap();
+
+    // Act
+    let output = garmr(&dir, &["check", "--config", "garmr.toml"], &callout_env());
+
+    // Assert
+    let stderr = text(&output.stderr);
+    assert_eq!(output.status.code(), Some(1), "{stderr}");
+    assert!(stderr.contains("cannot set up callout mtls"), "{stderr}");
+    assert!(stderr.contains("tls_client_cert_file"), "{stderr}");
+    assert!(!stderr.contains("recognisable"), "{stderr}");
+}
+
 /// Two budgets for one org, target, period and start: the later replaces
 /// every limit of the earlier, so the dollar cap would vanish.
 const REPEATED_BUDGETS: &str = "[[orgs]]\nslug = \"acme\"\nname = \"Acme\"\n\n\
