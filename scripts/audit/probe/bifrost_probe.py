@@ -160,11 +160,15 @@ def main():
         if status != 200:
             break
         time.sleep(0.5)
-    time.sleep(5)
-    for headers in ({}, {"X-Bifrost-Setup-Token": SETUP}, {"Authorization": f"Bearer {SETUP}"}):
-        for path in ("/api/governance/virtual-keys", "/api/governance/budgets",
-                     "/api/governance/pricing-overrides"):
-            call("GET", path, headers=headers)
+    setup = {"X-Bifrost-Setup-Token": SETUP}
+    start = time.time()
+    while time.time() - start < 150:
+        status, body = call("GET", "/api/governance/budgets", headers=setup)
+        print("T+%.0fs" % (time.time() - start), flush=True)
+        if b'"current_usage":0,' not in body and b'"current_usage":0}' not in body:
+            break
+        time.sleep(10)
+    sh("docker", "stop", "-t", "20", "bifrost", check=False)
     import shutil
     import sqlite3
     snap = Path(tempfile.mkdtemp())
@@ -186,7 +190,7 @@ def main():
         print("LOGTABLE", t, cols, flush=True)
         if "cost" in cols:
             for row in ldb.execute(f"select * from '{t}' limit 30"):
-                print("  ", [str(v)[:200] for v in row], flush=True)
+                print("  ", {c: str(v)[:300] for c, v in zip(cols, row) if v not in (None, "", 0, "0", "None")}, flush=True)
     sh("docker", "logs", "bifrost", check=False)
     sh("ls", "-la", str(data), check=False)
     stub.terminate()
