@@ -296,3 +296,29 @@ fn debug_shows_the_host_but_never_the_path_query_or_secret() {
         assert!(!shown.contains(hidden), "{shown}");
     }
 }
+
+#[tokio::test]
+async fn a_declared_length_over_the_cap_is_too_large_before_any_byte_arrives() {
+    // Arrange: Rosa's LOW 3 on #137. The server declares ten million bytes,
+    // sends none and holds the connection open, so only the declared-length
+    // check can answer TooLarge; without it the call would time out.
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let (mut socket, _) = listener.accept().await.unwrap();
+        let mut request = [0_u8; 4096];
+        let _ = socket.read(&mut request).await;
+        let _ = socket
+            .write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 10000000\r\n\r\n")
+            .await;
+        tokio::time::sleep(Duration::from_secs(5)).await;
+        drop(socket);
+    });
+    let client = client(&format!("http://{address}/check"), 500, None);
+
+    // Act
+    let reading = client.call(b"{}".to_vec()).await;
+
+    // Assert
+    assert_eq!(reading, Reading::Failure(Failure::TooLarge));
+}

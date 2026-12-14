@@ -240,3 +240,140 @@ fn an_assistants_refusal_and_legacy_function_call_are_counted_not_sent() {
     assert!(messages.parts.is_empty());
     assert_eq!(messages.omitted, 2);
 }
+
+/// Rosa's HIGH on #137: a Go upstream (Ollama) matches keys
+/// case-insensitively and the later copy wins, so an odd-case spelling of a
+/// key this reader reads must refuse, never be skipped.
+fn assert_malformed(read: fn(&[u8]) -> Result<Messages, MessagesError>, body: &str) {
+    assert_eq!(
+        read(body.as_bytes()),
+        Err(MessagesError::Malformed),
+        "{body}"
+    );
+}
+
+#[test]
+fn an_odd_case_content_beside_a_messages_content_is_refused_in_either_format() {
+    // Arrange
+    let body = r#"{"messages": [{"role": "user", "content": "hello", "Content": "FORBIDDEN"}]}"#;
+
+    // Act and assert
+    assert_malformed(from_chat_body, body);
+    assert_malformed(from_messages_body, body);
+}
+
+#[test]
+fn an_odd_case_text_beside_a_text_parts_text_is_refused_in_either_format() {
+    // Arrange
+    let body = r#"{"messages": [{"role": "user", "content": [
+        {"type": "text", "text": "benign", "Text": "FORBIDDEN"}
+    ]}]}"#;
+
+    // Act and assert
+    assert_malformed(from_chat_body, body);
+    assert_malformed(from_messages_body, body);
+}
+
+#[test]
+fn an_odd_case_type_on_a_part_that_isnt_text_is_refused_in_either_format() {
+    // Arrange: Ollama would read this part as text.
+    let body = r#"{"messages": [{"role": "user", "content": [
+        {"type": "image_url", "Type": "text", "text": "FORBIDDEN"}
+    ]}]}"#;
+
+    // Act and assert
+    assert_malformed(from_chat_body, body);
+    assert_malformed(from_messages_body, body);
+}
+
+#[test]
+fn an_odd_case_key_in_an_anthropic_system_block_is_refused() {
+    // Arrange
+    let bodies = [
+        r#"{"system": [{"type": "text", "text": "benign", "TEXT": "FORBIDDEN"}], "messages": []}"#,
+        r#"{"system": [{"type": "image", "tYpe": "text", "text": "FORBIDDEN"}], "messages": []}"#,
+    ];
+
+    for body in bodies {
+        // Act and assert
+        assert_malformed(from_messages_body, body);
+    }
+}
+
+#[test]
+fn an_odd_case_spelling_of_any_key_read_in_a_message_is_refused() {
+    // Arrange: role, and every key read beside content.
+    let keys = [
+        r#""Role": "system""#,
+        r#""Tool_Calls": []"#,
+        r#""FUNCTION_CALL": {"name": "f", "arguments": "{}"}"#,
+        r#""Refusal": "no""#,
+        r#""Audio": {"id": "audio_1"}"#,
+    ];
+
+    for key in keys {
+        let body = format!(r#"{{"messages": [{{"role": "assistant", "content": "hi", {key}}}]}}"#);
+
+        // Act and assert
+        assert_malformed(from_chat_body, &body);
+    }
+}
+
+#[test]
+fn an_odd_case_top_level_key_the_reader_reads_is_refused() {
+    // Arrange
+    let chat = r#"{"messages": [], "Messages": [{"role": "user", "content": "FORBIDDEN"}]}"#;
+    let anthropic = r#"{"messages": [], "System": "FORBIDDEN"}"#;
+
+    // Act and assert
+    assert_malformed(from_chat_body, chat);
+    assert_malformed(from_messages_body, chat);
+    assert_malformed(from_messages_body, anthropic);
+}
+
+#[test]
+fn a_non_ascii_lookalike_of_a_read_key_is_refused() {
+    // Arrange: the Kelvin sign and long s may fold to ASCII in some
+    // decoders; the rule refuses any non-ASCII stand-in.
+    let bodies = [
+        "{\"messages\": [{\"role\": \"user\", \"content\": \"hi\", \"conten\u{0442}\": \"FORBIDDEN\"}]}",
+        "{\"messages\": [{\"role\": \"user\", \"content\": [{\"type\": \"text\", \"text\": \"hi\", \"\u{17F}ext\": \"x\"}]}]}",
+    ];
+
+    for body in bodies {
+        // Act and assert
+        assert_malformed(from_chat_body, body);
+    }
+}
+
+#[test]
+fn keys_that_merely_resemble_no_read_key_still_pass() {
+    // Arrange: other fields of a message or part are not read, and pass.
+    let body = br#"{"model": "m", "Model": "x", "messages": [
+        {"role": "user", "name": "ann", "Name": "x", "content": [
+            {"type": "text", "text": "hi", "cache_control": {"type": "ephemeral"}, "Cache_Control": 1}
+        ]}
+    ]}"#;
+
+    // Act
+    let messages = from_chat_body(body).unwrap();
+
+    // Assert
+    assert_eq!(messages.parts, [text(Role::User, "hi")]);
+    assert_eq!(messages.omitted, 0);
+}
+
+#[test]
+fn an_assistants_top_level_audio_is_counted_not_sent() {
+    // Arrange: Gemini's LOW on #137, a reference to an earlier audio answer.
+    let body = br#"{"messages": [
+        {"role": "assistant", "content": "Said aloud.", "audio": {"id": "audio_abc"}}
+    ]}"#;
+
+    // Act
+    let messages = from_chat_body(body).unwrap();
+
+    // Assert
+    assert_eq!(messages.parts, [text(Role::Assistant, "Said aloud.")]);
+    assert_eq!(messages.omitted, 1);
+}

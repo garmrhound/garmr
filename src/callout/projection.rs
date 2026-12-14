@@ -10,6 +10,8 @@
 //! the caller refuses the request whatever `on_failure` says
 //! (`docs/callouts.md`, "Limits").
 
+use std::fmt;
+
 use serde::Serialize;
 
 use crate::{identity::Identity, money::Micros};
@@ -78,21 +80,33 @@ pub enum Role {
 }
 
 /// The message text a `read_prompt` entry receives, and how many parts
-/// and messages were left out of it (`messages_omitted`).
+/// and messages were left out of it (`messages_omitted`). Its `Debug`
+/// shows lengths, never the text (see [`MessageText`]).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Messages {
     pub parts: Vec<MessageText>,
     pub omitted: u64,
 }
 
-/// One text part of the request's messages.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+/// One text part of the request's messages. Its `Debug` prints the role
+/// and the text's length only, so a `?value` in a tracing call can never
+/// log a prompt.
+#[derive(Clone, PartialEq, Eq, Serialize)]
 pub struct MessageText {
     pub role: Role,
     pub text: String,
 }
 
-#[derive(Debug, Serialize)]
+impl fmt::Debug for MessageText {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("MessageText")
+            .field("role", &self.role)
+            .field("text_bytes", &self.text.len())
+            .finish()
+    }
+}
+
+#[derive(Serialize)]
 struct IdentityView<'a> {
     org: &'a str,
     team: &'a str,
@@ -100,8 +114,9 @@ struct IdentityView<'a> {
     key: &'a str,
 }
 
-/// The request body for one callout, ready to send.
-#[derive(Debug, Serialize)]
+/// The request body for one callout, ready to send. Its `Debug` names the
+/// request and counts what it carries, never the identity or the text.
+#[derive(Serialize)]
 pub struct Projection<'a> {
     version: &'static str,
     slot: &'static str,
@@ -120,6 +135,21 @@ pub struct Projection<'a> {
     messages: Option<&'a [MessageText]>,
     #[serde(skip_serializing_if = "Option::is_none")]
     messages_omitted: Option<u64>,
+}
+
+impl fmt::Debug for Projection<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Projection")
+            .field("slot", &self.slot)
+            .field("request_id", &self.request_id)
+            .field("estimate", &self.estimate)
+            .field("provider", &self.provider)
+            .field("model", &self.model)
+            .field("identity", &self.identity.is_some())
+            .field("messages", &self.messages.map(<[MessageText]>::len))
+            .field("messages_omitted", &self.messages_omitted)
+            .finish_non_exhaustive()
+    }
 }
 
 /// The projection would be over [`MAX_PROJECTION_BYTES`].
