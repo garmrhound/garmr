@@ -60,3 +60,5 @@ A **control plane**, made of an admin API and Postgres, holds organisations, tea
 | Budgets in `gateway.toml`, read at startup | A restart for every top-up |
 | A live-reloaded budget file | Good for budgets as code, but no per-role permissions and no audit of who changed what. Kept as a later import format |
 | A backing API the customer builds | Hard to integrate, and few customers will build one |
+
+> **Note (2026-12-14, the board's architecture decision `board-20261214-split-architecture`):** the control snapshot splits into an identity part (keys, memberships, grants), which both gateways read, and spending rules (budgets, policies, price overrides), which only the model gateway loads ([ADR 0009](0009-mcp-gateway.md) section 8). Both still load in one transaction and swap together. The admin API stays one surface for both gateways, every route in `docs/admin-api.openapi.yaml`, MCP's marked `x-garmr-feature: mcp`. In an MCP-only gateway the budget, policy and price-override routes still write and audit their rows; nothing enforces them until a model gateway runs.

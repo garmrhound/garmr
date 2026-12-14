@@ -22,7 +22,7 @@ Two lessons shape the draft. Both come from Envoy's `ext_proc`, checked against 
 | Kind | What the operator runs | Promise |
 |---|---|---|
 | **Callout** | A small service in any language. Garmr sends it one HTTP/JSON request, in the `garmr-callout/v1` format, and gets one answer back. | Stable. Upgrades never break a `v1` service. A new format comes as `v2`, alongside it. |
-| **Linked extension** | A slot implemented in Rust through the `garmr-extension` SDK crate, in the operator's own build of Garmr. | Unstable until 1.0, and said openly. Planned for milestone 18, after milestone 17 (moved there 2026-12-13); until then callouts are the only supported way to add code. |
+| **Linked extension** | A slot implemented in Rust through the `garmr-extension` SDK crate, in the operator's own build of Garmr. | **Dropped** (the board, 2026-12-14): see the amendment below. |
 
 WebAssembly is not planned.
 
@@ -73,6 +73,8 @@ capabilities = ["read_identity"]
 **Vocabulary.** "Extension" is the user-facing term (the PRD's glossary). "Slot", "module", "plan", "phase" and "capability" are internal terms, with one exception: an extension's author must name a slot and capabilities, so the two field names appear in `[[extensions]]` entries and in the callout docs, and nowhere else in user-facing text.
 
 **Until milestone 5c's config task,** the config loader refuses any `[[extensions]]` table with a static error that points here. Nothing reads the entries yet (YAGNI), and a silently ignored guardrail would be worse than a refusal.
+
+> **Amended 2026-12-14 (the board, 2026-12-14, decision `board-20261214-drop-rust-sdk`):** the linked extension kind is dropped, with milestone 18 and the four-crate split it needed. Callouts (`garmr-callout/v1`) are Garmr's one extension mechanism. Where this record still mentions a linked extension (the `url` row, the capabilities rule), read it as history: every entry is a callout, so the capability checks always bind.
 
 ## Amendments on acceptance (2026-12-13, milestone 5c)
 
