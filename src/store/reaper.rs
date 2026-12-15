@@ -24,8 +24,9 @@
 //! - **After the request, not during it.** The lifetime is far longer than
 //!   any request should take. A settlement that arrives after its hold was
 //!   reaped is a replay to the ledger and changes nothing: the request stays
-//!   counted at its estimate. Garmr has no body deadline yet (README, "Not
-//!   there yet"), so a stream that outlives 72 hours is the one way to see it.
+//!   counted at its estimate. Garmr has a deadline on receiving a request's
+//!   body (`crate::body_deadline`, 60 s by default) but none on a whole
+//!   response, so a stream that outlives 72 hours is the one way to see it.
 //! - **Off the request path.** On a one-connection pool of its own, never
 //!   the admission pool. Each statement is bounded by `statement_timeout`
 //!   and `lock_timeout`. It reads the ledger one window of `at` (the insert
