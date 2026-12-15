@@ -14,7 +14,7 @@ use crate::{
     identity::Identity,
     mcp::{
         McpServer, McpServers,
-        grants::{PrincipalGrants, Target, TargetKind},
+        grants::{PrincipalGrants, Target, TargetKind, filter_tools},
     },
 };
 use crate::{model_name, pricing::Catalog, provider::Providers};
@@ -150,10 +150,12 @@ impl ToolLabels {
         }
     }
 
-    /// `raw` if `server` is a declared server, `raw` is a safe tool name, and
+    /// `raw` if `server` is a declared server, `raw` is a safe tool name,
     /// `grants` contains a concrete `TargetKind::Tool` grant naming `raw` on
-    /// `server`; otherwise `other`. Wildcard grants (`server:*` and `tool:*`)
-    /// never promote an ungranted name out of `other`.
+    /// `server`, and the effective grant evaluation (org ceiling plus any
+    /// narrower levels) allows calling `raw`; otherwise `other`. Wildcard
+    /// grants (`server:*` and `tool:*`) never promote an ungranted name out of
+    /// `other`.
     ///
     /// `server` is a label from [`Self::server`].
     #[must_use]
@@ -180,7 +182,12 @@ impl ToolLabels {
                     && mcp.name == name
             }
         });
-        if has_concrete_grant { name } else { OTHER }
+        let effectively_allowed = !filter_tools(grants, server, [name], |tool| *tool).is_empty();
+        if has_concrete_grant && effectively_allowed {
+            name
+        } else {
+            OTHER
+        }
     }
 
     /// Resolves the `tool` label for `identity` against the attached
@@ -419,6 +426,131 @@ mod tests {
         assert_eq!(
             labels.tool_for_identity("search", Some("ungranted"), &caller),
             OTHER
+        );
+    }
+
+    #[cfg(feature = "mcp")]
+    #[test]
+    fn a_tool_named_only_by_lower_level_when_org_excludes_it_is_other() {
+        // Arrange
+        use crate::mcp::grants::{Grant, McpTarget, PrincipalLevel};
+        let labels = ToolLabels::new(["search"]);
+        let no_org = PrincipalGrants::new()
+            .with_grant(Grant::mcp(
+                PrincipalLevel::Team,
+                McpTarget::tool("search", "web"),
+            ))
+            .with_grant(Grant::mcp(
+                PrincipalLevel::Member,
+                McpTarget::tool("search", "web"),
+            ))
+            .with_grant(Grant::mcp(
+                PrincipalLevel::Key,
+                McpTarget::tool("search", "web"),
+            ));
+        let org_other_tool = PrincipalGrants::new()
+            .with_grant(Grant::mcp(
+                PrincipalLevel::Org,
+                McpTarget::tool("search", "docs"),
+            ))
+            .with_grant(Grant::mcp(
+                PrincipalLevel::Team,
+                McpTarget::tool("search", "web"),
+            ));
+
+        // Act + Assert
+        assert_eq!(labels.tool("search", Some("web"), &no_org), OTHER);
+        assert_eq!(labels.tool("search", Some("web"), &org_other_tool), OTHER);
+    }
+
+    #[cfg(feature = "mcp")]
+    #[test]
+    fn a_tool_narrowed_out_by_a_lower_level_is_other() {
+        // Arrange
+        use crate::mcp::grants::{Grant, McpTarget, PrincipalLevel};
+        let labels = ToolLabels::new(["search"]);
+        let narrowed_by_team = PrincipalGrants::new()
+            .with_grant(Grant::mcp(
+                PrincipalLevel::Org,
+                McpTarget::tool("search", "web"),
+            ))
+            .with_grant(Grant::mcp(
+                PrincipalLevel::Org,
+                McpTarget::tool("search", "docs"),
+            ))
+            .with_grant(Grant::mcp(
+                PrincipalLevel::Team,
+                McpTarget::tool("search", "docs"),
+            ));
+        let narrowed_by_member = PrincipalGrants::new()
+            .with_grant(Grant::mcp(
+                PrincipalLevel::Org,
+                McpTarget::tool("search", "web"),
+            ))
+            .with_grant(Grant::mcp(
+                PrincipalLevel::Team,
+                McpTarget::tool("search", "web"),
+            ))
+            .with_grant(Grant::mcp(
+                PrincipalLevel::Member,
+                McpTarget::tool("search", "docs"),
+            ));
+        let narrowed_by_key = PrincipalGrants::new()
+            .with_grant(Grant::mcp(
+                PrincipalLevel::Org,
+                McpTarget::tool("search", "web"),
+            ))
+            .with_grant(Grant::mcp(
+                PrincipalLevel::Key,
+                McpTarget::tool("search", "docs"),
+            ));
+
+        // Act + Assert
+        assert_eq!(labels.tool("search", Some("web"), &narrowed_by_team), OTHER);
+        assert_eq!(
+            labels.tool("search", Some("web"), &narrowed_by_member),
+            OTHER
+        );
+        assert_eq!(labels.tool("search", Some("web"), &narrowed_by_key), OTHER);
+    }
+
+    #[cfg(feature = "mcp")]
+    #[test]
+    fn a_concretely_granted_tool_passing_org_ceiling_and_narrowing_keeps_its_label() {
+        // Arrange
+        use crate::mcp::grants::{Grant, McpTarget, PrincipalLevel};
+        let labels = ToolLabels::new(["search"]);
+        let wildcard_org_concrete_team = PrincipalGrants::new()
+            .with_grant(Grant::mcp(
+                PrincipalLevel::Org,
+                McpTarget::server_all("search"),
+            ))
+            .with_grant(Grant::mcp(
+                PrincipalLevel::Team,
+                McpTarget::tool("search", "web"),
+            ));
+        let concrete_org_and_narrowed_levels = PrincipalGrants::new()
+            .with_grant(Grant::mcp(
+                PrincipalLevel::Org,
+                McpTarget::tool("search", "web"),
+            ))
+            .with_grant(Grant::mcp(
+                PrincipalLevel::Team,
+                McpTarget::kind_all("search", TargetKind::Tool),
+            ))
+            .with_grant(Grant::mcp(
+                PrincipalLevel::Key,
+                McpTarget::tool("search", "web"),
+            ));
+
+        // Act + Assert
+        assert_eq!(
+            labels.tool("search", Some("web"), &wildcard_org_concrete_team),
+            "web"
+        );
+        assert_eq!(
+            labels.tool("search", Some("web"), &concrete_org_and_narrowed_levels),
+            "web"
         );
     }
 }
