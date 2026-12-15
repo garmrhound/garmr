@@ -587,6 +587,124 @@ fn a_short_admin_token_is_refused_without_echoing_it() {
 }
 
 #[test]
+fn admin_token_with_control_bytes_is_refused_without_echoing_it() {
+    for bad in [
+        format!("admin-secret-nul\x00{}", "a".repeat(20)),
+        format!("admin-secret-esc\x1b{}", "a".repeat(20)),
+        format!("admin-secret-del\x7f{}", "a".repeat(20)),
+        format!("admin-secret-tab\t{}", "a".repeat(20)),
+    ] {
+        // Arrange
+        let env = |name: &str| match name {
+            ADMIN_TOKEN_ENV => Some(bad.clone()),
+            other => env_with_secrets(other),
+        };
+
+        // Act
+        let error = Config::parse(&config_toml("[admin]\n"), env).unwrap_err();
+
+        // Assert
+        let text = error.to_string();
+        assert_eq!(
+            text,
+            "invalid config: GARMR_ADMIN_TOKEN must contain only printable ASCII characters \
+             (no control bytes, line breaks, or non-ASCII characters)"
+        );
+        assert!(!text.contains("admin-secret-"), "{text}");
+    }
+}
+
+#[test]
+fn admin_token_with_interior_line_break_is_refused_without_echoing_it() {
+    // Arrange: direct env values and multi-line *_FILE mounts
+    let lf = format!("admin-line-one-secret\n{}", "a".repeat(20));
+    let crlf = format!("admin-line-one-secret\r\n{}", "a".repeat(20));
+    for bad in [&lf, &crlf] {
+        let env = |name: &str| match name {
+            ADMIN_TOKEN_ENV => Some((*bad).clone()),
+            other => env_with_secrets(other),
+        };
+
+        // Act
+        let error = Config::parse(&config_toml("[admin]\n"), env).unwrap_err();
+
+        // Assert
+        let text = error.to_string();
+        assert_eq!(
+            text,
+            "invalid config: GARMR_ADMIN_TOKEN must contain only printable ASCII characters \
+             (no control bytes, line breaks, or non-ASCII characters)"
+        );
+        assert!(!text.contains("admin-line-one-secret"), "{text}");
+    }
+
+    for contents in [
+        b"admin-file-line-one-secret\nsecond-line-secret\n".as_slice(),
+        b"admin-file-line-one-secret\r\nsecond-line-secret\r\n".as_slice(),
+    ] {
+        let file = TempFile::with("admin-multiline", contents);
+        let env = |name: &str| match name {
+            "GARMR_ADMIN_TOKEN_FILE" => Some(file.path()),
+            other => env_with_secrets(other),
+        };
+
+        // Act
+        let error = Config::parse(&config_toml("[admin]\n"), env).unwrap_err();
+
+        // Assert
+        let text = error.to_string();
+        assert_eq!(
+            text,
+            "invalid config: GARMR_ADMIN_TOKEN must contain only printable ASCII characters \
+             (no control bytes, line breaks, or non-ASCII characters)"
+        );
+        assert!(!text.contains("admin-file-line-one-secret"), "{text}");
+        assert!(!text.contains("second-line-secret"), "{text}");
+    }
+}
+
+#[test]
+fn admin_token_with_non_ascii_utf8_is_refused_without_echoing_it() {
+    // Arrange: 20 x "é" is 40 UTF-8 bytes (>= 32), so only the ASCII check catches it.
+    let token = "é".repeat(20);
+    assert_eq!(token.len(), 40);
+    let env = |name: &str| match name {
+        ADMIN_TOKEN_ENV => Some(token.clone()),
+        other => env_with_secrets(other),
+    };
+
+    // Act
+    let error = Config::parse(&config_toml("[admin]\n"), env).unwrap_err();
+
+    // Assert
+    let text = error.to_string();
+    assert_eq!(
+        text,
+        "invalid config: GARMR_ADMIN_TOKEN must contain only printable ASCII characters \
+         (no control bytes, line breaks, or non-ASCII characters)"
+    );
+    assert!(!text.contains('é'), "{text}");
+}
+
+#[test]
+fn admin_token_with_printable_ascii_is_accepted() {
+    // Arrange
+    let token = "adm_!#$%&*+-./0123456789:;=?@AZ~";
+    assert!(token.len() >= MIN_ADMIN_TOKEN_BYTES);
+    let file = TempFile::with("admin-valid", format!("{token}\n").as_bytes());
+    let env = |name: &str| match name {
+        "GARMR_ADMIN_TOKEN_FILE" => Some(file.path()),
+        other => env_with_secrets(other),
+    };
+
+    // Act
+    let config = Config::parse(&config_toml("[admin]\n"), env).unwrap();
+
+    // Assert
+    assert_eq!(config.admin.unwrap().token.expose(), token);
+}
+
+#[test]
 fn the_admin_api_cannot_share_the_gateway_address() {
     let cases = [
         "listen_addr = \"127.0.0.1:8080\"",
@@ -730,6 +848,124 @@ fn a_short_metrics_token_is_refused_without_echoing_it() {
     let text = error.to_string();
     assert!(text.contains(METRICS_TOKEN_ENV), "{text}");
     assert!(!text.contains("short-metrics-secret"), "{text}");
+}
+
+#[test]
+fn metrics_token_with_control_bytes_is_refused_without_echoing_it() {
+    for bad in [
+        format!("metrics-secret-nul\x00{}", "m".repeat(20)),
+        format!("metrics-secret-esc\x1b{}", "m".repeat(20)),
+        format!("metrics-secret-del\x7f{}", "m".repeat(20)),
+        format!("metrics-secret-tab\t{}", "m".repeat(20)),
+    ] {
+        // Arrange
+        let env = |name: &str| match name {
+            METRICS_TOKEN_ENV => Some(bad.clone()),
+            other => env_with_secrets(other),
+        };
+
+        // Act
+        let error = Config::parse(&config_toml("[metrics]\n"), env).unwrap_err();
+
+        // Assert
+        let text = error.to_string();
+        assert_eq!(
+            text,
+            "invalid config: GARMR_METRICS_TOKEN must contain only printable ASCII characters \
+             (no control bytes, line breaks, or non-ASCII characters)"
+        );
+        assert!(!text.contains("metrics-secret-"), "{text}");
+    }
+}
+
+#[test]
+fn metrics_token_with_interior_line_break_is_refused_without_echoing_it() {
+    // Arrange: direct env values and multi-line *_FILE mounts
+    let lf = format!("metrics-line-one-secret\n{}", "m".repeat(20));
+    let crlf = format!("metrics-line-one-secret\r\n{}", "m".repeat(20));
+    for bad in [&lf, &crlf] {
+        let env = |name: &str| match name {
+            METRICS_TOKEN_ENV => Some((*bad).clone()),
+            other => env_with_secrets(other),
+        };
+
+        // Act
+        let error = Config::parse(&config_toml("[metrics]\n"), env).unwrap_err();
+
+        // Assert
+        let text = error.to_string();
+        assert_eq!(
+            text,
+            "invalid config: GARMR_METRICS_TOKEN must contain only printable ASCII characters \
+             (no control bytes, line breaks, or non-ASCII characters)"
+        );
+        assert!(!text.contains("metrics-line-one-secret"), "{text}");
+    }
+
+    for contents in [
+        b"metrics-file-line-one-secret\nsecond-line-secret\n".as_slice(),
+        b"metrics-file-line-one-secret\r\nsecond-line-secret\r\n".as_slice(),
+    ] {
+        let file = TempFile::with("metrics-multiline", contents);
+        let env = |name: &str| match name {
+            "GARMR_METRICS_TOKEN_FILE" => Some(file.path()),
+            other => env_with_secrets(other),
+        };
+
+        // Act
+        let error = Config::parse(&config_toml("[metrics]\n"), env).unwrap_err();
+
+        // Assert
+        let text = error.to_string();
+        assert_eq!(
+            text,
+            "invalid config: GARMR_METRICS_TOKEN must contain only printable ASCII characters \
+             (no control bytes, line breaks, or non-ASCII characters)"
+        );
+        assert!(!text.contains("metrics-file-line-one-secret"), "{text}");
+        assert!(!text.contains("second-line-secret"), "{text}");
+    }
+}
+
+#[test]
+fn metrics_token_with_non_ascii_utf8_is_refused_without_echoing_it() {
+    // Arrange: 20 x "é" is 40 UTF-8 bytes (>= 32), so only the ASCII check catches it.
+    let token = "é".repeat(20);
+    assert_eq!(token.len(), 40);
+    let env = |name: &str| match name {
+        METRICS_TOKEN_ENV => Some(token.clone()),
+        other => env_with_secrets(other),
+    };
+
+    // Act
+    let error = Config::parse(&config_toml("[metrics]\n"), env).unwrap_err();
+
+    // Assert
+    let text = error.to_string();
+    assert_eq!(
+        text,
+        "invalid config: GARMR_METRICS_TOKEN must contain only printable ASCII characters \
+         (no control bytes, line breaks, or non-ASCII characters)"
+    );
+    assert!(!text.contains('é'), "{text}");
+}
+
+#[test]
+fn metrics_token_with_printable_ascii_is_accepted() {
+    // Arrange
+    let token = "met_!#$%&*+-./0123456789:;=?@AZ~";
+    assert!(token.len() >= MIN_METRICS_TOKEN_BYTES);
+    let file = TempFile::with("metrics-valid", format!("{token}\n").as_bytes());
+    let env = |name: &str| match name {
+        "GARMR_METRICS_TOKEN_FILE" => Some(file.path()),
+        other => env_with_secrets(other),
+    };
+
+    // Act
+    let config = Config::parse(&config_toml("[metrics]\n"), env).unwrap();
+
+    // Assert
+    assert_eq!(config.metrics.unwrap().token.unwrap().expose(), token);
 }
 
 #[test]
