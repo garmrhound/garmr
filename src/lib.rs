@@ -93,6 +93,15 @@ pub struct AppState {
     /// How long the gateway's routes give a request's body
     /// ([`body_deadline`]).
     body_deadline: std::time::Duration,
+    /// Declared remote MCP servers, indexed by slug (milestone 17).
+    #[cfg(feature = "mcp")]
+    pub(crate) mcp_servers: Arc<mcp::McpServers>,
+    /// Control-plane cache providing active MCP allowlist grants.
+    #[cfg(feature = "mcp")]
+    pub(crate) mcp_grants: Option<Arc<control::ControlCache>>,
+    /// Outbox for `Completed::tool_call` events (metrics, log, decisions).
+    #[cfg(feature = "mcp")]
+    pub(crate) mcp_outbox: Arc<record::outbox::Outbox>,
 }
 
 impl AppState {
@@ -129,6 +138,12 @@ impl AppState {
             readiness: Readiness::default(),
             body_deadline: accept::BODY_DEADLINE,
             store_mode: StoreMode::default(),
+            #[cfg(feature = "mcp")]
+            mcp_servers: Arc::new(mcp::McpServers::default()),
+            #[cfg(feature = "mcp")]
+            mcp_grants: None,
+            #[cfg(feature = "mcp")]
+            mcp_outbox: Arc::new(record::outbox::Outbox::new(vec![Arc::new(LogUsageSink)])),
         }
     }
 
@@ -190,6 +205,49 @@ impl AppState {
     pub fn with_usage_sink(self, usage_sink: Arc<dyn UsageSink>) -> Self {
         Self { usage_sink, ..self }
     }
+
+    /// Attaches the declared remote MCP servers (milestone 17).
+    #[cfg(feature = "mcp")]
+    #[must_use]
+    pub fn with_mcp_servers(self, mcp_servers: Arc<mcp::McpServers>) -> Self {
+        Self {
+            mcp_servers,
+            ..self
+        }
+    }
+
+    /// Attaches the control cache supplying active MCP allowlist grants.
+    #[cfg(feature = "mcp")]
+    #[must_use]
+    pub fn with_mcp_grants(self, mcp_grants: Arc<control::ControlCache>) -> Self {
+        Self {
+            mcp_grants: Some(mcp_grants),
+            ..self
+        }
+    }
+
+    /// Attaches the outbox receiving `Completed::tool_call` events.
+    ///
+    /// [`AppState::new`] and [`AppState::from_providers`] default to a log-only
+    /// MCP outbox, so tests that replace the LLM sink with
+    /// [`Self::with_usage_sink`] must also call `with_mcp_outbox` to observe
+    /// MCP tool calls.
+    #[cfg(feature = "mcp")]
+    #[must_use]
+    pub fn with_mcp_outbox(self, mcp_outbox: Arc<record::outbox::Outbox>) -> Self {
+        Self { mcp_outbox, ..self }
+    }
+
+    /// Replaces the large-body semaphore with an already-exhausted pool (0 permits).
+    #[cfg(feature = "mcp")]
+    #[doc(hidden)]
+    #[must_use]
+    pub fn with_exhausted_large_bodies(self) -> Self {
+        Self {
+            large_bodies: proxy::LargeBodies::zero_for_test(),
+            ..self
+        }
+    }
 }
 
 /// Builds the HTTP router. `main` and the integration tests both use this.
@@ -233,9 +291,10 @@ pub fn build_app(state: AppState) -> Router {
             auth::require_identity_by_client,
         ))
         .route_layer(from_fn_with_state(framing::Shape::ByClient, framing::check));
-    let api = anthropic_shaped
-        .merge(openai_shaped)
-        .merge(either_shaped)
+    let api = anthropic_shaped.merge(openai_shaped).merge(either_shaped);
+    #[cfg(feature = "mcp")]
+    let api = api.route("/mcp/{slug}", axum::routing::any(mcp::endpoint::handle));
+    let api = api
         .layer(DefaultBodyLimit::max(proxy::MAX_REQUEST_BODY_BYTES))
         // Outermost on the API, so the clock starts as the headers arrive,
         // before authentication.
@@ -295,13 +354,16 @@ async fn no_such_route(method: Method, uri: Uri) -> GatewayError {
 
 /// `path` as logged: any segment that looks like a key (`sk-…`, as a
 /// client that put its key in the URL would send) or is longer than
-/// [`LOGGED_SEGMENT_BYTES`] is `<redacted>`, then the whole is cut to
-/// [`LOGGED_PATH_BYTES`] at a character boundary.
-fn loggable_path(path: &str) -> String {
+/// [`LOGGED_SEGMENT_BYTES`] (unless it is a 36-byte hyphenated UUID) is
+/// `<redacted>`, then the whole is cut to [`LOGGED_PATH_BYTES`] at a
+/// character boundary.
+pub(crate) fn loggable_path(path: &str) -> String {
     let redacted = path
         .split('/')
         .map(|segment| {
-            if segment.starts_with("sk-") || segment.len() > LOGGED_SEGMENT_BYTES {
+            if segment.starts_with("sk-")
+                || (segment.len() > LOGGED_SEGMENT_BYTES && !is_hyphenated_uuid(segment))
+            {
                 "<redacted>"
             } else {
                 segment
@@ -316,6 +378,10 @@ fn loggable_path(path: &str) -> String {
     redacted[..end].to_owned()
 }
 
+fn is_hyphenated_uuid(segment: &str) -> bool {
+    segment.len() == 36 && uuid::Uuid::parse_str(segment).is_ok()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -324,12 +390,32 @@ mod tests {
     fn a_key_shaped_or_long_path_segment_is_never_logged() {
         // Arrange: a client that put its key in the URL.
         let with_key = "/sk-ant-api03-abcdef/v1/messages";
+        let short_key = "/admin/v1/keys/sk-short/revoke";
         let long = format!("/v1/{}/x", "b".repeat(40));
+        let thirty_three = format!("/v1/{}/x", "c".repeat(33));
 
         // Act + Assert
         assert_eq!(loggable_path(with_key), "/<redacted>/v1/messages");
+        assert_eq!(loggable_path(short_key), "/admin/v1/keys/<redacted>/revoke");
         assert_eq!(loggable_path(&long), "/v1/<redacted>/x");
+        assert_eq!(loggable_path(&thirty_three), "/v1/<redacted>/x");
         assert_eq!(loggable_path("/v1/models"), "/v1/models");
+    }
+
+    #[test]
+    fn a_hyphenated_uuid_path_segment_is_preserved() {
+        // Arrange: admin routes carry 36-byte hyphenated UUIDs; a 36-byte
+        // non-UUID segment is still redacted.
+        let uuid = "550e8400-e29b-41d4-a716-446655440000";
+        let with_uuid = format!("/admin/v1/memberships/{uuid}/keys");
+        let non_uuid_36 = format!("/admin/v1/memberships/{}/keys", "a".repeat(36));
+
+        // Act + Assert
+        assert_eq!(loggable_path(&with_uuid), with_uuid);
+        assert_eq!(
+            loggable_path(&non_uuid_36),
+            "/admin/v1/memberships/<redacted>/keys"
+        );
     }
 
     #[test]

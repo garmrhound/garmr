@@ -34,6 +34,8 @@ pub(crate) struct SseFramer {
     /// Events whose names are listed here are kept; others are dropped.
     /// `None` keeps every event (named or not).
     relevant: Option<&'static [&'static [u8]]>,
+    /// Maximum byte length of a single line or event before it is skipped.
+    max_event_bytes: usize,
     /// Bytes of the current, unfinished line.
     line: Vec<u8>,
     /// The current line grew past [`MAX_EVENT_BYTES`]; drop it.
@@ -55,6 +57,7 @@ impl SseFramer {
     pub(crate) fn new(relevant: Option<&'static [&'static [u8]]>) -> Self {
         Self {
             relevant,
+            max_event_bytes: MAX_EVENT_BYTES,
             line: Vec::new(),
             skipping_line: false,
             after_cr: false,
@@ -62,6 +65,20 @@ impl SseFramer {
             data: Vec::new(),
             skipping_event: false,
             ignoring_event: false,
+        }
+    }
+
+    /// Like [`Self::new`], with a custom maximum byte cap per line/event
+    /// (used by MCP Streamable HTTP, where a single JSON-RPC event can be
+    /// up to the response body limit).
+    #[cfg(feature = "mcp")]
+    pub(crate) fn with_max_event_bytes(
+        relevant: Option<&'static [&'static [u8]]>,
+        max_event_bytes: usize,
+    ) -> Self {
+        Self {
+            max_event_bytes,
+            ..Self::new(relevant)
         }
     }
 
@@ -104,7 +121,7 @@ impl SseFramer {
         if self.skipping_line {
             return;
         }
-        if self.line.len() + bytes.len() > MAX_EVENT_BYTES {
+        if self.line.len().saturating_add(bytes.len()) > self.max_event_bytes {
             self.line.clear();
             self.skipping_line = true;
             return;
@@ -158,7 +175,13 @@ impl SseFramer {
         if self.skipping_event || self.ignoring_event {
             return;
         }
-        if self.data.len() + value.len() + 1 > MAX_EVENT_BYTES {
+        if self
+            .data
+            .len()
+            .saturating_add(value.len())
+            .saturating_add(1)
+            > self.max_event_bytes
+        {
             self.skip_event();
             return;
         }

@@ -138,7 +138,17 @@ async fn run() -> anyhow::Result<()> {
             .and_then(|providers| providers.with_aliases(&config.aliases))
             .context("failed to set up the providers")?,
     );
-    log_providers(&providers);
+    #[cfg(feature = "mcp")]
+    let mcp_servers = Arc::new(
+        McpServers::from_config(&config.mcp_servers).context("failed to set up the MCP servers")?,
+    );
+    #[cfg(feature = "mcp")]
+    let has_mcp_servers = !mcp_servers.is_empty();
+    #[cfg(not(feature = "mcp"))]
+    let has_mcp_servers = false;
+    log_providers(&providers, has_mcp_servers);
+    #[cfg(feature = "mcp")]
+    log_mcp_servers(&mcp_servers);
     log_prices(&providers);
     if let Some(warning) = garmr::accept::open_files_warning(
         cli::check::open_files_at_caps(&config),
@@ -146,10 +156,6 @@ async fn run() -> anyhow::Result<()> {
     ) {
         tracing::warn!("{warning}");
     }
-    #[cfg(feature = "mcp")]
-    let mcp_servers = Arc::new(
-        McpServers::from_config(&config.mcp_servers).context("failed to set up the MCP servers")?,
-    );
     match &config.store {
         StoreConfig::Durable(database) => {
             run_durable(
@@ -326,7 +332,7 @@ async fn run_durable(
         Some((sink, writer)) => (Some(Arc::new(sink) as Arc<dyn Consumer>), Some(writer)),
         None => (None, None),
     };
-    let sink = outbox(
+    let outbox = outbox(
         Arc::new(sink),
         metrics.as_ref(),
         &providers,
@@ -355,9 +361,18 @@ async fn run_durable(
         let state = state.with_mcp_servers(Arc::clone(&mcp_servers));
         build_admin_app(state)
     });
-    let state = AppState::from_providers(cache, providers, budget)
-        .with_usage_sink(sink as Arc<dyn UsageSink>)
-        .with_budget_reads(garmr::my_budget::budget_reads_for(database.max_connections));
+    let state = AppState::from_providers(
+        Arc::clone(&cache) as Arc<dyn garmr::identity::KeyStore>,
+        providers,
+        budget,
+    )
+    .with_usage_sink(Arc::clone(&outbox) as Arc<dyn UsageSink>)
+    .with_budget_reads(garmr::my_budget::budget_reads_for(database.max_connections));
+    #[cfg(feature = "mcp")]
+    let state = state
+        .with_mcp_servers(mcp_servers)
+        .with_mcp_grants(cache)
+        .with_mcp_outbox(outbox);
     let state = match metrics {
         Some(metrics) => state.with_metrics(metrics),
         None => state,
@@ -463,7 +478,7 @@ async fn run_ephemeral(
         callouts: garmr::config::extensions::describe(&config.extensions),
     };
 
-    let sink = outbox(
+    let outbox = outbox(
         Arc::new(sink),
         metrics.as_ref(),
         &providers,
@@ -481,9 +496,18 @@ async fn run_ephemeral(
         StoreMode::Ephemeral,
         None,
     );
-    let state = AppState::from_providers(cache, providers, Arc::new(budget))
-        .with_usage_sink(sink as Arc<dyn UsageSink>)
-        .with_store_mode(StoreMode::Ephemeral);
+    let state = AppState::from_providers(
+        Arc::clone(&cache) as Arc<dyn garmr::identity::KeyStore>,
+        providers,
+        Arc::new(budget),
+    )
+    .with_usage_sink(Arc::clone(&outbox) as Arc<dyn UsageSink>)
+    .with_store_mode(StoreMode::Ephemeral);
+    #[cfg(feature = "mcp")]
+    let state = state
+        .with_mcp_servers(mcp_servers)
+        .with_mcp_grants(cache)
+        .with_mcp_outbox(outbox);
     let state = match metrics {
         Some(metrics) => state.with_metrics(metrics),
         None => state,
@@ -707,12 +731,19 @@ fn metrics_app(
 
 /// One line per provider (never its URL, which may hold credentials), and a
 /// warning for any that sends in the clear beyond loopback.
-fn log_providers(providers: &Providers) {
+fn log_providers(providers: &Providers, has_mcp_servers: bool) {
     if providers.iter().next().is_none() {
-        tracing::warn!(
-            "no provider is configured: every request will be refused (404). Set \
-             ANTHROPIC_API_KEY or OPENAI_API_KEY, or add [[providers]] to the config"
-        );
+        if has_mcp_servers {
+            tracing::warn!(
+                "no LLM provider is configured: /v1/* requests will be refused (404). Set \
+                 ANTHROPIC_API_KEY or OPENAI_API_KEY, or add [[providers]] to the config"
+            );
+        } else {
+            tracing::warn!(
+                "no provider is configured: every request will be refused (404). Set \
+                 ANTHROPIC_API_KEY or OPENAI_API_KEY, or add [[providers]] to the config"
+            );
+        }
     } else if providers.anthropic().is_none() {
         tracing::warn!(
             "no anthropic provider is configured (no ANTHROPIC_API_KEY or `anthropic` \
@@ -753,6 +784,26 @@ fn log_providers(providers: &Providers) {
             tracing::warn!(
                 provider = provider.slug(),
                 "base_url uses plain http to a non-local host (allow_cleartext): prompts and any key are sent unencrypted"
+            );
+        }
+    }
+}
+
+/// One line per declared MCP server (never its URL or credential), and a
+/// warning for any that sends in the clear beyond loopback.
+#[cfg(feature = "mcp")]
+fn log_mcp_servers(servers: &McpServers) {
+    for server in servers.iter() {
+        tracing::info!(
+            server = server.slug(),
+            trusted = server.is_trusted(),
+            "MCP server ready"
+        );
+        if server.is_cleartext_remote() {
+            tracing::warn!(
+                server = server.slug(),
+                "base_url uses plain http to a non-local host (allow_cleartext): MCP traffic and \
+                 any credential are sent unencrypted"
             );
         }
     }
@@ -1114,5 +1165,104 @@ base_url = "https://search.internal/mcp"
             ),
             "{text}"
         );
+    }
+
+    #[derive(Clone, Default)]
+    struct LogBuffer(Arc<std::sync::Mutex<Vec<u8>>>);
+
+    struct LogWriter(Arc<std::sync::Mutex<Vec<u8>>>);
+
+    impl std::io::Write for LogWriter {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().expect("lock").extend_from_slice(buf);
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for LogBuffer {
+        type Writer = LogWriter;
+
+        fn make_writer(&'a self) -> Self::Writer {
+            LogWriter(Arc::clone(&self.0))
+        }
+    }
+
+    #[test]
+    fn startup_mcp_logging_warns_on_cleartext_remote_server_without_echoing_url_or_secret() {
+        // Arrange
+        const MCP_SECRET: &str = "mcp-startup-secret-value-99";
+        let config = Config::parse(
+            r#"
+[[mcp_servers]]
+slug = "secure"
+base_url = "https://mcp-secure.internal/v1"
+credential_env = "SECURE_MCP_TOKEN"
+
+[[mcp_servers]]
+slug = "loopback"
+base_url = "http://127.0.0.1:9001/mcp"
+
+[[mcp_servers]]
+slug = "remote-plain"
+base_url = "http://mcp-plain.internal:8080/mcp"
+credential_env = "PLAIN_MCP_TOKEN"
+allow_cleartext = true
+"#,
+            |name| match name {
+                ALLOW_EPHEMERAL_ENV => Some("1".to_owned()),
+                "SECURE_MCP_TOKEN" | "PLAIN_MCP_TOKEN" => Some(MCP_SECRET.to_owned()),
+                _ => None,
+            },
+        )
+        .expect("valid config");
+        let mcp_servers = McpServers::from_config(&config.mcp_servers).expect("mcp servers");
+        let buffer = LogBuffer::default();
+        let subscriber = fmt()
+            .json()
+            .with_max_level(tracing::Level::INFO)
+            .with_writer(buffer.clone())
+            .finish();
+
+        // Act
+        tracing::subscriber::with_default(subscriber, || {
+            log_mcp_servers(&mcp_servers);
+        });
+        let logs = String::from_utf8(buffer.0.lock().expect("lock").clone()).expect("utf8 logs");
+
+        // Assert: remote cleartext server gets a WARN naming only its slug.
+        let warn_lines: Vec<&str> = logs
+            .lines()
+            .filter(|line| line.contains("\"level\":\"WARN\""))
+            .collect();
+        assert_eq!(warn_lines.len(), 1, "expected 1 WARN line, got:\n{logs}");
+        assert!(
+            warn_lines[0].contains("remote-plain")
+                && warn_lines[0].contains("plain http")
+                && warn_lines[0].contains("allow_cleartext"),
+            "unexpected warning line: {}",
+            warn_lines[0]
+        );
+        // Assert: HTTPS and loopback HTTP servers do not warn.
+        assert!(
+            !warn_lines[0].contains("secure") && !warn_lines[0].contains("loopback"),
+            "{}",
+            warn_lines[0]
+        );
+        // Assert: no log line ever prints a URL or secret.
+        for forbidden in [
+            MCP_SECRET,
+            "https://mcp-secure.internal/v1",
+            "mcp-secure.internal",
+            "http://127.0.0.1:9001/mcp",
+            "127.0.0.1:9001",
+            "http://mcp-plain.internal:8080/mcp",
+            "mcp-plain.internal",
+        ] {
+            assert!(!logs.contains(forbidden), "logged {forbidden}:\n{logs}");
+        }
     }
 }
