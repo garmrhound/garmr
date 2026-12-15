@@ -19,8 +19,9 @@ use garmr::{
     identity::{KeyStore, hash_key},
     mcp::{
         McpServers,
-        grants::{McpTarget, Target},
+        grants::{McpTarget, Target, TargetKind},
     },
+    metrics::{Gauges, Metrics, MetricsSink, ModelLabels, ToolLabels, render},
     provider::Providers,
     record::{
         BodyEnd,
@@ -2089,4 +2090,139 @@ async fn overlong_tool_name_records_invalid_label_instead_of_truncating() {
         events[0].record().model.as_deref(),
         Some(garmr::model_name::INVALID_MODEL_LABEL)
     );
+}
+
+/// Carbon MEDIUM 1 (with #172): refused calls before forwarding and forwarded
+/// calls authorised only by a wildcard grant emit `tool="other"` when routed
+/// through `/mcp/{slug}` into `MetricsSink` + `ToolLabels`.
+#[tokio::test]
+async fn endpoint_tool_metric_labels_bound_refused_and_wildcard_calls_to_other() {
+    // Arrange
+    let upstream = MockServer::start().await;
+    Mock::given(method("POST"))
+        .respond_with(
+            ResponseTemplate::new(StatusCode::OK)
+                .insert_header("content-type", "application/json")
+                .set_body_json(json!({
+                    "jsonrpc": "2.0",
+                    "id": 1,
+                    "result": { "content": [] }
+                })),
+        )
+        .mount(&upstream)
+        .await;
+
+    let alice = Arc::new(common::alice());
+    let team = alice.team.clone();
+    let mut mcp_grants = McpGrants::new();
+    mcp_grants.push(
+        GrantPrincipal::Org {
+            org_id: alice.org_id,
+        },
+        None,
+        Target::Mcp(McpTarget::tool("search", "web")),
+    );
+    mcp_grants.push(
+        GrantPrincipal::Org {
+            org_id: alice.org_id,
+        },
+        None,
+        Target::Mcp(McpTarget::kind_all("files", TargetKind::Tool)),
+    );
+    let snapshot = ControlSnapshot::new([KeyRecord {
+        key_sha256: hash_key(common::ALICE_KEY),
+        expires_at: None,
+        identity: alice,
+    }])
+    .with_mcp_grants(mcp_grants);
+    let cache = Arc::new(ControlCache::new(snapshot));
+    let mcp_servers = Arc::new(
+        McpServers::from_config(&[
+            server_cfg("search", &upstream.uri(), None),
+            server_cfg("files", &upstream.uri(), None),
+        ])
+        .expect("build MCP servers"),
+    );
+    let metrics = Arc::new(Metrics::new(false));
+    let tool_labels = Arc::new(ToolLabels::from_servers(&mcp_servers).with_cache(Arc::clone(&cache)));
+    let metrics_sink =
+        MetricsSink::new(Arc::clone(&metrics), Arc::new(ModelLabels::default()))
+            .with_tool_labels(tool_labels);
+    let outbox = Arc::new(Outbox::new(vec![Arc::new(metrics_sink)]));
+    let providers = Arc::new(Providers::from_config(None, &[]).expect("empty providers"));
+    let state = AppState::from_providers(
+        Arc::clone(&cache) as Arc<dyn KeyStore>,
+        providers,
+        common::gate::allow_all(),
+    )
+    .with_mcp_servers(mcp_servers)
+    .with_mcp_grants(cache)
+    .with_mcp_outbox(outbox);
+    let app = build_app(state);
+
+    let concretely_granted = mcp_post(
+        "/mcp/search",
+        Some(common::ALICE_KEY),
+        "tools/call",
+        Some("web"),
+        serde_json::to_vec(&json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/call",
+            "params": { "name": "web", "arguments": {} }
+        }))
+        .unwrap(),
+    );
+    let refused_before_forwarding = mcp_post(
+        "/mcp/search",
+        Some(common::ALICE_KEY),
+        "tools/call",
+        Some("ungranted_probe"),
+        serde_json::to_vec(&json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "tools/call",
+            "params": { "name": "ungranted_probe", "arguments": {} }
+        }))
+        .unwrap(),
+    );
+    let wildcard_forwarded = mcp_post(
+        "/mcp/files",
+        Some(common::ALICE_KEY),
+        "tools/call",
+        Some("wildcard_only_tool"),
+        serde_json::to_vec(&json!({
+            "jsonrpc": "2.0",
+            "id": 3,
+            "method": "tools/call",
+            "params": { "name": "wildcard_only_tool", "arguments": {} }
+        }))
+        .unwrap(),
+    );
+
+    // Act
+    let (granted_status, _, _) = run_req(&app, concretely_granted).await;
+    let (refused_status, _, _) = run_req(&app, refused_before_forwarding).await;
+    let (wildcard_status, _, _) = run_req(&app, wildcard_forwarded).await;
+    let scrape = render(&metrics, &Gauges::default());
+
+    // Assert
+    assert_eq!(granted_status, StatusCode::OK);
+    assert_eq!(refused_status, StatusCode::FORBIDDEN);
+    assert_eq!(wildcard_status, StatusCode::OK);
+    for expected in [
+        format!(
+            "garmr_tool_calls_total{{server=\"search\",status=\"200\",team=\"{team}\",tool=\"web\"}} 1\n"
+        ),
+        format!(
+            "garmr_tool_calls_total{{server=\"search\",status=\"403\",team=\"{team}\",tool=\"other\"}} 1\n"
+        ),
+        format!(
+            "garmr_tool_calls_total{{server=\"files\",status=\"200\",team=\"{team}\",tool=\"other\"}} 1\n"
+        ),
+    ] {
+        assert!(scrape.contains(&expected), "missing {expected:?} in\n{scrape}");
+    }
+    assert!(!scrape.contains("ungranted_probe"), "{scrape}");
+    assert!(!scrape.contains("wildcard_only_tool"), "{scrape}");
 }
