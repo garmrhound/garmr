@@ -36,6 +36,7 @@ use axum::{
         HeaderMap, HeaderName, HeaderValue, Method, StatusCode,
         header::{
             ACCEPT, ALLOW, CONTENT_ENCODING, CONTENT_TYPE, ORIGIN, RETRY_AFTER, WWW_AUTHENTICATE,
+            X_CONTENT_TYPE_OPTIONS,
         },
     },
     response::{IntoResponse, Response},
@@ -75,6 +76,7 @@ const JSON_CONTENT_TYPE: HeaderValue = HeaderValue::from_static("application/jso
 const PROTOCOL_VERSION_VALUE: HeaderValue = HeaderValue::from_static(SUPPORTED_PROTOCOL_VERSION);
 const WWW_AUTH_BEARER: HeaderValue = HeaderValue::from_static("Bearer");
 const RETRY_AFTER_ONE: HeaderValue = HeaderValue::from_static("1");
+const NOSNIFF: HeaderValue = HeaderValue::from_static("nosniff");
 
 /// Maximum upstream MCP response body buffered for filtering/rewriting (16 MiB).
 pub(crate) const MAX_RESPONSE_BODY_BYTES: usize = 16 * 1024 * 1024;
@@ -422,13 +424,15 @@ async fn forward_to_upstream(
     let content_kind = classify_content_type(&resp_headers);
     let is_sse = matches!(content_kind, ResponseContentKind::Sse);
 
-    // Fail closed on unexpected Content-Encoding on 2xx responses: Garmr does
-    // not decompress upstream bodies, so forwarding compressed bytes would
-    // bypass list filtering and `cacheScope: "private"` rewriting.
-    if upstream_status.is_success() && has_unexpected_content_encoding(&resp_headers) {
+    // Fail closed on unexpected Content-Encoding on any forwarded response:
+    // Garmr does not decompress upstream bodies, so forwarding compressed bytes
+    // would either bypass 2xx filtering/rewriting or serve compressed non-2xx
+    // bytes with `Content-Encoding` stripped by the response header allowlist.
+    if has_unexpected_content_encoding(&resp_headers) {
         tracing::warn!(
             server = server.slug(),
-            "MCP upstream returned unexpected Content-Encoding on 2xx response"
+            upstream_status = upstream_status.as_u16(),
+            "MCP upstream returned unexpected Content-Encoding"
         );
         recorder.decided(
             PhaseDecision::passed(Phase::Send, Outcome::Failed, Some(server.slug()))
@@ -497,7 +501,7 @@ async fn forward_to_upstream(
                 upstream_status,
                 StatusCode::ACCEPTED | StatusCode::NO_CONTENT
             );
-        if allow_empty || !mcp_response::needs_response_transform(facts.method()) {
+        if allow_empty {
             raw_body
         } else {
             let Some(is_sse_kind) = (match content_kind {
@@ -535,81 +539,124 @@ async fn forward_to_upstream(
                 );
             };
 
-            let method = facts.method();
-            let slug = server.slug().to_owned();
-            let len = raw_body.len();
-            let transform_outcome = state
-                .large_bodies
-                .run(len, move || {
-                    mcp_response::transform_body(&raw_body, is_sse_kind, method, &slug, &grants)
-                })
-                .await;
+            if !mcp_response::needs_response_transform(facts.method()) {
+                raw_body
+            } else {
+                let method = facts.method();
+                let slug = server.slug().to_owned();
+                let len = raw_body.len();
+                let transform_outcome = state
+                    .large_bodies
+                    .run(len, move || {
+                        mcp_response::transform_body(&raw_body, is_sse_kind, method, &slug, &grants)
+                    })
+                    .await;
 
-            match transform_outcome {
-                Ok(Ok(bytes)) => bytes,
-                Ok(Err(_)) => {
-                    tracing::warn!(
-                        server = server.slug(),
-                        "MCP upstream 2xx response could not be safely framed or parsed"
-                    );
-                    recorder.decided(
-                        PhaseDecision::passed(Phase::Send, Outcome::Failed, Some(server.slug()))
+                match transform_outcome {
+                    Ok(Ok(bytes)) => bytes,
+                    Ok(Err(_)) => {
+                        tracing::warn!(
+                            server = server.slug(),
+                            "MCP upstream 2xx response could not be safely framed or parsed"
+                        );
+                        recorder.decided(
+                            PhaseDecision::passed(
+                                Phase::Send,
+                                Outcome::Failed,
+                                Some(server.slug()),
+                            )
                             .with_status(upstream_status.as_u16())
                             .because(ReasonCode::UpstreamUnavailable),
-                    );
-                    recorder.finish(
-                        StatusCode::BAD_GATEWAY,
-                        Some(upstream_status),
-                        is_sse,
-                        Some(BodyEnd::Complete),
-                        true,
-                    );
-                    return jsonrpc_error_response(
-                        StatusCode::BAD_GATEWAY,
-                        JSONRPC_GARMR_REFUSED,
-                        "upstream MCP server response unreadable",
-                        ReasonCode::UpstreamUnavailable,
-                        request_id,
-                        id_to_value(facts.id()),
-                        None,
-                        None,
-                        None,
-                        None,
-                    );
-                }
-                Err(_) => {
-                    tracing::warn!(
-                        server = server.slug(),
-                        "MCP upstream 2xx response transform failed under large-body limiter"
-                    );
-                    recorder.decided(
-                        PhaseDecision::passed(Phase::Send, Outcome::Failed, Some(server.slug()))
+                        );
+                        recorder.finish(
+                            StatusCode::BAD_GATEWAY,
+                            Some(upstream_status),
+                            is_sse,
+                            Some(BodyEnd::Complete),
+                            true,
+                        );
+                        return jsonrpc_error_response(
+                            StatusCode::BAD_GATEWAY,
+                            JSONRPC_GARMR_REFUSED,
+                            "upstream MCP server response unreadable",
+                            ReasonCode::UpstreamUnavailable,
+                            request_id,
+                            id_to_value(facts.id()),
+                            None,
+                            None,
+                            None,
+                            None,
+                        );
+                    }
+                    Err(_) => {
+                        tracing::warn!(
+                            server = server.slug(),
+                            "MCP upstream 2xx response transform failed under large-body limiter"
+                        );
+                        recorder.decided(
+                            PhaseDecision::passed(
+                                Phase::Send,
+                                Outcome::Failed,
+                                Some(server.slug()),
+                            )
                             .with_status(upstream_status.as_u16())
                             .because(ReasonCode::UpstreamUnavailable),
-                    );
-                    recorder.finish(
-                        StatusCode::BAD_GATEWAY,
-                        Some(upstream_status),
-                        is_sse,
-                        Some(BodyEnd::Complete),
-                        true,
-                    );
-                    return jsonrpc_error_response(
-                        StatusCode::BAD_GATEWAY,
-                        JSONRPC_GARMR_REFUSED,
-                        "upstream MCP server response unreadable",
-                        ReasonCode::UpstreamUnavailable,
-                        request_id,
-                        id_to_value(facts.id()),
-                        None,
-                        None,
-                        None,
-                        None,
-                    );
+                        );
+                        recorder.finish(
+                            StatusCode::BAD_GATEWAY,
+                            Some(upstream_status),
+                            is_sse,
+                            Some(BodyEnd::Complete),
+                            true,
+                        );
+                        return jsonrpc_error_response(
+                            StatusCode::BAD_GATEWAY,
+                            JSONRPC_GARMR_REFUSED,
+                            "upstream MCP server response unreadable",
+                            ReasonCode::UpstreamUnavailable,
+                            request_id,
+                            id_to_value(facts.id()),
+                            None,
+                            None,
+                            None,
+                            None,
+                        );
+                    }
                 }
             }
         }
     } else {
+        if !raw_body.is_empty() && matches!(content_kind, ResponseContentKind::Other) {
+            tracing::warn!(
+                server = server.slug(),
+                upstream_status = upstream_status.as_u16(),
+                "MCP upstream returned unsupported Content-Type on non-2xx response"
+            );
+            recorder.decided(
+                PhaseDecision::passed(Phase::Send, Outcome::Failed, Some(server.slug()))
+                    .with_status(upstream_status.as_u16())
+                    .because(ReasonCode::UpstreamUnavailable),
+            );
+            recorder.finish(
+                StatusCode::BAD_GATEWAY,
+                Some(upstream_status),
+                false,
+                Some(BodyEnd::Complete),
+                true,
+            );
+            return jsonrpc_error_response(
+                StatusCode::BAD_GATEWAY,
+                JSONRPC_GARMR_REFUSED,
+                "upstream MCP server response unreadable",
+                ReasonCode::UpstreamUnavailable,
+                request_id,
+                id_to_value(facts.id()),
+                None,
+                None,
+                None,
+                None,
+            );
+        }
         raw_body
     };
 
@@ -628,7 +675,9 @@ async fn forward_to_upstream(
     // Strict response header allowlist: never forward `Cache-Control` (shared
     // cache isolation under RFC 9111) or `Mcp-Session-Id` (removed in
     // 2026-07-28).
-    let mut out = Response::builder().status(upstream_status);
+    let mut out = Response::builder()
+        .status(upstream_status)
+        .header(X_CONTENT_TYPE_OPTIONS, NOSNIFF);
     for name in [CONTENT_TYPE, RETRY_AFTER, X_REQUEST_ID] {
         if let Some(value) = resp_headers.get(&name) {
             out = out.header(name, value);
@@ -1069,7 +1118,7 @@ impl McpRecorder {
 
     fn set_tool(&mut self, name: &str) {
         if let Some(draft) = self.draft.as_mut() {
-            draft.tool_label = Some(model_name::label(name));
+            draft.tool_label = Some(model_name::exact_label(name));
         }
     }
 

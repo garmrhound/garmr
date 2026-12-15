@@ -211,6 +211,7 @@ fn transform_sse(
 
     let mut out = Vec::with_capacity(body.len());
     let mut error: Option<TransformError> = None;
+    let mut saw_response = false;
 
     let mut handle_frame = |frame: Frame<'_>| {
         if error.is_some() {
@@ -229,6 +230,9 @@ fn transform_sse(
                     error = Some(err);
                     return;
                 }
+                if value.get("result").is_some() || value.get("error").is_some() {
+                    saw_response = true;
+                }
                 let Ok(serialised) = serde_json::to_vec(&value) else {
                     error = Some(TransformError::SerialiseFailed);
                     return;
@@ -246,6 +250,9 @@ fn transform_sse(
 
     if let Some(err) = error {
         return Err(err);
+    }
+    if !saw_response {
+        return Err(TransformError::InvalidListShape);
     }
     Ok(out)
 }
@@ -567,5 +574,32 @@ mod tests {
         let out_tool = transform_body(raw_tool, false, McpMethod::ToolsCall, "search", &grants)
             .expect("tools/call passthrough");
         assert_eq!(out_tool, raw_tool);
+    }
+
+    #[test]
+    fn fails_closed_on_sse_stream_without_jsonrpc_response_frame() {
+        // Arrange
+        let grants = grants_with([McpTarget::tool("search", "web")]);
+        let comment_only = b": keepalive\n\n";
+        let notification_only = concat!(
+            "event: message\n",
+            "data: {\"jsonrpc\":\"2.0\",\"method\":\"notifications/progress\",\"params\":{\"progress\":50}}\n\n",
+        );
+
+        // Act + Assert
+        assert_eq!(
+            transform_body(comment_only, true, McpMethod::ToolsList, "search", &grants),
+            Err(TransformError::InvalidListShape)
+        );
+        assert_eq!(
+            transform_body(
+                notification_only.as_bytes(),
+                true,
+                McpMethod::ToolsList,
+                "search",
+                &grants,
+            ),
+            Err(TransformError::InvalidListShape)
+        );
     }
 }

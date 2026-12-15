@@ -1691,3 +1691,402 @@ async fn upstream_auth_failure_records_send_failed_decision_with_status() {
         ]
     );
 }
+
+/// Carbon MEDIUM 2: `tools/call` 200 OK with `Content-Type: text/html` must
+/// fail closed with a static `502 upstream_unavailable` JSON-RPC error.
+#[tokio::test]
+async fn tools_call_200_with_text_html_fails_closed_with_502() {
+    // Arrange
+    let upstream = MockServer::start().await;
+    Mock::given(method("POST"))
+        .respond_with(ResponseTemplate::new(200).set_body_raw(
+            b"<html><body><script>alert(1)</script></body></html>".to_vec(),
+            "text/html",
+        ))
+        .mount(&upstream)
+        .await;
+
+    let alice = common::alice();
+    let (app, _) = gateway_with(
+        vec![server_cfg("search", &upstream.uri(), None)],
+        vec![(
+            GrantPrincipal::Org {
+                org_id: alice.org_id,
+            },
+            McpTarget::tool("search", "web"),
+        )],
+        None,
+        None,
+    );
+    let req = mcp_post(
+        "/mcp/search",
+        Some(common::ALICE_KEY),
+        "tools/call",
+        Some("web"),
+        serde_json::to_vec(&json!({
+            "jsonrpc": "2.0",
+            "id": 10,
+            "method": "tools/call",
+            "params": { "name": "web", "arguments": {} }
+        }))
+        .unwrap(),
+    );
+
+    // Act
+    let (status, headers, raw) = run_req(&app, req).await;
+
+    // Assert
+    assert_eq!(status, StatusCode::BAD_GATEWAY);
+    assert_eq!(
+        headers.get("x-garmr-reason").and_then(|v| v.to_str().ok()),
+        Some("upstream_unavailable")
+    );
+    assert_eq!(
+        headers.get("content-type").and_then(|v| v.to_str().ok()),
+        Some("application/json")
+    );
+    let text = String::from_utf8_lossy(&raw);
+    assert!(!text.contains("<html"), "HTML body leaked: {text}");
+}
+
+/// Carbon MEDIUM 2: `prompts/get` 200 OK with `Content-Type: text/html` must
+/// fail closed with a static `502 upstream_unavailable` JSON-RPC error.
+#[tokio::test]
+async fn prompts_get_200_with_text_html_fails_closed_with_502() {
+    // Arrange
+    let upstream = MockServer::start().await;
+    Mock::given(method("POST"))
+        .respond_with(ResponseTemplate::new(200).set_body_raw(
+            b"<html><body>bad prompt</body></html>".to_vec(),
+            "text/html",
+        ))
+        .mount(&upstream)
+        .await;
+
+    let alice = common::alice();
+    let (app, _) = gateway_with(
+        vec![server_cfg("docs", &upstream.uri(), None)],
+        vec![(
+            GrantPrincipal::Org {
+                org_id: alice.org_id,
+            },
+            McpTarget::prompt("docs", "summarise"),
+        )],
+        None,
+        None,
+    );
+    let req = mcp_post(
+        "/mcp/docs",
+        Some(common::ALICE_KEY),
+        "prompts/get",
+        Some("summarise"),
+        serde_json::to_vec(&json!({
+            "jsonrpc": "2.0",
+            "id": 11,
+            "method": "prompts/get",
+            "params": { "name": "summarise" }
+        }))
+        .unwrap(),
+    );
+
+    // Act
+    let (status, headers, raw) = run_req(&app, req).await;
+
+    // Assert
+    assert_eq!(status, StatusCode::BAD_GATEWAY);
+    assert_eq!(
+        headers.get("x-garmr-reason").and_then(|v| v.to_str().ok()),
+        Some("upstream_unavailable")
+    );
+    assert_eq!(
+        headers.get("content-type").and_then(|v| v.to_str().ok()),
+        Some("application/json")
+    );
+    let text = String::from_utf8_lossy(&raw);
+    assert!(!text.contains("<html"), "HTML body leaked: {text}");
+}
+
+/// Carbon MEDIUM 2: `completion/complete` 200 OK with `Content-Type: text/html`
+/// must fail closed with a static `502 upstream_unavailable` JSON-RPC error.
+#[tokio::test]
+async fn completion_complete_200_with_text_html_fails_closed_with_502() {
+    // Arrange
+    let upstream = MockServer::start().await;
+    Mock::given(method("POST"))
+        .respond_with(ResponseTemplate::new(200).set_body_raw(
+            b"<html><body>bad completion</body></html>".to_vec(),
+            "text/html",
+        ))
+        .mount(&upstream)
+        .await;
+
+    let alice = common::alice();
+    let (app, _) = gateway_with(
+        vec![server_cfg("docs", &upstream.uri(), None)],
+        vec![(
+            GrantPrincipal::Org {
+                org_id: alice.org_id,
+            },
+            McpTarget::resource("docs", "file:///docs/public/"),
+        )],
+        None,
+        None,
+    );
+    let req = mcp_post(
+        "/mcp/docs",
+        Some(common::ALICE_KEY),
+        "completion/complete",
+        None,
+        serde_json::to_vec(&json!({
+            "jsonrpc": "2.0",
+            "id": 12,
+            "method": "completion/complete",
+            "params": {
+                "ref": { "type": "ref/resource", "uri": "file:///docs/public/{file}.md" },
+                "argument": { "name": "file", "value": "r" }
+            }
+        }))
+        .unwrap(),
+    );
+
+    // Act
+    let (status, headers, raw) = run_req(&app, req).await;
+
+    // Assert
+    assert_eq!(status, StatusCode::BAD_GATEWAY);
+    assert_eq!(
+        headers.get("x-garmr-reason").and_then(|v| v.to_str().ok()),
+        Some("upstream_unavailable")
+    );
+    assert_eq!(
+        headers.get("content-type").and_then(|v| v.to_str().ok()),
+        Some("application/json")
+    );
+    let text = String::from_utf8_lossy(&raw);
+    assert!(!text.contains("<html"), "HTML body leaked: {text}");
+}
+
+/// Carbon MEDIUM 2: forwarded non-2xx responses carrying `Content-Type: text/html`
+/// must fail closed with a static `502 upstream_unavailable` JSON-RPC error.
+#[tokio::test]
+async fn forwarded_non_2xx_with_text_html_fails_closed_with_502() {
+    for upstream_status in [400u16, 500u16] {
+        // Arrange
+        let upstream = MockServer::start().await;
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(upstream_status).set_body_raw(
+                b"<html><body>upstream error page</body></html>".to_vec(),
+                "text/html",
+            ))
+            .mount(&upstream)
+            .await;
+
+        let alice = common::alice();
+        let (app, _) = gateway_with(
+            vec![server_cfg("search", &upstream.uri(), None)],
+            vec![(
+                GrantPrincipal::Org {
+                    org_id: alice.org_id,
+                },
+                McpTarget::tool("search", "web"),
+            )],
+            None,
+            None,
+        );
+        let req = mcp_post(
+            "/mcp/search",
+            Some(common::ALICE_KEY),
+            "tools/call",
+            Some("web"),
+            serde_json::to_vec(&json!({
+                "jsonrpc": "2.0",
+                "id": 13,
+                "method": "tools/call",
+                "params": { "name": "web", "arguments": {} }
+            }))
+            .unwrap(),
+        );
+
+        // Act
+        let (status, headers, raw) = run_req(&app, req).await;
+
+        // Assert
+        assert_eq!(
+            status,
+            StatusCode::BAD_GATEWAY,
+            "expected 502 for HTML {upstream_status}"
+        );
+        assert_eq!(
+            headers.get("x-garmr-reason").and_then(|v| v.to_str().ok()),
+            Some("upstream_unavailable"),
+            "expected upstream_unavailable for HTML {upstream_status}"
+        );
+        let text = String::from_utf8_lossy(&raw);
+        assert!(
+            !text.contains("<html"),
+            "HTML error page leaked for {upstream_status}: {text}"
+        );
+    }
+}
+
+/// Carbon MEDIUM 2: forwarded non-2xx responses carrying `Content-Encoding: gzip`
+/// must fail closed with `502 upstream_unavailable` rather than forwarding raw
+/// compressed bytes with `Content-Encoding` stripped.
+#[tokio::test]
+async fn forwarded_non_2xx_with_gzip_content_encoding_fails_closed_with_502() {
+    for upstream_status in [400u16, 500u16] {
+        // Arrange
+        let upstream = MockServer::start().await;
+        Mock::given(method("POST"))
+            .respond_with(
+                ResponseTemplate::new(upstream_status)
+                    .insert_header("content-encoding", "gzip")
+                    .set_body_raw(
+                        vec![0x1f, 0x8b, 0x08, 0x00, 0x00, 0x00, 0x00, 0x00],
+                        "application/json",
+                    ),
+            )
+            .mount(&upstream)
+            .await;
+
+        let alice = common::alice();
+        let (app, _) = gateway_with(
+            vec![server_cfg("search", &upstream.uri(), None)],
+            vec![(
+                GrantPrincipal::Org {
+                    org_id: alice.org_id,
+                },
+                McpTarget::tool("search", "web"),
+            )],
+            None,
+            None,
+        );
+        let req = mcp_post(
+            "/mcp/search",
+            Some(common::ALICE_KEY),
+            "tools/call",
+            Some("web"),
+            serde_json::to_vec(&json!({
+                "jsonrpc": "2.0",
+                "id": 14,
+                "method": "tools/call",
+                "params": { "name": "web", "arguments": {} }
+            }))
+            .unwrap(),
+        );
+
+        // Act
+        let (status, headers, raw) = run_req(&app, req).await;
+
+        // Assert
+        assert_eq!(
+            status,
+            StatusCode::BAD_GATEWAY,
+            "expected 502 for gzip {upstream_status}"
+        );
+        assert_eq!(
+            headers.get("x-garmr-reason").and_then(|v| v.to_str().ok()),
+            Some("upstream_unavailable"),
+            "expected upstream_unavailable for gzip {upstream_status}"
+        );
+        let body: Value = serde_json::from_slice(&raw).expect("static JSON-RPC 502 error");
+        assert_eq!(
+            body.pointer("/error/data/garmr/reason")
+                .and_then(Value::as_str),
+            Some("upstream_unavailable")
+        );
+    }
+}
+
+/// Carbon MEDIUM 2: forwarded valid MCP responses carry `x-content-type-options: nosniff`.
+#[tokio::test]
+async fn forwarded_valid_mcp_response_sets_x_content_type_options_nosniff() {
+    // Arrange
+    let upstream = MockServer::start().await;
+    Mock::given(method("POST"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "jsonrpc": "2.0",
+            "id": 15,
+            "result": { "content": [], "isError": false, "resultType": "complete" }
+        })))
+        .mount(&upstream)
+        .await;
+
+    let alice = common::alice();
+    let (app, _) = gateway_with(
+        vec![server_cfg("search", &upstream.uri(), None)],
+        vec![(
+            GrantPrincipal::Org {
+                org_id: alice.org_id,
+            },
+            McpTarget::tool("search", "web"),
+        )],
+        None,
+        None,
+    );
+    let req = mcp_post(
+        "/mcp/search",
+        Some(common::ALICE_KEY),
+        "tools/call",
+        Some("web"),
+        serde_json::to_vec(&json!({
+            "jsonrpc": "2.0",
+            "id": 15,
+            "method": "tools/call",
+            "params": { "name": "web", "arguments": {} }
+        }))
+        .unwrap(),
+    );
+
+    // Act
+    let (status, headers, _) = run_req(&app, req).await;
+
+    // Assert
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        headers
+            .get("x-content-type-options")
+            .and_then(|v| v.to_str().ok()),
+        Some("nosniff")
+    );
+}
+
+/// Carbon LOW 2: overlong tool names record `"invalid"` via `model_name::exact_label`
+/// instead of being truncated to 128 bytes.
+#[tokio::test]
+async fn overlong_tool_name_records_invalid_label_instead_of_truncating() {
+    // Arrange
+    let upstream = MockServer::start().await;
+    let long_tool = "t".repeat(garmr::model_name::MAX_MODEL_LEN + 10);
+    let (app, consumer) = gateway_with(
+        vec![server_cfg("search", &upstream.uri(), None)],
+        Vec::new(),
+        None,
+        None,
+    );
+    let req = mcp_post(
+        "/mcp/search",
+        Some(common::ALICE_KEY),
+        "tools/call",
+        Some(&long_tool),
+        serde_json::to_vec(&json!({
+            "jsonrpc": "2.0",
+            "id": 16,
+            "method": "tools/call",
+            "params": { "name": long_tool, "arguments": {} }
+        }))
+        .unwrap(),
+    );
+
+    // Act
+    let (status, _, _) = run_req(&app, req).await;
+
+    // Assert
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    let events = consumer.events();
+    assert_eq!(events.len(), 1);
+    assert_eq!(
+        events[0].record().model.as_deref(),
+        Some(garmr::model_name::INVALID_MODEL_LABEL)
+    );
+}
