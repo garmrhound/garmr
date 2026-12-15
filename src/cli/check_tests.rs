@@ -1137,3 +1137,60 @@ fn a_seed_mcp_grant_for_a_declared_server_passes_check_in_durable_and_ephemeral_
     assert_eq!(ephemeral.mcp_servers.len(), 1);
     assert_eq!(ephemeral.mcp_servers[0].slug, "search");
 }
+
+#[cfg(feature = "mcp")]
+#[test]
+fn check_warns_only_for_cleartext_remote_mcp_servers_without_echoing_urls_or_secrets() {
+    // Arrange
+    const SECURE_SECRET: &str = "mcp-cleartext-secure-55";
+    const PLAIN_SECRET: &str = "mcp-cleartext-plain-56";
+    let path = file(
+        "[[mcp_servers]]\n\
+         slug = \"secure\"\n\
+         base_url = \"https://mcp-secure.internal/v1\"\n\
+         credential_env = \"SECURE_MCP_TOKEN\"\n\n\
+         [[mcp_servers]]\n\
+         slug = \"loopback\"\n\
+         base_url = \"http://127.0.0.1:9001/mcp\"\n\n\
+         [[mcp_servers]]\n\
+         slug = \"remote-plain\"\n\
+         base_url = \"http://mcp-plain.internal:8080/mcp\"\n\
+         credential_env = \"PLAIN_MCP_TOKEN\"\n\
+         allow_cleartext = true\n",
+    );
+    let vars = [
+        (ALLOW_EPHEMERAL_ENV, "1"),
+        ("SECURE_MCP_TOKEN", SECURE_SECRET),
+        ("PLAIN_MCP_TOKEN", PLAIN_SECRET),
+    ];
+
+    // Act
+    let report = check(Some(&path), env(&vars), no_default_file).unwrap();
+    let text = report.to_string();
+
+    // Assert: only `remote-plain` emits a plain-http warning.
+    let cleartext_warnings: Vec<&str> = report
+        .warnings
+        .iter()
+        .map(String::as_str)
+        .filter(|warning| warning.contains("plain http"))
+        .collect();
+    assert_eq!(cleartext_warnings.len(), 1, "{:?}", report.warnings);
+    assert!(
+        cleartext_warnings[0].contains("remote-plain"),
+        "{cleartext_warnings:?}"
+    );
+    assert!(
+        !cleartext_warnings[0].contains("secure") && !cleartext_warnings[0].contains("loopback"),
+        "{cleartext_warnings:?}"
+    );
+    for forbidden in [
+        SECURE_SECRET,
+        PLAIN_SECRET,
+        "mcp-secure.internal",
+        "127.0.0.1:9001",
+        "mcp-plain.internal",
+    ] {
+        assert!(!text.contains(forbidden), "printed {forbidden}:\n{text}");
+    }
+}

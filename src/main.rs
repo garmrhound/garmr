@@ -794,11 +794,16 @@ fn log_providers(providers: &Providers, has_mcp_servers: bool) {
 #[cfg(feature = "mcp")]
 fn log_mcp_servers(servers: &McpServers) {
     for server in servers.iter() {
-        tracing::info!(server = server.slug(), "MCP server ready");
+        tracing::info!(
+            server = server.slug(),
+            trusted = server.is_trusted(),
+            "MCP server ready"
+        );
         if server.is_cleartext_remote() {
             tracing::warn!(
                 server = server.slug(),
-                "MCP server base_url uses plain http to a non-local host (allow_cleartext): requests and any credential are sent unencrypted"
+                "base_url uses plain http to a non-local host (allow_cleartext): MCP traffic and \
+                 any credential are sent unencrypted"
             );
         }
     }
@@ -1160,5 +1165,104 @@ base_url = "https://search.internal/mcp"
             ),
             "{text}"
         );
+    }
+
+    #[derive(Clone, Default)]
+    struct LogBuffer(Arc<std::sync::Mutex<Vec<u8>>>);
+
+    struct LogWriter(Arc<std::sync::Mutex<Vec<u8>>>);
+
+    impl std::io::Write for LogWriter {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().expect("lock").extend_from_slice(buf);
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for LogBuffer {
+        type Writer = LogWriter;
+
+        fn make_writer(&'a self) -> Self::Writer {
+            LogWriter(Arc::clone(&self.0))
+        }
+    }
+
+    #[test]
+    fn startup_mcp_logging_warns_on_cleartext_remote_server_without_echoing_url_or_secret() {
+        // Arrange
+        const MCP_SECRET: &str = "mcp-startup-secret-value-99";
+        let config = Config::parse(
+            r#"
+[[mcp_servers]]
+slug = "secure"
+base_url = "https://mcp-secure.internal/v1"
+credential_env = "SECURE_MCP_TOKEN"
+
+[[mcp_servers]]
+slug = "loopback"
+base_url = "http://127.0.0.1:9001/mcp"
+
+[[mcp_servers]]
+slug = "remote-plain"
+base_url = "http://mcp-plain.internal:8080/mcp"
+credential_env = "PLAIN_MCP_TOKEN"
+allow_cleartext = true
+"#,
+            |name| match name {
+                ALLOW_EPHEMERAL_ENV => Some("1".to_owned()),
+                "SECURE_MCP_TOKEN" | "PLAIN_MCP_TOKEN" => Some(MCP_SECRET.to_owned()),
+                _ => None,
+            },
+        )
+        .expect("valid config");
+        let mcp_servers = McpServers::from_config(&config.mcp_servers).expect("mcp servers");
+        let buffer = LogBuffer::default();
+        let subscriber = fmt()
+            .json()
+            .with_max_level(tracing::Level::INFO)
+            .with_writer(buffer.clone())
+            .finish();
+
+        // Act
+        tracing::subscriber::with_default(subscriber, || {
+            log_mcp_servers(&mcp_servers);
+        });
+        let logs = String::from_utf8(buffer.0.lock().expect("lock").clone()).expect("utf8 logs");
+
+        // Assert: remote cleartext server gets a WARN naming only its slug.
+        let warn_lines: Vec<&str> = logs
+            .lines()
+            .filter(|line| line.contains("\"level\":\"WARN\""))
+            .collect();
+        assert_eq!(warn_lines.len(), 1, "expected 1 WARN line, got:\n{logs}");
+        assert!(
+            warn_lines[0].contains("remote-plain")
+                && warn_lines[0].contains("plain http")
+                && warn_lines[0].contains("allow_cleartext"),
+            "unexpected warning line: {}",
+            warn_lines[0]
+        );
+        // Assert: HTTPS and loopback HTTP servers do not warn.
+        assert!(
+            !warn_lines[0].contains("secure") && !warn_lines[0].contains("loopback"),
+            "{}",
+            warn_lines[0]
+        );
+        // Assert: no log line ever prints a URL or secret.
+        for forbidden in [
+            MCP_SECRET,
+            "https://mcp-secure.internal/v1",
+            "mcp-secure.internal",
+            "http://127.0.0.1:9001/mcp",
+            "127.0.0.1:9001",
+            "http://mcp-plain.internal:8080/mcp",
+            "mcp-plain.internal",
+        ] {
+            assert!(!logs.contains(forbidden), "logged {forbidden}:\n{logs}");
+        }
     }
 }
