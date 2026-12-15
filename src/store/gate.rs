@@ -425,9 +425,16 @@ impl PgBudgetGate {
         let prepare = async {
             failpoints.hit(Failpoint::AdmitBegin)?;
             let mut tx = conn.begin_with(AssertSqlSafe(self.begin.clone())).await?;
-            let outcome =
-                prepare_reservation(&mut tx, request, admission, check, in_memory, failpoints)
-                    .await;
+            let outcome = prepare_reservation(
+                &mut tx,
+                request,
+                admission,
+                check,
+                in_memory,
+                self.two_zone.as_deref(),
+                failpoints,
+            )
+            .await;
             Ok::<_, sqlx::Error>((tx, outcome))
         };
         let (tx, outcome) =
@@ -1062,6 +1069,7 @@ async fn prepare_reservation(
     admission: &Admission,
     check: &Check,
     in_memory: Option<(&Outage, &[HeldOn])>,
+    far: Option<&TwoZone>,
     failpoints: &Failpoints,
 ) -> Result<Prepared, Failure> {
     let charge = Charge {
@@ -1074,7 +1082,25 @@ async fn prepare_reservation(
     // counters, so what gateways may admit from memory within their claims
     // and what is admitted here never pass a cap together (ADR 0007).
     failpoints.hit(Failpoint::AdmitClaims)?;
-    let claims = check.counters.live_claims(tx).await?;
+    let claims = check
+        .counters
+        .live_claims(tx, far.and_then(TwoZone::gateway))
+        .await?;
+    // Judged by the locked counters, this gateway's own claim counts as at
+    // least its unsettled far-zone holds, which no counter counts until they
+    // settle: after its heartbeat lapsed (an outage that outlasted it) the
+    // claim no longer counts, and until the next resync claims again the
+    // holds would count nowhere. Read after the claims, so a hold admitted
+    // meanwhile counts too. Judged by memory, the holds are already in the
+    // spend (`in_memory`), so they are not added again here.
+    let claims = match (far, in_memory) {
+        (Some(two_zone), None) => claims.with_own_holds(two_zone.own_holds(
+            request.identity,
+            &check.limits,
+            request.started_at,
+        )),
+        _ => claims,
+    };
     if let Some(limit) = check.unbounded_by(&claims) {
         tracing::warn!(
             scope = limit.scope.as_str(),

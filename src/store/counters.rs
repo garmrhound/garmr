@@ -89,7 +89,7 @@ impl SpentBy {
     /// nothing here: [`ClaimsBy::unbounded`] must be checked first.
     pub(super) fn with_claims(&self, claims: &ClaimsBy) -> Self {
         let mut spent = self.0.clone();
-        for (&key, claimed) in &claims.0 {
+        for (&key, claimed) in claims.all() {
             let entry = spent.entry(key).or_default();
             entry.micros = entry.micros.saturating_add(claimed.micros.unwrap_or(0));
             entry.tokens = entry.tokens.saturating_add(claimed.tokens.unwrap_or(0));
@@ -138,13 +138,21 @@ pub(super) struct Claimed {
     pub(super) tokens: Option<i64>,
 }
 
-/// Live claims by (subject, period); a counter with none is absent.
+/// Live claims by (subject, period), the asking gateway's own apart from
+/// every other gateway's; a counter with none is absent.
 #[derive(Debug, Default)]
-pub(super) struct ClaimsBy(HashMap<(Uuid, Period), Claimed>);
+pub(super) struct ClaimsBy {
+    others: HashMap<(Uuid, Period), Claimed>,
+    own: HashMap<(Uuid, Period), Claimed>,
+}
 
 impl FromIterator<((Uuid, Period), Claimed)> for ClaimsBy {
+    /// Claims of other gateways.
     fn from_iter<I: IntoIterator<Item = ((Uuid, Period), Claimed)>>(claims: I) -> Self {
-        Self(claims.into_iter().collect())
+        Self {
+            others: claims.into_iter().collect(),
+            own: HashMap::new(),
+        }
     }
 }
 
@@ -155,10 +163,37 @@ impl ClaimsBy {
     /// rather than pass the cap. The claim is resized at its gateway's next
     /// renewal, or goes when its heartbeat lapses.
     pub(super) fn unbounded(&self, subject: Uuid, limit: &Limit) -> bool {
-        self.0.get(&(subject, limit.period)).is_some_and(|claimed| {
+        let unbounded = |claimed: &Claimed| {
             (limit.micros.is_some() && claimed.micros.is_none())
                 || (limit.tokens.is_some() && claimed.tokens.is_none())
-        })
+        };
+        let key = (subject, limit.period);
+        self.others.get(&key).is_some_and(unbounded) || self.own.get(&key).is_some_and(unbounded)
+    }
+
+    /// These claims with the asking gateway's own counted as at least
+    /// `held` (its unsettled far-zone holds) on each counter named. A claim
+    /// is sized on its gateway's holds when written, so this rarely changes
+    /// anything while it is live; once its heartbeat has lapsed (an outage
+    /// that outlasted it) the claim no longer counts, and the holds, which
+    /// no counter counts until their settlements commit, still do.
+    pub(super) fn with_own_holds(
+        mut self,
+        held: impl IntoIterator<Item = ((Uuid, Period), super::claims::Held)>,
+    ) -> Self {
+        for (key, held) in held {
+            let own = self.own.entry(key).or_insert(Claimed {
+                micros: Some(0),
+                tokens: Some(0),
+            });
+            own.micros = own.micros.map(|claimed| claimed.max(held.micros));
+            own.tokens = own.tokens.map(|claimed| claimed.max(held.tokens));
+        }
+        self
+    }
+
+    fn all(&self) -> impl Iterator<Item = (&(Uuid, Period), &Claimed)> {
+        self.others.iter().chain(&self.own)
     }
 }
 
@@ -290,11 +325,15 @@ impl Counters {
     /// (`now()`), as [`BudgetClaims`](super::BudgetClaims) judges it: a
     /// claim whose gateway lapsed while this transaction waited still
     /// counts, which only over-counts.
+    ///
+    /// `own`, the asking gateway's id if it keeps claims, keeps its own
+    /// claim apart ([`ClaimsBy::with_own_holds`]).
     pub(super) async fn live_claims(
         &self,
         conn: &mut PgConnection,
+        own: Option<Uuid>,
     ) -> Result<ClaimsBy, sqlx::Error> {
-        let rows: Vec<(Uuid, String, i64, bool, i64, bool)> = sqlx::query_as(
+        let rows: Vec<(Uuid, String, bool, i64, bool, i64, bool)> = sqlx::query_as(
             "WITH keys AS (
                  SELECT * FROM unnest($1::text[], $2::uuid[], $3::text[], $4::date[])
                      AS k(kind, id, period, start)
@@ -312,7 +351,7 @@ impl Counters {
                      FOR UPDATE OF c SKIP LOCKED
                  )
              )
-             SELECT c.subject_id, c.period,
+             SELECT c.subject_id, c.period, coalesce(c.gateway_id = $5::uuid, false) AS own,
                     LEAST(coalesce(sum(c.claim_micros), 0), 9223372036854775807)::bigint,
                     coalesce(bool_or(c.claim_micros IS NULL), false),
                     LEAST(coalesce(sum(c.claim_tokens), 0), 9223372036854775807)::bigint,
@@ -323,27 +362,31 @@ impl Counters {
              JOIN gateway_heartbeats h ON h.gateway_id = c.gateway_id
              WHERE h.live_for_ms IS NOT NULL
                AND h.last_seen >= now() - h.live_for_ms * interval '1 millisecond'
-             GROUP BY c.subject_kind, c.subject_id, c.period, c.period_start",
+             GROUP BY c.subject_kind, c.subject_id, c.period, c.period_start, own",
         )
         .bind(&self.kinds)
         .bind(&self.ids)
         .bind(&self.periods)
         .bind(&self.starts)
+        .bind(own)
         .fetch_all(conn)
         .await?;
-        rows.into_iter()
-            .map(
-                |(subject, period, micros, micros_unbounded, tokens, tokens_unbounded)| {
-                    let period = Period::from_stored(&period)
-                        .ok_or_else(|| sqlx::Error::Decode("an unknown claim period".into()))?;
-                    let claimed = Claimed {
-                        micros: (!micros_unbounded).then_some(micros),
-                        tokens: (!tokens_unbounded).then_some(tokens),
-                    };
-                    Ok(((subject, period), claimed))
-                },
-            )
-            .collect()
+        let mut claims = ClaimsBy::default();
+        for (subject, period, is_own, micros, micros_unbounded, tokens, tokens_unbounded) in rows {
+            let period = Period::from_stored(&period)
+                .ok_or_else(|| sqlx::Error::Decode("an unknown claim period".into()))?;
+            let claimed = Claimed {
+                micros: (!micros_unbounded).then_some(micros),
+                tokens: (!tokens_unbounded).then_some(tokens),
+            };
+            let by = if is_own {
+                &mut claims.own
+            } else {
+                &mut claims.others
+            };
+            by.insert((subject, period), claimed);
+        }
+        Ok(claims)
     }
 
     /// Adds `micros` and `tokens` (either may be negative) to all nine,
@@ -413,5 +456,85 @@ mod tests {
         assert_eq!((fewer_tokens.micros, fewer_tokens.tokens), (0, 40));
         let untouched = spent.of(subject, Period::Daily);
         assert_eq!((untouched.micros, untouched.tokens), (100, 50));
+    }
+
+    fn held(micros: i64, tokens: i64) -> super::super::claims::Held {
+        super::super::claims::Held { micros, tokens }
+    }
+
+    #[test]
+    fn own_holds_count_where_the_gateways_claim_no_longer_does() {
+        // Arrange: another gateway's live claim; this gateway has none
+        // (its heartbeat lapsed) but holds 300 micros and 7 tokens.
+        let subject = Uuid::nil();
+        let key = (subject, Period::Daily);
+        let others: ClaimsBy = [(
+            key,
+            Claimed {
+                micros: Some(1_000),
+                tokens: Some(10),
+            },
+        )]
+        .into_iter()
+        .collect();
+        let spent: SpentBy = [(key, Spent::NONE)].into_iter().collect();
+
+        // Act
+        let claims = others.with_own_holds([(key, held(300, 7))]);
+
+        // Assert: the other's claim and this gateway's holds.
+        let judged = spent.with_claims(&claims).of(subject, Period::Daily);
+        assert_eq!((judged.micros, judged.tokens), (1_300, 17));
+    }
+
+    #[test]
+    fn a_live_own_claim_already_covering_its_holds_is_not_counted_twice() {
+        // Arrange: this gateway's live claim of 500 micros and 20 tokens,
+        // with 300 micros and 25 tokens held (tokens past the claim).
+        let subject = Uuid::nil();
+        let key = (subject, Period::Daily);
+        let mut claims = ClaimsBy::default();
+        claims.own.insert(
+            key,
+            Claimed {
+                micros: Some(500),
+                tokens: Some(20),
+            },
+        );
+        let spent: SpentBy = [(key, Spent::NONE)].into_iter().collect();
+
+        // Act
+        let claims = claims.with_own_holds([(key, held(300, 25))]);
+
+        // Assert: the larger of claim and holds, per measure.
+        let judged = spent.with_claims(&claims).of(subject, Period::Daily);
+        assert_eq!((judged.micros, judged.tokens), (500, 25));
+    }
+
+    #[test]
+    fn an_unbounded_own_claim_stays_unbounded_with_holds_added() {
+        // Arrange: this gateway's live claim left micros unbounded.
+        let subject = Uuid::nil();
+        let key = (subject, Period::Daily);
+        let mut claims = ClaimsBy::default();
+        claims.own.insert(
+            key,
+            Claimed {
+                micros: None,
+                tokens: Some(0),
+            },
+        );
+        let limit = Limit {
+            scope: BudgetScope::Org,
+            period: Period::Daily,
+            micros: Some(crate::money::Micros::new(1_000)),
+            tokens: None,
+        };
+
+        // Act
+        let claims = claims.with_own_holds([(key, held(300, 0))]);
+
+        // Assert: still refused as unbounded, never read as 300.
+        assert!(claims.unbounded(subject, &limit));
     }
 }
