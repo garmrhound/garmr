@@ -72,7 +72,17 @@ impl MetricsSink {
     #[cfg(feature = "mcp")]
     fn count_tool_call(&self, record: &UsageRecord) {
         let server = self.tool_labels.server(record.provider.as_deref());
-        let tool = self.tool_labels.tool(server, record.model.as_deref());
+        // Any call refused before forwarding (`upstream_status` absent) emits
+        // `tool="other"` so client-supplied names on refused calls cannot fill
+        // `MAX_SERIES`. Forwarded calls keep their tool name only when named by
+        // a concrete tool grant; wildcard-granted calls also emit
+        // `tool="other"` because wildcards do not bound tool cardinality.
+        let tool = if record.upstream_status.is_none() {
+            super::OTHER
+        } else {
+            self.tool_labels
+                .tool_for_identity(server, record.model.as_deref(), &record.identity)
+        };
         let identity = &record.identity;
         let series = ToolSeries {
             server,
@@ -252,12 +262,38 @@ mod tests {
     }
 
     #[cfg(feature = "mcp")]
+    fn alice_grant_cache(
+        targets: impl IntoIterator<Item = crate::mcp::grants::McpTarget>,
+    ) -> Arc<crate::control::ControlCache> {
+        use crate::{
+            control::{ControlCache, ControlSnapshot, GrantPrincipal, McpGrants},
+            mcp::grants::Target,
+        };
+        let caller = alice();
+        let mut grants = McpGrants::new();
+        for target in targets {
+            grants.push(
+                GrantPrincipal::Org {
+                    org_id: caller.org_id,
+                },
+                None,
+                Target::Mcp(target),
+            );
+        }
+        Arc::new(ControlCache::new(
+            ControlSnapshot::default().with_mcp_grants(grants),
+        ))
+    }
+
+    #[cfg(feature = "mcp")]
     #[test]
     fn a_tool_call_event_is_counted_with_server_and_tool_labels_not_as_a_model_call() {
         // Arrange
+        use crate::mcp::grants::McpTarget;
         let metrics = Arc::new(Metrics::new(false));
+        let cache = alice_grant_cache([McpTarget::tool("search", "web")]);
         let sink = MetricsSink::new(Arc::clone(&metrics), Arc::new(ModelLabels::default()))
-            .with_tool_labels(Arc::new(ToolLabels::new(["search"])));
+            .with_tool_labels(Arc::new(ToolLabels::new(["search"]).with_cache(cache)));
         let mut tool_record = record("web", false);
         tool_record.provider = Some("search".into());
         tool_record.model = Some("web".into());
@@ -287,9 +323,11 @@ mod tests {
     #[test]
     fn a_tool_call_with_an_unknown_server_or_url_tool_name_is_counted_as_other() {
         // Arrange
+        use crate::mcp::grants::McpTarget;
         let metrics = Arc::new(Metrics::new(false));
+        let cache = alice_grant_cache([McpTarget::tool("search", "web")]);
         let sink = MetricsSink::new(Arc::clone(&metrics), Arc::new(ModelLabels::default()))
-            .with_tool_labels(Arc::new(ToolLabels::new(["search"])));
+            .with_tool_labels(Arc::new(ToolLabels::new(["search"]).with_cache(cache)));
         let team = &alice().team;
         let make = |server: Option<&str>, tool: Option<&str>| {
             let mut rec = record("unused", false);
@@ -322,5 +360,133 @@ mod tests {
         }
         assert!(!text.contains("unknown-server"), "{text}");
         assert!(!text.contains("secret"), "{text}");
+    }
+
+    #[cfg(feature = "mcp")]
+    #[test]
+    fn a_refused_tool_call_before_forwarding_emits_tool_other() {
+        // Arrange: Alice even holds a concrete grant for `web`, but the call
+        // was refused before forwarding (`upstream_status` is `None`).
+        use crate::mcp::grants::McpTarget;
+        let metrics = Arc::new(Metrics::new(false));
+        let cache = alice_grant_cache([McpTarget::tool("search", "web")]);
+        let sink = MetricsSink::new(Arc::clone(&metrics), Arc::new(ModelLabels::default()))
+            .with_tool_labels(Arc::new(ToolLabels::new(["search"]).with_cache(cache)));
+        let mut refused = record("web", false);
+        refused.provider = Some("search".into());
+        refused.model = Some("web".into());
+        refused.response_model = None;
+        refused.status = Some(StatusCode::FORBIDDEN);
+        refused.upstream_status = None;
+        let team = &alice().team;
+
+        // Act
+        sink.consume(&Completed::tool_call(refused));
+
+        // Assert
+        let text = scrape(&metrics);
+        assert!(
+            text.contains(&format!(
+                "garmr_tool_calls_total{{server=\"search\",status=\"403\",team=\"{team}\",tool=\"other\"}} 1\n"
+            )),
+            "{text}"
+        );
+        assert!(!text.contains("tool=\"web\""), "{text}");
+    }
+
+    #[cfg(feature = "mcp")]
+    #[test]
+    fn wildcard_granted_and_ungranted_forwarded_tool_calls_emit_tool_other() {
+        // Arrange: `search` has concrete `web` + wildcard `tool:*`; `files` has `server:*`.
+        use crate::mcp::grants::{McpTarget, TargetKind};
+        let metrics = Arc::new(Metrics::new(false));
+        let cache = alice_grant_cache([
+            McpTarget::tool("search", "web"),
+            McpTarget::kind_all("search", TargetKind::Tool),
+            McpTarget::server_all("files"),
+        ]);
+        let sink = MetricsSink::new(Arc::clone(&metrics), Arc::new(ModelLabels::default()))
+            .with_tool_labels(Arc::new(
+                ToolLabels::new(["search", "files"]).with_cache(cache),
+            ));
+        let team = &alice().team;
+        let forwarded = |server: &str, tool: &str| {
+            let mut rec = record(tool, false);
+            rec.provider = Some(server.into());
+            rec.model = Some(tool.into());
+            rec.response_model = None;
+            rec.status = Some(StatusCode::OK);
+            rec.upstream_status = Some(StatusCode::OK);
+            Completed::tool_call(rec)
+        };
+
+        // Act
+        sink.consume(&forwarded("search", "web"));
+        sink.consume(&forwarded("search", "wildcard_only"));
+        sink.consume(&forwarded("files", "read"));
+
+        // Assert
+        let text = scrape(&metrics);
+        for line in [
+            format!(
+                "garmr_tool_calls_total{{server=\"search\",status=\"200\",team=\"{team}\",tool=\"web\"}} 1\n"
+            ),
+            format!(
+                "garmr_tool_calls_total{{server=\"search\",status=\"200\",team=\"{team}\",tool=\"other\"}} 1\n"
+            ),
+            format!(
+                "garmr_tool_calls_total{{server=\"files\",status=\"200\",team=\"{team}\",tool=\"other\"}} 1\n"
+            ),
+        ] {
+            assert!(text.contains(&line), "missing {line:?} in\n{text}");
+        }
+        assert!(!text.contains("wildcard_only"), "{text}");
+        assert!(!text.contains("tool=\"read\""), "{text}");
+    }
+
+    #[cfg(feature = "mcp")]
+    #[test]
+    fn ten_thousand_and_one_distinct_refused_tool_names_leave_real_series_intact() {
+        // Arrange
+        use crate::mcp::grants::McpTarget;
+        let metrics = Arc::new(Metrics::new(false));
+        let cache = alice_grant_cache([McpTarget::tool("search", "web")]);
+        let sink = MetricsSink::new(Arc::clone(&metrics), Arc::new(ModelLabels::default()))
+            .with_tool_labels(Arc::new(ToolLabels::new(["search"]).with_cache(cache)));
+        let team = &alice().team;
+
+        // Act: flood with 10,001 distinct refused tool names, then a real call.
+        for i in 0..10_001 {
+            let mut refused = record("unused", false);
+            refused.provider = Some("search".into());
+            refused.model = Some(format!("refused_tool_{i}"));
+            refused.response_model = None;
+            refused.status = Some(StatusCode::FORBIDDEN);
+            refused.upstream_status = None;
+            sink.consume(&Completed::tool_call(refused));
+        }
+        let mut allowed = record("web", false);
+        allowed.provider = Some("search".into());
+        allowed.model = Some("web".into());
+        allowed.response_model = None;
+        allowed.status = Some(StatusCode::OK);
+        allowed.upstream_status = Some(StatusCode::OK);
+        sink.consume(&Completed::tool_call(allowed));
+
+        // Assert
+        let text = scrape(&metrics);
+        assert!(
+            text.contains(&format!(
+                "garmr_tool_calls_total{{server=\"search\",status=\"403\",team=\"{team}\",tool=\"other\"}} 10001\n"
+            )),
+            "all refused calls must collapse into one tool=\"other\" series"
+        );
+        assert!(
+            text.contains(&format!(
+                "garmr_tool_calls_total{{server=\"search\",status=\"200\",team=\"{team}\",tool=\"web\"}} 1\n"
+            )),
+            "real tool series must remain intact after 10,001 refused names"
+        );
+        assert!(!text.contains("refused_tool_"));
     }
 }
