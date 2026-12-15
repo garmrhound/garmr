@@ -15,6 +15,7 @@ pub mod cli;
 pub mod config;
 pub mod control;
 pub mod error;
+pub mod framing;
 pub mod identity;
 pub mod keygen;
 pub mod logging;
@@ -56,7 +57,7 @@ use axum::{
 
 use crate::{
     budget::BudgetGate,
-    error::GatewayError,
+    error::{ErrorShape, GatewayError},
     identity::KeyStore,
     logging::LogThrottle,
     metrics::Metrics,
@@ -204,7 +205,12 @@ pub fn build_app(state: AppState) -> Router {
             "/garmr/v1/estimate/messages",
             post(proxy::estimate_messages),
         )
-        .route_layer(from_fn_with_state(state.clone(), auth::require_identity));
+        .route_layer(from_fn_with_state(state.clone(), auth::require_identity))
+        // Added last, so it runs first: framing is checked before the key.
+        .route_layer(from_fn_with_state(
+            framing::Shape::Fixed(ErrorShape::Anthropic),
+            framing::check,
+        ));
     let openai_shaped = Router::new()
         .route("/v1/chat/completions", post(proxy::chat_completions))
         .route(
@@ -214,6 +220,10 @@ pub fn build_app(state: AppState) -> Router {
         .route_layer(from_fn_with_state(
             state.clone(),
             auth::require_identity_openai,
+        ))
+        .route_layer(from_fn_with_state(
+            framing::Shape::Fixed(ErrorShape::OpenAi),
+            framing::check,
         ));
     // Both kinds of client list models: the shape follows the request.
     let either_shaped = Router::new()
@@ -221,7 +231,8 @@ pub fn build_app(state: AppState) -> Router {
         .route_layer(from_fn_with_state(
             state.clone(),
             auth::require_identity_by_client,
-        ));
+        ))
+        .route_layer(from_fn_with_state(framing::Shape::ByClient, framing::check));
     let api = anthropic_shaped
         .merge(openai_shaped)
         .merge(either_shaped)

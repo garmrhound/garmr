@@ -49,6 +49,12 @@
 //!   added or lowered must not be admitted past on a claim written before
 //!   it: [`FarZone::close_all`] voids the claims (and renewals in flight),
 //!   and the next request claims again under the new limits.
+//! - **A lost settlement's hold ends with its period.** A request whose
+//!   settlement never commits keeps its hold, keeping that room out of the
+//!   next claims, until its budget's period has closed (plus a grace for
+//!   gateways whose clocks run behind): no admission or claim uses that
+//!   period again, so [`FarZone::forget_closed_periods`] drops the hold
+//!   there and the budget can be swept.
 //! - **Releasing a claim closes the budget until the row is gone.** The
 //!   sweep marks an idle budget releasing and names it; no claim begins on
 //!   it until [`FarZone::finish_release`], so a late `DELETE` can never
@@ -67,7 +73,13 @@ use std::{
     time::{Duration, Instant},
 };
 
+use time::UtcDateTime;
+
 use super::claims::{BudgetKey, Claim, Held};
+
+/// How long after a period ends its holds are still kept: a gateway whose
+/// clock runs behind may still admit under that period for a moment.
+const CLOSED_PERIOD_GRACE: time::Duration = time::Duration::minutes(10);
 
 /// One gateway's far-zone allowances, one per hard-cap budget. Starts
 /// fenced: see [`FarZone::unfence`].
@@ -78,7 +90,10 @@ pub struct FarZone {
     /// writer settles each once its settlement has committed
     /// ([`FarZone::settle_request`]). A request whose settlement is lost
     /// keeps its hold, which keeps its room out of this gateway's next
-    /// claims: the safe side, as Postgres never counts that spend.
+    /// claims: the safe side, as Postgres never counts that spend. Only
+    /// once a budget's period has closed does the hold leave that budget
+    /// ([`FarZone::forget_closed_periods`]), so a lost settlement holds
+    /// nothing for longer than its longest period.
     requests: Mutex<HashMap<String, FarHold>>,
     /// Requests admitted from memory, ever.
     admitted: AtomicU64,
@@ -96,8 +111,9 @@ pub struct FarZoneStats {
     /// Budgets with a usable claim now.
     pub claims: usize,
     /// Requests admitted from memory whose settlement isn't in Postgres
-    /// yet. One that never settles (its settlement lost) stays here for the
-    /// process's life, keeping its room out of the next claims.
+    /// yet. One that never settles (its settlement lost) stays here,
+    /// keeping its room out of the next claims, until every budget it was
+    /// admitted under has reached a new period.
     pub unsettled_requests: usize,
     /// Requests admitted from memory, ever.
     pub admitted_total: u64,
@@ -345,6 +361,44 @@ impl FarZone {
         }
     }
 
+    /// Forgets, budget by budget, the holds of unsettled requests whose
+    /// period has closed: [`CLOSED_PERIOD_GRACE`] after `at`'s period
+    /// began, a budget of an earlier period can no longer be admitted
+    /// under or claimed, so a hold whose settlement was lost no longer
+    /// needs to keep room there. A request leaves once none of its budgets
+    /// is left; a settlement arriving later settles what remains. Returns
+    /// how many requests left.
+    pub fn forget_closed_periods(&self, at: UtcDateTime) -> usize {
+        let judged = at.checked_sub(CLOSED_PERIOD_GRACE).unwrap_or(at);
+        let closed = |key: &BudgetKey| key.period.start(judged) > key.start;
+        let mut released: Vec<(BudgetKey, Held)> = Vec::new();
+        let forgotten = {
+            let mut requests = self.requests.lock().unwrap_or_else(PoisonError::into_inner);
+            let before = requests.len();
+            requests.retain(|_, hold| {
+                let amount = hold.amount;
+                hold.keys.retain(|key| {
+                    let gone = closed(key);
+                    if gone {
+                        released.push((*key, amount));
+                    }
+                    !gone
+                });
+                !hold.keys.is_empty()
+            });
+            before - requests.len()
+        };
+        if !released.is_empty() {
+            let mut inner = self.lock();
+            for (key, amount) in released {
+                if let Some(budget) = inner.budgets.get_mut(&key) {
+                    budget.held = sub(budget.held, amount);
+                }
+            }
+        }
+        forgotten
+    }
+
     /// Starts a claim on `key` if one is due: the far zone is unfenced, the
     /// budget is not being released, has no claim in flight, and has no
     /// usable claim or was admitted to from memory since its claim was
@@ -565,7 +619,7 @@ impl FarZone {
 
 #[cfg(test)]
 mod tests {
-    use time::macros::date;
+    use time::macros::{date, datetime};
     use uuid::Uuid;
 
     use super::*;
@@ -1216,6 +1270,112 @@ mod tests {
         assert!(admitted);
         assert_eq!(held_before, usd(300));
         assert_eq!(zone.held(key(1)), Held::default());
+    }
+
+    fn weekly(n: u128) -> BudgetKey {
+        BudgetKey {
+            period: Period::Weekly,
+            // The Monday of key()'s week.
+            start: date!(2026 - 11 - 30),
+            ..key(n)
+        }
+    }
+
+    fn utc(at: time::PrimitiveDateTime) -> UtcDateTime {
+        at.as_utc()
+    }
+
+    #[test]
+    fn a_lost_settlement_s_hold_is_forgotten_once_its_period_has_closed() {
+        // Arrange: req-a's settlement is lost, so it is never settled.
+        let zone = open_zone();
+        claimed(&zone, key(1), 1_000, Instant::now());
+        assert!(zone.admit_request("req-a", &[key(1)], usd(300)));
+
+        // Act: well into the next day.
+        let forgotten = zone.forget_closed_periods(utc(datetime!(2026-12-04 01:00)));
+
+        // Assert
+        assert_eq!(forgotten, 1);
+        assert_eq!(zone.held(key(1)), Held::default());
+        assert_eq!(zone.stats().unsettled_requests, 0);
+    }
+
+    #[test]
+    fn a_hold_is_kept_while_its_period_is_open_or_just_closed() {
+        // Arrange
+        let zone = open_zone();
+        claimed(&zone, key(1), 1_000, Instant::now());
+        assert!(zone.admit_request("req-a", &[key(1)], usd(300)));
+
+        // Act: the same day, then just past midnight (inside the grace).
+        let same_day = zone.forget_closed_periods(utc(datetime!(2026-12-03 23:59)));
+        let just_after = zone.forget_closed_periods(utc(datetime!(2026-12-04 00:01)));
+
+        // Assert
+        assert_eq!((same_day, just_after), (0, 0));
+        assert_eq!(zone.held(key(1)), usd(300));
+        assert_eq!(zone.stats().unsettled_requests, 1);
+    }
+
+    #[test]
+    fn a_hold_leaves_each_budget_as_that_budget_s_period_closes() {
+        // Arrange: one request under a daily and a weekly budget.
+        let zone = open_zone();
+        let now = Instant::now();
+        claimed(&zone, key(1), 1_000, now);
+        claimed(&zone, weekly(1), 1_000, now);
+        assert!(zone.admit_request("req-a", &[key(1), weekly(1)], usd(300)));
+
+        // Act: the day has closed, the week has not.
+        let forgotten = zone.forget_closed_periods(utc(datetime!(2026-12-04 01:00)));
+
+        // Assert: the daily budget no longer counts it; the weekly still does.
+        assert_eq!(forgotten, 0);
+        assert_eq!(zone.held(key(1)), Held::default());
+        assert_eq!(zone.held(weekly(1)), usd(300));
+        assert_eq!(zone.stats().unsettled_requests, 1);
+
+        // Act: a settlement arriving now settles what is left, once.
+        zone.settle_request("req-a");
+
+        // Assert
+        assert_eq!(zone.held(weekly(1)), Held::default());
+        assert_eq!(zone.held(key(1)), Held::default());
+        assert_eq!(zone.stats().unsettled_requests, 0);
+    }
+
+    #[test]
+    fn a_settlement_after_its_hold_was_forgotten_changes_nothing() {
+        // Arrange
+        let zone = open_zone();
+        claimed(&zone, key(1), 1_000, Instant::now());
+        assert!(zone.admit_request("req-a", &[key(1)], usd(300)));
+        zone.forget_closed_periods(utc(datetime!(2026-12-04 01:00)));
+
+        // Act
+        zone.settle_request("req-a");
+
+        // Assert
+        assert_eq!(zone.held(key(1)), Held::default());
+    }
+
+    #[test]
+    fn a_budget_whose_closed_holds_are_forgotten_can_be_swept() {
+        // Arrange
+        let zone = open_zone();
+        let now = Instant::now();
+        claimed(&zone, key(1), 1_000, now);
+        assert!(zone.admit_request("req-a", &[key(1)], usd(300)));
+        let later = now + INTERVAL;
+        assert!(zone.sweep(later, INTERVAL).is_empty(), "held: kept");
+
+        // Act
+        zone.forget_closed_periods(utc(datetime!(2026-12-04 01:00)));
+        let released = zone.sweep(later, INTERVAL);
+
+        // Assert
+        assert_eq!(released, vec![key(1)]);
     }
 
     #[test]

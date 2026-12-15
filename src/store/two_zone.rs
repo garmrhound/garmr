@@ -339,6 +339,13 @@ impl TwoZone {
     /// Releases the claims the sweep finds idle, until `deadline`; the
     /// rest are tried again on the next pass.
     async fn release_idle(&self, claims: &BudgetClaims, deadline: Instant) {
+        let forgotten = self.zone.forget_closed_periods(time::UtcDateTime::now());
+        if forgotten > 0 {
+            tracing::warn!(
+                requests = forgotten,
+                "forgot far-zone holds whose settlement never reached Postgres and whose budget periods have closed"
+            );
+        }
         for key in self.zone.sweep(Instant::now(), self.interval) {
             let deleted = if Instant::now() >= deadline {
                 false
