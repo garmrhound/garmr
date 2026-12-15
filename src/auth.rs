@@ -120,11 +120,25 @@ pub async fn authenticate(
 
 /// Marks credential headers sensitive so `Debug` output of the request
 /// (e.g. trace logging) redacts them. Repeats were already rejected.
-fn mark_credentials_sensitive(headers: &mut HeaderMap) {
+pub(crate) fn mark_credentials_sensitive(headers: &mut HeaderMap) {
     for name in [AUTHORIZATION, X_API_KEY] {
         if let Some(value) = headers.get_mut(name) {
             value.set_sensitive(true);
         }
+    }
+}
+
+/// Logs an unauthenticated rejection through the shared throttled logger so
+/// key-guessing against any gateway route (including `/mcp/{slug}`) leaves a
+/// trace without allowing unauthenticated callers to flood logs.
+pub(crate) fn log_unauthenticated_rejection(peer: Option<std::net::IpAddr>, error: &GatewayError) {
+    if let Some(suppressed) = REJECTION_LOG.allow() {
+        tracing::warn!(
+            peer = peer.map(|ip| ip.to_string()),
+            reason = %error,
+            suppressed_since_last = suppressed,
+            "rejected unauthenticated request"
+        );
     }
 }
 
@@ -176,16 +190,7 @@ async fn identify(
                 .extensions()
                 .get::<ConnectInfo<SocketAddr>>()
                 .map(|ConnectInfo(addr)| addr.ip());
-            // Throttled: unauthenticated callers must not be able to flood logs.
-            // Behind a load balancer `peer` is the balancer's address.
-            if let Some(suppressed) = REJECTION_LOG.allow() {
-                tracing::warn!(
-                    peer = peer.map(|ip| ip.to_string()),
-                    reason = %error,
-                    suppressed_since_last = suppressed,
-                    "rejected unauthenticated request"
-                );
-            }
+            log_unauthenticated_rejection(peer, &error);
             return error.into_response_as(shape);
         }
     };

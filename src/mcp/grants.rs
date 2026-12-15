@@ -393,8 +393,14 @@ pub trait ResourceMatcher {
     fn matches(&self, grant: &str, uri: &str) -> bool;
 
     /// Returns `true` if `template` can expand to a URI that `grant` would
-    /// allow (ADR 0009 section 3).
+    /// allow (used for `resources/templates/list`, ADR 0009 section 3).
     fn matches_template(&self, grant: &str, template: &str) -> bool;
+
+    /// Returns `true` if `grant` covers every possible expansion of `template`
+    /// (used for `completion/complete`, where completion values are returned
+    /// unfiltered and an exact or narrower grant must not escalate to a broader
+    /// template).
+    fn covers_template(&self, grant: &str, template: &str) -> bool;
 }
 
 /// What a `completion/complete` request is completing for.
@@ -657,6 +663,10 @@ impl ResourceMatcher for NeverMatchResources {
     fn matches_template(&self, _grant: &str, _template: &str) -> bool {
         false
     }
+
+    fn covers_template(&self, _grant: &str, _template: &str) -> bool {
+        false
+    }
 }
 
 fn active_levels_for_principal<'a>(
@@ -864,6 +874,23 @@ fn evaluate_resource_template(
     }
 }
 
+fn evaluate_resource_template_for_completion(
+    effective: &EffectiveResources<'_>,
+    template: &str,
+    matcher: &dyn ResourceMatcher,
+) -> Option<Vec<MatchedGrant>> {
+    if template.is_empty() || !matcher.is_admissible_template(template) {
+        return None;
+    }
+    match effective {
+        EffectiveResources::AllWildcard(matched) => Some(matched.clone()),
+        EffectiveResources::Concrete(grants) => grants
+            .iter()
+            .find(|(uri_or_prefix, _)| matcher.covers_template(uri_or_prefix, template))
+            .map(|(_, matched)| matched.clone()),
+    }
+}
+
 /// Checks whether at least one concrete target of `kind` is allowed by every
 /// active level in `levels`.
 fn find_effective_grant_for_kind(
@@ -970,7 +997,7 @@ fn decide_for<'a>(
             }
             CompletionTarget::ResourceTemplate(template) => {
                 let effective = effective_resources(&levels, matcher);
-                evaluate_resource_template(&effective, template, matcher)
+                evaluate_resource_template_for_completion(&effective, template, matcher)
             }
         },
         McpRequest::ServerDiscover { .. }

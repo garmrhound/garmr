@@ -333,6 +333,12 @@ mod mcp_grants_snapshot {
                 .map(|grant| grant.matches_template(template))
                 .unwrap_or(false)
         }
+
+        fn covers_template(&self, grant: &str, template: &str) -> bool {
+            ResourceGrant::parse(grant)
+                .map(|grant| grant.covers_template(template))
+                .unwrap_or(false)
+        }
     }
 
     #[sqlx::test]
