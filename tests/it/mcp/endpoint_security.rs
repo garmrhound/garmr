@@ -2144,10 +2144,10 @@ async fn endpoint_tool_metric_labels_bound_refused_and_wildcard_calls_to_other()
         .expect("build MCP servers"),
     );
     let metrics = Arc::new(Metrics::new(false));
-    let tool_labels = Arc::new(ToolLabels::from_servers(&mcp_servers).with_cache(Arc::clone(&cache)));
-    let metrics_sink =
-        MetricsSink::new(Arc::clone(&metrics), Arc::new(ModelLabels::default()))
-            .with_tool_labels(tool_labels);
+    let tool_labels =
+        Arc::new(ToolLabels::from_servers(&mcp_servers).with_cache(Arc::clone(&cache)));
+    let metrics_sink = MetricsSink::new(Arc::clone(&metrics), Arc::new(ModelLabels::default()))
+        .with_tool_labels(tool_labels);
     let outbox = Arc::new(Outbox::new(vec![Arc::new(metrics_sink)]));
     let providers = Arc::new(Providers::from_config(None, &[]).expect("empty providers"));
     let state = AppState::from_providers(
@@ -2221,7 +2221,10 @@ async fn endpoint_tool_metric_labels_bound_refused_and_wildcard_calls_to_other()
             "garmr_tool_calls_total{{server=\"files\",status=\"200\",team=\"{team}\",tool=\"other\"}} 1\n"
         ),
     ] {
-        assert!(scrape.contains(&expected), "missing {expected:?} in\n{scrape}");
+        assert!(
+            scrape.contains(&expected),
+            "missing {expected:?} in\n{scrape}"
+        );
     }
     assert!(!scrape.contains("ungranted_probe"), "{scrape}");
     assert!(!scrape.contains("wildcard_only_tool"), "{scrape}");
