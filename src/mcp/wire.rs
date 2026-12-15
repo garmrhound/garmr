@@ -815,6 +815,10 @@ impl<'de> Deserialize<'de> for MaybeString {
     }
 }
 
+/// Maximum byte length accepted for a string JSON-RPC `id`. Larger strings
+/// are refused so an error response never echoes a multi-megabyte `id`.
+pub const MAX_JSONRPC_ID_BYTES: usize = 256;
+
 enum MaybeId {
     Valid(JsonRpcId),
     Invalid,
@@ -831,10 +835,16 @@ impl<'de> Deserialize<'de> for MaybeId {
             }
 
             fn visit_str<E>(self, v: &str) -> Result<Self::Value, E> {
+                if v.len() > MAX_JSONRPC_ID_BYTES {
+                    return Ok(MaybeId::Invalid);
+                }
                 Ok(MaybeId::Valid(JsonRpcId::String(v.to_owned())))
             }
 
             fn visit_string<E>(self, v: String) -> Result<Self::Value, E> {
+                if v.len() > MAX_JSONRPC_ID_BYTES {
+                    return Ok(MaybeId::Invalid);
+                }
                 Ok(MaybeId::Valid(JsonRpcId::String(v)))
             }
 
@@ -874,6 +884,60 @@ impl<'de> Deserialize<'de> for MaybeId {
         }
         deserializer.deserialize_any(MaybeIdVisitor)
     }
+}
+
+/// Best-effort streaming extraction of the top-level JSON-RPC `id` for error
+/// responses when [`parse_request`] rejected the request.
+///
+/// Uses a streaming visitor that skips every other field via [`IgnoredAny`]
+/// (never building a `serde_json::Value` DOM), bounds string `id` length to
+/// [`MAX_JSONRPC_ID_BYTES`], and returns `None` if `"id"` is absent, invalid,
+/// or appears more than once.
+#[must_use]
+pub fn extract_jsonrpc_id(body: &[u8]) -> Option<JsonRpcId> {
+    struct IdOnly(Option<JsonRpcId>);
+
+    impl<'de> Deserialize<'de> for IdOnly {
+        fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+            struct IdOnlyVisitor;
+            impl<'de> Visitor<'de> for IdOnlyVisitor {
+                type Value = IdOnly;
+
+                fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                    f.write_str("a JSON object")
+                }
+
+                fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+                    let mut found: Option<MaybeId> = None;
+                    let mut duplicate = false;
+                    while let Some(key) = map.next_key::<String>()? {
+                        if key == "id" {
+                            if found.is_some() {
+                                duplicate = true;
+                                let _ = map.next_value::<IgnoredAny>()?;
+                            } else {
+                                found = Some(map.next_value::<MaybeId>()?);
+                            }
+                        } else {
+                            let _ = map.next_value::<IgnoredAny>()?;
+                        }
+                    }
+                    if duplicate {
+                        return Ok(IdOnly(None));
+                    }
+                    match found {
+                        Some(MaybeId::Valid(id)) => Ok(IdOnly(Some(id))),
+                        _ => Ok(IdOnly(None)),
+                    }
+                }
+            }
+            deserializer.deserialize_map(IdOnlyVisitor)
+        }
+    }
+
+    serde_json::from_slice::<IdOnly>(body)
+        .ok()
+        .and_then(|parsed| parsed.0)
 }
 
 impl<'de> Deserialize<'de> for ParsedBody {

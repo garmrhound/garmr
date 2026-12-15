@@ -138,7 +138,17 @@ async fn run() -> anyhow::Result<()> {
             .and_then(|providers| providers.with_aliases(&config.aliases))
             .context("failed to set up the providers")?,
     );
-    log_providers(&providers);
+    #[cfg(feature = "mcp")]
+    let mcp_servers = Arc::new(
+        McpServers::from_config(&config.mcp_servers).context("failed to set up the MCP servers")?,
+    );
+    #[cfg(feature = "mcp")]
+    let has_mcp_servers = !mcp_servers.is_empty();
+    #[cfg(not(feature = "mcp"))]
+    let has_mcp_servers = false;
+    log_providers(&providers, has_mcp_servers);
+    #[cfg(feature = "mcp")]
+    log_mcp_servers(&mcp_servers);
     log_prices(&providers);
     if let Some(warning) = garmr::accept::open_files_warning(
         cli::check::open_files_at_caps(&config),
@@ -146,10 +156,6 @@ async fn run() -> anyhow::Result<()> {
     ) {
         tracing::warn!("{warning}");
     }
-    #[cfg(feature = "mcp")]
-    let mcp_servers = Arc::new(
-        McpServers::from_config(&config.mcp_servers).context("failed to set up the MCP servers")?,
-    );
     match &config.store {
         StoreConfig::Durable(database) => {
             run_durable(
@@ -326,7 +332,7 @@ async fn run_durable(
         Some((sink, writer)) => (Some(Arc::new(sink) as Arc<dyn Consumer>), Some(writer)),
         None => (None, None),
     };
-    let sink = outbox(
+    let outbox = outbox(
         Arc::new(sink),
         metrics.as_ref(),
         &providers,
@@ -355,9 +361,18 @@ async fn run_durable(
         let state = state.with_mcp_servers(Arc::clone(&mcp_servers));
         build_admin_app(state)
     });
-    let state = AppState::from_providers(cache, providers, budget)
-        .with_usage_sink(sink as Arc<dyn UsageSink>)
-        .with_budget_reads(garmr::my_budget::budget_reads_for(database.max_connections));
+    let state = AppState::from_providers(
+        Arc::clone(&cache) as Arc<dyn garmr::identity::KeyStore>,
+        providers,
+        budget,
+    )
+    .with_usage_sink(Arc::clone(&outbox) as Arc<dyn UsageSink>)
+    .with_budget_reads(garmr::my_budget::budget_reads_for(database.max_connections));
+    #[cfg(feature = "mcp")]
+    let state = state
+        .with_mcp_servers(mcp_servers)
+        .with_mcp_grants(cache)
+        .with_mcp_outbox(outbox);
     let state = match metrics {
         Some(metrics) => state.with_metrics(metrics),
         None => state,
@@ -463,7 +478,7 @@ async fn run_ephemeral(
         callouts: garmr::config::extensions::describe(&config.extensions),
     };
 
-    let sink = outbox(
+    let outbox = outbox(
         Arc::new(sink),
         metrics.as_ref(),
         &providers,
@@ -481,9 +496,18 @@ async fn run_ephemeral(
         StoreMode::Ephemeral,
         None,
     );
-    let state = AppState::from_providers(cache, providers, Arc::new(budget))
-        .with_usage_sink(sink as Arc<dyn UsageSink>)
-        .with_store_mode(StoreMode::Ephemeral);
+    let state = AppState::from_providers(
+        Arc::clone(&cache) as Arc<dyn garmr::identity::KeyStore>,
+        providers,
+        Arc::new(budget),
+    )
+    .with_usage_sink(Arc::clone(&outbox) as Arc<dyn UsageSink>)
+    .with_store_mode(StoreMode::Ephemeral);
+    #[cfg(feature = "mcp")]
+    let state = state
+        .with_mcp_servers(mcp_servers)
+        .with_mcp_grants(cache)
+        .with_mcp_outbox(outbox);
     let state = match metrics {
         Some(metrics) => state.with_metrics(metrics),
         None => state,
@@ -707,12 +731,19 @@ fn metrics_app(
 
 /// One line per provider (never its URL, which may hold credentials), and a
 /// warning for any that sends in the clear beyond loopback.
-fn log_providers(providers: &Providers) {
+fn log_providers(providers: &Providers, has_mcp_servers: bool) {
     if providers.iter().next().is_none() {
-        tracing::warn!(
-            "no provider is configured: every request will be refused (404). Set \
-             ANTHROPIC_API_KEY or OPENAI_API_KEY, or add [[providers]] to the config"
-        );
+        if has_mcp_servers {
+            tracing::warn!(
+                "no LLM provider is configured: /v1/* requests will be refused (404). Set \
+                 ANTHROPIC_API_KEY or OPENAI_API_KEY, or add [[providers]] to the config"
+            );
+        } else {
+            tracing::warn!(
+                "no provider is configured: every request will be refused (404). Set \
+                 ANTHROPIC_API_KEY or OPENAI_API_KEY, or add [[providers]] to the config"
+            );
+        }
     } else if providers.anthropic().is_none() {
         tracing::warn!(
             "no anthropic provider is configured (no ANTHROPIC_API_KEY or `anthropic` \
@@ -753,6 +784,21 @@ fn log_providers(providers: &Providers) {
             tracing::warn!(
                 provider = provider.slug(),
                 "base_url uses plain http to a non-local host (allow_cleartext): prompts and any key are sent unencrypted"
+            );
+        }
+    }
+}
+
+/// One line per declared MCP server (never its URL or credential), and a
+/// warning for any that sends in the clear beyond loopback.
+#[cfg(feature = "mcp")]
+fn log_mcp_servers(servers: &McpServers) {
+    for server in servers.iter() {
+        tracing::info!(server = server.slug(), "MCP server ready");
+        if server.is_cleartext_remote() {
+            tracing::warn!(
+                server = server.slug(),
+                "MCP server base_url uses plain http to a non-local host (allow_cleartext): requests and any credential are sent unencrypted"
             );
         }
     }
