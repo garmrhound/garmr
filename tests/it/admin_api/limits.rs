@@ -114,3 +114,66 @@ async fn a_request_whose_body_never_finishes_gets_503_after_the_timeout() {
         "answered after {waited:?}, not the {ADMIN_REQUEST_TIMEOUT:?} timeout"
     );
 }
+
+#[tokio::test]
+async fn a_request_that_cannot_log_in_never_takes_an_in_flight_slot() {
+    // Arrange: every slot held by an authenticated request whose body never
+    // finishes. The bootstrap token is checked without the database, so a
+    // pool that never connects is enough.
+    let pool = PgPool::connect_lazy("postgres://garmr@127.0.0.1:1/never").expect("lazy pool");
+    let app = admin(&pool);
+    let stalled = || {
+        let body = futures_util::stream::pending::<Result<Bytes, Infallible>>();
+        Request::post("/admin/v1/orgs")
+            .header("authorization", format!("Bearer {TOKEN}"))
+            .header("content-type", "application/json")
+            .body(Body::from_stream(body))
+            .unwrap()
+    };
+    let held: Vec<_> = (0..MAX_CONCURRENT_ADMIN_REQUESTS)
+        .map(|_| tokio::spawn(app.clone().oneshot(stalled())))
+        .collect();
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(held.iter().all(|request| !request.is_finished()));
+    let send = |path: &str, authorization: Option<&str>| {
+        let mut request = Request::get(path);
+        if let Some(value) = authorization {
+            request = request.header("authorization", value);
+        }
+        let request = request.body(Body::empty()).unwrap();
+        let app = app.clone();
+        async move {
+            let response = app.oneshot(request).await.unwrap();
+            let status = response.status();
+            let bytes = response.into_body().collect().await.unwrap().to_bytes();
+            let body: Value = serde_json::from_slice(&bytes).expect("json");
+            (
+                status,
+                body["error"]["type"].as_str().unwrap_or("").to_owned(),
+            )
+        }
+    };
+    let key_shaped = format!("Bearer sk-garmr-admin-{}", "0".repeat(64));
+
+    // Act
+    let no_token = send("/admin/v1/orgs", None).await;
+    let not_a_bearer = send("/admin/v1/orgs", Some("Basic dXNlcjpwYXNz")).await;
+    let wrong_shape = send("/admin/v1/orgs", Some("Bearer sk-garmr-0123")).await;
+    let no_route = send("/admin/v1/nowhere", None).await;
+    let needs_a_lookup = send("/admin/v1/orgs", Some(&key_shaped)).await;
+
+    // Assert: refused at once, as without the load; only a token that needs
+    // the database to check still waits for a slot.
+    let unauthorized = (StatusCode::UNAUTHORIZED, "authentication_error".to_owned());
+    assert_eq!(no_token, unauthorized);
+    assert_eq!(not_a_bearer, unauthorized);
+    assert_eq!(wrong_shape, unauthorized);
+    assert_eq!(no_route, (StatusCode::NOT_FOUND, "not_found".to_owned()));
+    assert_eq!(
+        needs_a_lookup,
+        (StatusCode::SERVICE_UNAVAILABLE, "busy".to_owned())
+    );
+    for request in held {
+        request.abort();
+    }
+}

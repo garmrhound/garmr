@@ -54,6 +54,7 @@ use super::{
     PgStore,
     backlog::{Backlog, Slot},
     check::{Charge, Check, Judged},
+    claims::HeldOn,
     counters::{CounterKey, Counters, Spent, SpentBy},
     far_zone::FarZone,
     ledger::Pending,
@@ -489,6 +490,17 @@ impl Outage {
         self.lock().mirror.extend(spent);
     }
 
+    /// Puts the store in `Recovering`, as a buffered write would, without
+    /// a writer to replay it (tests only, the `failpoints` feature).
+    #[cfg(feature = "failpoints")]
+    #[doc(hidden)]
+    pub fn recovering_for_test(&self) {
+        let mut inner = self.lock();
+        inner.health = Health::Recovering;
+        inner.spoil_resync_read();
+        inner.down_since.get_or_insert_with(Instant::now);
+    }
+
     /// One in-memory counter's spend, as (micro-dollars, tokens): what
     /// admission judges by during an outage. Tests only, so the settlement
     /// guarantee's tests can check memory as well as Postgres.
@@ -821,10 +833,8 @@ impl Outage {
         })
     }
 
-    /// Admits a request from memory: if the buffer has room for its writes
-    /// (a strict `hold` and the later settlement), judges it against the
-    /// in-memory counters and holds `charge` there. Returns whether an
-    /// `alert` limit was passed and what is left once `charge` is held.
+    /// [`Self::admit_beside`] with nothing held elsewhere.
+    #[cfg(test)]
     pub(super) fn admit(
         &self,
         check: &Check,
@@ -832,13 +842,12 @@ impl Outage {
         charge: Charge,
         hold: Option<OutageHold>,
     ) -> Result<Judged, AdmitError> {
-        self.admit_from_memory(check, enforcement, charge, hold, Counted::No)
+        self.admit_beside(check, enforcement, charge, hold, Counted::No, &[])
     }
 
-    /// As [`Self::admit`], for a request whose `charge` the in-memory
-    /// counters already count: a reservation whose commit outcome is
-    /// unknown, so Postgres may hold it. Judged as if not yet held and
-    /// counted once; refused, it stays counted.
+    /// [`Self::admit_beside`] with nothing held elsewhere, for a request
+    /// already counted.
+    #[cfg(test)]
     pub(super) fn admit_counted(
         &self,
         check: &Check,
@@ -846,16 +855,28 @@ impl Outage {
         charge: Charge,
         hold: Option<OutageHold>,
     ) -> Result<Judged, AdmitError> {
-        self.admit_from_memory(check, enforcement, charge, hold, Counted::Yes)
+        self.admit_beside(check, enforcement, charge, hold, Counted::Yes, &[])
     }
 
-    fn admit_from_memory(
+    /// Admits a request from memory: if the buffer has room for its writes
+    /// (a strict `hold` and the later settlement), judges it against the
+    /// in-memory counters plus `held_elsewhere` (this gateway's unsettled
+    /// far-zone holds, which no counter has yet) and holds `charge` in the
+    /// counters. Returns whether an `alert` limit was passed and what is
+    /// left once `charge` is held.
+    ///
+    /// With [`Counted::Yes`], the request's `charge` is already in the
+    /// counters: a reservation whose commit outcome is unknown, so Postgres
+    /// may hold it. It is judged as if not yet held and counted once;
+    /// refused, it stays counted.
+    pub(super) fn admit_beside(
         &self,
         check: &Check,
         enforcement: Enforcement,
         charge: Charge,
         hold: Option<OutageHold>,
         counted: Counted,
+        held_elsewhere: &[HeldOn],
     ) -> Result<Judged, AdmitError> {
         let mut inner = self.lock();
         let slots = 1 + usize::from(hold.is_some());
@@ -878,7 +899,8 @@ impl Outage {
         let spent = match counted {
             Counted::Yes => spent.without(micros, tokens),
             Counted::No => spent,
-        };
+        }
+        .with_held(held_elsewhere.iter().copied());
         let judged = check.assess(enforcement, charge, &spent)?;
         let over_limit = judged.over_limit;
         if counted == Counted::No {
@@ -1218,6 +1240,40 @@ mod tests {
         assert!(matches!(third, Err(AdmitError::Exhausted { .. })));
         assert_eq!(daily_spent(&outage), 800_000);
         assert_eq!(outage.buffered(), 2, "one hold per admitted request");
+    }
+
+    #[test]
+    fn holds_kept_elsewhere_count_beside_memory_s_counters_and_are_not_added_to_them() {
+        // Arrange: $1 a day; this gateway holds $0.50 in its far zone,
+        // which no counter has.
+        let outage = Outage::new(16);
+        outage.mark_down(&"down");
+        let elsewhere = [(
+            (alice().membership_id, Period::Daily),
+            crate::store::Held {
+                micros: 500_000,
+                tokens: 0,
+            },
+        )];
+        let admit = || {
+            outage.admit_beside(
+                &check(1),
+                Enforcement::Strict,
+                charge(400_000),
+                Some(hold(ticket(400_000, true))),
+                Counted::No,
+                &elsewhere,
+            )
+        };
+
+        // Act
+        let first = admit();
+        let second = admit();
+
+        // Assert: $0.50 + $0.40 fits; another $0.40 doesn't.
+        assert_eq!(first.map(|judged| judged.over_limit), Ok(false));
+        assert!(matches!(second, Err(AdmitError::Exhausted { .. })));
+        assert_eq!(daily_spent(&outage), 400_000, "only memory's own hold");
     }
 
     #[test]

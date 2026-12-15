@@ -6,5 +6,6 @@
 mod endpoint_security;
 pub(crate) mod fixtures;
 mod scenarios;
+mod startup;
 mod upstream;
 mod wire_uri_fixtures;

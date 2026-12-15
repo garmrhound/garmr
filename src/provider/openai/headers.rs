@@ -34,11 +34,6 @@ const RETURNED_RESPONSE_HEADERS: [HeaderName; 5] = [
     HeaderName::from_static("x-should-retry"),
 ];
 const RATE_LIMIT_HEADER_PREFIX: &str = "x-ratelimit-";
-/// At most this many `x-ratelimit-*` headers come back (OpenAI sends six);
-/// any more are dropped.
-const MAX_RATE_LIMIT_HEADERS: usize = 16;
-/// Longest `x-ratelimit-*` value returned; a longer one is dropped.
-const MAX_RATE_LIMIT_VALUE_BYTES: usize = 256;
 
 /// The provider's `x-request-id`, to store with the record: a short
 /// `[A-Za-z0-9_-]` value, else `invalid`.
@@ -71,31 +66,17 @@ pub fn upstream_request_headers(
 /// upstream can't bloat the response through them).
 #[must_use]
 pub fn client_response_headers(upstream_headers: &HeaderMap) -> HeaderMap {
-    let allowed = shared::allowlisted(
+    shared::allowlisted_capped(
         upstream_headers,
         &RETURNED_RESPONSE_HEADERS,
         RATE_LIMIT_HEADER_PREFIX,
-    );
-    let mut rate_limits = 0;
-    allowed
-        .iter()
-        .filter(|(name, value)| {
-            if !name.as_str().starts_with(RATE_LIMIT_HEADER_PREFIX) {
-                return true;
-            }
-            if value.len() > MAX_RATE_LIMIT_VALUE_BYTES {
-                return false;
-            }
-            rate_limits += 1;
-            rate_limits <= MAX_RATE_LIMIT_HEADERS
-        })
-        .map(|(name, value)| (name.clone(), value.clone()))
-        .collect()
+    )
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::provider::headers::{MAX_RATE_LIMIT_HEADERS, MAX_RATE_LIMIT_VALUE_BYTES};
 
     fn with(pairs: &[(&'static str, &'static str)]) -> HeaderMap {
         pairs

@@ -43,10 +43,7 @@ use garmr::{
     store_mode::StoreMode,
 };
 #[cfg(feature = "mcp")]
-use garmr::{
-    mcp::{McpServer, McpServers},
-    metrics::ToolLabels,
-};
+use garmr::{mcp::McpServers, metrics::ToolLabels};
 use time::UtcDateTime;
 use tokio::{net::TcpListener, sync::watch};
 use tracing_subscriber::{EnvFilter, fmt};
@@ -341,6 +338,8 @@ async fn run_durable(
         &providers,
         #[cfg(feature = "mcp")]
         &mcp_servers,
+        #[cfg(feature = "mcp")]
+        &cache,
         decision_sink,
     );
     let metrics_app = metrics_app(
@@ -485,6 +484,8 @@ async fn run_ephemeral(
         &providers,
         #[cfg(feature = "mcp")]
         &mcp_servers,
+        #[cfg(feature = "mcp")]
+        &cache,
         None,
     );
     let metrics_app = metrics_app(
@@ -680,6 +681,7 @@ fn outbox(
     metrics: Option<&Arc<Metrics>>,
     providers: &Providers,
     #[cfg(feature = "mcp")] mcp_servers: &McpServers,
+    #[cfg(feature = "mcp")] cache: &Arc<ControlCache>,
     decisions: Option<Arc<dyn Consumer>>,
 ) -> Arc<Outbox> {
     let metrics = metrics.map(|metrics| {
@@ -688,9 +690,9 @@ fn outbox(
             Arc::new(ModelLabels::from_providers(providers)),
         );
         #[cfg(feature = "mcp")]
-        let sink = sink.with_tool_labels(Arc::new(ToolLabels::new(
-            mcp_servers.iter().map(McpServer::slug),
-        )));
+        let sink = sink.with_tool_labels(Arc::new(
+            ToolLabels::from_servers(mcp_servers).with_cache(Arc::clone(cache)),
+        ));
         Arc::new(sink) as Arc<dyn Consumer>
     });
     let outbox = Outbox::gateway(metrics, money);
@@ -1013,5 +1015,150 @@ async fn shutdown_signal() {
     tokio::select! {
         () = ctrl_c => {}
         () = terminate => {}
+    }
+}
+
+#[cfg(all(test, feature = "mcp"))]
+mod tests {
+    use std::time::Duration;
+
+    use axum::{
+        body::Body,
+        http::{Request, StatusCode},
+    };
+    use garmr::{
+        config::ALLOW_EPHEMERAL_ENV,
+        control::{GrantPrincipal, McpGrants},
+        identity::Identity,
+        mcp::grants::{McpTarget, Target},
+        record::{
+            UsageRecord,
+            outbox::{Completed, Consumer},
+        },
+    };
+    use http_body_util::BodyExt;
+    use tower::ServiceExt;
+    use uuid::Uuid;
+
+    use super::*;
+
+    struct Discard;
+
+    impl Consumer for Discard {
+        fn name(&self) -> &'static str {
+            "discard"
+        }
+
+        fn consume(&self, _event: &Completed) {}
+    }
+
+    #[tokio::test]
+    async fn startup_outbox_wires_tool_labels_for_configured_mcp_servers_onto_metrics() {
+        // Arrange: parse a real config with [[mcp_servers]] and [metrics],
+        // build McpServers and the real startup outbox + metrics_app.
+        let config = Config::parse(
+            r#"
+[metrics]
+
+[[mcp_servers]]
+slug = "search"
+base_url = "https://search.internal/mcp"
+"#,
+            |name| (name == ALLOW_EPHEMERAL_ENV).then(|| "1".to_owned()),
+        )
+        .expect("valid config");
+        let providers =
+            Providers::from_config(config.upstream.as_ref(), &config.providers).expect("providers");
+        let mcp_servers = McpServers::from_config(&config.mcp_servers).expect("mcp servers");
+        let org_id = Uuid::from_u128(1);
+        let team_id = Uuid::from_u128(2);
+        let developer_id = Uuid::from_u128(3);
+        let key_id = Uuid::from_u128(4);
+        let identity = Arc::new(Identity {
+            org_id,
+            org: "acme".into(),
+            team_id,
+            team: "payments".into(),
+            developer_id,
+            developer: "alice".into(),
+            membership_id: Uuid::from_u128(5),
+            key_id,
+            key_label: "dev".into(),
+        });
+        let mut grants = McpGrants::new();
+        grants.push(
+            GrantPrincipal::Org { org_id },
+            Some("g1".into()),
+            Target::Mcp(McpTarget::tool("search", "web")),
+        );
+        let cache = Arc::new(ControlCache::new(
+            ControlSnapshot::default().with_mcp_grants(grants),
+        ));
+        let metrics = Arc::new(Metrics::new(false));
+        let sink = outbox(
+            Arc::new(Discard),
+            Some(&metrics),
+            &providers,
+            &mcp_servers,
+            &cache,
+            None,
+        );
+        let app = metrics_app(
+            &config,
+            Some(&metrics),
+            None,
+            &cache,
+            StoreMode::Ephemeral,
+            None,
+        )
+        .expect("metrics router");
+
+        // Act: deliver a forwarded tool call and scrape /metrics through the
+        // real startup metrics router.
+        sink.deliver(&Completed::tool_call(UsageRecord {
+            request_id: "req_mcp_1".into(),
+            identity,
+            provider: Some("search".into()),
+            model: Some("web".into()),
+            alias: None,
+            response_model: None,
+            status: Some(StatusCode::OK),
+            upstream_status: Some(StatusCode::OK),
+            stream: false,
+            usage: None,
+            outcome: None,
+            body_end: None,
+            usage_uncertain: false,
+            latency: Duration::from_millis(12),
+            admission: None,
+            upstream_request_id: None,
+            decisions: Vec::new(),
+        }));
+        let response = app
+            .oneshot(
+                Request::builder()
+                    .uri("/metrics")
+                    .body(Body::empty())
+                    .expect("request"),
+            )
+            .await
+            .expect("response");
+        let status = response.status();
+        let bytes = response
+            .into_body()
+            .collect()
+            .await
+            .expect("body")
+            .to_bytes();
+        let text = String::from_utf8_lossy(&bytes);
+
+        // Assert
+        assert_eq!(status, StatusCode::OK, "{text}");
+        assert!(
+            text.contains(
+                "garmr_tool_calls_total{server=\"search\",status=\"200\",team=\"payments\",tool=\"web\"} 1\n"
+            ),
+            "{text}"
+        );
     }
 }

@@ -49,7 +49,7 @@ use crate::{
     provider::{
         Candidate, Provider, Routed, WireFormat,
         anthropic::headers::ANTHROPIC_BETA,
-        openai::{ChatFacts, ChatRewrite},
+        openai::{ChatFacts, ChatRewrite, rewrite},
     },
     record::{UsageRecord, UsageRecorder, UsageSink},
     request_id::RequestId,
@@ -160,8 +160,9 @@ impl<'a> Kernel<'a> {
         let (alternates, later) = self.alternates(to, &facts);
         // The rewrites are only decided: a provider one can't be made for
         // refuses here, as the real request would be refused.
-        let (recorder, _rewrite, _later) =
-            self.prepare(recorder, &facts, to, &alternates, later)?;
+        let (recorder, _rewrite, _later) = self
+            .prepare(recorder, &facts, to, &alternates, later, &body)
+            .await?;
         let request = AdmitRequest {
             request_id: &self.request_id,
             identity: &self.identity,
@@ -224,7 +225,9 @@ impl<'a> Kernel<'a> {
         let routed = to.routed;
         let aliased = to.aliased.is_some();
         let (alternates, later) = self.alternates(to, &facts);
-        let (recorder, rewrite, later) = self.prepare(recorder, &facts, to, &alternates, later)?;
+        let (recorder, rewrite, later) = self
+            .prepare(recorder, &facts, to, &alternates, later, &body)
+            .await?;
         let exchange = self.exchange(routed.provider);
         let (recorder, view) = exchange
             .admit(recorder, facts, alternates, body.len(), routed.forwarded)
@@ -507,14 +510,18 @@ impl<'a> Kernel<'a> {
     /// nothing. Messages bodies go as sent. It completes the route phase,
     /// so the route's one decision record is written here: routed (or
     /// forwarded, or aliased) once every rewrite is known to be possible,
-    /// refused if one isn't.
-    fn prepare(
+    /// refused if one isn't. When any rewrite will change the body, the
+    /// body is parsed here as the rewrite will parse it
+    /// ([`rewrite::check_body`]), so a body only the rewrite can refuse is
+    /// refused before admission holds or writes anything.
+    async fn prepare(
         &self,
         recorder: UsageRecorder,
         facts: &AdmitFacts,
         to: ChatRoute<'_>,
         alternates: &[Alternate],
         later: Vec<Candidate<'a>>,
+        body: &Bytes,
     ) -> Step<(UsageRecorder, Option<ChatRewrite>, Vec<Target<'a>>)> {
         let ChatRoute { routed, aliased } = to;
         let provider = routed.provider;
@@ -558,6 +565,25 @@ impl<'a> Kernel<'a> {
                         chat::rewrite_failure(error, target.provider),
                     ));
                 }
+            }
+        }
+        let changes = |rewrite: &Option<ChatRewrite>| {
+            rewrite.as_ref().is_some_and(|rewrite| !rewrite.is_noop())
+        };
+        if changes(&rewrite) || targets.iter().any(|target| changes(&target.rewrite)) {
+            let sent = body.clone();
+            let checked = self
+                .state
+                .large_bodies
+                .run(body.len(), move || rewrite::check_body(&sent))
+                .await;
+            let error = match checked {
+                Ok(Ok(())) => None,
+                Ok(Err(error)) => Some(chat::rewrite_failure(error, provider)),
+                Err(error) => Some(error),
+            };
+            if let Some(error) = error {
+                return Err(ended(Phase::Route, Some(provider.slug()), recorder, error));
             }
         }
         let outcome = if routed.forwarded {
