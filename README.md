@@ -489,20 +489,20 @@ Re-prioritised 2026-11-15 after persona reviews; the full table is in the PRD.
 3. Developer visibility: remaining budget in headers and an endpoint, metrics *(done)*
 4. A second provider: OpenAI-compatible upstreams (OpenAI, vLLM and Ollama) *(done)*
 4b. First run and developer experience: an ephemeral mode with no database, a container contract (`$PORT`, readiness, SIGTERM), releases, `garmr init`, `garmr check`, `GET /v1/models`, stable refusal codes, and a rewritten README *(done)*
-5. Modular architecture: a request kernel, policies (budgets and rate limits per key) and callouts for your own code
-6. Identity and attribution: IdP token validation, verified end users (JWT), per-group model allowlists, cost centres and read-only admin keys
-7. Production hardening: TLS and mTLS, egress proxies, multi-instance with leases, a Helm chart
-8. Provider reach: Amazon Bedrock, Google Vertex AI, Azure OpenAI and cross-format translation
+5. Modular architecture: a request kernel with admission from memory, pre-flight cost and model aliases with fallback (5a); policies: rate limits per key, member and team, budgets per key, and budgets per end user from a trusted key (5b); and callouts for your own code (5c)
+6. Identity and attribution: IdP token validation, verified end users (JWT), rate limits per end user, agent principals, a durable refusal record, per-group model allowlists, cost centres and read-only admin keys (6a); single sign-on for people and roles (6b) is not planned in this project ([ADR 0008](docs/adr/0008-what-stays-open.md))
+7. Production hardening: TLS and mTLS, egress proxies, separate Postgres roles, tested multi-instance (several gateways on one Postgres; leases only if near-cap contention is measured, [ADR 0007](docs/adr/0007-admission-from-memory.md)), a safe multi-instance default for `on_store_unavailable`, secret rotation without a restart, a backup, restore and upgrade guide, and a Helm chart; its listener part, Garmr's own accept loop, was pulled forward
+8. Provider reach: Amazon Bedrock, Google Vertex AI, the OpenAI Responses API, Azure OpenAI and cross-format translation
 9. Audit logging and OpenTelemetry export
 10. Guardrails: a guardrail slot with callouts to services such as Presidio, with a worked PII-redaction example
 11. Declarative control plane: `garmr apply` from files, with diffs and dry runs
-12. Routing strategies, fallback and a cheaper-model action
+12. Routing strategies: static, weighted, health-aware, cost-aware and budget-aware (a cheaper priced alias near a budget limit), fallback before the first byte, combinations of them and your own
 13. Provider reconciliation and chargeback export
 14. *(not planned in this project: an admin UI; see [ADR 0008](docs/adr/0008-what-stays-open.md))*
 15. Deployment and scale-out: optional separate gateway and admin images, multi-region and data-residency guidance
 16. Back-pricing forwarded usage recorded at $0 (`unpriced`) once its model has a price
 17. MCP gateway
-18. *(dropped: an extension SDK for Rust; callouts (milestone 5) are how you add your own code)*
+18. *(dropped on 2026-12-14: an extension SDK for Rust; callouts (milestone 5) are how you add your own code)*
 
 Parked: semantic caching, prompt management, ID-JAG, A2A proxying, and the CLI beyond `init`, `check`, `version` and `callout test`.
 
