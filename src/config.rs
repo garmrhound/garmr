@@ -725,11 +725,7 @@ fn validate_admin(
         ));
     }
     let token = secret(env, ADMIN_TOKEN_ENV)?;
-    if token.expose().len() < MIN_ADMIN_TOKEN_BYTES {
-        return Err(ConfigError::Invalid(format!(
-            "{ADMIN_TOKEN_ENV} must be at least {MIN_ADMIN_TOKEN_BYTES} bytes"
-        )));
-    }
+    validate_bearer_token(ADMIN_TOKEN_ENV, &token, MIN_ADMIN_TOKEN_BYTES)?;
     Ok(AdminConfig { listen_addr, token })
 }
 
@@ -770,13 +766,8 @@ fn validate_metrics(
              metrics.allow_unauthenticated = true for a private network"
         )));
     }
-    if token
-        .as_ref()
-        .is_some_and(|token| token.expose().len() < MIN_METRICS_TOKEN_BYTES)
-    {
-        return Err(ConfigError::Invalid(format!(
-            "{METRICS_TOKEN_ENV} must be at least {MIN_METRICS_TOKEN_BYTES} bytes"
-        )));
+    if let Some(token) = &token {
+        validate_bearer_token(METRICS_TOKEN_ENV, token, MIN_METRICS_TOKEN_BYTES)?;
     }
     Ok(MetricsConfig {
         listen_addr,
@@ -786,6 +777,26 @@ fn validate_metrics(
             .unwrap_or(false),
         token,
     })
+}
+
+/// Validates a bearer token carried in an `Authorization: Bearer …` header:
+/// at least `min_bytes` long and printable ASCII only (no control bytes,
+/// line breaks, or non-ASCII characters), matching what
+/// `http::HeaderValue::to_str` accepts after `Bearer `.
+fn validate_bearer_token(var: &str, token: &Secret, min_bytes: usize) -> Result<(), ConfigError> {
+    let raw = token.expose();
+    if raw.len() < min_bytes {
+        return Err(ConfigError::Invalid(format!(
+            "{var} must be at least {min_bytes} bytes"
+        )));
+    }
+    if !raw.bytes().all(|b| matches!(b, 0x20..=0x7E)) {
+        return Err(ConfigError::Invalid(format!(
+            "{var} must contain only printable ASCII characters (no control bytes, line breaks, \
+             or non-ASCII characters)"
+        )));
+    }
+    Ok(())
 }
 
 /// The secret in `name` or the file `<name>_FILE` names, if either is set,
