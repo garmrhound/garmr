@@ -12,7 +12,7 @@ mod headers;
 pub(crate) mod json;
 pub mod openai;
 mod registry;
-mod sse;
+pub(crate) mod sse;
 mod upstream;
 
 use serde::Deserialize;

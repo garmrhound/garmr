@@ -44,9 +44,9 @@ mod views;
 use std::{sync::Arc, time::Duration};
 
 use axum::{
-    Router,
+    Json, Router,
     extract::{DefaultBodyLimit, Request, State},
-    http::Method,
+    http::{Method, StatusCode},
     middleware::{Next, from_fn, from_fn_with_state},
     response::{IntoResponse, Response},
     routing::{MethodRouter, delete, get, patch, post},
@@ -64,6 +64,7 @@ use crate::{
     alias::{MEMBER_PATH, ORG_MEMBERS_PATH, Rename},
     config::Secret,
     control::ControlCache,
+    framing,
     pricing::Catalogs,
     request_id::{RequestId, assign_request_id},
 };
@@ -337,29 +338,57 @@ pub fn build_admin_app(state: AdminState) -> Router {
             router.route(path, alias_route(handler, rename))
         })
         .method_not_allowed_fallback(|| async { ApiError::method_not_allowed() })
-        // Only matched routes need the token, so an unknown path is a 404.
+        // A declared body over 64 KiB is refused from its headers before the
+        // handler reads any body bytes.
+        .route_layer(from_fn(check_body_length))
+        // Only matched routes need the token, so an unknown path is a 404;
+        // runs before framing so unauthenticated requests still get 401.
         .route_layer(token)
         .layer(DefaultBodyLimit::max(MAX_ADMIN_BODY_BYTES));
     Router::new()
         .nest(ADMIN_PREFIX, api)
         .fallback(|| async { ApiError::no_route() })
-        // Every request, authenticated or not, is bounded in number and time.
-        .layer(from_fn_with_state(Arc::clone(&state.in_flight), bounded))
+        // Every request is bounded in time, and every one that could log in
+        // in number.
+        .layer(from_fn_with_state(state.clone(), bounded))
         // Outermost, so every response carries an ID.
         .layer(from_fn(assign_request_id))
         .with_state(state)
 }
 
+/// A declared body over [`MAX_ADMIN_BODY_BYTES`] is a 413 before it is read.
+async fn check_body_length(request: Request, next: Next) -> Response {
+    if framing::declares_body_over(request.headers(), MAX_ADMIN_BODY_BYTES) {
+        tracing::debug!("refused an admin request from its framing headers");
+        return (
+            StatusCode::PAYLOAD_TOO_LARGE,
+            Json(serde_json::json!({
+                "error": {
+                    "type": "request_too_large",
+                    "message": "the request body is over 64 KiB",
+                }
+            })),
+        )
+            .into_response();
+    }
+    next.run(request).await
+}
+
 /// At most [`MAX_CONCURRENT_ADMIN_REQUESTS`] at once, each within
 /// [`ADMIN_REQUEST_TIMEOUT`] (reading the body included), so no admin client
-/// can hold the API, or its database connections, indefinitely.
-async fn bounded(
-    State(in_flight): State<Arc<Semaphore>>,
-    request: Request,
-    next: Next,
-) -> Response {
-    let Ok(_permit) = in_flight.try_acquire() else {
-        return ApiError::busy().into_response();
+/// can hold the API, or its database connections, indefinitely. A request
+/// that can't log in ([`auth::may_log_in`]: no bearer token, or one that is
+/// neither the bootstrap token nor shaped like an admin key) takes no slot:
+/// it is refused before its body is read or the database asked, so a flood
+/// of them can't turn away a caller who can log in.
+async fn bounded(State(state): State<AdminState>, request: Request, next: Next) -> Response {
+    let _permit = if auth::may_log_in(&state, &request) {
+        let Ok(permit) = state.in_flight.try_acquire() else {
+            return ApiError::busy().into_response();
+        };
+        Some(permit)
+    } else {
+        None
     };
     match tokio::time::timeout(ADMIN_REQUEST_TIMEOUT, next.run(request)).await {
         Ok(response) => response,

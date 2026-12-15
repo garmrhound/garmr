@@ -23,7 +23,7 @@ Matching a real invoice isn't shown yet: the audit compares Garmr with an indepe
 
 **Built with Claude Code.** Much of Garmr's code, tests and docs is written with Claude Code, Anthropic's coding agent, and the maintainer decides what goes in. Tests come first, and cover about 97% of lines; CI fails below 80%. Every change then gets two independent reviews, one for Rust and one for security, each by a separate review agent, and every finding is checked against the code before it is fixed or recorded as deferred. The rules for contributions, AI-assisted or not, are in [AI assistance](docs/ai-assistance.md).
 
-> **Status: before 1.0.** Milestones 1 to 4b are complete (budgets, admin keys, visibility, OpenAI-compatible providers, and first run and developer experience). Read [limitations](docs/limitations.md) before deploying.
+> **Status: before 1.0.** Milestones 1 to 4b are complete (budgets, admin keys, visibility, OpenAI-compatible providers, and first run and developer experience). Milestone 5a's five slices are merged (the request kernel, admission from memory with the hard cap's two-zone admission off by default, the budget read and pre-flight cost, model aliases with fallback, and the decision lookup); some of its review follow-ups are still open. Read [limitations](docs/limitations.md) before deploying.
 
 ## Quick start
 
@@ -382,7 +382,7 @@ Records never contain prompts, responses or keys. Requests with a bad gateway ke
 
 ### Not there yet (know these before deploying)
 
-Garmr is before 1.0. [Limitations](docs/limitations.md) lists what it doesn't do yet: among others, no rate limiting, one instance tested, spend counted after the response, and ephemeral mode only for trying it out. Codex and other clients that speak only OpenAI's Responses API get a `404` until milestone 8's second slice ([connecting clients](docs/clients.md#codex)). One gap needs a component in front of Garmr:
+Garmr is before 1.0. [Limitations](docs/limitations.md) lists what it doesn't do yet: among others, no rate limiting, several instances tested only as two or three gateways' budget engines in one test process (no multi-instance deployment is tested yet), spend counted after the response, and ephemeral mode only for trying it out. Codex and other clients that speak only OpenAI's Responses API get a `404` until milestone 8's second slice ([connecting clients](docs/clients.md#codex)). One gap needs a component in front of Garmr:
 
 - **The listener limits are per listener, not per client, and there is no TLS.** Garmr serves HTTP/1.1 only and has no TLS: run it behind a reverse proxy or load balancer that terminates TLS and limits connections per client ([operations](docs/operations.md#deployment-topology)). Each listener (gateway, admin API, metrics) runs Garmr's own accept loop: a header-read timeout of 10 s (which also closes a keep-alive connection idle that long), at most 512 open connections (more wait in the listen backlog, unanswered), a connection closed once a write to its client makes no progress for 30 s (a client that stopped reading its responses), and cleartext HTTP/2 refused. On the gateway's routes a request's whole body must arrive within 60 s of its headers, or it is answered `408` (`request_timeout`) and nothing is sent upstream; the admin API still gives each request 10 s, body included, and handles 8 at once. All four are `[server]` keys (`header_read_timeout_ms`, `max_connections`, `write_stall_timeout_ms`, `body_deadline_ms`), and `garmr check` and the startup banner show them. Nothing limits one client's share: 512 clients that each send a byte just often enough can hold every gateway connection for about 70 s per request, or read a byte of each response just often enough to hold it as long as the response lasts, and a 32 MB body each while they do, so an exposed gateway still needs the proxy's per-client limits.
 
@@ -489,20 +489,20 @@ Re-prioritised 2026-11-15 after persona reviews; the full table is in the PRD.
 3. Developer visibility: remaining budget in headers and an endpoint, metrics *(done)*
 4. A second provider: OpenAI-compatible upstreams (OpenAI, vLLM and Ollama) *(done)*
 4b. First run and developer experience: an ephemeral mode with no database, a container contract (`$PORT`, readiness, SIGTERM), releases, `garmr init`, `garmr check`, `GET /v1/models`, stable refusal codes, and a rewritten README *(done)*
-5. Modular architecture: a request kernel, policies (budgets and rate limits per key) and callouts for your own code
-6. Identity and attribution: IdP token validation, verified end users (JWT), per-group model allowlists, cost centres and read-only admin keys
-7. Production hardening: TLS and mTLS, egress proxies, multi-instance with leases, a Helm chart
-8. Provider reach: Amazon Bedrock, Google Vertex AI, Azure OpenAI and cross-format translation
+5. Modular architecture: a request kernel with admission from memory, pre-flight cost and model aliases with fallback (5a); policies: rate limits per key, member and team, budgets per key, and budgets per end user from a trusted key (5b); and callouts for your own code (5c)
+6. Identity and attribution: IdP token validation, verified end users (JWT), rate limits per end user, agent principals, a durable refusal record, per-group model allowlists, cost centres and read-only admin keys (6a); single sign-on for people and roles (6b) is not planned in this project ([ADR 0008](docs/adr/0008-what-stays-open.md))
+7. Production hardening: TLS and mTLS, egress proxies, separate Postgres roles, tested multi-instance (several gateways on one Postgres; leases only if near-cap contention is measured, [ADR 0007](docs/adr/0007-admission-from-memory.md)), a safe multi-instance default for `on_store_unavailable`, secret rotation without a restart, a backup, restore and upgrade guide, and a Helm chart; its listener part, Garmr's own accept loop, was pulled forward
+8. Provider reach: Amazon Bedrock, Google Vertex AI, the OpenAI Responses API, Azure OpenAI and cross-format translation
 9. Audit logging and OpenTelemetry export
 10. Guardrails: a guardrail slot with callouts to services such as Presidio, with a worked PII-redaction example
 11. Declarative control plane: `garmr apply` from files, with diffs and dry runs
-12. Routing strategies, fallback and a cheaper-model action
+12. Routing strategies: static, weighted, health-aware, cost-aware and budget-aware (a cheaper priced alias near a budget limit), fallback before the first byte, combinations of them and your own
 13. Provider reconciliation and chargeback export
 14. *(not planned in this project: an admin UI; see [ADR 0008](docs/adr/0008-what-stays-open.md))*
 15. Deployment and scale-out: optional separate gateway and admin images, multi-region and data-residency guidance
 16. Back-pricing forwarded usage recorded at $0 (`unpriced`) once its model has a price
 17. MCP gateway
-18. *(dropped: an extension SDK for Rust; callouts (milestone 5) are how you add your own code)*
+18. *(dropped on 2026-12-14: an extension SDK for Rust; callouts (milestone 5) are how you add your own code)*
 
 Parked: semantic caching, prompt management, ID-JAG, A2A proxying, and the CLI beyond `init`, `check`, `version` and `callout test`.
 
