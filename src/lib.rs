@@ -354,13 +354,16 @@ async fn no_such_route(method: Method, uri: Uri) -> GatewayError {
 
 /// `path` as logged: any segment that looks like a key (`sk-…`, as a
 /// client that put its key in the URL would send) or is longer than
-/// [`LOGGED_SEGMENT_BYTES`] is `<redacted>`, then the whole is cut to
-/// [`LOGGED_PATH_BYTES`] at a character boundary.
-fn loggable_path(path: &str) -> String {
+/// [`LOGGED_SEGMENT_BYTES`] (unless it is a 36-byte hyphenated UUID) is
+/// `<redacted>`, then the whole is cut to [`LOGGED_PATH_BYTES`] at a
+/// character boundary.
+pub(crate) fn loggable_path(path: &str) -> String {
     let redacted = path
         .split('/')
         .map(|segment| {
-            if segment.starts_with("sk-") || segment.len() > LOGGED_SEGMENT_BYTES {
+            if segment.starts_with("sk-")
+                || (segment.len() > LOGGED_SEGMENT_BYTES && !is_hyphenated_uuid(segment))
+            {
                 "<redacted>"
             } else {
                 segment
@@ -375,6 +378,10 @@ fn loggable_path(path: &str) -> String {
     redacted[..end].to_owned()
 }
 
+fn is_hyphenated_uuid(segment: &str) -> bool {
+    segment.len() == 36 && uuid::Uuid::parse_str(segment).is_ok()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -383,12 +390,32 @@ mod tests {
     fn a_key_shaped_or_long_path_segment_is_never_logged() {
         // Arrange: a client that put its key in the URL.
         let with_key = "/sk-ant-api03-abcdef/v1/messages";
+        let short_key = "/admin/v1/keys/sk-short/revoke";
         let long = format!("/v1/{}/x", "b".repeat(40));
+        let thirty_three = format!("/v1/{}/x", "c".repeat(33));
 
         // Act + Assert
         assert_eq!(loggable_path(with_key), "/<redacted>/v1/messages");
+        assert_eq!(loggable_path(short_key), "/admin/v1/keys/<redacted>/revoke");
         assert_eq!(loggable_path(&long), "/v1/<redacted>/x");
+        assert_eq!(loggable_path(&thirty_three), "/v1/<redacted>/x");
         assert_eq!(loggable_path("/v1/models"), "/v1/models");
+    }
+
+    #[test]
+    fn a_hyphenated_uuid_path_segment_is_preserved() {
+        // Arrange: admin routes carry 36-byte hyphenated UUIDs; a 36-byte
+        // non-UUID segment is still redacted.
+        let uuid = "550e8400-e29b-41d4-a716-446655440000";
+        let with_uuid = format!("/admin/v1/memberships/{uuid}/keys");
+        let non_uuid_36 = format!("/admin/v1/memberships/{}/keys", "a".repeat(36));
+
+        // Act + Assert
+        assert_eq!(loggable_path(&with_uuid), with_uuid);
+        assert_eq!(
+            loggable_path(&non_uuid_36),
+            "/admin/v1/memberships/<redacted>/keys"
+        );
     }
 
     #[test]
