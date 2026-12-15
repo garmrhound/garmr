@@ -176,6 +176,10 @@ Prices come from the ticket's price book. Each org has one book per provider (`p
 
 While Postgres is down, settlements go to the outage buffer instead, flagged `during_outage`, and are replayed in order once it is back (see [operations](operations.md#budget-store-outages)). The same table decides what each counts.
 
+## Which budgets apply
+
+Admission checks a request against every budget in force for it, per period: the org's, its team's, and its member's (`budget::rules::OrgRules::limits`). The member's is worked out one measure at a time. A measure, dollars or tokens, that the member's own budget sets wins, and a measure it leaves unset comes from the team's default for members (`team_default_member`) for that period. A member with an own token budget and no own dollar limit is therefore still held to the team default's dollar limit. A missing or disabled own budget leaves both measures to the default. The member's own budget and the team default both count against the same counter, the membership's for that period, so combining their measures counts no spend twice.
+
 ## Remaining budget in headers
 
 The `x-garmr-budget-*` headers on a response (see [clients](clients.md#seeing-what-is-left)) are admission-time estimates, not settled figures. They come from the same spend that admission judged the request against:
