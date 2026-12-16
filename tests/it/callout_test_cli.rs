@@ -259,3 +259,24 @@ fn help_lists_callout_test_and_userinfo_url_is_refused_without_echo() {
     assert!(!stderr.contains("topsecret"), "{stderr}");
     assert!(stderr.contains("userinfo"), "{stderr}");
 }
+
+#[test]
+fn embedded_cli_fixtures_equal_published_callout_fixtures() {
+    use garmr::cli::callout::{
+        FIXTURE_CONTENT, FIXTURE_ESTIMATE, FIXTURE_FUTURE_FIELD, FIXTURE_IDENTITY,
+        FIXTURE_METADATA, FIXTURE_UNPRICED,
+    };
+    let pairs: [(&str, &[u8]); 6] = [
+        ("request-metadata.json", FIXTURE_METADATA),
+        ("request-identity.json", FIXTURE_IDENTITY),
+        ("request-content.json", FIXTURE_CONTENT),
+        ("request-estimate.json", FIXTURE_ESTIMATE),
+        ("request-unpriced.json", FIXTURE_UNPRICED),
+        ("request-future-field.json", FIXTURE_FUTURE_FIELD),
+    ];
+    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/callouts");
+    for (file, embedded) in pairs {
+        let published = std::fs::read(dir.join(file)).unwrap();
+        assert_eq!(embedded, published.as_slice(), "fixture {file} drifted");
+    }
+}
