@@ -1,6 +1,6 @@
 # Callouts: `garmr-callout/v1`
 
-> **Not built yet.** This page is the contract for milestone 5c. The schema and the fixtures are published now so callout authors and Garmr's own code are held to the same thing. Until 5c's later tasks land, the config still refuses any `[[extensions]]` table, and Garmr calls nothing.
+> **Not called yet.** This page is the contract for milestone 5c. The schema and the fixtures are published now so callout authors and Garmr's own code are held to the same thing. Until 5c's later tasks wire the `policy` slot into requests, Garmr calls nothing: the config reads and validates `[[extensions]]` tables with every load-time refusal, and `garmr check` also reads each callout's TLS files, lists the callouts and, if they are valid, passes (exit 0) with a warning that `serve` will not start with them, while `garmr serve` refuses to start while any is configured, rather than run without the checks they ask for.
 
 A callout lets you add a check to Garmr without forking it. You run a small HTTP service in any language. Garmr calls it once per request, before it holds any budget and before it sends anything upstream, and your service answers allow or deny. The decision is recorded in [ADR 0005](adr/0005-extensions-config.md).
 

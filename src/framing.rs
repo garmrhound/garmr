@@ -11,7 +11,7 @@
 
 use axum::{
     extract::{Request, State},
-    http::header,
+    http::{HeaderMap, header},
     middleware::Next,
     response::{IntoResponse, Response},
 };
@@ -33,11 +33,7 @@ pub enum Shape {
 /// Middleware: a declared body over the limit is a 413 before it is read.
 pub async fn check(State(shape): State<Shape>, request: Request, next: Next) -> Response {
     let headers = request.headers();
-    let too_large = headers
-        .get_all(header::CONTENT_LENGTH)
-        .iter()
-        .any(|value| over_limit(value.as_bytes()));
-    if !too_large {
+    if !declares_body_over(headers, MAX_REQUEST_BODY_BYTES) {
         return next.run(request).await;
     }
     let error = GatewayError::PayloadTooLarge;
@@ -52,13 +48,23 @@ pub async fn check(State(shape): State<Shape>, request: Request, next: Next) -> 
     error.into_response_as(shape).into_response()
 }
 
-/// Whether a `content-length` value declares more than the body limit. One
+/// Whether any `content-length` header declares more than `limit` bytes.
+/// Values that aren't numbers are left to hyper, which refuses them.
+#[must_use]
+pub fn declares_body_over(headers: &HeaderMap, limit: usize) -> bool {
+    headers
+        .get_all(header::CONTENT_LENGTH)
+        .iter()
+        .any(|value| over_limit(value.as_bytes(), limit))
+}
+
+/// Whether a `content-length` value declares more than `limit` bytes. One
 /// that isn't a number is left to hyper, which refuses it.
-fn over_limit(value: &[u8]) -> bool {
+fn over_limit(value: &[u8], limit: usize) -> bool {
     std::str::from_utf8(value)
         .ok()
         .and_then(|text| text.trim().parse::<u64>().ok())
-        .is_some_and(|length| length > MAX_REQUEST_BODY_BYTES as u64)
+        .is_some_and(|length| length > limit as u64)
 }
 
 #[cfg(test)]
@@ -68,9 +74,26 @@ mod tests {
     #[test]
     fn only_a_length_over_the_limit_counts() {
         let limit = MAX_REQUEST_BODY_BYTES as u64;
-        assert!(!over_limit(limit.to_string().as_bytes()));
-        assert!(over_limit((limit + 1).to_string().as_bytes()));
-        assert!(!over_limit(b"not a number"));
-        assert!(over_limit(b" 99999999999999 "));
+        assert!(!over_limit(
+            limit.to_string().as_bytes(),
+            MAX_REQUEST_BODY_BYTES
+        ));
+        assert!(over_limit(
+            (limit + 1).to_string().as_bytes(),
+            MAX_REQUEST_BODY_BYTES
+        ));
+        assert!(!over_limit(b"not a number", MAX_REQUEST_BODY_BYTES));
+        assert!(over_limit(b" 99999999999999 ", MAX_REQUEST_BODY_BYTES));
+    }
+
+    #[test]
+    fn declares_body_over_checks_every_content_length_against_the_limit() {
+        let mut headers = HeaderMap::new();
+        headers.append(header::CONTENT_LENGTH, "100".parse().unwrap());
+        assert!(!declares_body_over(&headers, 100));
+        assert!(declares_body_over(&headers, 99));
+
+        headers.append(header::CONTENT_LENGTH, "101".parse().unwrap());
+        assert!(declares_body_over(&headers, 100));
     }
 }

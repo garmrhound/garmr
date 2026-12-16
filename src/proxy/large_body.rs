@@ -70,6 +70,16 @@ impl LargeBodies {
             GatewayError::Internal
         })
     }
+    /// Zero permits: every large body waits [`LARGE_BODY_WAIT`], then fails
+    /// with [`GatewayError::Busy`]. Intended for integration tests that
+    /// exercise saturation without racing a blocking parse.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn zero_for_test() -> Self {
+        Self {
+            permits: Arc::new(Semaphore::new(0)),
+        }
+    }
 }
 
 #[cfg(test)]

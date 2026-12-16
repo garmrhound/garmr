@@ -185,13 +185,16 @@ flowchart TB
     metrics --> record & budget & pricing
     record --> usage & identity & error & reqid
     record --> budget
+    budget -.->|"UsageRecord, BodyEnd: a cycle to break"| record
     proxy --> budget
     budget --> pricing & identity & error & anthropic & openai
 ```
 
-Accounting modules depend in one direction: `usage ← pricing ← budget ← record ← metering ← proxy` (`record` uses only the `Admission` type from `budget`). `usage` holds the provider-neutral results (`Usage`, `MessageSummary`, `StreamSummary`, `StreamOutcome`) and the pricing dimensions. Each wire format's parsing sits at its provider's edge: Anthropic's is `provider::anthropic`, which imports `usage`, `model_name` and the shared `provider` helpers (`sse`, `json`, `headers`), and is used by `budget` (the request's facts), `metering` (the usage parsers) and `proxy` (the header rules). The OpenAI Chat edge, `provider::openai`, is used the same way. It is pure parsing, with no I/O, so it is tested on byte fixtures alone. `proxy` and `metering` reach it through a `match` on the provider's `WireFormat`.
+Accounting modules depend in one direction, `usage ← pricing ← budget ← record ← metering ← proxy` (each arrow points at the module imported, so a module imports only modules to its left), with one exception: `budget::settle` reads `record`'s `UsageRecord` and `BodyEnd`, while `record` uses `budget`'s `Admission`, its cost headers (`Cost`, `cost_headers`) and `settle::budget_spend`. That two-way dependency is a known cycle to break, not a design choice (below). `usage` holds the provider-neutral results (`Usage`, `MessageSummary`, `StreamSummary`, `StreamOutcome`) and the pricing dimensions. Each wire format's parsing sits at its provider's edge: Anthropic's is `provider::anthropic`, which imports `usage`, `model_name` and the shared `provider` helpers (`sse`, `json`, `headers`), and is used by `budget` (the request's facts), `metering` (the usage parsers) and `proxy` (the header rules). The OpenAI Chat edge, `provider::openai`, is used the same way. It is pure parsing, with no I/O, so it is tested on byte fixtures alone. `proxy` and `metering` reach it through a `match` on the provider's `WireFormat`.
 
-The dotted edges are the deliberate cycles. `error` renders OpenAI's body through `provider::openai::error`, which reads `GatewayError`. `lib.rs` defines `AppState` and builds the router from `auth` and `proxy`, while those two modules take `AppState` as their axum state. `config` validates `[[providers]]` with `provider`'s enums (`WireFormat`, `StreamUsage`, `Quirks`, `UpstreamAuth`) and its cleartext rule, while the registry is built from `config`'s validated `UpstreamConfig` and `ProviderConfig`. `pricing` and `provider` form another: `pricing::catalog` checks a catalog's format and slug with `provider::WireFormat` and `is_valid`, while the registry builds each provider's `Catalog`. Cycles between modules inside one crate are normal in Rust. `keygen`'s tests also use `auth` and the seed parser, and `main` also uses `admin::seed` and `admin_api` (the admin listener's router, over `admin`, `control` and `pricing`); those edges, and the `admin`, `admin_api`, `money`, `period` and `policy` modules, are not shown.
+The dotted edges close the two-way dependencies between modules. All but one are deliberate. `error` renders OpenAI's body through `provider::openai::error`, which reads `GatewayError` (as the facts parsers do). `lib.rs` defines `AppState` and builds the router from `auth`, `proxy`, `my_budget`, `models` and `readiness`, while those modules take `AppState` as their axum state. `config` validates `[[providers]]` with `provider`'s enums (`WireFormat`, `StreamUsage`, `Quirks`, `UpstreamAuth`) and its cleartext rule, while the registry is built from `config`'s validated `UpstreamConfig` and `ProviderConfig`. `pricing` and `provider` form another: `pricing::catalog` checks a catalog's format and slug with `provider::WireFormat` and `is_valid`, while the registry builds each provider's `Catalog`. Cycles between modules inside one crate compile in Rust, but these are the only ones meant to be there.
+
+Two cycles are known and not by design, and are proposed to be broken: `budget` and `record` (the dotted `budget → record` edge, above), and `admin`, `control` and `store`, which the diagram leaves out. In that ring `admin` imports `store`'s `FORBIDDEN_CHANGE_SQLSTATE`, `store` imports `control`'s `ControlCache` and `ControlSnapshot`, and `control::dev` imports `admin`'s `BudgetLimit`, while `admin::seed` builds a `ControlSnapshot` for ephemeral mode, so `admin` and `control` also import each other directly. Every other pair of modules in a default build depends one way at most, though longer rings run through the pairs above (`config` → `metrics` → `provider` → `config`, through the slugs `config` reserves for the metrics' labels). `keygen`'s tests also use `auth` and the seed parser, and `main` also uses `admin::seed` and `admin_api` (the admin listener's router, over `admin`, `control` and `pricing`); those edges, and the `admin`, `admin_api`, `money`, `period` and `policy` modules, are not shown.
 
 | Module | Responsibility |
 |---|---|
@@ -220,7 +223,7 @@ The dotted edges are the deliberate cycles. `error` renders OpenAI's body throug
 
 ## Router and middleware stack
 
-The request passes through the layers from the outside in. Each layer can answer early.
+The request passes through the layers from the outside in (`build_app` in `src/lib.rs`). Each layer can answer early, except the two that only bound the body: the body deadline and the 32 MiB limit are enforced when the handler reads the body, after authentication.
 
 ```mermaid
 flowchart TB
@@ -230,20 +233,23 @@ flowchart TB
     rid --> route{"Route?"}
     route -- "GET /healthz" --> health["healthz → 200 ok<br/>(no key needed)"]
     route -- "GET /readyz" --> ready["readyz → 200 ready, or 503<br/>starting / draining (no key needed)"]
-    route -- "POST /v1/messages" --> authmw
-    route -- "POST /v1/chat/completions" --> openaiauth
-    openaiauth["auth::require_identity_openai<br/>same rules, OpenAI's error shape"] --> openailimit["DefaultBodyLimit<br/>32 MiB"]
-    openailimit --> chathandler["proxy::chat_completions<br/>owns the UsageRecorder"]
-    route -- "GET /garmr/v1/budget" --> budgetauth
-    route -- "POST /garmr/v1/estimate/messages" --> estauth["auth::require_identity"]
-    estauth --> estmsg["proxy::estimate_messages<br/>kernel phases to admission, then preview:<br/>holds, sends and records nothing"]
-    route -- "POST /garmr/v1/estimate/chat/completions" --> estopenai["auth::require_identity_openai"]
-    estopenai --> estchat["proxy::estimate_chat_completions<br/>as above, OpenAI's error shape"]
     route -- "other" --> notfound["404 / 405"]
-    authmw["auth::require_identity<br/>(route layer on /v1 and /garmr/v1)<br/>401 / 400 / 503 on failure"]
-    authmw --> limit["DefaultBodyLimit<br/>32 MiB"]
-    limit --> handler["proxy::messages<br/>owns the UsageRecorder"]
-    budgetauth["auth::require_identity"] --> mybudget["my_budget::my_budget<br/>at most a quarter of the pool at once, else 503"]
+    route -- "a route under /v1 or /garmr/v1" --> deadline
+    deadline["body_deadline::enforce<br/>(outermost on the API routes, clock starts at the headers)<br/>the body must arrive within server.body_deadline_ms, 60 s by default;<br/>the handler's read answers 408 past it"]
+    deadline --> limit["DefaultBodyLimit<br/>32 MiB, checked as the handler reads the body → 413"]
+    limit --> framing["framing::check<br/>(route layer, before the key)<br/>a declared content-length over 32 MiB → 413 at once"]
+    framing -- "POST /v1/messages,<br/>GET /garmr/v1/budget,<br/>POST /garmr/v1/estimate/messages" --> authmw
+    framing -- "POST /v1/chat/completions,<br/>POST /garmr/v1/estimate/chat/completions" --> openaiauth
+    framing -- "GET /v1/models" --> clientauth
+    authmw["auth::require_identity<br/>(route layer)<br/>401 / 400 / 503 on failure"]
+    openaiauth["auth::require_identity_openai<br/>same rules, OpenAI's error shape"]
+    clientauth["auth::require_identity_by_client<br/>shape chosen by anthropic-version"]
+    authmw --> handler["proxy::messages<br/>owns the UsageRecorder"]
+    authmw --> mybudget["my_budget::my_budget<br/>at most a quarter of the pool at once, else 503"]
+    authmw --> estmsg["proxy::estimate_messages<br/>kernel phases to admission, then preview:<br/>holds, sends and records nothing"]
+    openaiauth --> chathandler["proxy::chat_completions<br/>owns the UsageRecorder"]
+    openaiauth --> estchat["proxy::estimate_chat_completions<br/>as above, OpenAI's error shape"]
+    clientauth --> models["models::list_models"]
 ```
 
 The metrics listener is a third router, with no key. Its one route is `GET /metrics`, and anything else is a 404:
@@ -261,15 +267,22 @@ The admin API is a separate router (`admin_api::build_admin_app`) on its own lis
 
 ```mermaid
 flowchart TB
-    req(["Incoming admin request"]) --> rid["request_id::assign_request_id<br/>(every route)"]
-    rid --> route{"Route under /admin/v1?"}
+    req(["Incoming admin request"]) --> rid["request_id::assign_request_id<br/>(every request)"]
+    rid --> bounded{"bounded<br/>(every request, matched or not)<br/>could it log in? one Bearer header holding<br/>the bootstrap token or an admin-key-shaped token"}
+    bounded -- "yes" --> slot{"one of 8 in-flight slots free?"}
+    slot -- "no" --> busy["503 busy, at once"]
+    slot -- "yes, slot held to the end" --> timed
+    bounded -- "no: takes no slot" --> timed
+    timed["10 s for the whole request, body included<br/>→ else 503 unavailable"] --> route{"Route under /admin/v1?"}
     route -- "no" --> notfound["404 not_found"]
     route -- "known path, wrong method" --> notallowed["405"]
-    route -- "yes" --> token["admin_api::auth::require_admin<br/>(route layer)<br/>one Bearer header, SHA-256 digest<br/>compared in constant time → else 401"]
+    route -- "yes" --> token["admin_api::auth::require_admin<br/>(route layer)<br/>bootstrap token: SHA-256 digest compared in constant time;<br/>admin-key-shaped: looked up in Postgres;<br/>anything else, or no match → 401"]
     token --> limit["DefaultBodyLimit<br/>64 KiB → 413"]
     limit --> extract["Body / Id / Params extractors<br/>bad JSON, unknown field, bad id or page → 400"]
     extract --> handler["handler → admin service or admin::queries<br/>AdminError → status + stable type"]
 ```
+
+`bounded` (`src/admin_api/mod.rs`) wraps the whole admin router, unknown paths included. Before taking a slot it runs the same shape check `require_admin` starts with (`auth::may_log_in`), so requests that can't log in are bounded in time but take no slot, and a flood of them can't turn away a caller who can. Made-up admin-key-shaped tokens do take a slot each, since only Postgres can refuse them.
 
 ## Core types
 

@@ -47,6 +47,17 @@ impl ResourceMatcher for StubResourceMatcher {
             grant.starts_with(fixed)
         }
     }
+
+    fn covers_template(&self, grant: &str, template: &str) -> bool {
+        if !self.is_admissible_template(template) {
+            return false;
+        }
+        let Some(idx) = template.find('{') else {
+            return self.matches(grant, template);
+        };
+        let fixed = &template[..idx];
+        grant.ends_with('/') && fixed.starts_with(grant)
+    }
 }
 
 fn matcher() -> StubResourceMatcher {
@@ -1056,7 +1067,15 @@ fn resource_template_allowed_when_narrowed_prefix_is_effective() {
         |t| t,
         &matcher(),
     );
-    let allowed = decide(
+    let covered = decide(
+        &grants,
+        &McpRequest::CompletionComplete {
+            server: "s".into(),
+            target: CompletionTarget::ResourceTemplate("file:///d/a/{n}".into()),
+        },
+        &matcher(),
+    );
+    let broader = decide(
         &grants,
         &McpRequest::CompletionComplete {
             server: "s".into(),
@@ -1073,9 +1092,12 @@ fn resource_template_allowed_when_narrowed_prefix_is_effective() {
         &matcher(),
     );
 
-    // Assert
+    // Assert: `resources/templates/list` shows any overlapping template, while
+    // `completion/complete` requires the effective prefix grant to cover every
+    // possible expansion of the template.
     assert_eq!(listed, vec!["file:///d/{n}", "file:///d/a/{n}"]);
-    assert!(allowed.is_allowed());
+    assert!(covered.is_allowed());
+    assert!(broader.is_denied());
     assert!(denied.is_denied());
 }
 

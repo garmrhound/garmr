@@ -3,11 +3,16 @@
 
 use crate::common;
 
-use std::sync::Arc;
+use std::{
+    io,
+    net::SocketAddr,
+    sync::{Arc, Mutex},
+};
 
 use axum::{
     Router,
     body::Body,
+    extract::ConnectInfo,
     http::{Request, StatusCode, header},
 };
 use common::{ALICE_KEY, gate::allow_all, gateway_with_metrics};
@@ -22,6 +27,7 @@ use garmr::{
 use http_body_util::BodyExt;
 use serde_json::json;
 use tower::ServiceExt;
+use tracing_subscriber::fmt::MakeWriter;
 use wiremock::{Mock, MockServer, ResponseTemplate, matchers::method};
 
 const TOKEN: &str = "metrics-token-0123456789abcdef-0123456789";
@@ -204,5 +210,85 @@ async fn a_request_through_the_gateway_shows_in_the_next_scrape() {
     assert!(
         text.contains("garmr_request_duration_seconds_count 1\n"),
         "{text}"
+    );
+}
+
+#[derive(Clone, Default)]
+struct Captured(Arc<Mutex<Vec<u8>>>);
+
+impl io::Write for Captured {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        self.0
+            .lock()
+            .expect("not poisoned")
+            .extend_from_slice(bytes);
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+impl<'a> MakeWriter<'a> for Captured {
+    type Writer = Self;
+
+    fn make_writer(&'a self) -> Self {
+        self.clone()
+    }
+}
+
+#[tokio::test]
+async fn a_refused_scrape_logs_a_throttled_warning_with_peer_and_never_the_token() {
+    // Arrange
+    let captured = Captured::default();
+    let subscriber = tracing_subscriber::fmt()
+        .with_max_level(tracing::Level::WARN)
+        .with_ansi(false)
+        .with_writer(captured.clone())
+        .finish();
+    let _guard = tracing::subscriber::set_default(subscriber);
+
+    let router = app(Arc::new(Metrics::new(false)), None, Some(TOKEN));
+    let wrong_token = "wrong-secret-metrics-token-9876543210";
+    let peer: SocketAddr = "127.0.0.1:43210".parse().unwrap();
+    let make_req = |bearer: Option<&str>| {
+        let mut req = get("/metrics?secret_query=do-not-log", bearer);
+        req.extensions_mut().insert(ConnectInfo(peer));
+        req
+    };
+
+    // Act: a burst of three refused requests in the same second.
+    let (s1, _, _) = send(router.clone(), make_req(None)).await;
+    let (s2, _, _) = send(router.clone(), make_req(Some(wrong_token))).await;
+    let (s3, _, _) = send(router, make_req(Some(wrong_token))).await;
+
+    // Assert
+    assert_eq!(s1, StatusCode::UNAUTHORIZED);
+    assert_eq!(s2, StatusCode::UNAUTHORIZED);
+    assert_eq!(s3, StatusCode::UNAUTHORIZED);
+
+    let bytes = captured.0.lock().expect("not poisoned").clone();
+    let logged = String::from_utf8(bytes).expect("utf-8");
+    let lines: Vec<_> = logged.lines().collect();
+    assert_eq!(
+        lines.len(),
+        1,
+        "burst of three should throttle to one warning: {logged}"
+    );
+    assert!(logged.contains("WARN"), "{logged}");
+    assert!(
+        logged.contains("peer=\"127.0.0.1\"") || logged.contains("peer=127.0.0.1"),
+        "{logged}"
+    );
+    assert!(logged.contains("suppressed=0"), "{logged}");
+    assert!(!logged.contains(TOKEN), "configured token logged: {logged}");
+    assert!(
+        !logged.contains(wrong_token),
+        "supplied token logged: {logged}"
+    );
+    assert!(
+        !logged.contains("do-not-log"),
+        "query string logged: {logged}"
     );
 }

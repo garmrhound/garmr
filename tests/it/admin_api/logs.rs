@@ -132,3 +132,35 @@ async fn logs_never_hold_an_admin_key_or_its_hash(pool: PgPool) {
     let hash = hex::encode(garmr::identity::hash_key(&secret));
     assert!(!logs.contains(&hash), "an admin key hash was logged");
 }
+
+#[sqlx::test]
+async fn a_refused_admin_request_redacts_key_shaped_path_segments(pool: PgPool) {
+    // Arrange: everything logged, at every level.
+    let captured = Captured::default();
+    let subscriber = tracing_subscriber::fmt()
+        .json()
+        .with_max_level(tracing::Level::TRACE)
+        .with_writer(captured.clone())
+        .finish();
+    let app = admin(&pool);
+    let key = "sk-garmr-0123456789abcdef0123456789abcdef";
+    let path = format!("/admin/v1/keys/{key}/revoke");
+
+    // Act: an unauthenticated request whose path carries a key-shaped segment.
+    let response = async { send(&app, request("POST", &path, None, None)).await }
+        .with_subscriber(subscriber)
+        .await;
+
+    // Assert: rejected, path logged with `<redacted>` and never the key.
+    assert_eq!(response.status, StatusCode::UNAUTHORIZED, "{response:?}");
+    let logs = captured.text();
+    assert!(
+        logs.contains("rejected admin request without a valid admin token"),
+        "{logs}"
+    );
+    assert!(
+        logs.contains("/keys/<redacted>/revoke"),
+        "expected redacted path in logs: {logs}"
+    );
+    assert!(!logs.contains(key), "key-shaped path segment was logged");
+}

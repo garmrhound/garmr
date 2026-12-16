@@ -9,15 +9,18 @@
 //! compared as a SHA-256 digest in constant time; without it, scrapes need
 //! no token, as Prometheus expects, so keep the port private.
 
-use std::sync::Arc;
+use std::{net::SocketAddr, sync::Arc};
 
 use axum::{
     Router,
-    extract::State,
+    extract::{ConnectInfo, Request, State},
     http::{
-        HeaderMap, StatusCode,
-        header::{AUTHORIZATION, CONTENT_TYPE, WWW_AUTHENTICATE},
+        HeaderMap, HeaderValue, StatusCode,
+        header::{
+            AUTHORIZATION, CACHE_CONTROL, CONTENT_TYPE, WWW_AUTHENTICATE, X_CONTENT_TYPE_OPTIONS,
+        },
     },
+    middleware::{Next, from_fn},
     response::{IntoResponse, Response},
     routing::get,
 };
@@ -26,6 +29,7 @@ use crate::{
     admin_api::AdminToken,
     config::Secret,
     control::ControlCache,
+    logging::LogThrottle,
     metrics::{self, FarZoneGauges, Gauges, Metrics},
     store::{Health, Outage, TwoZone},
     store_mode::StoreMode,
@@ -44,6 +48,8 @@ pub struct MetricsState {
     store_mode: Option<StoreMode>,
     /// Strict's far zone, when `[database] two_zone_strict` is on.
     two_zone: Option<Arc<TwoZone>>,
+    /// At most one "rejected metrics scrape" line per second.
+    rejection_log: Arc<LogThrottle>,
 }
 
 impl MetricsState {
@@ -61,6 +67,7 @@ impl MetricsState {
             token: token.map(|token| Arc::new(AdminToken::new(token))),
             store_mode: None,
             two_zone: None,
+            rejection_log: Arc::new(LogThrottle::new()),
         }
     }
 
@@ -89,22 +96,53 @@ pub fn build_metrics_app(state: MetricsState) -> Router {
     Router::new()
         .route("/metrics", get(scrape))
         .fallback(|| async { (StatusCode::NOT_FOUND, "not found\n") })
+        .layer(from_fn(add_security_headers))
         .with_state(state)
 }
 
-async fn scrape(State(state): State<MetricsState>, headers: HeaderMap) -> Response {
+/// Sets `X-Content-Type-Options: nosniff` and `Cache-Control: no-store` if
+/// absent, so every metrics response (200, 401, 404) carries each once.
+async fn add_security_headers(request: Request, next: Next) -> Response {
+    let mut response = next.run(request).await;
+    let headers = response.headers_mut();
+    headers
+        .entry(X_CONTENT_TYPE_OPTIONS)
+        .or_insert_with(|| HeaderValue::from_static("nosniff"));
+    headers
+        .entry(CACHE_CONTROL)
+        .or_insert_with(|| HeaderValue::from_static("no-store"));
+    response
+}
+
+async fn scrape(State(state): State<MetricsState>, request: Request) -> Response {
     if let Some(token) = &state.token
-        && !bearer(&headers).is_some_and(|presented| token.matches(presented))
+        && !bearer(request.headers()).is_some_and(|presented| token.matches(presented))
     {
-        return (
-            StatusCode::UNAUTHORIZED,
-            [(WWW_AUTHENTICATE, "Bearer")],
-            "a valid metrics token is required\n",
-        )
-            .into_response();
+        return reject(&state.rejection_log, &request);
     }
     let text = metrics::render(&state.metrics, &gauges(&state));
     ([(CONTENT_TYPE, metrics::CONTENT_TYPE)], text).into_response()
+}
+
+/// The 401 for a scrape without a valid token, logged at most once a second.
+fn reject(throttle: &LogThrottle, request: &Request) -> Response {
+    if let Some(suppressed) = throttle.allow() {
+        let peer = request
+            .extensions()
+            .get::<ConnectInfo<SocketAddr>>()
+            .map(|ConnectInfo(addr)| addr.ip().to_string());
+        tracing::warn!(
+            peer,
+            suppressed,
+            "rejected metrics scrape without a valid metrics token"
+        );
+    }
+    (
+        StatusCode::UNAUTHORIZED,
+        [(WWW_AUTHENTICATE, "Bearer")],
+        "a valid metrics token is required\n",
+    )
+        .into_response()
 }
 
 /// The live gauges, read now.
@@ -161,4 +199,93 @@ fn bearer(headers: &HeaderMap) -> Option<&str> {
     }
     let (scheme, token) = value.to_str().ok()?.split_once(' ')?;
     (scheme.eq_ignore_ascii_case("bearer") && !token.is_empty()).then_some(token)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{io, sync::Mutex};
+
+    use axum::body::Body;
+    use tower::ServiceExt;
+    use tracing_subscriber::fmt::MakeWriter;
+
+    use super::*;
+    use crate::control::ControlSnapshot;
+
+    #[derive(Clone, Default)]
+    struct Captured(Arc<Mutex<Vec<u8>>>);
+
+    impl io::Write for Captured {
+        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+            self.0
+                .lock()
+                .expect("not poisoned")
+                .extend_from_slice(bytes);
+            Ok(bytes.len())
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl<'a> MakeWriter<'a> for Captured {
+        type Writer = Self;
+
+        fn make_writer(&'a self) -> Self {
+            self.clone()
+        }
+    }
+
+    #[tokio::test]
+    async fn refused_scrapes_emit_a_throttled_warning_without_the_token() {
+        // Arrange
+        let captured = Captured::default();
+        let subscriber = tracing_subscriber::fmt()
+            .with_max_level(tracing::Level::WARN)
+            .with_ansi(false)
+            .with_writer(captured.clone())
+            .finish();
+        let _guard = tracing::subscriber::set_default(subscriber);
+
+        let secret = Secret::new("expected-metrics-token-0123456789abcdef");
+        let wrong = "presented-wrong-token-abcdef0123456789";
+        let cache = Arc::new(ControlCache::new(ControlSnapshot::new([])));
+        let app = build_metrics_app(MetricsState::new(
+            Arc::new(Metrics::new(false)),
+            None,
+            cache,
+            Some(&secret),
+        ));
+        let peer: SocketAddr = "127.0.0.1:41234".parse().unwrap();
+        let make_req = |auth: Option<&str>| {
+            let mut builder = Request::get("/metrics?token=query-secret");
+            if let Some(token) = auth {
+                builder = builder.header(AUTHORIZATION, format!("Bearer {token}"));
+            }
+            let mut req = builder.body(Body::empty()).unwrap();
+            req.extensions_mut().insert(ConnectInfo(peer));
+            req
+        };
+
+        // Act
+        let first = app.clone().oneshot(make_req(None)).await.unwrap();
+        let second = app.clone().oneshot(make_req(Some(wrong))).await.unwrap();
+
+        // Assert
+        assert_eq!(first.status(), StatusCode::UNAUTHORIZED);
+        assert_eq!(second.status(), StatusCode::UNAUTHORIZED);
+
+        let bytes = captured.0.lock().expect("not poisoned").clone();
+        let logged = String::from_utf8(bytes).expect("utf-8");
+        assert_eq!(logged.lines().count(), 1, "{logged}");
+        assert!(
+            logged.contains("peer=\"127.0.0.1\"") || logged.contains("peer=127.0.0.1"),
+            "{logged}"
+        );
+        assert!(logged.contains("suppressed=0"), "{logged}");
+        assert!(!logged.contains(secret.expose()), "{logged}");
+        assert!(!logged.contains(wrong), "{logged}");
+        assert!(!logged.contains("query-secret"), "{logged}");
+    }
 }

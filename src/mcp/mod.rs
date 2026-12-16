@@ -4,12 +4,15 @@
 //! LLM provider registry ([`crate::provider::Providers`]): MCP is a third
 //! endpoint, never a provider `WireFormat` (ADR 0009 section 5).
 
+pub mod endpoint;
 pub mod grants;
+pub mod response;
 pub mod uri;
 pub mod wire;
 
 use std::{collections::HashMap, fmt, time::Duration};
 
+use axum::http::{HeaderValue, header};
 use url::Url;
 
 use crate::{
@@ -17,12 +20,18 @@ use crate::{
     provider::is_cleartext_remote,
 };
 
+const USER_AGENT: &str = concat!("garmr/", env!("CARGO_PKG_VERSION"));
+
 /// Why a declared MCP server registry could not be built. Never echoes a URL
 /// or credential.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum McpServersError {
     #[error("MCP server `{slug}` is declared more than once")]
     Duplicate { slug: String },
+    #[error("MCP server `{slug}` credential contains characters not allowed in an HTTP header")]
+    InvalidCredential { slug: String },
+    #[error("MCP server `{slug}` HTTP client could not be initialised")]
+    ClientInit { slug: String },
 }
 
 /// One declared remote MCP server. `Debug` hides any URL userinfo and redacts
@@ -32,6 +41,8 @@ pub struct McpServer {
     slug: String,
     base_url: Url,
     credential: Option<Secret>,
+    auth_header: Option<HeaderValue>,
+    client: reqwest::Client,
     trusted: bool,
     allowed_origins: Vec<String>,
     connect_timeout: Duration,
@@ -39,21 +50,51 @@ pub struct McpServer {
 }
 
 impl McpServer {
-    fn from_config(config: &McpServerConfig) -> Self {
-        Self {
+    fn from_config(config: &McpServerConfig) -> Result<Self, McpServersError> {
+        let auth_header = match &config.credential {
+            Some(secret) => {
+                let mut value = HeaderValue::from_str(&format!("Bearer {}", secret.expose()))
+                    .map_err(|_| McpServersError::InvalidCredential {
+                        slug: config.slug.clone(),
+                    })?;
+                value.set_sensitive(true);
+                Some(value)
+            }
+            None => None,
+        };
+        let client = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .no_proxy()
+            .user_agent(USER_AGENT)
+            .connect_timeout(config.connect_timeout)
+            .read_timeout(config.read_timeout)
+            .build()
+            .map_err(|_| McpServersError::ClientInit {
+                slug: config.slug.clone(),
+            })?;
+        Ok(Self {
             slug: config.slug.clone(),
             base_url: config.base_url.clone(),
             credential: config.credential.clone(),
+            auth_header,
+            client,
             trusted: config.trusted,
             allowed_origins: config.allowed_origins.clone(),
             connect_timeout: config.connect_timeout,
             read_timeout: config.read_timeout,
-        }
+        })
     }
 
     #[must_use]
     pub fn slug(&self) -> &str {
         &self.slug
+    }
+
+    /// The path on Garmr's listener where this MCP server is mounted
+    /// (`/mcp/{slug}`, matching `GET /admin/v1/mcp/servers`).
+    #[must_use]
+    pub fn path(&self) -> String {
+        format!("/mcp/{}", self.slug)
     }
 
     #[must_use]
@@ -64,6 +105,21 @@ impl McpServer {
     #[must_use]
     pub fn credential(&self) -> Option<&Secret> {
         self.credential.as_ref()
+    }
+
+    /// The upstream `Authorization` header (marked sensitive), if a credential
+    /// is configured for this server.
+    #[must_use]
+    pub fn auth_header(&self) -> Option<(&'static header::HeaderName, &HeaderValue)> {
+        self.auth_header
+            .as_ref()
+            .map(|value| (&header::AUTHORIZATION, value))
+    }
+
+    /// Reusable HTTP client for this server (no redirects, no proxy).
+    #[must_use]
+    pub fn client(&self) -> &reqwest::Client {
+        &self.client
     }
 
     #[must_use]
@@ -132,7 +188,7 @@ impl McpServers {
         let mut servers = Vec::with_capacity(configs.len());
         let mut by_slug = HashMap::with_capacity(configs.len());
         for config in configs {
-            let server = McpServer::from_config(config);
+            let server = McpServer::from_config(config)?;
             let index = servers.len();
             if by_slug.insert(server.slug.clone(), index).is_some() {
                 return Err(McpServersError::Duplicate { slug: server.slug });

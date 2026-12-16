@@ -44,9 +44,12 @@ mod views;
 use std::{sync::Arc, time::Duration};
 
 use axum::{
-    Router,
+    Json, Router,
     extract::{DefaultBodyLimit, Request, State},
-    http::Method,
+    http::{
+        HeaderValue, Method, StatusCode,
+        header::{CACHE_CONTROL, X_CONTENT_TYPE_OPTIONS},
+    },
     middleware::{Next, from_fn, from_fn_with_state},
     response::{IntoResponse, Response},
     routing::{MethodRouter, delete, get, patch, post},
@@ -64,6 +67,7 @@ use crate::{
     alias::{MEMBER_PATH, ORG_MEMBERS_PATH, Rename},
     config::Secret,
     control::ControlCache,
+    framing,
     pricing::Catalogs,
     request_id::{RequestId, assign_request_id},
 };
@@ -337,7 +341,11 @@ pub fn build_admin_app(state: AdminState) -> Router {
             router.route(path, alias_route(handler, rename))
         })
         .method_not_allowed_fallback(|| async { ApiError::method_not_allowed() })
-        // Only matched routes need the token, so an unknown path is a 404.
+        // A declared body over 64 KiB is refused from its headers before the
+        // handler reads any body bytes.
+        .route_layer(from_fn(check_body_length))
+        // Only matched routes need the token, so an unknown path is a 404;
+        // runs before framing so unauthenticated requests still get 401.
         .route_layer(token)
         .layer(DefaultBodyLimit::max(MAX_ADMIN_BODY_BYTES));
     Router::new()
@@ -346,9 +354,42 @@ pub fn build_admin_app(state: AdminState) -> Router {
         // Every request is bounded in time, and every one that could log in
         // in number.
         .layer(from_fn_with_state(state.clone(), bounded))
-        // Outermost, so every response carries an ID.
+        // Outermost, so every response carries an ID and security headers.
         .layer(from_fn(assign_request_id))
+        .layer(from_fn(add_security_headers))
         .with_state(state)
+}
+
+/// Sets `X-Content-Type-Options: nosniff` and `Cache-Control: no-store` if
+/// absent, so every admin response (2xx, 4xx, 5xx) carries each once.
+async fn add_security_headers(request: Request, next: Next) -> Response {
+    let mut response = next.run(request).await;
+    let headers = response.headers_mut();
+    headers
+        .entry(X_CONTENT_TYPE_OPTIONS)
+        .or_insert_with(|| HeaderValue::from_static("nosniff"));
+    headers
+        .entry(CACHE_CONTROL)
+        .or_insert_with(|| HeaderValue::from_static("no-store"));
+    response
+}
+
+/// A declared body over [`MAX_ADMIN_BODY_BYTES`] is a 413 before it is read.
+async fn check_body_length(request: Request, next: Next) -> Response {
+    if framing::declares_body_over(request.headers(), MAX_ADMIN_BODY_BYTES) {
+        tracing::debug!("refused an admin request from its framing headers");
+        return (
+            StatusCode::PAYLOAD_TOO_LARGE,
+            Json(serde_json::json!({
+                "error": {
+                    "type": "request_too_large",
+                    "message": "the request body is over 64 KiB",
+                }
+            })),
+        )
+            .into_response();
+    }
+    next.run(request).await
 }
 
 /// At most [`MAX_CONCURRENT_ADMIN_REQUESTS`] at once, each within
