@@ -32,7 +32,8 @@ use crate::{
 type Created<T> = (StatusCode, Json<T>);
 
 /// Whom a budget applies to: `org` takes no id, `team` and
-/// `team_default_member` a `team_id`, `member` a `membership_id`.
+/// `team_default_member` a `team_id`, `member` a `membership_id`, `key` a
+/// `key_id`.
 /// (Written out in each body: serde can't deny unknown fields through
 /// `flatten`.)
 fn target(

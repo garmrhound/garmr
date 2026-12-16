@@ -237,7 +237,7 @@ impl OrgRules {
     }
 
     /// The limits that apply to `identity`'s request at `at`, ordered by
-    /// scope (org, team, developer) then period (daily, weekly, monthly), so
+    /// scope (org, team, key, developer) then period (daily, weekly, monthly), so
     /// the first refusal named is always the same.
     #[must_use]
     pub fn limits(&self, identity: &Identity, at: UtcDateTime) -> Vec<Limit> {
