@@ -15,9 +15,12 @@ use axum::{
     Router,
     extract::{ConnectInfo, Request, State},
     http::{
-        HeaderMap, StatusCode,
-        header::{AUTHORIZATION, CONTENT_TYPE, WWW_AUTHENTICATE},
+        HeaderMap, HeaderValue, StatusCode,
+        header::{
+            AUTHORIZATION, CACHE_CONTROL, CONTENT_TYPE, WWW_AUTHENTICATE, X_CONTENT_TYPE_OPTIONS,
+        },
     },
+    middleware::{Next, from_fn},
     response::{IntoResponse, Response},
     routing::get,
 };
@@ -93,7 +96,22 @@ pub fn build_metrics_app(state: MetricsState) -> Router {
     Router::new()
         .route("/metrics", get(scrape))
         .fallback(|| async { (StatusCode::NOT_FOUND, "not found\n") })
+        .layer(from_fn(add_security_headers))
         .with_state(state)
+}
+
+/// Sets `X-Content-Type-Options: nosniff` and `Cache-Control: no-store` if
+/// absent, so every metrics response (200, 401, 404) carries each once.
+async fn add_security_headers(request: Request, next: Next) -> Response {
+    let mut response = next.run(request).await;
+    let headers = response.headers_mut();
+    headers
+        .entry(X_CONTENT_TYPE_OPTIONS)
+        .or_insert_with(|| HeaderValue::from_static("nosniff"));
+    headers
+        .entry(CACHE_CONTROL)
+        .or_insert_with(|| HeaderValue::from_static("no-store"));
+    response
 }
 
 async fn scrape(State(state): State<MetricsState>, request: Request) -> Response {
@@ -163,6 +181,7 @@ fn gauges(state: &MetricsState) -> Gauges {
                 claims: count(far.claims),
                 unsettled_requests: count(far.unsettled_requests),
                 admitted_total: far.admitted_total,
+                near_admitted_total: far.near_admitted_total,
                 claim_failures_total: far.claim_failures_total,
                 renewals_in_flight: count(far.renewals_in_flight),
                 release_failures_total: far.release_failures_total,

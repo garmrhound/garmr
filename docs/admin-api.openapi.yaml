@@ -1071,8 +1071,9 @@ components:
       enum: [org, team, team_default_member, member]
       description: |
         `org` takes no ids; `team` (the team's total) and
-        `team_default_member` (each member in the team without a budget of
-        their own) take `team_id`; `member` takes `membership_id`.
+        `team_default_member` (each member in the team, for each measure,
+        dollars or tokens, their own budget for that period leaves unset)
+        take `team_id`; `member` takes `membership_id`.
     NewBudget:
       type: object
       additionalProperties: false

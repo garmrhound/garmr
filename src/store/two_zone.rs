@@ -29,11 +29,12 @@
 
 use std::{
     collections::HashMap,
-    sync::{Arc, Mutex, PoisonError},
+    sync::{Arc, Mutex, OnceLock, PoisonError},
     time::{Duration, Instant},
 };
 
 use time::UtcDateTime;
+use uuid::Uuid;
 
 use super::{
     claims::{BudgetClaims, BudgetKey, Held},
@@ -80,6 +81,17 @@ pub struct TwoZone {
     state: Mutex<State>,
     /// The "rest wait for the next one" warning, at most one per wall-clock minute.
     cut_short: LogThrottle,
+    /// The claim failure warnings, at most one per wall-clock minute (with
+    /// how many were left out): with Postgres failing they would otherwise
+    /// be one line per budget per pass. The metrics count every failure.
+    claim_warnings: LogThrottle,
+    /// The release failure warnings, throttled apart from the claims', so a
+    /// steady claim failure never hides them.
+    release_warnings: LogThrottle,
+    /// This gateway's id in `gateway_heartbeats`, which its claims carry:
+    /// set once by the resync that keeps them
+    /// ([`SpendResync::with_two_zone`](super::SpendResync::with_two_zone)).
+    gateway: OnceLock<Uuid>,
 }
 
 #[derive(Debug, Default)]
@@ -94,6 +106,26 @@ struct State {
     /// Every budget this gateway may hold a claim on, with an identity it
     /// applies to: renewed while used, until the sweep releases it.
     known: HashMap<BudgetKey, Arc<Identity>>,
+    /// The cap each budget's latest claim was sized on. A request whose
+    /// limit in force differs (a scheduled version took force, or a reload
+    /// not yet applied to the claims) takes the Postgres path.
+    sized_on: HashMap<BudgetKey, Cap>,
+}
+
+/// A budget's cap, per measure, as a claim was sized on it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Cap {
+    micros: Option<i64>,
+    tokens: Option<u64>,
+}
+
+impl From<&Limit> for Cap {
+    fn from(limit: &Limit) -> Self {
+        Self {
+            micros: limit.micros.map(crate::money::Micros::get),
+            tokens: limit.tokens,
+        }
+    }
 }
 
 impl TwoZone {
@@ -106,7 +138,25 @@ impl TwoZone {
             interval,
             state: Mutex::new(State::default()),
             cut_short: LogThrottle::per(CUT_SHORT_LOG_SECS),
+            claim_warnings: LogThrottle::per(CUT_SHORT_LOG_SECS),
+            release_warnings: LogThrottle::per(CUT_SHORT_LOG_SECS),
+            gateway: OnceLock::new(),
         })
+    }
+
+    /// Records the id this gateway's claims carry. A second id is ignored
+    /// (only tests give one far zone two resyncs): the near zone then
+    /// counts the second resync's claims as another gateway's, beside this
+    /// gateway's holds, which over-counts, never under.
+    pub(super) fn attach_gateway(&self, gateway: Uuid) {
+        if self.gateway.set(gateway).is_err() {
+            tracing::warn!("a far zone was given a second gateway id; keeping the first");
+        }
+    }
+
+    /// The id this gateway's claims carry, once a resync keeps them.
+    pub(super) fn gateway(&self) -> Option<Uuid> {
+        self.gateway.get().copied()
     }
 
     /// The allowances themselves.
@@ -155,15 +205,33 @@ impl TwoZone {
             // noted, so a long outage doesn't collect every budget seen.
             return false;
         }
-        {
-            let mut state = self.state();
-            for key in &keys {
-                if !state.wanted.contains_key(key) {
-                    state.wanted.insert(*key, Arc::new(identity.clone()));
-                }
+        // The state's lock is held through the admission, so no renewal can
+        // size a claim on another cap between the check and the admission
+        // (a renewal records its cap under this lock before its claim can
+        // open; the zone never takes this lock, so the order is one way).
+        let mut state = self.state();
+        for key in &keys {
+            if !state.wanted.contains_key(key) {
+                state.wanted.insert(*key, Arc::new(identity.clone()));
             }
         }
-        self.zone.admit_request(request_id, &keys, amount)
+        // A claim counts only for the cap it was sized on: a lower cap since
+        // (a scheduled version, or a reload the claims haven't seen) leaves
+        // a claim too large for it. Such a claim is voided here, so the next
+        // pass claims again on the cap in force (it is wanted), rather than
+        // leaving the old row counted against the new cap until the sweep.
+        let mut sized_as_in_force = true;
+        for (key, (limit, _)) in keys.iter().zip(limits) {
+            match state.sized_on.get(key) {
+                Some(cap) if *cap == Cap::from(limit) => {}
+                Some(_) => {
+                    self.zone.void(*key);
+                    sized_as_in_force = false;
+                }
+                None => sized_as_in_force = false,
+            }
+        }
+        sized_as_in_force && self.zone.admit_request(request_id, &keys, amount)
     }
 
     /// What this gateway holds unsettled from memory on each of `limits`'
@@ -187,12 +255,17 @@ impl TwoZone {
     }
 
     /// After one resync, begun at `began`: `replaced` is whether it read
-    /// the counters (and wrote the heartbeat); `windows_ok` whether every
-    /// live heartbeat carries a window (asked only after a good resync).
-    /// Then claims, renews and releases. Run by the resync task.
+    /// the counters (and wrote the heartbeat); `lapsed_in_postgres` whether
+    /// its statement found this gateway's heartbeat already past its window
+    /// on Postgres's clock, which this gateway's own clock may not have
+    /// counted (a paused VM, the database's clock stepping forward);
+    /// `windows_ok` whether every live heartbeat carries a window (asked
+    /// only after a good resync). Then claims, renews and releases. Run by
+    /// the resync task.
     pub(super) async fn after_resync<W>(
         &self,
         replaced: bool,
+        lapsed_in_postgres: bool,
         began: Instant,
         windows_ok: W,
         claims: &BudgetClaims,
@@ -200,8 +273,12 @@ impl TwoZone {
     ) where
         W: Future<Output = bool>,
     {
-        if !replaced {
+        // Others may have deleted this gateway's claims as dead and used
+        // their room: every allowance goes, before anything can open.
+        if !replaced || lapsed_in_postgres {
             self.zone.fence();
+        }
+        if !replaced {
             return;
         }
         let deadline = began + self.interval.saturating_mul(UPKEEP_INTERVALS);
@@ -286,6 +363,16 @@ impl TwoZone {
                 }
                 break;
             }
+            // A cap that changed with no reload (a version scheduled with
+            // `effective_from` taking force, a budget gone to alert or its
+            // period ended) voids the claim sized on the old one, so its
+            // row is rewritten or released even if no request comes.
+            let sized = self.state().sized_on.get(&key).copied();
+            if sized.is_some_and(|sized| {
+                limit_now(cache, &identity, key).map(|limit| Cap::from(&limit)) != Some(sized)
+            }) {
+                self.zone.void(key);
+            }
             let renewal = if asked {
                 self.zone.begin_renewal(key, now, self.interval)
             } else {
@@ -297,19 +384,28 @@ impl TwoZone {
             // Read after the renewal began: a reload from here on voids it.
             let outcome = match limit_now(cache, &identity, key) {
                 Some(limit) => {
+                    // Before the claim can open (the budget stays closed
+                    // while it renews): no admission ever pairs a claim
+                    // with a cap it wasn't sized on.
+                    self.state().sized_on.insert(key, Cap::from(&limit));
                     let claim = claims.claim(key, &limit, renewal.held());
                     match tokio::time::timeout_at(deadline.into(), claim).await {
                         Ok(Ok(claim)) => ClaimOutcome::Written(claim),
                         Ok(Err(error)) => {
-                            tracing::warn!(%error, "cannot write a budget claim; that budget takes the Postgres path");
+                            if let Some(suppressed) = self.claim_warnings.allow() {
+                                tracing::warn!(%error, suppressed_since_last = suppressed, "cannot write a budget claim; that budget takes the Postgres path");
+                            }
                             ClaimOutcome::Failed
                         }
                         // Cut short at the pass's deadline: its answer
                         // unknown, the claim is void here, as a failed one.
                         Err(_) => {
-                            tracing::warn!(
-                                "a budget claim ran past the pass's deadline; that budget takes the Postgres path"
-                            );
+                            if let Some(suppressed) = self.claim_warnings.allow() {
+                                tracing::warn!(
+                                    suppressed_since_last = suppressed,
+                                    "a budget claim ran past the pass's deadline; that budget takes the Postgres path"
+                                );
+                            }
                             ClaimOutcome::Failed
                         }
                     }
@@ -318,15 +414,24 @@ impl TwoZone {
                 // no claim. Its row, if any, goes; failing that, the sweep
                 // tries again.
                 None => {
+                    // Nothing is sized on it now: no claim to compare.
+                    self.state().sized_on.remove(&key);
                     match tokio::time::timeout_at(deadline.into(), claims.release(key)).await {
                         Ok(Ok(())) => {}
                         Ok(Err(error)) => {
                             self.zone.release_failed();
-                            tracing::warn!(%error, "cannot release a budget claim");
+                            if let Some(suppressed) = self.release_warnings.allow() {
+                                tracing::warn!(%error, suppressed_since_last = suppressed, "cannot release a budget claim");
+                            }
                         }
                         Err(_) => {
                             self.zone.release_failed();
-                            tracing::warn!("cannot release a budget claim in time");
+                            if let Some(suppressed) = self.release_warnings.allow() {
+                                tracing::warn!(
+                                    suppressed_since_last = suppressed,
+                                    "cannot release a budget claim in time"
+                                );
+                            }
                         }
                     }
                     ClaimOutcome::NoLimit
@@ -343,7 +448,7 @@ impl TwoZone {
         if forgotten > 0 {
             tracing::warn!(
                 requests = forgotten,
-                "forgot far-zone holds whose settlement never reached Postgres and whose budget periods have closed"
+                "forgot far-zone holds not yet settled whose budget periods have closed"
             );
         }
         for key in self.zone.sweep(Instant::now(), self.interval) {
@@ -354,12 +459,19 @@ impl TwoZone {
                     Ok(Ok(())) => true,
                     Ok(Err(error)) => {
                         self.zone.release_failed();
-                        tracing::warn!(%error, "cannot release a budget claim; trying again later");
+                        if let Some(suppressed) = self.release_warnings.allow() {
+                            tracing::warn!(%error, suppressed_since_last = suppressed, "cannot release a budget claim; trying again later");
+                        }
                         false
                     }
                     Err(_) => {
                         self.zone.release_failed();
-                        tracing::warn!("cannot release a budget claim in time; trying again later");
+                        if let Some(suppressed) = self.release_warnings.allow() {
+                            tracing::warn!(
+                                suppressed_since_last = suppressed,
+                                "cannot release a budget claim in time; trying again later"
+                            );
+                        }
                         false
                     }
                 }
@@ -368,7 +480,9 @@ impl TwoZone {
         }
         // Whatever the zone no longer keeps needs no renewal.
         let zone = &self.zone;
-        self.state().known.retain(|key, _| zone.tracks(*key));
+        let mut state = self.state();
+        state.known.retain(|key, _| zone.tracks(*key));
+        state.sized_on.retain(|key, _| zone.tracks(*key));
     }
 
     /// What the metrics show of the far zone, now.

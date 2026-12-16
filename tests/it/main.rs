@@ -57,6 +57,8 @@ mod readyz;
 mod reason_codes;
 mod release_build;
 mod schema;
+mod security;
+mod security_headers;
 mod settle_pg;
 mod single_port;
 mod store;
