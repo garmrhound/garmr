@@ -120,6 +120,15 @@ garmr callout test http://127.0.0.1:8080/v1/check --secret-env CALLOUT_SIGNING_S
 
 It sends the published `garmr-callout/v1` fixture cases (`metadata`, `identity`, `content`, `estimate`, `unpriced`, `unknown_field`), checks every answer against the answer schema (HTTP 200, at most 16 KiB, valid `allow` or `deny` with no unknown or duplicate keys), tests an `oversized_body` (> 1 MiB), and with `--secret-env` also sends `bad_signature` and `stale_signature` (600 s old) cases that your service must refuse with a 4xx status. It prints one `PASS` or `FAIL` line per case, exits `1` on any failure, never prints the secret, never follows redirects, and makes no other network calls.
 
+## Worked examples
+
+Two runnable templates implement an office-hours `policy` callout with constant-time `garmr-signature` verification (300 s replay window), a 1 MiB body limit, typed `garmr-callout/v1` parsing that ignores unknown fields, and pinned dependencies:
+
+- **Python (FastAPI):** [`examples/callouts/fastapi/`](../examples/callouts/fastapi/)
+- **Node.js (Hono):** [`examples/callouts/hono/`](../examples/callouts/hono/)
+
+`scripts/callout-templates.sh` starts both templates on loopback ports with fresh signing secrets and runs `garmr callout test` against each.
+
 ## Not in `v1`
 
 - Free text from your service to the client.
