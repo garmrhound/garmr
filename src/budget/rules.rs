@@ -34,6 +34,8 @@ pub enum Target {
     TeamDefaultDeveloper(Uuid),
     /// One membership.
     Developer(Uuid),
+    /// One gateway key (milestone 5b slice 2).
+    Key(Uuid),
 }
 
 /// One budget version.
@@ -249,7 +251,12 @@ impl OrgRules {
             )
         };
         let enabled = |budget: &&BudgetVersion| budget.enabled;
-        let scopes = [BudgetScope::Org, BudgetScope::Team, BudgetScope::Developer];
+        let scopes = [
+            BudgetScope::Org,
+            BudgetScope::Team,
+            BudgetScope::Key,
+            BudgetScope::Developer,
+        ];
         scopes
             .into_iter()
             .flat_map(|scope| Period::ALL.map(|period| (scope, period)))
@@ -258,6 +265,9 @@ impl OrgRules {
                 let (micros, tokens) = match scope {
                     BudgetScope::Org => version(Target::Org, period).filter(enabled).map(measures),
                     BudgetScope::Team => version(Target::Team(identity.team_id), period)
+                        .filter(enabled)
+                        .map(measures),
+                    BudgetScope::Key => version(Target::Key(identity.key_id), period)
                         .filter(enabled)
                         .map(measures),
                     // Per measure: a measure the developer's own budget sets

@@ -84,6 +84,7 @@ impl BudgetKey {
             BudgetScope::Org => "org",
             BudgetScope::Team => "team",
             BudgetScope::Developer => "membership",
+            BudgetScope::Key => "key",
         }
     }
 }

@@ -504,6 +504,7 @@ fn key_of(limit: &Limit, identity: &Identity, starts: PeriodStarts) -> BudgetKey
         BudgetScope::Org => identity.org_id,
         BudgetScope::Team => identity.team_id,
         BudgetScope::Developer => identity.membership_id,
+        BudgetScope::Key => identity.key_id,
     };
     BudgetKey {
         scope: limit.scope,

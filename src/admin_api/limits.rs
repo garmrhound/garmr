@@ -39,17 +39,19 @@ fn target(
     scope: Scope,
     team_id: Option<Uuid>,
     membership_id: Option<Uuid>,
+    key_id: Option<Uuid>,
 ) -> Result<BudgetTarget, ApiError> {
-    match (scope, team_id, membership_id) {
-        (Scope::Org, None, None) => Ok(BudgetTarget::Org),
-        (Scope::Team, Some(team), None) => Ok(BudgetTarget::Team(team)),
-        (Scope::TeamDefaultMember, Some(team), None) => {
+    match (scope, team_id, membership_id, key_id) {
+        (Scope::Org, None, None, None) => Ok(BudgetTarget::Org),
+        (Scope::Team, Some(team), None, None) => Ok(BudgetTarget::Team(team)),
+        (Scope::TeamDefaultMember, Some(team), None, None) => {
             Ok(BudgetTarget::TeamDefaultDeveloper(team))
         }
-        (Scope::Member, None, Some(membership)) => Ok(BudgetTarget::Developer(membership)),
+        (Scope::Member, None, Some(membership), None) => Ok(BudgetTarget::Developer(membership)),
+        (Scope::Key, None, None, Some(key)) => Ok(BudgetTarget::Key(key)),
         _ => Err(ApiError::bad_request(
             "scope org takes no ids; team and team_default_member take team_id; \
-                 member takes membership_id",
+                 member takes membership_id; key takes key_id",
         )),
     }
 }
@@ -69,6 +71,7 @@ pub struct NewBudgetBody {
     scope: ScopeInput,
     team_id: Option<Uuid>,
     membership_id: Option<Uuid>,
+    key_id: Option<Uuid>,
     period: Period,
     /// Dollars as a decimal string, such as `"12.50"`.
     limit_usd: Option<String>,
@@ -96,7 +99,7 @@ pub async fn create_budget(
         LimitError::Dollars => ApiError::bad_field("limit_usd", &error),
         LimitError::Tokens => ApiError::bad_field("limit_tokens", &error),
     })?;
-    let target = target(scope, new.team_id, new.membership_id)?;
+    let target = target(scope, new.team_id, new.membership_id, new.key_id)?;
     let mut conn = state.conn().await?;
     let new = NewBudget {
         org_id: lookup::org_id(&mut conn, &org).await?,
@@ -115,6 +118,7 @@ pub struct DisableBudgetBody {
     scope: ScopeInput,
     team_id: Option<Uuid>,
     membership_id: Option<Uuid>,
+    key_id: Option<Uuid>,
     period: Period,
     #[serde(default, with = "time::serde::rfc3339::option")]
     effective_from: Option<OffsetDateTime>,
@@ -129,7 +133,7 @@ pub async fn disable_budget(
     Body(body): Body<DisableBudgetBody>,
 ) -> Result<Created<BudgetView>, ApiError> {
     let scope = scope_of(body.scope, &id)?;
-    let target = target(scope, body.team_id, body.membership_id)?;
+    let target = target(scope, body.team_id, body.membership_id, body.key_id)?;
     let mut conn = state.conn().await?;
     let org_id = lookup::org_id(&mut conn, &org).await?;
     let budget = admin::disable_budget(
@@ -488,20 +492,25 @@ mod tests {
 
         // Act + Assert
         assert!(matches!(
-            target(Scope::Org, None, None),
+            target(Scope::Org, None, None, None),
             Ok(BudgetTarget::Org)
         ));
         assert!(matches!(
-            target(Scope::Team, Some(team), None),
+            target(Scope::Team, Some(team), None, None),
             Ok(BudgetTarget::Team(id)) if id == team
         ));
         assert!(matches!(
-            target(Scope::TeamDefaultMember, Some(team), None),
+            target(Scope::TeamDefaultMember, Some(team), None, None),
             Ok(BudgetTarget::TeamDefaultDeveloper(id)) if id == team
         ));
         assert!(matches!(
-            target(Scope::Member, None, Some(membership)),
+            target(Scope::Member, None, Some(membership), None),
             Ok(BudgetTarget::Developer(id)) if id == membership
+        ));
+        let key = Uuid::new_v4();
+        assert!(matches!(
+            target(Scope::Key, None, None, Some(key)),
+            Ok(BudgetTarget::Key(id)) if id == key
         ));
     }
 
@@ -509,19 +518,22 @@ mod tests {
     fn a_scope_aimed_at_the_wrong_ids_is_a_400() {
         // Arrange
         let (team, membership) = ids();
+        let key = Uuid::new_v4();
 
-        for (scope, team_id, membership_id) in [
-            (Scope::Org, Some(team), None),
-            (Scope::Org, None, Some(membership)),
-            (Scope::Team, None, None),
-            (Scope::Team, None, Some(membership)),
-            (Scope::TeamDefaultMember, None, None),
-            (Scope::TeamDefaultMember, Some(team), Some(membership)),
-            (Scope::Member, None, None),
-            (Scope::Member, Some(team), None),
+        for (scope, team_id, membership_id, key_id) in [
+            (Scope::Org, Some(team), None, None),
+            (Scope::Org, None, Some(membership), None),
+            (Scope::Team, None, None, None),
+            (Scope::Team, None, Some(membership), None),
+            (Scope::TeamDefaultMember, None, None, None),
+            (Scope::TeamDefaultMember, Some(team), Some(membership), None),
+            (Scope::Member, None, None, None),
+            (Scope::Member, Some(team), None, None),
+            (Scope::Key, None, None, None),
+            (Scope::Key, Some(team), None, Some(key)),
         ] {
             // Act
-            let error = target(scope, team_id, membership_id).unwrap_err();
+            let error = target(scope, team_id, membership_id, key_id).unwrap_err();
 
             // Assert
             assert_eq!(error.status(), StatusCode::BAD_REQUEST, "{scope:?}");

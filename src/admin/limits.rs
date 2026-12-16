@@ -100,6 +100,8 @@ pub enum BudgetTarget {
     TeamDefaultDeveloper(Uuid),
     /// One developer in one team: a membership.
     Developer(Uuid),
+    /// One gateway key (milestone 5b slice 2).
+    Key(Uuid),
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -116,8 +118,19 @@ pub struct NewBudget {
 #[derive(Clone, Copy)]
 enum Resolved {
     Org,
-    Team { scope: &'static str, team_id: Uuid },
-    Developer { team_id: Uuid, membership_id: Uuid },
+    Team {
+        scope: &'static str,
+        team_id: Uuid,
+    },
+    Developer {
+        team_id: Uuid,
+        membership_id: Uuid,
+    },
+    Key {
+        team_id: Uuid,
+        membership_id: Uuid,
+        key_id: Uuid,
+    },
 }
 
 impl Resolved {
@@ -126,20 +139,32 @@ impl Resolved {
             Self::Org => "org",
             Self::Team { scope, .. } => scope,
             Self::Developer { .. } => "developer",
+            Self::Key { .. } => "key",
         }
     }
 
     fn team_id(self) -> Option<Uuid> {
         match self {
             Self::Org => None,
-            Self::Team { team_id, .. } | Self::Developer { team_id, .. } => Some(team_id),
+            Self::Team { team_id, .. }
+            | Self::Developer { team_id, .. }
+            | Self::Key { team_id, .. } => Some(team_id),
         }
     }
 
     fn membership_id(self) -> Option<Uuid> {
         match self {
-            Self::Developer { membership_id, .. } => Some(membership_id),
+            Self::Developer { membership_id, .. } | Self::Key { membership_id, .. } => {
+                Some(membership_id)
+            }
             Self::Org | Self::Team { .. } => None,
+        }
+    }
+
+    fn key_id(self) -> Option<Uuid> {
+        match self {
+            Self::Key { key_id, .. } => Some(key_id),
+            Self::Org | Self::Team { .. } | Self::Developer { .. } => None,
         }
     }
 }
@@ -190,6 +215,30 @@ async fn resolve(
                 team_id,
                 membership_id,
             })
+        }
+        BudgetTarget::Key(key_id) => {
+            let row: Option<(Uuid, Uuid, Uuid, bool)> = sqlx::query_as(
+                "SELECT m.org_id, m.team_id, k.membership_id,
+                        k.status = 'active' AND m.removed_at IS NULL
+                 FROM keys k
+                 JOIN memberships m ON m.id = k.membership_id
+                 WHERE k.id = $1",
+            )
+            .bind(key_id)
+            .fetch_optional(conn)
+            .await?;
+            match row {
+                None => Err(AdminError::NotFound(EntityKind::Key)),
+                Some((key_org, _, _, _)) if key_org != org_id => {
+                    Err(AdminError::NotFound(EntityKind::Key))
+                }
+                Some((_, _, _, false)) => Err(AdminError::Inactive(EntityKind::Key)),
+                Some((_, team_id, membership_id, true)) => Ok(Resolved::Key {
+                    team_id,
+                    membership_id,
+                    key_id,
+                }),
+            }
         }
     }
 }
@@ -278,21 +327,28 @@ async fn latest_budget(
         "SELECT ",
         budget_columns!(),
         " FROM budgets WHERE org_id = $1 AND scope = $2 AND period = $3
-            AND team_id IS NULL AND membership_id IS NULL
+            AND team_id IS NULL AND membership_id IS NULL AND key_id IS NULL
           ORDER BY effective_from DESC LIMIT 1"
     );
     const TEAM: &str = concat!(
         "SELECT ",
         budget_columns!(),
         " FROM budgets WHERE org_id = $1 AND scope = $2 AND period = $3
-            AND team_id = $4 AND membership_id IS NULL
+            AND team_id = $4 AND membership_id IS NULL AND key_id IS NULL
           ORDER BY effective_from DESC LIMIT 1"
     );
     const DEVELOPER: &str = concat!(
         "SELECT ",
         budget_columns!(),
         " FROM budgets WHERE org_id = $1 AND scope = $2 AND period = $3
-            AND team_id = $4 AND membership_id = $5
+            AND team_id = $4 AND membership_id = $5 AND key_id IS NULL
+          ORDER BY effective_from DESC LIMIT 1"
+    );
+    const KEY: &str = concat!(
+        "SELECT ",
+        budget_columns!(),
+        " FROM budgets WHERE org_id = $1 AND scope = $2 AND period = $3
+            AND team_id = $4 AND membership_id = $5 AND key_id = $6
           ORDER BY effective_from DESC LIMIT 1"
     );
     let base = |sql: &'static str| {
@@ -308,6 +364,11 @@ async fn latest_budget(
             team_id,
             membership_id,
         } => base(DEVELOPER).bind(team_id).bind(membership_id),
+        Resolved::Key {
+            team_id,
+            membership_id,
+            key_id,
+        } => base(KEY).bind(team_id).bind(membership_id).bind(key_id),
     };
     Ok(query.fetch_optional(conn).await?)
 }
@@ -329,9 +390,9 @@ async fn insert_budget(
 ) -> Result<Budget, AdminError> {
     let limit = version.limit;
     let budget = sqlx::query_as(concat!(
-        "INSERT INTO budgets (org_id, scope, team_id, membership_id, period, limit_micros,
+        "INSERT INTO budgets (org_id, scope, team_id, membership_id, key_id, period, limit_micros,
                               limit_tokens, enabled, effective_from, created_by)
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, COALESCE($9, clock_timestamp()), $10)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, COALESCE($10, clock_timestamp()), $11)
          RETURNING ",
         budget_columns!()
     ))
@@ -339,6 +400,7 @@ async fn insert_budget(
     .bind(version.target.scope())
     .bind(version.target.team_id())
     .bind(version.target.membership_id())
+    .bind(version.target.key_id())
     .bind(version.period.as_str())
     .bind(limit.and_then(|limit| limit.micros))
     .bind(limit.and_then(|limit| limit.tokens))

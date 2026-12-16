@@ -23,7 +23,7 @@ use crate::{
 /// Every version of every budget of a live org. Old versions are few, and
 /// the one in force is picked per request.
 const BUDGETS: &str = "
-    SELECT b.org_id, b.scope, b.team_id, b.membership_id, b.period,
+    SELECT b.org_id, b.scope, b.team_id, b.membership_id, b.key_id, b.period,
            b.limit_micros, b.limit_tokens, b.enabled, b.effective_from
     FROM budgets b JOIN orgs o ON o.id = b.org_id
     WHERE o.archived_at IS NULL";
@@ -58,6 +58,7 @@ struct BudgetRow {
     scope: String,
     team_id: Option<Uuid>,
     membership_id: Option<Uuid>,
+    key_id: Option<Uuid>,
     period: String,
     limit_micros: Option<i64>,
     limit_tokens: Option<i64>,
@@ -155,11 +156,19 @@ impl TryFrom<BudgetRow> for BudgetVersion {
     type Error = sqlx::Error;
 
     fn try_from(row: BudgetRow) -> Result<Self, Self::Error> {
-        let target = match (row.scope.as_str(), row.team_id, row.membership_id) {
-            ("org", None, None) => Target::Org,
-            ("team", Some(team), None) => Target::Team(team),
-            ("team_default_developer", Some(team), None) => Target::TeamDefaultDeveloper(team),
-            ("developer", Some(_), Some(membership)) => Target::Developer(membership),
+        let target = match (
+            row.scope.as_str(),
+            row.team_id,
+            row.membership_id,
+            row.key_id,
+        ) {
+            ("org", None, None, None) => Target::Org,
+            ("team", Some(team), None, None) => Target::Team(team),
+            ("team_default_developer", Some(team), None, None) => {
+                Target::TeamDefaultDeveloper(team)
+            }
+            ("developer", Some(_), Some(membership), None) => Target::Developer(membership),
+            ("key", Some(_), Some(_), Some(key)) => Target::Key(key),
             _ => return Err(undecodable("a budget's scope doesn't match its target")),
         };
         let tokens = row

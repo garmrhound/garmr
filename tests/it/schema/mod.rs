@@ -13,6 +13,7 @@ mod decisions;
 mod fixtures;
 mod grants;
 mod heartbeats;
+mod key_budgets;
 mod ledger;
 mod notify;
 mod rate_limits;

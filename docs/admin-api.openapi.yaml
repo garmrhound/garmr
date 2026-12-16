@@ -1118,12 +1118,12 @@ components:
         Garmr 1.0 and logged as a warning each time.
     BudgetScope:
       type: string
-      enum: [org, team, team_default_member, member]
+      enum: [org, team, team_default_member, member, key]
       description: |
         `org` takes no ids; `team` (the team's total) and
         `team_default_member` (each member in the team, for each measure,
         dollars or tokens, their own budget for that period leaves unset)
-        take `team_id`; `member` takes `membership_id`.
+        take `team_id`; `member` takes `membership_id`; `key` takes `key_id`.
     NewBudget:
       type: object
       additionalProperties: false
@@ -1133,6 +1133,7 @@ components:
         scope: { $ref: '#/components/schemas/BudgetScopeInput' }
         team_id: { type: string, format: uuid }
         membership_id: { type: string, format: uuid }
+        key_id: { type: string, format: uuid }
         period: { $ref: '#/components/schemas/Period' }
         limit_usd: { $ref: '#/components/schemas/Usd' }
         limit_tokens: { type: integer, minimum: 0, maximum: 1000000000000000 }
@@ -1145,6 +1146,7 @@ components:
         scope: { $ref: '#/components/schemas/BudgetScopeInput' }
         team_id: { type: string, format: uuid }
         membership_id: { type: string, format: uuid }
+        key_id: { type: string, format: uuid }
         period: { $ref: '#/components/schemas/Period' }
         effective_from: { $ref: '#/components/schemas/Timestamp' }
     RateLimit:
@@ -1203,6 +1205,7 @@ components:
         scope: { $ref: '#/components/schemas/BudgetScope' }
         team_id: { type: [string, 'null'], format: uuid }
         membership_id: { type: [string, 'null'], format: uuid }
+        key_id: { type: [string, 'null'], format: uuid }
         period: { $ref: '#/components/schemas/Period' }
         limit_micros: { type: [integer, 'null'], format: int64 }
         limit_usd: { $ref: '#/components/schemas/NullableUsdOut' }
@@ -1330,7 +1333,7 @@ components:
       type: object
       required: [subject_kind, subject_id, periods]
       properties:
-        subject_kind: { type: string, enum: [org, team, membership] }
+        subject_kind: { type: string, enum: [org, team, membership, key] }
         subject_id: { type: string, format: uuid }
         periods:
           type: array

@@ -15,8 +15,8 @@ use crate::{
     period::{Period, PeriodStarts},
 };
 
-/// Counters per request: org, team and membership × three periods.
-pub(super) const COUNTERS: usize = 9;
+/// Counters per request: org, team, membership and key × three periods.
+pub(super) const COUNTERS: usize = 12;
 
 /// A token count as stored (limits and counts are at most 10^15).
 pub(super) fn stored(tokens: u64) -> i64 {
@@ -55,6 +55,7 @@ pub(super) struct Counters {
     org: Uuid,
     team: Uuid,
     membership: Uuid,
+    key: Uuid,
 }
 
 /// One counter: its subject, period and the period's first day. Subjects
@@ -203,6 +204,7 @@ impl Counters {
             ("org", identity.org_id),
             ("team", identity.team_id),
             ("membership", identity.membership_id),
+            ("key", identity.key_id),
         ];
         let all = subjects
             .into_iter()
@@ -230,6 +232,7 @@ impl Counters {
             org: identity.org_id,
             team: identity.team_id,
             membership: identity.membership_id,
+            key: identity.key_id,
         }
     }
 
@@ -239,6 +242,7 @@ impl Counters {
             BudgetScope::Org => self.org,
             BudgetScope::Team => self.team,
             BudgetScope::Developer => self.membership,
+            BudgetScope::Key => self.key,
         }
     }
 

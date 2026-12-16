@@ -40,6 +40,7 @@ mod framing;
 mod healthz;
 mod init_check;
 mod kernel;
+mod key_budgets;
 mod layout;
 #[cfg(feature = "mcp")]
 mod mcp;

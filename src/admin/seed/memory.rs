@@ -153,6 +153,11 @@ impl Seed {
                 TargetRef::Developer { team, developer } => {
                     Target::Developer(ids.membership(entry, org, team, developer)?.0)
                 }
+                TargetRef::Key {
+                    team,
+                    developer,
+                    label,
+                } => Target::Key(ids.key(entry, org, team, developer, label)?),
             };
             let version = BudgetVersion {
                 target,
