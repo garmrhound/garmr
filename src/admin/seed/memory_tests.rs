@@ -150,7 +150,7 @@ fn every_seeded_key_resolves_to_its_member() {
 }
 
 #[test]
-fn a_member_budget_wins_over_the_team_default_and_future_budgets_wait() {
+fn a_member_budget_wins_per_measure_over_the_team_default_and_future_budgets_wait() {
     // Arrange
     let snapshot = snapshot();
     let alice = snapshot.lookup(&hash_key(ALICE_KEY), now()).expect("alice");
@@ -175,7 +175,8 @@ fn a_member_budget_wins_over_the_team_default_and_future_budgets_wait() {
             BudgetScope::Developer,
             Period::Daily,
             Some(Micros::new(100_000_000)),
-            None
+            // Her own budget sets dollars only: the default's tokens stay.
+            Some(20_000_000)
         )]
     );
     assert_eq!(

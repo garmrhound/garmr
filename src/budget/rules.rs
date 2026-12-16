@@ -28,7 +28,8 @@ use crate::{
 pub enum Target {
     Org,
     Team(Uuid),
-    /// Each developer in the team without a developer budget of their own.
+    /// Each developer in the team, for each measure their own budget leaves
+    /// unset (all of them without an own budget).
     TeamDefaultDeveloper(Uuid),
     /// One membership.
     Developer(Uuid),
@@ -43,7 +44,8 @@ pub struct BudgetVersion {
     pub limit_micros: Option<Micros>,
     pub limit_tokens: Option<u64>,
     /// A disabled version removes the budget from its start on. A disabled
-    /// developer budget hands the developer back to the team default.
+    /// developer budget hands the developer back to the team default; an
+    /// enabled one replaces the default only for the measures it sets.
     pub enabled: bool,
     pub effective_from: UtcDateTime,
 }
@@ -183,27 +185,37 @@ impl OrgRules {
             .into_iter()
             .flat_map(|scope| Period::ALL.map(|period| (scope, period)))
             .filter_map(|(scope, period)| {
-                let budget = match scope {
-                    BudgetScope::Org => version(Target::Org, period).filter(enabled),
-                    BudgetScope::Team => {
-                        version(Target::Team(identity.team_id), period).filter(enabled)
-                    }
-                    // The developer's own budget, unless it is missing or
-                    // disabled; then the team's default for developers.
+                let measures = |budget: &BudgetVersion| (budget.limit_micros, budget.limit_tokens);
+                let (micros, tokens) = match scope {
+                    BudgetScope::Org => version(Target::Org, period).filter(enabled).map(measures),
+                    BudgetScope::Team => version(Target::Team(identity.team_id), period)
+                        .filter(enabled)
+                        .map(measures),
+                    // Per measure: a measure the developer's own budget sets
+                    // wins; one it leaves unset comes from the team's default
+                    // for developers. A missing or disabled own budget hands
+                    // both measures back to the default.
                     BudgetScope::Developer => {
-                        version(Target::Developer(identity.membership_id), period)
+                        let own = version(Target::Developer(identity.membership_id), period)
                             .filter(enabled)
-                            .or_else(|| {
-                                version(Target::TeamDefaultDeveloper(identity.team_id), period)
-                                    .filter(enabled)
-                            })
+                            .map(measures);
+                        let default =
+                            version(Target::TeamDefaultDeveloper(identity.team_id), period)
+                                .filter(enabled)
+                                .map(measures);
+                        match (own, default) {
+                            (Some((micros, tokens)), Some((default_micros, default_tokens))) => {
+                                Some((micros.or(default_micros), tokens.or(default_tokens)))
+                            }
+                            (own, default) => own.or(default),
+                        }
                     }
                 }?;
                 Some(Limit {
                     scope,
                     period,
-                    micros: budget.limit_micros,
-                    tokens: budget.limit_tokens,
+                    micros,
+                    tokens,
                 })
             })
             .collect()
@@ -543,6 +555,168 @@ mod tests {
             in_february
                 .iter()
                 .all(|limit| limit.scope == BudgetScope::Developer)
+        );
+    }
+
+    fn tokens(target: Target, period: Period, tokens: u64, from: UtcDateTime) -> BudgetVersion {
+        BudgetVersion {
+            limit_micros: None,
+            limit_tokens: Some(tokens),
+            ..budget(target, period, 0, from)
+        }
+    }
+
+    fn member_limits(rules: &OrgRules, at: UtcDateTime) -> Vec<(Period, Option<i64>, Option<u64>)> {
+        rules
+            .limits(&alice(), at)
+            .iter()
+            .filter(|limit| limit.scope == BudgetScope::Developer)
+            .map(|limit| {
+                (
+                    limit.period,
+                    limit.micros.map(|micros| micros.get() / 1_000_000),
+                    limit.tokens,
+                )
+            })
+            .collect()
+    }
+
+    #[test]
+    fn team_default_member_dollars_still_apply_beside_a_member_tokens_budget() {
+        // Arrange: $50 a day for each member by default; Alice's own budget
+        // sets 20M tokens a day and leaves dollars unset.
+        let alice = alice();
+        let rules = rules(
+            vec![
+                budget(
+                    Target::TeamDefaultDeveloper(alice.team_id),
+                    Period::Daily,
+                    50,
+                    JAN,
+                ),
+                tokens(
+                    Target::Developer(alice.membership_id),
+                    Period::Daily,
+                    20_000_000,
+                    JAN,
+                ),
+            ],
+            Vec::new(),
+        );
+
+        // Act
+        let found = member_limits(&rules, FEB);
+
+        // Assert: both measures cap her.
+        assert_eq!(found, [(Period::Daily, Some(50), Some(20_000_000))]);
+    }
+
+    #[test]
+    fn team_default_member_tokens_still_apply_beside_a_member_dollars_budget() {
+        // Arrange: the mirror case.
+        let alice = alice();
+        let rules = rules(
+            vec![
+                tokens(
+                    Target::TeamDefaultDeveloper(alice.team_id),
+                    Period::Daily,
+                    20_000_000,
+                    JAN,
+                ),
+                budget(
+                    Target::Developer(alice.membership_id),
+                    Period::Daily,
+                    7,
+                    JAN,
+                ),
+            ],
+            Vec::new(),
+        );
+
+        // Act
+        let found = member_limits(&rules, FEB);
+
+        // Assert
+        assert_eq!(found, [(Period::Daily, Some(7), Some(20_000_000))]);
+    }
+
+    #[test]
+    fn a_member_measure_replaces_the_team_default_only_for_its_own_period() {
+        // Arrange: the team default sets dollars and tokens daily and
+        // monthly; Alice's own budget sets daily tokens only.
+        let alice = alice();
+        let both = |period, dollars, count| BudgetVersion {
+            limit_tokens: Some(count),
+            ..budget(
+                Target::TeamDefaultDeveloper(alice.team_id),
+                period,
+                dollars,
+                JAN,
+            )
+        };
+        let rules = rules(
+            vec![
+                both(Period::Daily, 50, 30_000_000),
+                both(Period::Monthly, 900, 500_000_000),
+                tokens(
+                    Target::Developer(alice.membership_id),
+                    Period::Daily,
+                    10_000_000,
+                    FEB,
+                ),
+            ],
+            Vec::new(),
+        );
+
+        // Act
+        let in_january = member_limits(&rules, JAN);
+        let in_february = member_limits(&rules, FEB);
+
+        // Assert: her tokens replace the default's daily tokens only, from
+        // her version's start; dollars and the monthly budget stay.
+        assert_eq!(
+            in_january,
+            [
+                (Period::Daily, Some(50), Some(30_000_000)),
+                (Period::Monthly, Some(900), Some(500_000_000)),
+            ]
+        );
+        assert_eq!(
+            in_february,
+            [
+                (Period::Daily, Some(50), Some(10_000_000)),
+                (Period::Monthly, Some(900), Some(500_000_000)),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_member_measure_may_loosen_the_team_default_for_that_measure() {
+        // Arrange: a member's own budget is set by an admin for that
+        // member, so a measure it sets wins even when it is larger.
+        let alice = alice();
+        let rules = rules(
+            vec![
+                budget(
+                    Target::TeamDefaultDeveloper(alice.team_id),
+                    Period::Daily,
+                    20,
+                    JAN,
+                ),
+                budget(
+                    Target::Developer(alice.membership_id),
+                    Period::Daily,
+                    80,
+                    JAN,
+                ),
+            ],
+            Vec::new(),
+        );
+
+        // Act + Assert
+        assert_eq!(
+            member_limits(&rules, FEB),
+            [(Period::Daily, Some(80), None)]
         );
     }
 

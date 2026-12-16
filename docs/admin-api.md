@@ -101,7 +101,7 @@ admin POST "/orgs/$org/budgets" '{"scope":"org","period":"monthly","limit_usd":"
 # One team's total, per month.
 admin POST "/orgs/$org/budgets" \
   "{\"scope\":\"team\",\"team_id\":\"$team\",\"period\":\"monthly\",\"limit_usd\":\"2000.00\"}"
-# Each member of the team who has no budget of their own, per day.
+# Each member of the team, per day, for each measure their own daily budget leaves unset.
 admin POST "/orgs/$org/budgets" \
   "{\"scope\":\"team_default_member\",\"team_id\":\"$team\",\"period\":\"daily\",\"limit_usd\":\"50.00\"}"
 # One member (a membership), per day, in dollars and tokens.
@@ -109,7 +109,7 @@ admin POST "/orgs/$org/budgets" \
   "{\"scope\":\"member\",\"membership_id\":\"$membership\",\"period\":\"daily\",\"limit_usd\":\"100.00\",\"limit_tokens\":20000000}"
 ```
 
-A request must fit every budget that applies to it: the org's, its team's, and its member's own or the team default. Setting a budget again adds a new version from `effective_from` (default now); history is kept. To remove a limit, disable it: `POST /orgs/{id}/budgets/disable` with the same `scope`, target and `period`.
+A request must fit every budget that applies to it: the org's, its team's, and its member's. A member's budget for a period is worked out one measure at a time: a measure (`limit_usd` or `limit_tokens`) their own budget sets wins, and a measure it leaves unset comes from the team default for that period. So with the two examples above, a member with only a 20,000,000-token daily budget of their own is still held to the default's $50 a day; to lift a default measure for one member, set that measure in their own budget. A disabled own budget hands both measures back to the default. Setting a budget again adds a new version from `effective_from` (default now); history is kept. To remove a limit, disable it: `POST /orgs/{id}/budgets/disable` with the same `scope`, target and `period`.
 
 ## Choose how budgets are enforced
 

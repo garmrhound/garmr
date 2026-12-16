@@ -41,8 +41,9 @@ member = "alice"
 # label = "laptop"
 # key_sha256 = "0000000000000000000000000000000000000000000000000000000000000000"
 
-# Budgets: scope is org, team, team_default_member (each member of the team
-# without their own budget) or member (needs team and member).
+# Budgets: scope is org, team, team_default_member (each member of the team,
+# for each measure their own budget for that period leaves unset) or member
+# (needs team and member).
 # period is daily, weekly (from Monday) or monthly, in UTC. Give limit_usd,
 # limit_tokens or both. effective_from (with a UTC offset) defaults to now.
 # One entry per org, target, period and effective_from: a later budget
