@@ -23,7 +23,10 @@ use uuid::Uuid;
 
 use crate::toml_error::RedactedParseError;
 
-use super::{AdminError, BudgetTarget, ChangeContext, NewBudget, NewPolicy, NewPriceOverride};
+use super::{
+    AdminError, BudgetTarget, ChangeContext, NewBudget, NewPolicy, NewPriceOverride, NewRateLimit,
+    RateLimitTarget,
+};
 
 /// Advisory lock taken while seeding ("garmrsed").
 const SEED_LOCK: i64 = 0x6761_726d_7273_6564;
@@ -79,6 +82,7 @@ pub struct SeedSummary {
     pub memberships: usize,
     pub keys: usize,
     pub budgets: usize,
+    pub rate_limits: usize,
     pub policies: usize,
     pub price_overrides: usize,
     #[cfg(feature = "mcp")]
@@ -89,7 +93,7 @@ pub use validate::Seed;
 
 #[cfg(feature = "mcp")]
 use validate::GrantPrincipalRef;
-use validate::{TargetRef, invalid, shown};
+use validate::{RateLimitTargetRef, TargetRef, invalid, shown};
 
 // ---- Applying ----
 
@@ -100,7 +104,6 @@ struct Created {
     teams: HashMap<(String, String), Uuid>,
     developers: HashMap<(String, String), Uuid>,
     memberships: HashMap<(String, String, String), Uuid>,
-    #[cfg(feature = "mcp")]
     keys: HashMap<(String, String, String, String), Uuid>,
 }
 
@@ -134,7 +137,6 @@ impl Created {
             .ok_or_else(|| invalid(entry, format!("member \"{dev}\" was not created")))
     }
 
-    #[cfg(feature = "mcp")]
     fn key(
         &self,
         entry: &str,
@@ -197,13 +199,9 @@ impl Seed {
         let mut created = Created::default();
         let ctx = ChangeContext::new(ChangeContext::SEED_CALLER, None);
         self.write_directory(&mut tx, &ctx, &mut created).await?;
-        #[cfg(feature = "mcp")]
-        {
-            created.keys = self.write_keys(&mut tx, &ctx, &created).await?;
-        }
-        #[cfg(not(feature = "mcp"))]
-        self.write_keys(&mut tx, &ctx, &created).await?;
+        created.keys = self.write_keys(&mut tx, &ctx, &created).await?;
         self.write_budgets(&mut tx, &ctx, &created).await?;
+        self.write_rate_limits(&mut tx, &ctx, &created).await?;
         self.write_policies(&mut tx, &ctx, &created).await?;
         self.write_price_overrides(&mut tx, &ctx, &created).await?;
         #[cfg(feature = "mcp")]
@@ -220,6 +218,7 @@ impl Seed {
             memberships: self.memberships.len(),
             keys: self.keys.len(),
             budgets: self.budgets.len(),
+            rate_limits: self.rate_limits.len(),
             policies: self.policies.len(),
             price_overrides: self.price_overrides.len(),
             #[cfg(feature = "mcp")]
@@ -282,7 +281,6 @@ impl Seed {
         Ok(())
     }
 
-    #[cfg(feature = "mcp")]
     async fn write_keys(
         &self,
         conn: &mut PgConnection,
@@ -309,19 +307,37 @@ impl Seed {
         Ok(key_ids)
     }
 
-    #[cfg(not(feature = "mcp"))]
-    async fn write_keys(
+    async fn write_rate_limits(
         &self,
         conn: &mut PgConnection,
         ctx: &ChangeContext,
         created: &Created,
     ) -> Result<(), SeedError> {
-        for key in &self.keys {
-            let membership_id =
-                created.membership(&key.entry, &key.org, &key.team, &key.developer)?;
-            super::import_key(conn, ctx, membership_id, &key.label, key.sha256)
+        for rl in &self.rate_limits {
+            let entry = &rl.entry;
+            let org = &rl.org;
+            let target = match &rl.target {
+                RateLimitTargetRef::Team(team) => {
+                    RateLimitTarget::Team(created.team(entry, org, team)?)
+                }
+                RateLimitTargetRef::Developer { team, developer } => {
+                    RateLimitTarget::Developer(created.membership(entry, org, team, developer)?)
+                }
+                RateLimitTargetRef::Key {
+                    team,
+                    developer,
+                    label,
+                } => RateLimitTarget::Key(created.key(entry, org, team, developer, label)?),
+            };
+            let new = NewRateLimit {
+                org_id: created.org(entry, org)?,
+                target,
+                limit: rl.limit,
+                effective_from: rl.effective_from,
+            };
+            super::create_rate_limit(conn, ctx, new)
                 .await
-                .map_err(at(&key.entry))?;
+                .map_err(at(entry))?;
         }
         Ok(())
     }

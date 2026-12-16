@@ -45,6 +45,12 @@ macro_rules! policy_columns {
          enforcement, effective_from, created_at, created_by"
     };
 }
+macro_rules! rate_limit_columns {
+    () => {
+        "id, org_id, scope, team_id, membership_id, key_id, requests_per_minute, \
+         tokens_per_minute, enabled, effective_from, created_at, created_by"
+    };
+}
 macro_rules! price_override_columns {
     () => {
         "id, org_id, provider, model, version, effective_from, input_micros, output_micros, \
@@ -62,7 +68,7 @@ macro_rules! admin_key_columns {
 
 pub(super) use {
     admin_key_columns, budget_columns, developer_columns, key_columns, membership_columns,
-    org_columns, policy_columns, price_override_columns, team_columns,
+    org_columns, policy_columns, price_override_columns, rate_limit_columns, team_columns,
 };
 
 /// An admin key's metadata. Deliberately has no hash field.
@@ -158,6 +164,25 @@ pub struct Budget {
     pub period: String,
     pub limit_micros: Option<i64>,
     pub limit_tokens: Option<i64>,
+    pub enabled: bool,
+    #[serde(with = "time::serde::rfc3339")]
+    pub effective_from: OffsetDateTime,
+    #[serde(with = "time::serde::rfc3339")]
+    pub created_at: OffsetDateTime,
+    pub created_by: String,
+}
+
+/// One rate-limit version (milestone 5b slice 1).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, sqlx::FromRow)]
+pub struct RateLimit {
+    pub id: Uuid,
+    pub org_id: Uuid,
+    pub scope: String,
+    pub team_id: Uuid,
+    pub membership_id: Option<Uuid>,
+    pub key_id: Option<Uuid>,
+    pub requests_per_minute: Option<i64>,
+    pub tokens_per_minute: Option<i64>,
     pub enabled: bool,
     #[serde(with = "time::serde::rfc3339")]
     pub effective_from: OffsetDateTime,

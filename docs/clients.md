@@ -268,6 +268,7 @@ Every error Garmr writes, on any route and in either shape, names its cause twic
 | `cost_not_estimable` | 500 | The request's cost can't be estimated (a catalog problem). | Tell your admin. Retrying fails the same way. |
 | `internal_error` | 500 | Something else went wrong inside Garmr. | Retry once. If it persists, tell your admin, with the `request_id`. |
 | `alias_unavailable` | 503 | The model is an alias, and its last target (a pinned alias's only one) couldn't be reached or answered `429` or a `5xx` before answering anything else. Nothing was charged. | Retry after `retry-after` (the provider's, else 1 s). If it persists, tell your admin. |
+| `rate_limited` | 429 | A request-rate or token-rate limit (per key, member, team, or provider ceiling) was exceeded. | Retry after `retry-after` (seconds). |
 
 A hosted provider's own error (OpenAI's, Anthropic's) is passed through as the provider sent it, so it has no `garmr` object and no `x-garmr-reason` header. That absence tells you the error came from the provider, not from Garmr.
 

@@ -56,11 +56,13 @@ pub enum Refusal {
     OrgMissing,
     /// The request's provider has no price book.
     NoPriceBook,
+    /// A request-rate or token-rate limit refused the request.
+    RateLimited,
 }
 
 impl Refusal {
     /// In declaration order, so a variant's index is `self as usize`.
-    pub const ALL: [Self; 10] = [
+    pub const ALL: [Self; 11] = [
         Self::Exhausted,
         Self::ModelNotPriced,
         Self::Unpriceable,
@@ -71,11 +73,12 @@ impl Refusal {
         Self::StoreError,
         Self::OrgMissing,
         Self::NoPriceBook,
+        Self::RateLimited,
     ];
 
     /// The `reason` label. A refusal a client is also told about is labelled
     /// with its [`ReasonCode`](crate::error::ReasonCode) (a unit test pins
-    /// the four); the operator-only ones have no code and keep their names.
+    /// them); the operator-only ones have no code and keep their names.
     fn as_str(self) -> &'static str {
         match self {
             Self::Exhausted => "budget_exhausted",
@@ -88,6 +91,7 @@ impl Refusal {
             Self::StoreError => "store_error",
             Self::OrgMissing => "org_missing",
             Self::NoPriceBook => "provider_not_priced",
+            Self::RateLimited => "rate_limited",
         }
     }
 
@@ -1127,6 +1131,7 @@ mod tests {
             (Refusal::ModelNotPriced, ReasonCode::ModelNotPriced),
             (Refusal::Unpriceable, ReasonCode::CostNotEstimable),
             (Refusal::NoPriceBook, ReasonCode::ProviderNotPriced),
+            (Refusal::RateLimited, ReasonCode::RateLimited),
         ];
 
         // Act + Assert

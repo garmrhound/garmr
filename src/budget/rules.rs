@@ -21,6 +21,7 @@ use crate::{
     period::Period,
     policy::{BudgetExhausted, Enforcement, StoreUnavailable, UnknownModel},
     pricing::{PriceBook, PriceBooks},
+    rate_limit::{BucketKey, RateLimitCheck, RateLimitSpec},
 };
 
 /// Whose spend a budget limits.
@@ -93,11 +94,32 @@ pub struct Limit {
     pub tokens: Option<u64>,
 }
 
+/// Whose traffic a rate limit bounds (milestone 5b slice 1).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RateLimitTarget {
+    Team(Uuid),
+    /// One membership (shown publicly as `member`).
+    Developer(Uuid),
+    Key(Uuid),
+}
+
+/// One rate-limit version.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RateLimitVersion {
+    pub target: RateLimitTarget,
+    pub requests_per_minute: Option<u64>,
+    pub tokens_per_minute: Option<u64>,
+    /// A disabled version removes the rate limit for that target from its start on.
+    pub enabled: bool,
+    pub effective_from: UtcDateTime,
+}
+
 /// Everything admission needs about one org.
 #[derive(Debug, Clone)]
 pub struct OrgRules {
     pub budgets: Vec<BudgetVersion>,
     pub policies: Vec<PolicyVersion>,
+    pub rate_limits: Vec<RateLimitVersion>,
     /// A book per provider, by slug: its catalog with this org's overrides
     /// for it. A provider with no book can't be priced, and is refused.
     pub prices: PriceBooks,
@@ -111,8 +133,49 @@ impl OrgRules {
         Self {
             budgets: Vec::new(),
             policies: Vec::new(),
+            rate_limits: Vec::new(),
             prices: PriceBooks::new([prices]),
         }
+    }
+
+    /// The rate limits in force for `identity` at `at`, in key → member → team
+    /// order. Disabled versions produce no check.
+    #[must_use]
+    pub fn rate_limits_for(&self, identity: &Identity, at: UtcDateTime) -> Vec<RateLimitCheck> {
+        let targets = [
+            (
+                RateLimitTarget::Key(identity.key_id),
+                BucketKey::Key(identity.key_id),
+            ),
+            (
+                RateLimitTarget::Developer(identity.membership_id),
+                BucketKey::Member(identity.membership_id),
+            ),
+            (
+                RateLimitTarget::Team(identity.team_id),
+                BucketKey::Team(identity.team_id),
+            ),
+        ];
+        let mut checks = Vec::new();
+        for (target, bucket) in targets {
+            let latest = in_force(
+                self.rate_limits.iter().filter(|r| r.target == target),
+                at,
+                |r| r.effective_from,
+            );
+            if let Some(version) = latest
+                && version.enabled
+            {
+                let spec = RateLimitSpec {
+                    requests_per_minute: version.requests_per_minute,
+                    tokens_per_minute: version.tokens_per_minute,
+                };
+                if !spec.is_empty() {
+                    checks.push(RateLimitCheck { bucket, spec });
+                }
+            }
+        }
+        checks
     }
 
     /// The org's own policies at `at`: its latest version's settings, else
@@ -299,6 +362,7 @@ mod tests {
         OrgRules {
             budgets,
             policies,
+            rate_limits: Vec::new(),
             prices: PriceBooks::new([Arc::new(PriceBook::new(
                 Arc::new(Catalog::built_in().expect("catalog")),
                 Vec::new(),

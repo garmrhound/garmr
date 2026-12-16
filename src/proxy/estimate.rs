@@ -31,6 +31,7 @@ use crate::{
     identity::Identity,
     metrics::EstimateOutcome,
     my_budget::Left,
+    rate_limit::RateLimitExceeded,
     request_id::RequestId,
 };
 
@@ -70,6 +71,8 @@ pub(super) enum Answer {
     /// Refused before it could be priced (an unpriced model under `block`,
     /// a provider with no prices, an unpriceable estimate): no estimate.
     Unpriced(AdmitError),
+    /// Refused by a rate limit (without counting anything).
+    RateLimited(RateLimitExceeded),
 }
 
 /// The answer's body: money as decimal-dollar strings, like the budget read.
@@ -117,6 +120,8 @@ struct Refusal {
     message: String,
     #[serde(with = "time::serde::rfc3339::option")]
     resets_at: Option<OffsetDateTime>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    retry_after_secs: Option<u64>,
 }
 
 impl Refusal {
@@ -126,6 +131,17 @@ impl Refusal {
             reason: error.reason().as_str(),
             message: error.to_string(),
             resets_at: error.resets_at().map(OffsetDateTime::from),
+            retry_after_secs: None,
+        }
+    }
+
+    fn rate_limited(exceeded: RateLimitExceeded) -> Self {
+        let error = exceeded.into_gateway_error();
+        Self {
+            reason: error.reason().as_str(),
+            message: error.to_string(),
+            resets_at: None,
+            retry_after_secs: Some(exceeded.retry_after_secs),
         }
     }
 }
@@ -168,6 +184,16 @@ pub(super) fn render(
             over_limit: false,
             left: Left::new(&BudgetView::default()),
             refusal: Some(Refusal::of(*error, started_at)),
+        },
+        Answer::RateLimited(exceeded) => Estimated {
+            admitted: false,
+            provider,
+            model,
+            estimate: None,
+            hold: None,
+            over_limit: false,
+            left: Left::new(&BudgetView::default()),
+            refusal: Some(Refusal::rate_limited(*exceeded)),
         },
     };
     let outcome = if body.admitted {

@@ -109,6 +109,7 @@ catalog = "openai"
     let rules = OrgRules {
         budgets: Vec::new(),
         policies: Vec::new(),
+        rate_limits: Vec::new(),
         prices: PriceBooks::build(&providers.catalogs(), std::collections::HashMap::new()),
     };
     let cache = Arc::new(ControlCache::new(

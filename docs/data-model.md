@@ -157,6 +157,7 @@ The schema keeps the names it was created with: migrations are append-only, so a
 | `memberships.developer_id` | `member_id` | in the admin API's bodies and responses |
 | `budgets.scope` value `developer` | scope `member` | `budgets_scope_known` |
 | `budgets.scope` value `team_default_developer` | scope `team_default_member` | `budgets_scope_known` |
+| `rate_limits.scope` value `developer` | scope `member` | `rate_limits_scope_known` |
 | column `policies.on_unknown_model` | `on_unpriced_model` | `policies_on_unknown_model_known` |
 | `policies.on_unknown_model` value `charge_reservation` | `hold_estimate` | the value `block` keeps its name |
 | `admin_audit.entity_kind` value `developer` | `member` | shown translated |

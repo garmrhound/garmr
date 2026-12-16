@@ -91,6 +91,13 @@ pub enum GatewayError {
     /// here). The same request fails the same way, so it isn't retried.
     #[error("the request's cost cannot be estimated")]
     Unpriceable,
+    /// A rate limit (requests or tokens per minute, or a provider ceiling)
+    /// refused the request. Retryable 429 with `retry-after`.
+    #[error("{message}")]
+    RateLimited {
+        message: &'static str,
+        retry_after_secs: u64,
+    },
     #[error("internal error")]
     Internal,
 }
@@ -147,6 +154,7 @@ impl GatewayError {
             Self::BudgetExhausted { .. } | Self::ModelNotPriced | Self::ProviderNotPriced => {
                 StatusCode::FORBIDDEN
             }
+            Self::RateLimited { .. } => StatusCode::TOO_MANY_REQUESTS,
             Self::Unpriceable | Self::Internal => StatusCode::INTERNAL_SERVER_ERROR,
         }
     }
@@ -164,6 +172,7 @@ impl GatewayError {
             | Self::BudgetUnavailable
             | Self::Busy
             | Self::AliasUnavailable => &[(SHOULD_RETRY, "true"), (RETRY_AFTER, RETRY_AFTER_SECS)],
+            Self::RateLimited { .. } => &[(SHOULD_RETRY, "true")],
             Self::MissingKey
             | Self::NotFound
             | Self::InvalidKey
@@ -200,6 +209,7 @@ impl GatewayError {
             Self::ModelNotPriced => ReasonCode::ModelNotPriced,
             Self::ProviderNotPriced => ReasonCode::ProviderNotPriced,
             Self::Unpriceable => ReasonCode::CostNotEstimable,
+            Self::RateLimited { .. } => ReasonCode::RateLimited,
             Self::Internal => ReasonCode::InternalError,
         }
     }
@@ -229,6 +239,7 @@ impl GatewayError {
             Self::BudgetExhausted { .. } | Self::ModelNotPriced | Self::ProviderNotPriced => {
                 "permission_error"
             }
+            Self::RateLimited { .. } => "rate_limit_error",
             Self::PayloadTooLarge => "request_too_large",
             Self::UpstreamUnavailable
             | Self::UpstreamTimeout
@@ -264,6 +275,15 @@ impl GatewayError {
                 HeaderName::from_static(name),
                 HeaderValue::from_static(value),
             );
+        }
+        if let Self::RateLimited {
+            retry_after_secs, ..
+        } = self
+        {
+            let secs = retry_after_secs.max(1);
+            if let Ok(value) = HeaderValue::from_str(&secs.to_string()) {
+                headers.insert(HeaderName::from_static(RETRY_AFTER), value);
+            }
         }
         headers.insert(REASON_HEADER, reason_header(self.reason()));
         response
@@ -407,6 +427,10 @@ mod tests {
             GatewayError::ModelNotPriced,
             GatewayError::ProviderNotPriced,
             GatewayError::Unpriceable,
+            GatewayError::RateLimited {
+                message: "rate limit exceeded for this key; retry shortly",
+                retry_after_secs: 10,
+            },
             GatewayError::Internal,
         ]
     }

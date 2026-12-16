@@ -40,6 +40,7 @@ pub mod lookup;
 pub mod mcp_grants;
 mod model;
 pub mod queries;
+mod rate_limits;
 mod scope;
 pub mod seed;
 
@@ -63,7 +64,12 @@ pub use limits::{
     NewPolicy, NewPriceOverride, create_budget, create_price_override, disable_budget, set_policy,
 };
 pub use model::{
-    AdminKey, Budget, Developer, Key, Membership, Org, Policy, PriceOverrideVersion, Team,
+    AdminKey, Budget, Developer, Key, Membership, Org, Policy, PriceOverrideVersion, RateLimit,
+    Team,
+};
+pub use rate_limits::{
+    NewRateLimit, RateLimitMeasure, RateLimitMeasureError, RateLimitTarget, create_rate_limit,
+    disable_rate_limit,
 };
 pub use scope::{Scope, ScopeInput};
 
@@ -100,6 +106,7 @@ pub enum EntityKind {
     Key,
     Budget,
     Policy,
+    RateLimit,
     PriceOverride,
     AdminKey,
     #[cfg(feature = "mcp")]
@@ -118,6 +125,7 @@ impl EntityKind {
             Self::Key => "key",
             Self::Budget => "budget",
             Self::Policy => "policy",
+            Self::RateLimit => "rate_limit",
             Self::PriceOverride => "price_override",
             Self::AdminKey => "admin_key",
             #[cfg(feature = "mcp")]
@@ -137,6 +145,7 @@ impl EntityKind {
             Self::Key,
             Self::Budget,
             Self::Policy,
+            Self::RateLimit,
             Self::PriceOverride,
             Self::AdminKey,
             #[cfg(feature = "mcp")]
@@ -157,6 +166,7 @@ impl EntityKind {
             | Self::Key
             | Self::Budget
             | Self::Policy
+            | Self::RateLimit
             | Self::PriceOverride
             | Self::AdminKey => self.as_str(),
             #[cfg(feature = "mcp")]

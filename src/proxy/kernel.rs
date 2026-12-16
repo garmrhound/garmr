@@ -28,7 +28,7 @@
 //! ([`crate::auth`]), which puts the identity and request ID in the
 //! request's extensions.
 
-use std::sync::Arc;
+use std::{sync::Arc, time::Instant};
 
 use axum::{body::Bytes, extract::rejection::BytesRejection, http::HeaderMap, response::Response};
 use time::UtcDateTime;
@@ -41,16 +41,21 @@ use super::{
 };
 use crate::{
     AppState,
-    budget::{AdmitError, AdmitFacts, AdmitRequest, Alternate, BudgetView, RequestFacts},
-    error::{ErrorShape, GatewayError},
+    budget::{
+        AdmitError, AdmitFacts, AdmitRequest, Alternate, BudgetView, RequestFacts,
+        estimate::{estimate as estimate_messages, estimate_chat},
+    },
+    error::{ErrorShape, GatewayError, ReasonCode},
     identity::Identity,
-    metrics::EstimateOutcome,
+    metrics::{EstimateOutcome, Refusal},
     model_name,
+    pricing::Limits,
     provider::{
         Candidate, Provider, Routed, WireFormat,
         anthropic::headers::ANTHROPIC_BETA,
         openai::{ChatFacts, ChatRewrite, rewrite},
     },
+    rate_limit::{BucketKey, RateLimitCheck, RateLimitSpec},
     record::{UsageRecord, UsageRecorder, UsageSink},
     request_id::RequestId,
 };
@@ -163,6 +168,23 @@ impl<'a> Kernel<'a> {
         let (recorder, _rewrite, _later) = self
             .prepare(recorder, &facts, to, &alternates, later, &body)
             .await?;
+        // Rate limits run before callouts and budgets; on estimate they count nothing.
+        let rl_checks = self.rate_limit_checks(routed.provider);
+        let rl_tokens =
+            estimate_tokens_for_rate_limit(routed.provider, &facts, body.len(), self.started_at);
+        if let Err(exceeded) =
+            self.state
+                .rate_limiter
+                .preview(Instant::now(), &rl_checks, rl_tokens)
+        {
+            drop(recorder);
+            return Ok(estimate::render(
+                estimate::Answer::RateLimited(exceeded),
+                routed.provider.slug(),
+                facts.model_label(),
+                self.started_at,
+            ));
+        }
         let request = AdmitRequest {
             request_id: &self.request_id,
             identity: &self.identity,
@@ -228,6 +250,8 @@ impl<'a> Kernel<'a> {
         let (recorder, rewrite, later) = self
             .prepare(recorder, &facts, to, &alternates, later, &body)
             .await?;
+        // Order in the kernel: allowlists -> rate limits -> callouts -> budgets.
+        let recorder = self.check_rate_limit(recorder, routed.provider, &facts, body.len())?;
         let exchange = self.exchange(routed.provider);
         let (recorder, view) = exchange
             .admit(recorder, facts, alternates, body.len(), routed.forwarded)
@@ -257,6 +281,64 @@ impl<'a> Kernel<'a> {
         Ok(exchange
             .send(recorder, &view, body, headers, on_failure)
             .await)
+    }
+
+    /// Collects the rate-limit checks in force for this request (key, member,
+    /// team from the snapshot, plus the routed provider's TPM ceiling).
+    fn rate_limit_checks(&self, provider: &Provider) -> Vec<RateLimitCheck> {
+        let mut checks = self
+            .state
+            .rules_cache
+            .as_ref()
+            .and_then(|cache| cache.snapshot().rules(self.identity.org_id).cloned())
+            .map(|rules| rules.rate_limits_for(&self.identity, self.started_at))
+            .unwrap_or_default();
+        if let Some(tpm) = provider.tokens_per_minute() {
+            checks.push(RateLimitCheck {
+                bucket: BucketKey::Provider(provider.slug().to_owned()),
+                spec: RateLimitSpec {
+                    requests_per_minute: None,
+                    tokens_per_minute: Some(tpm),
+                },
+            });
+        }
+        checks
+    }
+
+    /// Evaluates rate limits before callouts and budget admission, attaching
+    /// the RAII hold to `recorder` so any later refusal or early disconnect
+    /// frees it and completion settles it with real tokens.
+    fn check_rate_limit(
+        &self,
+        mut recorder: UsageRecorder,
+        provider: &Provider,
+        facts: &AdmitFacts,
+        body_len: usize,
+    ) -> Step<UsageRecorder> {
+        let checks = self.rate_limit_checks(provider);
+        if checks.is_empty() {
+            return Ok(recorder);
+        }
+        let estimated = estimate_tokens_for_rate_limit(provider, facts, body_len, self.started_at);
+        match self
+            .state
+            .rate_limiter
+            .check_and_admit(Instant::now(), &checks, estimated)
+        {
+            Ok(Some(hold)) => Ok(recorder.with_rate_limit(hold)),
+            Ok(None) => Ok(recorder),
+            Err(exceeded) => {
+                self.state.metrics.refused(Refusal::RateLimited);
+                Decision::passed(Phase::Admit, Outcome::Refused, Some(provider.slug()))
+                    .because(ReasonCode::RateLimited)
+                    .write(&mut recorder);
+                Err(Box::new(recorder.fail(
+                    exceeded.into_gateway_error(),
+                    None,
+                    false,
+                )))
+            }
+        }
     }
 
     /// The core that admits the request and sends it to `provider`.
@@ -650,6 +732,46 @@ fn ended(
     let mut recorder = recorder;
     Decision::refused(phase, provider, error.reason()).write(&mut recorder);
     Box::new(recorder.fail(error, None, false))
+}
+
+/// Estimates total tokens (input + output) for rate limiting using the same
+/// sizing rules as budget admission (`budget::estimate`).
+fn estimate_tokens_for_rate_limit(
+    provider: &Provider,
+    facts: &AdmitFacts,
+    body_len: usize,
+    at: UtcDateTime,
+) -> u64 {
+    let fallback = Limits {
+        context_window: u64::MAX,
+        max_output: u64::MAX,
+    };
+    let est = match facts {
+        AdmitFacts::Messages(req) => {
+            let model_for_limits = if req.beta { None } else { req.model.as_deref() };
+            let limits = provider.prices().map_or(fallback, |cat| {
+                crate::pricing::PriceBook::new(Arc::clone(cat), Vec::new())
+                    .limits(model_for_limits, at)
+            });
+            estimate_messages(
+                req,
+                body_len,
+                limits,
+                crate::budget::DEFAULT_SERVER_TOOL_USES,
+            )
+        }
+        AdmitFacts::Chat(chat) => {
+            let limits = provider.prices().map_or(fallback, |cat| {
+                crate::pricing::PriceBook::new(Arc::clone(cat), Vec::new()).limits(
+                    chat.model()
+                        .and_then(crate::provider::openai::RequestedModel::exact),
+                    at,
+                )
+            });
+            estimate_chat(chat, body_len, limits)
+        }
+    };
+    est.input_tokens.saturating_add(est.output_tokens)
 }
 
 #[cfg(test)]

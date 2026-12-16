@@ -15,5 +15,6 @@ mod grants;
 mod heartbeats;
 mod ledger;
 mod notify;
+mod rate_limits;
 mod strategy;
 mod tool_calls;

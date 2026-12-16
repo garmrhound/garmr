@@ -130,6 +130,10 @@ reason_tests! {
     cost_not_estimable: || AdmitError::Unpriceable.into() => "cost_not_estimable";
     internal_error: || GatewayError::Internal => "internal_error";
     alias_unavailable: || GatewayError::AliasUnavailable => "alias_unavailable";
+    rate_limited: || GatewayError::RateLimited {
+        message: "rate limit exceeded for this key; retry shortly",
+        retry_after_secs: 10,
+    } => "rate_limited";
 }
 
 fn messages() -> Request<Body> {

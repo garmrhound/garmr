@@ -31,6 +31,7 @@ use crate::{
     },
     error::{ErrorShape, GatewayError, ReasonCode},
     identity::Identity,
+    rate_limit::RateLimitHold,
     request_id::RequestId,
     usage::{StreamOutcome, Usage},
 };
@@ -251,6 +252,9 @@ impl Consumer for LogUsageSink {
 /// Guard that writes exactly one [`UsageRecord`]; see the module docs.
 pub struct UsageRecorder {
     draft: Option<Draft>,
+    /// Active rate-limit hold (milestone 5b slice 1): released on any refusal
+    /// or disconnect before send, settled with real tokens on completion.
+    rate_limit: Option<RateLimitHold>,
 }
 
 #[derive(Clone)]
@@ -275,6 +279,7 @@ impl UsageRecorder {
     #[must_use]
     pub fn start(sink: Arc<dyn UsageSink>, request_id: RequestId, identity: Arc<Identity>) -> Self {
         Self {
+            rate_limit: None,
             draft: Some(Draft {
                 sink,
                 request_id,
@@ -331,6 +336,14 @@ impl UsageRecorder {
         if let Some(draft) = self.draft.as_mut() {
             draft.alias = Some(alias.to_owned());
         }
+        self
+    }
+
+    /// Attaches the request's rate-limit hold, released if the request fails
+    /// before send or settled with real tokens when the response finishes.
+    #[must_use]
+    pub fn with_rate_limit(mut self, hold: RateLimitHold) -> Self {
+        self.rate_limit = Some(hold);
         self
     }
 
@@ -414,6 +427,14 @@ impl UsageRecorder {
         usage_uncertain: bool,
     ) -> Response {
         let shape = self.shape();
+        let sent_upstream = self.draft.as_ref().is_some_and(|d| d.sent_upstream);
+        if let Some(hold) = self.rate_limit.take() {
+            if sent_upstream && usage_uncertain {
+                hold.settle_uncertain(0);
+            } else {
+                hold.release();
+            }
+        }
         let cost = self.draft.take().map_or(Cost::NOTHING, |draft| {
             draft.write_costed(Some(error.status()), upstream_status, None, usage_uncertain)
         });
@@ -450,6 +471,9 @@ impl UsageRecorder {
 
     /// Like [`Self::finish_body`], returning what the record settles at.
     pub(crate) fn finish_body_costed(mut self, report: BodyReport) -> Cost {
+        if let Some(hold) = self.rate_limit.take() {
+            settle_rate_limit_from_report(hold, &report);
+        }
         self.draft
             .take()
             .map_or(Cost::NOTHING, |draft| draft.write_body_costed(report))
@@ -473,9 +497,24 @@ impl UsageRecorder {
 
     /// Writes the record for a response whose body has ended.
     pub(crate) fn finish_body(mut self, report: BodyReport) {
+        if let Some(hold) = self.rate_limit.take() {
+            settle_rate_limit_from_report(hold, &report);
+        }
         if let Some(draft) = self.draft.take() {
             draft.write_body(report);
         }
+    }
+}
+
+fn settle_rate_limit_from_report(hold: RateLimitHold, report: &BodyReport) {
+    let observed = report.usage.as_ref().map_or(0, Usage::total_tokens);
+    if report.upstream_status.is_some_and(|s| !s.is_success()) && report.usage.is_none() {
+        // Provider returned an error status before generating tokens.
+        hold.settle(0);
+    } else if !report.usage_uncertain && report.usage.is_some() {
+        hold.settle(observed);
+    } else {
+        hold.settle_uncertain(observed);
     }
 }
 
@@ -484,6 +523,13 @@ impl Drop for UsageRecorder {
     fn drop(&mut self) {
         if let Some(draft) = self.draft.take() {
             let uncertain = draft.sent_upstream;
+            if let Some(hold) = self.rate_limit.take() {
+                if uncertain {
+                    hold.settle_uncertain(0);
+                } else {
+                    hold.release();
+                }
+            }
             let gone = BodyReport::client_gone_before_response();
             draft.write_body(BodyReport {
                 usage_uncertain: uncertain,

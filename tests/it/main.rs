@@ -52,6 +52,7 @@ mod not_found;
 mod outage_pg;
 mod passthrough;
 mod providers;
+mod rate_limit;
 mod readyz;
 mod reason_codes;
 mod release_build;

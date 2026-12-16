@@ -37,4 +37,4 @@ Sources: the PRD's milestone 5 row; the competitor check of Apigee's AI gateway,
 
 ## Review follow-ups
 
-None yet.
+- **2026-12-16, slice 1 (`ag/m5b-1-rate-limits`):** implemented per-instance sliding-window RPM/TPM rate limits per key, member, team (migration `0013_rate_limits.sql`, seed `[[rate_limits]]`, admin API `/admin/v1/orgs/{id}/rate-limits` + `/disable`, audited) and per-provider `tokens_per_minute` in `[[providers]]`, `ReasonCode::RateLimited` (429 with `retry-after` in both shapes), RAII hold release on post-check refusal/disconnect and settlement correction within the same minute, and estimate-route preview without counting.

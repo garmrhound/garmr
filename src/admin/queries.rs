@@ -14,9 +14,10 @@ use uuid::Uuid;
 use super::{
     AdminError, EntityKind,
     model::{
-        AdminKey, Budget, Developer, Key, Membership, Org, Policy, PriceOverrideVersion, Team,
-        admin_key_columns, budget_columns, developer_columns, key_columns, membership_columns,
-        org_columns, policy_columns, price_override_columns, team_columns,
+        AdminKey, Budget, Developer, Key, Membership, Org, Policy, PriceOverrideVersion, RateLimit,
+        Team, admin_key_columns, budget_columns, developer_columns, key_columns,
+        membership_columns, org_columns, policy_columns, price_override_columns,
+        rate_limit_columns, team_columns,
     },
 };
 use crate::{
@@ -204,6 +205,24 @@ pub async fn list_budgets(
         "SELECT ",
         budget_columns!(),
         " FROM budgets WHERE org_id = $1 AND id > COALESCE($2::uuid, '00000000-0000-0000-0000-000000000000') ORDER BY id LIMIT $3"
+    );
+    require_org(conn, org_id).await?;
+    page_of(conn, SQL, Some(org_id), page).await
+}
+
+/// Every rate-limit version of an org, disabled ones included.
+///
+/// # Errors
+/// [`AdminError::NotFound`] for an unknown org.
+pub async fn list_rate_limits(
+    conn: &mut PgConnection,
+    org_id: Uuid,
+    page: Page<Uuid>,
+) -> Result<Vec<RateLimit>, AdminError> {
+    const SQL: &str = concat!(
+        "SELECT ",
+        rate_limit_columns!(),
+        " FROM rate_limits WHERE org_id = $1 AND id > COALESCE($2::uuid, '00000000-0000-0000-0000-000000000000') ORDER BY id LIMIT $3"
     );
     require_org(conn, org_id).await?;
     page_of(conn, SQL, Some(org_id), page).await

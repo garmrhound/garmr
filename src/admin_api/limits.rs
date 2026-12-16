@@ -11,16 +11,16 @@ use super::{
     error::ApiError,
     extract::{Body, Id, Listed, PageParams, Params, nullable},
     money::PriceOverrideView,
-    views::{BudgetView, PolicyView},
+    views::{BudgetView, PolicyView, RateLimitView},
 };
 use crate::{
     admin::{
-        self, BudgetLimit, BudgetTarget, LimitError, NewBudget, NewPolicy, NewPriceOverride, Scope,
-        ScopeInput,
+        self, BudgetLimit, BudgetTarget, LimitError, NewBudget, NewPolicy, NewPriceOverride,
+        NewRateLimit, RateLimitMeasure, RateLimitMeasureError, RateLimitTarget, Scope, ScopeInput,
         lookup::{self, EntityRef},
         queries,
     },
-    alias::{ON_UNPRICED_MODEL, Spellings},
+    alias::{ON_UNPRICED_MODEL, SCOPE_MEMBER, Spellings},
     money::Micros,
     period::Period,
     policy::{BudgetExhausted, Enforcement, StoreUnavailable, UnknownModel, UnpricedModelInput},
@@ -155,6 +155,135 @@ pub async fn list_budgets(
     let budgets = queries::list_budgets(&mut conn, org_id, page).await?;
     let budgets = budgets.into_iter().map(BudgetView::from).collect();
     Ok(Json(Listed::new(budgets, page, BudgetView::id)))
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum RateLimitScopeInput {
+    Team,
+    Member,
+    /// Deprecated spelling of `member`.
+    Developer,
+    Key,
+}
+
+fn rate_limit_target(
+    scope: RateLimitScopeInput,
+    team_id: Option<Uuid>,
+    membership_id: Option<Uuid>,
+    key_id: Option<Uuid>,
+    id: &RequestId,
+) -> Result<RateLimitTarget, ApiError> {
+    let mut spellings = Spellings::default();
+    if scope == RateLimitScopeInput::Developer {
+        spellings.saw(SCOPE_MEMBER, true);
+    }
+    deprecated::finish(id, spellings)?;
+    match (scope, team_id, membership_id, key_id) {
+        (RateLimitScopeInput::Team, Some(team), None, None) => Ok(RateLimitTarget::Team(team)),
+        (RateLimitScopeInput::Member | RateLimitScopeInput::Developer, None, Some(mem), None) => {
+            Ok(RateLimitTarget::Developer(mem))
+        }
+        (RateLimitScopeInput::Key, None, None, Some(key)) => Ok(RateLimitTarget::Key(key)),
+        _ => Err(ApiError::bad_request(
+            "scope team takes team_id; member takes membership_id; key takes key_id",
+        )),
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct NewRateLimitBody {
+    scope: RateLimitScopeInput,
+    team_id: Option<Uuid>,
+    membership_id: Option<Uuid>,
+    key_id: Option<Uuid>,
+    requests_per_minute: Option<u64>,
+    tokens_per_minute: Option<u64>,
+    #[serde(default, with = "time::serde::rfc3339::option")]
+    effective_from: Option<OffsetDateTime>,
+}
+
+pub async fn create_rate_limit(
+    State(state): State<AdminState>,
+    Extension(id): Extension<RequestId>,
+    Extension(caller): Extension<AdminCaller>,
+    Id(org): Id<EntityRef>,
+    Body(new): Body<NewRateLimitBody>,
+) -> Result<Created<RateLimitView>, ApiError> {
+    let target = rate_limit_target(new.scope, new.team_id, new.membership_id, new.key_id, &id)?;
+    let limit =
+        RateLimitMeasure::new(new.requests_per_minute, new.tokens_per_minute).map_err(|error| {
+            match error {
+                RateLimitMeasureError::NoMeasure => ApiError::bad_request(
+                    "a rate limit needs requests_per_minute or tokens_per_minute",
+                ),
+                RateLimitMeasureError::Requests => {
+                    ApiError::bad_field("requests_per_minute", &error)
+                }
+                RateLimitMeasureError::Tokens => ApiError::bad_field("tokens_per_minute", &error),
+            }
+        })?;
+    let mut conn = state.conn().await?;
+    let new = NewRateLimit {
+        org_id: lookup::org_id(&mut conn, &org).await?,
+        target,
+        limit,
+        effective_from: new.effective_from,
+    };
+    let rl = admin::create_rate_limit(&mut conn, &change(&caller, &id), new).await?;
+    Ok((StatusCode::CREATED, Json(rl.into())))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DisableRateLimitBody {
+    scope: RateLimitScopeInput,
+    team_id: Option<Uuid>,
+    membership_id: Option<Uuid>,
+    key_id: Option<Uuid>,
+    #[serde(default, with = "time::serde::rfc3339::option")]
+    effective_from: Option<OffsetDateTime>,
+}
+
+pub async fn disable_rate_limit(
+    State(state): State<AdminState>,
+    Extension(id): Extension<RequestId>,
+    Extension(caller): Extension<AdminCaller>,
+    Id(org): Id<EntityRef>,
+    Body(body): Body<DisableRateLimitBody>,
+) -> Result<Created<RateLimitView>, ApiError> {
+    let target = rate_limit_target(
+        body.scope,
+        body.team_id,
+        body.membership_id,
+        body.key_id,
+        &id,
+    )?;
+    let mut conn = state.conn().await?;
+    let org_id = lookup::org_id(&mut conn, &org).await?;
+    let rl = admin::disable_rate_limit(
+        &mut conn,
+        &change(&caller, &id),
+        org_id,
+        target,
+        body.effective_from,
+    )
+    .await?;
+    Ok((StatusCode::CREATED, Json(rl.into())))
+}
+
+pub async fn list_rate_limits(
+    State(state): State<AdminState>,
+    Id(org): Id<EntityRef>,
+    Params(params): Params<PageParams<Uuid>>,
+) -> Result<Json<Listed<RateLimitView, Uuid>>, ApiError> {
+    let page = params.page()?;
+    let mut conn = state.conn().await?;
+    let org_id = lookup::org_id(&mut conn, &org).await?;
+    let rate_limits = queries::list_rate_limits(&mut conn, org_id, page).await?;
+    let rate_limits = rate_limits.into_iter().map(RateLimitView::from).collect();
+    Ok(Json(Listed::new(rate_limits, page, RateLimitView::id)))
 }
 
 /// A policy version for the org, or for one team (`team_id`). A setting
