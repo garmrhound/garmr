@@ -682,6 +682,17 @@ groups:
           summary: "Refusals for {{ $labels.reason }} are rising on {{ $labels.instance }}"
 ```
 
+## Callouts
+
+Each `[[extensions]]` entry in the `policy` slot makes one synchronous HTTP `POST` (`garmr-callout/v1`) before budget admission and before anything goes upstream ([callouts](callouts.md)). With no `[[extensions]]` configured, the policy slot does no work and adds no latency.
+
+- **Latency.** Entries run sequentially in config order; the first denial ends the request. Each entry requires `timeout_ms` between 5 and 1,000 ms (no default), and its round trip adds directly to request latency — a hard-cap request behind a 50 ms callout cannot meet a 50 ms p99 gateway overhead. Keep callout services co-located on a low-latency private network.
+- **Failure handling.** Under `on_failure = "deny"` (the default), a timeout, unreachable service, non-200 status, > 16 KiB body or unreadable answer returns a retryable `503` (`callout_unavailable`, `x-should-retry: true`) and holds nothing. Under `on_failure = "skip"`, the request continues, is counted as `skipped`, and its ledger entry is flagged `callout_skipped`. Two cases never follow `on_failure = "skip"`: an HTTP 200 JSON object in which any copy of `decision` is `"deny"` is always enforced as a `403` denial (`callout_reason: "invalid_reason"` if malformed), and a projection over 1 MiB always refuses the client with `413` (`callout_request_too_large`).
+- **Metrics.** Every configured entry is registered at startup, keeping the `name` label bounded by config (a callout's own `reason` code is never a label):
+  - `garmr_callout_calls_total{name, slot, outcome}` (`allowed`, `denied`, `failed`, `skipped`, `too_large`, `estimate`)
+  - `garmr_callout_duration_seconds{name}` (histogram, buckets up to 1 s)
+- **Testing before rollout.** Run `garmr callout test <url> --secret-env <VAR>` against your service to verify schema conformance, unknown-field handling, signature rejection and the 1 MiB body cap.
+
 ## Capacity
 
 One instance's limits, measured by the capacity sweep (`tests/overshoot/capacity.rs`, run by hand in a release build) against a fake Anthropic that answers at once, with a proxy adding delay to every Postgres round trip. Docker for Mac, default pool of 16 connections.
