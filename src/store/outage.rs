@@ -516,7 +516,7 @@ impl Outage {
         (spent.micros, spent.tokens)
     }
 
-    /// The in-memory spend of the nine counters.
+    /// The in-memory spend of the twelve counters.
     pub(super) fn spent(&self, counters: &Counters) -> SpentBy {
         self.lock().mirror.spent(counters)
     }

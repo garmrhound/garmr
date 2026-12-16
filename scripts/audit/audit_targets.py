@@ -258,7 +258,7 @@ class Postgres:
 # tests/overshoot checks it.
 MISMATCHED_COUNTERS = """
 WITH charge AS (
-    SELECT r.org_id, r.team_id, r.membership_id, r.started_at,
+    SELECT r.org_id, r.team_id, r.membership_id, r.key_id, r.started_at,
            COALESCE(s.amount_micros, r.amount_micros) AS micros,
            COALESCE(s.tokens, r.tokens) AS tokens
     FROM ledger_entries r
@@ -267,7 +267,8 @@ WITH charge AS (
 subject AS (
     SELECT 'org' AS kind, org_id AS id, started_at, micros, tokens FROM charge
     UNION ALL SELECT 'team', team_id, started_at, micros, tokens FROM charge
-    UNION ALL SELECT 'membership', membership_id, started_at, micros, tokens FROM charge),
+    UNION ALL SELECT 'membership', membership_id, started_at, micros, tokens FROM charge
+    UNION ALL SELECT 'key', key_id, started_at, micros, tokens FROM charge),
 expected AS (
     SELECT s.kind, s.id, p.period,
            date_trunc(p.unit, s.started_at AT TIME ZONE 'UTC')::date AS start,

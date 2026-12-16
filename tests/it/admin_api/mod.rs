@@ -11,6 +11,7 @@ mod auth;
 pub(crate) mod fixtures;
 mod flow;
 mod input;
+mod key_budgets;
 mod limits;
 mod logs;
 #[cfg(feature = "mcp")]

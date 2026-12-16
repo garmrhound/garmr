@@ -309,7 +309,7 @@ impl FarZone {
         if !fits {
             return None;
         }
-        // At most nine keys per request: a linear check is enough.
+        // At most twelve keys per request: a linear check is enough.
         let mut unique: Vec<BudgetKey> = Vec::with_capacity(keys.len());
         for key in keys {
             if !unique.contains(key) {

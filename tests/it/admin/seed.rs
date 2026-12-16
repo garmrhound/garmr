@@ -215,7 +215,7 @@ fn a_seed_with_a_malformed_value_names_the_entry_and_never_echoes_a_hash() {
         ),
         (
             budget("limit_usd = \"1\"\nteam = \"payments\"\n"),
-            "budgets[0] (acme/payments org monthly): an org budget takes no team or member",
+            "budgets[0] (acme/payments org monthly): an org budget takes no team, member or key",
         ),
         (
             format!(
