@@ -65,6 +65,9 @@ fn main() -> ExitCode {
         Ok(Command::Check { config }) => cli::check::run(config.as_deref()),
         Ok(Command::Version) => print_stdout(&cli::version::version_text()),
         Ok(Command::Keygen) => keygen(),
+        Ok(Command::CalloutTest { url, secret_env }) => {
+            cli::callout::run(&url, secret_env.as_deref())
+        }
         Ok(Command::Help) => print_stdout(USAGE),
         Err(message) => {
             eprintln!("garmr: {message}\n\n{USAGE}");
