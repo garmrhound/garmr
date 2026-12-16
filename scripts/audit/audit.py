@@ -101,7 +101,10 @@ STRATEGIES = ("strict", "loose")
 BURST_CAP_USD = "1.00"
 STEADY_CAP_USD = "1000.00"
 PAD = "The audit's prompt, padded to a fixed size. "
-# A retryable 503 is retried as the SDKs do: a few times, after retry-after.
+# Retried as the OpenAI and Anthropic SDKs retry (Product, 14 Dec): their
+# x-should-retry when the answer carries it, else 408, 409, 429 and 5xx, up
+# to five attempts, after retry-after.
+SDK_RETRY_STATUSES = frozenset({408, 409, 429})
 SDK_ATTEMPTS = 5
 SDK_BACKOFF_SECONDS = 0.5
 MAX_RETRY_AFTER_SECONDS = 5
@@ -158,14 +161,25 @@ def workload_bodies(scenarios, scenario, fmt, count):
 # --- Workloads ---
 
 
+def sdk_would_retry(reply):
+    """The SDKs' rule: x-should-retry decides when present ("true" retries,
+    anything else doesn't); without it 408, 409, 429 and 5xx retry. A budget
+    refusal is never retried, whatever its status or header: retrying adds
+    load, never an admission, and would count one refusal several times."""
+    if reply.refused or reply.status is None:
+        return False
+    if reply.should_retry is not None:
+        return reply.should_retry == "true"
+    return reply.status in SDK_RETRY_STATUSES or reply.status >= 500
+
+
 def send_like_an_sdk(client, member, fmt, body):
-    """One request, retried as the SDKs retry a 503 with x-should-retry. A
-    budget refusal is never retried, whatever its status says."""
+    """One request, retried as the SDKs retry (`sdk_would_retry`), up to
+    SDK_ATTEMPTS attempts."""
     busy = 0
     while True:
         reply = client.send(member, fmt, body)
-        retryable = reply.status == 503 and reply.should_retry and not reply.refused
-        if not (retryable and busy + 1 < SDK_ATTEMPTS):
+        if not (sdk_would_retry(reply) and busy + 1 < SDK_ATTEMPTS):
             reply.busy = busy
             return reply
         busy += 1

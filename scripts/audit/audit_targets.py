@@ -87,10 +87,10 @@ class Reply:
         self.status = status
         self.refused = refused
         self.provider_id = headers.get("provider_id")
-        self.should_retry = headers.get("x-should-retry") == "true"
+        self.should_retry = headers.get("x-should-retry")  # None when absent
         self.retry_after = headers.get("retry-after")
         self.error = error
-        self.busy = 0  # retryable 503s answered before this one
+        self.busy = 0  # retryable answers before this one
 
 
 class Member:
