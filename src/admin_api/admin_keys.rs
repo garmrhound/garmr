@@ -5,7 +5,7 @@
 use axum::{
     Extension, Json,
     extract::State,
-    http::{HeaderValue, StatusCode, header::CACHE_CONTROL},
+    http::StatusCode,
     response::{IntoResponse, Response},
 };
 use serde::{Deserialize, Serialize};
@@ -64,10 +64,7 @@ pub async fn create_admin_key(
         key,
         secret: generated.key(),
     };
-    let mut response = (StatusCode::CREATED, Json(issued)).into_response();
-    response
-        .headers_mut()
-        .insert(CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    let response = (StatusCode::CREATED, Json(issued)).into_response();
     Ok(response)
 }
 

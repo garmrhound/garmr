@@ -49,9 +49,10 @@ use tokio::sync::Semaphore;
 
 use axum::{
     Router,
-    extract::DefaultBodyLimit,
-    http::{Method, Uri},
-    middleware::{from_fn, from_fn_with_state},
+    extract::{DefaultBodyLimit, Request},
+    http::{HeaderValue, Method, Uri, header::X_CONTENT_TYPE_OPTIONS},
+    middleware::{Next, from_fn, from_fn_with_state},
+    response::Response,
     routing::{get, post},
 };
 
@@ -312,7 +313,18 @@ pub fn build_app(state: AppState) -> Router {
         // Outermost, so every response (auth errors, 404, 405) carries an ID.
         .layer(from_fn(request_id::assign_request_id))
         .with_state(state);
-    with_store_mode_header(app, store_mode)
+    with_store_mode_header(app, store_mode).layer(from_fn(add_nosniff))
+}
+
+/// Sets `X-Content-Type-Options: nosniff` if absent, so every gateway response
+/// carries it once (including errors, health checks, and `/mcp/{slug}`).
+async fn add_nosniff(request: Request, next: Next) -> Response {
+    let mut response = next.run(request).await;
+    response
+        .headers_mut()
+        .entry(X_CONTENT_TYPE_OPTIONS)
+        .or_insert_with(|| HeaderValue::from_static("nosniff"));
+    response
 }
 
 /// In ephemeral mode, every response (refusals and 404s too) says so.

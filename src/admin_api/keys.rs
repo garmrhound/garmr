@@ -4,7 +4,7 @@
 use axum::{
     Extension, Json,
     extract::State,
-    http::{HeaderValue, StatusCode, header::CACHE_CONTROL},
+    http::StatusCode,
     response::{IntoResponse, Response},
 };
 use serde::{Deserialize, Serialize};
@@ -69,7 +69,7 @@ pub async fn create_key(
     let hash = new.key_sha256.as_deref().map(parse_sha256).transpose()?;
     let mut conn = state.conn().await?;
     let ctx = change(&caller, &id);
-    let mut response = match hash {
+    let response = match hash {
         Some(hash) => {
             let key = admin::import_key(&mut conn, &ctx, membership_id, &new.label, hash).await?;
             let issued = Issued { key, secret: None };
@@ -85,9 +85,6 @@ pub async fn create_key(
             (StatusCode::CREATED, Json(issued)).into_response()
         }
     };
-    response
-        .headers_mut()
-        .insert(CACHE_CONTROL, HeaderValue::from_static("no-store"));
     Ok(response)
 }
 
