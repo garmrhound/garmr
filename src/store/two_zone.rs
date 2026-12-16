@@ -448,7 +448,7 @@ impl TwoZone {
         if forgotten > 0 {
             tracing::warn!(
                 requests = forgotten,
-                "forgot far-zone holds whose settlement never reached Postgres and whose budget periods have closed"
+                "forgot far-zone holds not yet settled whose budget periods have closed"
             );
         }
         for key in self.zone.sweep(Instant::now(), self.interval) {

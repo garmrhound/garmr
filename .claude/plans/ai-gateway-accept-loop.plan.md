@@ -29,6 +29,10 @@ Decided: PRD, Order of work, ruling 1 (PR #76, 2026-12-12), and the 13 December 
 
 ## Review follow-ups
 
+From Rosa's review of #171 (2026-12-14, LOW; recorded 2026-12-15):
+
+- LOW, for Product: a reserved allowance for `/healthz` and `/readyz`, so orchestrator probes don't wait behind 512 slow clients in the backlog (Carbon's Risk 8). #171 fixed the admin half (a request that can't log in takes no admin slot). Engineering's recommendation, in the open decision `engineering-20261214-probe-allowance`: reserve nothing in the accept loop (the cap is per connection, not per route), and later, optionally, serve the probes on the metrics listener too. Waits on Priya's answer.
+
 From the parts 1 to 3 review (2026-12-13):
 
 - LOW, done (branch `m05a-accept-loop-fd-limit`): `garmr check` and startup warn when the caps could need more open files than the soft `RLIMIT_NOFILE` (`accept::open_files_at_caps`: two per gateway connection, client and provider; one per admin or metrics connection on a listener of its own; the store's connections, `store::connections_at_most`; and `accept::OTHER_OPEN_FILES`, 64), read from `/proc/self/limits` (Linux only; unknown or unlimited is no warning). `check` itself only counts (`CheckReport::open_files_at_caps`), so its report never depends on the shell; `run` and `main` compare. The defaults with both listeners of their own come to about 2,100, so a soft limit of 1,024 warns. `docs/operations.md`, "Mind the open-file limit".

@@ -147,3 +147,73 @@ async fn both_transfer_encoding_and_content_length_close_the_connection_after_th
     assert_eq!(answer.matches("HTTP/1.1 ").count(), 1, "{answer}");
     assert!(closed, "the connection stayed open: {answer}");
 }
+
+/// Sends a request that declares a body over the limit and carries none,
+/// straight to the router: the framing check answers from the headers.
+async fn declared_over_the_limit(
+    method: &str,
+    path: &str,
+    extra: &[(&str, &str)],
+) -> (u16, Option<String>, serde_json::Value) {
+    use axum::body::Body;
+    use http_body_util::BodyExt;
+    use tower::ServiceExt;
+
+    let upstream = untouched().await;
+    let mut request = axum::http::Request::builder()
+        .method(method)
+        .uri(path)
+        .header("content-type", "application/json")
+        .header("content-length", (40 * 1024 * 1024).to_string());
+    for (name, value) in extra {
+        request = request.header(*name, *value);
+    }
+    let response = common::gateway(&upstream.uri(), "")
+        .oneshot(request.body(Body::empty()).unwrap())
+        .await
+        .unwrap();
+    let status = response.status().as_u16();
+    let reason = response
+        .headers()
+        .get("x-garmr-reason")
+        .and_then(|value| value.to_str().ok())
+        .map(str::to_owned);
+    let bytes = response.into_body().collect().await.unwrap().to_bytes();
+    upstream.verify().await;
+    (status, reason, serde_json::from_slice(&bytes).unwrap())
+}
+
+#[tokio::test]
+async fn a_declared_chat_body_over_the_limit_is_an_openai_shaped_413() {
+    // Act: no key at all, so only the framing check can answer 413.
+    let (status, reason, body) = declared_over_the_limit("POST", "/v1/chat/completions", &[]).await;
+
+    // Assert
+    assert_eq!(status, 413);
+    assert_eq!(reason.as_deref(), Some("request_too_large"));
+    assert_eq!(body["error"]["code"], "request_too_large", "{body}");
+    assert!(
+        body["error"].get("param").is_some(),
+        "OpenAI's shape: {body}"
+    );
+    assert!(body.get("type").is_none(), "not Anthropic's shape: {body}");
+}
+
+#[tokio::test]
+async fn a_declared_models_body_over_the_limit_takes_the_client_s_shape() {
+    // Act: the same refusal, once as an OpenAI client and once with
+    // `anthropic-version`.
+    let (openai_status, _, openai) = declared_over_the_limit("GET", "/v1/models", &[]).await;
+    let (anthropic_status, reason, anthropic) =
+        declared_over_the_limit("GET", "/v1/models", &[("anthropic-version", "2023-06-01")]).await;
+
+    // Assert
+    assert_eq!((openai_status, anthropic_status), (413, 413));
+    assert_eq!(reason.as_deref(), Some("request_too_large"));
+    assert_eq!(openai["error"]["code"], "request_too_large", "{openai}");
+    assert_eq!(anthropic["type"], "error", "{anthropic}");
+    assert_eq!(
+        anthropic["error"]["type"], "request_too_large",
+        "{anthropic}"
+    );
+}
