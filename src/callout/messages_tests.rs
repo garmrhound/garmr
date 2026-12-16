@@ -557,3 +557,87 @@ fn an_odd_case_spelling_of_a_counted_field_is_refused() {
         Err(MessagesError::Malformed)
     );
 }
+
+#[test]
+fn anthropic_output_config_format_mcp_servers_and_container_count_as_omitted() {
+    // Arrange: Anthropic GA structured outputs (`output_config.format`),
+    // remote MCP servers (`mcp_servers`) and `container` all carry or inject
+    // content the model reads without appearing in `messages`.
+    let with_all = br#"{
+        "max_tokens": 100,
+        "output_config": {"format": {"type": "json_schema", "schema": {"type": "object", "description": "x"}}},
+        "mcp_servers": [
+            {"type": "url", "url": "https://mcp.example/a", "name": "a"},
+            {"type": "url", "url": "https://mcp.example/b", "name": "b"}
+        ],
+        "container": {"id": "cntr_123"},
+        "messages": [{"role": "user", "content": "Hi."}]
+    }"#;
+    let without_format_or_entries = br#"{
+        "max_tokens": 100,
+        "output_config": {"effort": "high", "format": null},
+        "mcp_servers": [],
+        "container": null,
+        "messages": [{"role": "user", "content": "Hi."}]
+    }"#;
+
+    // Act
+    let counted = from_messages_body(with_all).unwrap();
+    let empty = from_messages_body(without_format_or_entries).unwrap();
+
+    // Assert: 1 for output_config.format + 2 for mcp_servers + 1 for container.
+    assert_eq!(counted.omitted, 4);
+    assert_eq!(empty.omitted, 0);
+
+    // Lookalikes are refused.
+    for bad in [
+        r#"{"max_tokens": 1, "Output_Config": {"format": {}}, "messages": []}"#,
+        r#"{"max_tokens": 1, "output_config": {"Format": {}}, "messages": []}"#,
+        r#"{"max_tokens": 1, "MCP_SERVERS": [], "messages": []}"#,
+        r#"{"max_tokens": 1, "Container": "c", "messages": []}"#,
+    ] {
+        assert_malformed(from_messages_body, bad);
+    }
+}
+
+#[test]
+fn chat_vllm_structured_outputs_and_guided_fields_count_as_omitted() {
+    // Arrange: vLLM's structured_outputs and legacy guided_* fields constrain
+    // or inject content the model sees, outside `messages`.
+    let with_all = br#"{
+        "model": "vllm-model",
+        "structured_outputs": {"json": {"type": "object", "description": "x"}},
+        "guided_json": {"type": "object"},
+        "guided_regex": "[a-z]+",
+        "guided_choice": ["yes", "no"],
+        "guided_grammar": "root ::= \"ok\"",
+        "messages": [{"role": "user", "content": "Hi."}]
+    }"#;
+    let with_nulls = br#"{
+        "model": "vllm-model",
+        "structured_outputs": null,
+        "guided_json": null,
+        "guided_regex": null,
+        "guided_choice": null,
+        "guided_grammar": null,
+        "messages": [{"role": "user", "content": "Hi."}]
+    }"#;
+
+    // Act
+    let counted = from_chat_body(with_all).unwrap();
+    let empty = from_chat_body(with_nulls).unwrap();
+
+    // Assert
+    assert_eq!(counted.omitted, 5);
+    assert_eq!(empty.omitted, 0);
+
+    for bad in [
+        r#"{"model": "m", "Structured_Outputs": {}, "messages": []}"#,
+        r#"{"model": "m", "Guided_Json": {}, "messages": []}"#,
+        r#"{"model": "m", "GUIDED_REGEX": "a", "messages": []}"#,
+        r#"{"model": "m", "Guided_Choice": ["a"], "messages": []}"#,
+        r#"{"model": "m", "Guided_Grammar": "a", "messages": []}"#,
+    ] {
+        assert_malformed(from_chat_body, bad);
+    }
+}

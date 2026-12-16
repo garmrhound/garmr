@@ -31,8 +31,26 @@ use crate::provider::json::{Name, is_lookalike};
 /// one of these (`Content`, `TEXT`, `tYpe`) would be what the upstream
 /// reads while a case-sensitive reader skipped it: it refuses the request
 /// instead, as `ChatFacts` does for top-level keys.
-const ANTHROPIC_BODY_KEYS: &[&str] = &["system", "messages", "tools", "output_format"];
-const CHAT_BODY_KEYS: &[&str] = &["messages", "tools", "functions", "response_format"];
+const ANTHROPIC_BODY_KEYS: &[&str] = &[
+    "system",
+    "messages",
+    "tools",
+    "output_format",
+    "output_config",
+    "mcp_servers",
+    "container",
+];
+const CHAT_BODY_KEYS: &[&str] = &[
+    "messages",
+    "tools",
+    "functions",
+    "response_format",
+    "structured_outputs",
+    "guided_json",
+    "guided_regex",
+    "guided_choice",
+    "guided_grammar",
+];
 const ANTHROPIC_MESSAGE_KEYS: &[&str] = &["role", "content"];
 const CHAT_MESSAGE_KEYS: &[&str] = &[
     "role",
@@ -249,7 +267,9 @@ fn push_content(
 }
 
 /// Top-level definitions the model reads but a callout is never sent:
-/// tools (each counted), and a structured-output schema (counted once).
+/// tools and remote MCP servers (each counted), a structured-output schema
+/// (`output_format` or GA `output_config.format`), and a `container`
+/// reference (each counted once).
 #[derive(Deserialize)]
 struct AnthropicBody<'a> {
     #[serde(borrow, default)]
@@ -260,6 +280,19 @@ struct AnthropicBody<'a> {
     tools: Option<&'a RawValue>,
     #[serde(borrow, default)]
     output_format: Option<&'a RawValue>,
+    #[serde(borrow, default)]
+    output_config: Option<&'a RawValue>,
+    #[serde(borrow, default)]
+    mcp_servers: Option<&'a RawValue>,
+    #[serde(borrow, default)]
+    container: Option<&'a RawValue>,
+}
+
+/// Anthropic's GA `output_config`: only whether it carries a `format` schema matters.
+#[derive(Deserialize)]
+struct OutputConfig<'a> {
+    #[serde(borrow, default)]
+    format: Option<&'a RawValue>,
 }
 
 #[derive(Deserialize)]
@@ -273,6 +306,17 @@ struct ChatBody<'a> {
     functions: Option<&'a RawValue>,
     #[serde(borrow, default)]
     response_format: Option<&'a RawValue>,
+    /// vLLM's structured-output and legacy guided-decoding fields.
+    #[serde(borrow, default)]
+    structured_outputs: Option<&'a RawValue>,
+    #[serde(borrow, default)]
+    guided_json: Option<&'a RawValue>,
+    #[serde(borrow, default)]
+    guided_regex: Option<&'a RawValue>,
+    #[serde(borrow, default)]
+    guided_choice: Option<&'a RawValue>,
+    #[serde(borrow, default)]
+    guided_grammar: Option<&'a RawValue>,
 }
 
 /// A `response_format`: only whether it carries a schema matters.
@@ -292,6 +336,23 @@ fn definitions(raw: Option<&RawValue>) -> Result<u64, MessagesError> {
         let items: Vec<&RawValue> =
             serde_json::from_str(raw.get()).map_err(|_| MessagesError::Malformed)?;
         return Ok(u64::try_from(items.len()).unwrap_or(u64::MAX));
+    }
+    Ok(1)
+}
+
+/// One for an `output_config` carrying a non-null `format` (or a non-object,
+/// non-null `output_config`), else none.
+fn output_config_format(raw: Option<&RawValue>) -> Result<u64, MessagesError> {
+    let Some(raw) = raw.filter(|raw| raw.get().trim() != "null") else {
+        return Ok(0);
+    };
+    if raw.get().trim_start().starts_with('{') {
+        let config: OutputConfig<'_> = parse_checked(raw.get(), &["format"])?;
+        return Ok(u64::from(
+            config
+                .format
+                .is_some_and(|format| format.get().trim() != "null"),
+        ));
     }
     Ok(1)
 }
@@ -367,7 +428,13 @@ impl Message<'_> {
 pub fn from_messages_body(body: &[u8]) -> Result<Messages, MessagesError> {
     let body: AnthropicBody<'_> = parse_checked(body_text(body)?, ANTHROPIC_BODY_KEYS)?;
     let mut collected = Collected::default();
-    collected.omit_n(definitions(body.tools)? + definitions(body.output_format)?.min(1));
+    collected.omit_n(
+        definitions(body.tools)?
+            + definitions(body.output_format)?.min(1)
+            + output_config_format(body.output_config)?
+            + definitions(body.mcp_servers)?
+            + definitions(body.container)?.min(1),
+    );
     if let Some(system) = body.system {
         push_content(&mut collected, Role::System, system)?;
     }
@@ -409,7 +476,14 @@ pub fn from_chat_body(body: &[u8]) -> Result<Messages, MessagesError> {
     let body: ChatBody<'_> = parse_checked(raw, CHAT_BODY_KEYS)?;
     let mut collected = Collected::default();
     collected.omit_n(
-        definitions(body.tools)? + definitions(body.functions)? + schema(body.response_format)?,
+        definitions(body.tools)?
+            + definitions(body.functions)?
+            + schema(body.response_format)?
+            + definitions(body.structured_outputs)?.min(1)
+            + definitions(body.guided_json)?.min(1)
+            + definitions(body.guided_regex)?.min(1)
+            + definitions(body.guided_choice)?.min(1)
+            + definitions(body.guided_grammar)?.min(1),
     );
     for message in body.messages {
         let message: Message<'_> = parse_checked(message.get(), CHAT_MESSAGE_KEYS)?;

@@ -216,7 +216,7 @@
           "x-garmr-class": "content"
         },
         "messages_omitted": {
-          "description": "Sent with messages: how many parts, messages and definitions the model reads were left out of them (images, files, audio, tool calls, tool results, thinking, tool and function messages, each tool or function definition, a structured-output schema, a message's non-empty name). The client chooses what it marks as a tool result, so a policy that must see everything the model reads can deny when this is above 0.",
+          "description": "Sent with messages: how many parts, messages and definitions the model reads were left out of them (images, files, audio, tool calls, tool results, thinking, tool and function messages, each tool, function or mcp_servers entry, container, a structured-output or guided-decoding schema, a message's non-empty name). The client chooses what it marks as a tool result, so a policy that must see everything the model reads can deny when this is above 0.",
           "type": "integer",
           "minimum": 0,
           "x-garmr-class": "content"
