@@ -3,9 +3,11 @@
 -- A key may carry its own budget inside its member's, with per-key spend
 -- counters beside org, team and membership counters.
 --
--- Each CHECK and FOREIGN KEY is added NOT VALID and then validated, so the
--- ACCESS EXCLUSIVE lock is held only for the catalog change and the scan
--- runs under SHARE UPDATE EXCLUSIVE.
+-- Each CHECK and FOREIGN KEY is added NOT VALID and then validated, as in
+-- 0012. sqlx runs this file in one transaction, so the ACCESS EXCLUSIVE
+-- lock each ADD CONSTRAINT takes is held until it commits, validation
+-- included; the tables are small (budgets, and spend counters bounded by
+-- subjects times periods), so the lock is short.
 
 ALTER TABLE budgets
     ADD COLUMN key_id uuid,

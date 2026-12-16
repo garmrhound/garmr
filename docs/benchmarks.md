@@ -332,7 +332,7 @@ The distribution has two peaks. In a third sample, 35 of 1,000 round trips (3.5%
 
 - **Loose**, one at a time, has a median overhead of 37 ms, which is two round trips:
   1. sqlx pings every idle connection before handing it out (`test_before_acquire` is on by default, and the gateway's pool keeps that default).
-  2. The unlocked read of the twelve spend counters.
+  2. The unlocked read of the nine spend counters (twelve since key budgets, 5b slice 2; this run predates them).
 - **Strict**, one at a time, has a median overhead of 122 to 123 ms. The code makes six round trips (about 92 ms at the 15.3 ms median, or 109 ms at the 18.2 ms mean):
   1. The ping.
   2. `BEGIN` with the `SET LOCAL` timeouts.
