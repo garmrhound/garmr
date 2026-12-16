@@ -46,7 +46,10 @@ use std::{sync::Arc, time::Duration};
 use axum::{
     Json, Router,
     extract::{DefaultBodyLimit, Request, State},
-    http::{Method, StatusCode},
+    http::{
+        HeaderValue, Method, StatusCode,
+        header::{CACHE_CONTROL, X_CONTENT_TYPE_OPTIONS},
+    },
     middleware::{Next, from_fn, from_fn_with_state},
     response::{IntoResponse, Response},
     routing::{MethodRouter, delete, get, patch, post},
@@ -351,9 +354,24 @@ pub fn build_admin_app(state: AdminState) -> Router {
         // Every request is bounded in time, and every one that could log in
         // in number.
         .layer(from_fn_with_state(state.clone(), bounded))
-        // Outermost, so every response carries an ID.
+        // Outermost, so every response carries an ID and security headers.
         .layer(from_fn(assign_request_id))
+        .layer(from_fn(add_security_headers))
         .with_state(state)
+}
+
+/// Sets `X-Content-Type-Options: nosniff` and `Cache-Control: no-store` if
+/// absent, so every admin response (2xx, 4xx, 5xx) carries each once.
+async fn add_security_headers(request: Request, next: Next) -> Response {
+    let mut response = next.run(request).await;
+    let headers = response.headers_mut();
+    headers
+        .entry(X_CONTENT_TYPE_OPTIONS)
+        .or_insert_with(|| HeaderValue::from_static("nosniff"));
+    headers
+        .entry(CACHE_CONTROL)
+        .or_insert_with(|| HeaderValue::from_static("no-store"));
+    response
 }
 
 /// A declared body over [`MAX_ADMIN_BODY_BYTES`] is a 413 before it is read.
