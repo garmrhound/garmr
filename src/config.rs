@@ -343,6 +343,8 @@ pub struct UpstreamConfig {
     /// Longest silence from upstream, not a total deadline: a stream that keeps
     /// sending may run as long as it needs.
     pub read_timeout: Duration,
+    /// Shared per-provider tokens-per-minute ceiling (milestone 5b slice 1).
+    pub tokens_per_minute: Option<u64>,
 }
 
 impl fmt::Debug for UpstreamConfig {
@@ -353,6 +355,7 @@ impl fmt::Debug for UpstreamConfig {
             .field("auth", &self.auth)
             .field("connect_timeout", &self.connect_timeout)
             .field("read_timeout", &self.read_timeout)
+            .field("tokens_per_minute", &self.tokens_per_minute)
             .finish()
     }
 }
@@ -905,6 +908,7 @@ fn validate_upstream(raw: FileUpstream, api_key: Secret) -> Result<UpstreamConfi
         auth: UpstreamAuth::XApiKey(api_key),
         connect_timeout,
         read_timeout,
+        tokens_per_minute: None,
     })
 }
 

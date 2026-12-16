@@ -671,7 +671,7 @@ fn a_misspelled_name_is_offered_only_current_spellings() {
         (
             "[[memberz]]\n".to_owned(),
             "expected one of `orgs`, `teams`, `members`, `memberships`, `keys`, `budgets`, \
-             `policies`, `price_overrides`, `mcp_grants`",
+             `rate_limits`, `policies`, `price_overrides`, `mcp_grants`",
         ),
         (
             membership("membr = \"a\""),

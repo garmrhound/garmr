@@ -15,7 +15,7 @@ use uuid::Uuid;
 
 use super::money::usd;
 use crate::{
-    admin::{Budget, EntityKind, Membership, Policy, Scope, queries::AuditEntry},
+    admin::{Budget, EntityKind, Membership, Policy, RateLimit, Scope, queries::AuditEntry},
     policy::UnknownModel,
 };
 
@@ -96,6 +96,56 @@ impl From<Budget> for BudgetView {
             effective_from: budget.effective_from,
             created_at: budget.created_at,
             created_by: budget.created_by,
+        }
+    }
+}
+
+/// A rate-limit version, with the scope in the public vocabulary (`member`).
+#[derive(Debug, PartialEq, Eq, Serialize)]
+pub struct RateLimitView {
+    id: Uuid,
+    org_id: Uuid,
+    scope: String,
+    team_id: Uuid,
+    membership_id: Option<Uuid>,
+    key_id: Option<Uuid>,
+    requests_per_minute: Option<i64>,
+    tokens_per_minute: Option<i64>,
+    enabled: bool,
+    #[serde(with = "time::serde::rfc3339")]
+    effective_from: OffsetDateTime,
+    #[serde(with = "time::serde::rfc3339")]
+    created_at: OffsetDateTime,
+    created_by: String,
+}
+
+impl RateLimitView {
+    #[must_use]
+    pub fn id(&self) -> Uuid {
+        self.id
+    }
+}
+
+impl From<RateLimit> for RateLimitView {
+    fn from(rl: RateLimit) -> Self {
+        let scope = if rl.scope == "developer" {
+            "member".to_owned()
+        } else {
+            rl.scope
+        };
+        Self {
+            id: rl.id,
+            org_id: rl.org_id,
+            scope,
+            team_id: rl.team_id,
+            membership_id: rl.membership_id,
+            key_id: rl.key_id,
+            requests_per_minute: rl.requests_per_minute,
+            tokens_per_minute: rl.tokens_per_minute,
+            enabled: rl.enabled,
+            effective_from: rl.effective_from,
+            created_at: rl.created_at,
+            created_by: rl.created_by,
         }
     }
 }
@@ -222,9 +272,12 @@ fn public_field(kind: Option<EntityKind>, key: String, value: Value) -> (String,
                 UnknownModel::from_stored(stored).map(UnknownModel::label)
             }),
         ),
-        "scope" if kind == Some(EntityKind::Budget) => (
+        "scope" if matches!(kind, Some(EntityKind::Budget | EntityKind::RateLimit)) => (
             key,
-            relabelled(value, |stored| Scope::from_stored(stored).map(Scope::label)),
+            relabelled(value, |stored| match stored {
+                "developer" => Some("member"),
+                other => Scope::from_stored(other).map(Scope::label),
+            }),
         ),
         _ => (key, value),
     }

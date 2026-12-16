@@ -33,6 +33,7 @@ pub mod policy;
 pub mod pricing;
 pub mod provider;
 pub mod proxy;
+pub mod rate_limit;
 pub mod readiness;
 pub mod record;
 pub mod request_id;
@@ -97,6 +98,10 @@ pub struct AppState {
     /// The `policy` callouts (5c), called after prepare and before the
     /// budget gate; none by default, and then the slot does nothing.
     callouts: Arc<callout::policy::PolicyCallouts>,
+    /// Per-instance sliding-window rate limiter (milestone 5b slice 1).
+    pub(crate) rate_limiter: Arc<rate_limit::RateLimiter>,
+    /// Control-plane cache providing live org rules (rate limits) to the kernel.
+    pub(crate) rules_cache: Option<Arc<control::ControlCache>>,
     /// Declared remote MCP servers, indexed by slug (milestone 17).
     #[cfg(feature = "mcp")]
     pub(crate) mcp_servers: Arc<mcp::McpServers>,
@@ -141,6 +146,8 @@ impl AppState {
             large_bodies: proxy::LargeBodies::default(),
             readiness: Readiness::default(),
             body_deadline: accept::BODY_DEADLINE,
+            rate_limiter: rate_limit::RateLimiter::new(),
+            rules_cache: None,
             store_mode: StoreMode::default(),
             #[cfg(feature = "mcp")]
             mcp_servers: Arc::new(mcp::McpServers::default()),
@@ -199,6 +206,25 @@ impl AppState {
     pub fn with_body_deadline(self, body_deadline: std::time::Duration) -> Self {
         Self {
             body_deadline,
+            ..self
+        }
+    }
+
+    /// Attaches the control-plane cache so the request kernel can read live
+    /// rate-limit rules from the snapshot (milestone 5b slice 1).
+    #[must_use]
+    pub fn with_rules_cache(self, cache: Arc<control::ControlCache>) -> Self {
+        Self {
+            rules_cache: Some(cache),
+            ..self
+        }
+    }
+
+    /// Replaces the rate limiter (tests inspecting or sharing one).
+    #[must_use]
+    pub fn with_rate_limiter(self, rate_limiter: Arc<rate_limit::RateLimiter>) -> Self {
+        Self {
+            rate_limiter,
             ..self
         }
     }

@@ -32,6 +32,7 @@ use crate::{
     identity::Identity,
     metrics::EstimateOutcome,
     my_budget::Left,
+    rate_limit::RateLimitExceeded,
     request_id::RequestId,
 };
 
@@ -71,6 +72,8 @@ pub(super) enum Answer {
     /// Refused before it could be priced (an unpriced model under `block`,
     /// a provider with no prices, an unpriceable estimate): no estimate.
     Unpriced(AdmitError),
+    /// Refused by a rate limit (without counting anything).
+    RateLimited(RateLimitExceeded),
     /// Denied by a `policy` callout before the gate (5c decision 4): the
     /// refusal the request would get, with the entry's name and the
     /// callout's code, and no estimate, as nothing reached the gate.
@@ -122,6 +125,8 @@ struct Refusal {
     message: String,
     #[serde(with = "time::serde::rfc3339::option")]
     resets_at: Option<OffsetDateTime>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    retry_after_secs: Option<u64>,
     /// The `policy` entry that denied it, and the callout's code, as the
     /// request's error body's `garmr` object would carry them (5c).
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -142,8 +147,21 @@ impl Refusal {
             reason: error.reason().as_str(),
             message: error.to_string(),
             resets_at: error.resets_at().map(OffsetDateTime::from),
+            retry_after_secs: None,
             callout: text("callout"),
             callout_reason: text("callout_reason"),
+        }
+    }
+
+    fn rate_limited(exceeded: RateLimitExceeded) -> Self {
+        let error = exceeded.into_gateway_error();
+        Self {
+            reason: error.reason().as_str(),
+            message: error.to_string(),
+            resets_at: None,
+            retry_after_secs: Some(exceeded.retry_after_secs),
+            callout: None,
+            callout_reason: None,
         }
     }
 }
@@ -186,6 +204,16 @@ pub(super) fn render(
             over_limit: false,
             left: Left::new(&BudgetView::default()),
             refusal: Some(Refusal::of(*error, started_at)),
+        },
+        Answer::RateLimited(exceeded) => Estimated {
+            admitted: false,
+            provider,
+            model,
+            estimate: None,
+            hold: None,
+            over_limit: false,
+            left: Left::new(&BudgetView::default()),
+            refusal: Some(Refusal::rate_limited(*exceeded)),
         },
         Answer::Callout(error) => Estimated {
             admitted: false,

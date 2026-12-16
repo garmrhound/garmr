@@ -434,6 +434,56 @@ paths:
             application/json:
               schema: { $ref: '#/components/schemas/Budget' }
         default: { $ref: '#/components/responses/Error' }
+  /admin/v1/orgs/{id}/rate-limits:
+    get:
+      operationId: listRateLimits
+      summary: List every rate-limit version of an org
+      parameters:
+        - $ref: '#/components/parameters/Org'
+        - $ref: '#/components/parameters/AfterId'
+        - $ref: '#/components/parameters/Limit'
+      responses:
+        '200':
+          description: One page of rate-limit versions
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/RateLimitList' }
+        default: { $ref: '#/components/responses/Error' }
+    post:
+      operationId: createRateLimit
+      summary: Add a rate-limit version for a team, member or key
+      parameters:
+        - $ref: '#/components/parameters/Org'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/NewRateLimit' }
+      responses:
+        '201':
+          description: The new version
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/RateLimit' }
+        default: { $ref: '#/components/responses/Error' }
+  /admin/v1/orgs/{id}/rate-limits/disable:
+    post:
+      operationId: disableRateLimit
+      summary: Add a disabled rate-limit version, removing a target's rate limit
+      parameters:
+        - $ref: '#/components/parameters/Org'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/DisableRateLimit' }
+      responses:
+        '201':
+          description: The disabled version
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/RateLimit' }
+        default: { $ref: '#/components/responses/Error' }
   /admin/v1/orgs/{id}/policies:
     get:
       operationId: listPolicies
@@ -1097,6 +1147,52 @@ components:
         membership_id: { type: string, format: uuid }
         period: { $ref: '#/components/schemas/Period' }
         effective_from: { $ref: '#/components/schemas/Timestamp' }
+    RateLimit:
+      type: object
+      required: [id, org_id, scope, team_id, enabled, effective_from, created_at, created_by]
+      properties:
+        id: { type: string, format: uuid }
+        org_id: { type: string, format: uuid }
+        scope: { type: string, enum: [team, member, key] }
+        team_id: { type: string, format: uuid }
+        membership_id: { type: string, format: uuid, nullable: true }
+        key_id: { type: string, format: uuid, nullable: true }
+        requests_per_minute: { type: integer, format: int64, minimum: 1, nullable: true }
+        tokens_per_minute: { type: integer, format: int64, minimum: 1, nullable: true }
+        enabled: { type: boolean }
+        effective_from: { type: string, format: date-time }
+        created_at: { type: string, format: date-time }
+        created_by: { type: string }
+    RateLimitList:
+      type: object
+      required: [data, next_after]
+      properties:
+        data:
+          type: array
+          items: { $ref: '#/components/schemas/RateLimit' }
+        next_after: { type: string, format: uuid, nullable: true }
+    NewRateLimit:
+      type: object
+      required: [scope]
+      additionalProperties: false
+      properties:
+        scope: { type: string, enum: [team, member, key] }
+        team_id: { type: string, format: uuid }
+        membership_id: { type: string, format: uuid }
+        key_id: { type: string, format: uuid }
+        requests_per_minute: { type: integer, format: int64, minimum: 1, maximum: 1000000000 }
+        tokens_per_minute: { type: integer, format: int64, minimum: 1, maximum: 1000000000000000 }
+        effective_from: { type: string, format: date-time }
+    DisableRateLimit:
+      type: object
+      required: [scope]
+      additionalProperties: false
+      properties:
+        scope: { type: string, enum: [team, member, key] }
+        team_id: { type: string, format: uuid }
+        membership_id: { type: string, format: uuid }
+        key_id: { type: string, format: uuid }
+        effective_from: { type: string, format: date-time }
     Budget:
       type: object
       required: [id, org_id, scope, team_id, membership_id, period, limit_micros, limit_usd,

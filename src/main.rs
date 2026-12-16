@@ -366,6 +366,7 @@ async fn run_durable(
         providers,
         budget,
     )
+    .with_rules_cache(Arc::clone(&cache))
     .with_usage_sink(Arc::clone(&outbox) as Arc<dyn UsageSink>)
     .with_budget_reads(garmr::my_budget::budget_reads_for(database.max_connections));
     #[cfg(feature = "mcp")]
@@ -519,6 +520,7 @@ async fn run_ephemeral(
         providers,
         Arc::new(budget),
     )
+    .with_rules_cache(Arc::clone(&cache))
     .with_usage_sink(Arc::clone(&outbox) as Arc<dyn UsageSink>)
     .with_store_mode(StoreMode::Ephemeral);
     #[cfg(feature = "mcp")]

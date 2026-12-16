@@ -11,7 +11,9 @@ use time::{OffsetDateTime, UtcDateTime};
 use uuid::Uuid;
 
 use crate::{
-    budget::rules::{BudgetVersion, OrgRules, PolicyVersion, Target},
+    budget::rules::{
+        BudgetVersion, OrgRules, PolicyVersion, RateLimitTarget, RateLimitVersion, Target,
+    },
     money::Micros,
     period::Period,
     policy::{BudgetExhausted, Enforcement, StoreUnavailable, UnknownModel},
@@ -30,6 +32,12 @@ const POLICIES: &str = "
     SELECT p.org_id, p.team_id, p.on_store_unavailable, p.on_budget_exhausted,
            p.on_unknown_model, p.enforcement, p.effective_from
     FROM policies p JOIN orgs o ON o.id = p.org_id
+    WHERE o.archived_at IS NULL";
+
+const RATE_LIMITS: &str = "
+    SELECT r.org_id, r.scope, r.team_id, r.membership_id, r.key_id,
+           r.requests_per_minute, r.tokens_per_minute, r.enabled, r.effective_from
+    FROM rate_limits r JOIN orgs o ON o.id = r.org_id
     WHERE o.archived_at IS NULL";
 
 /// Every live org gets an entry, even with no rows: admission refuses a key
@@ -66,6 +74,49 @@ struct PolicyRow {
     on_unknown_model: Option<String>,
     enforcement: Option<String>,
     effective_from: OffsetDateTime,
+}
+
+#[derive(sqlx::FromRow)]
+struct RateLimitRow {
+    org_id: Uuid,
+    scope: String,
+    team_id: Uuid,
+    membership_id: Option<Uuid>,
+    key_id: Option<Uuid>,
+    requests_per_minute: Option<i64>,
+    tokens_per_minute: Option<i64>,
+    enabled: bool,
+    effective_from: OffsetDateTime,
+}
+
+impl TryFrom<RateLimitRow> for RateLimitVersion {
+    type Error = sqlx::Error;
+
+    fn try_from(row: RateLimitRow) -> Result<Self, Self::Error> {
+        let target = match (row.scope.as_str(), row.membership_id, row.key_id) {
+            ("team", None, None) => RateLimitTarget::Team(row.team_id),
+            ("developer", Some(membership), None) => RateLimitTarget::Developer(membership),
+            ("key", Some(_), Some(key)) => RateLimitTarget::Key(key),
+            _ => return Err(undecodable("a rate limit's scope doesn't match its target")),
+        };
+        let requests_per_minute = row
+            .requests_per_minute
+            .map(u64::try_from)
+            .transpose()
+            .map_err(|_| undecodable("a negative requests_per_minute"))?;
+        let tokens_per_minute = row
+            .tokens_per_minute
+            .map(u64::try_from)
+            .transpose()
+            .map_err(|_| undecodable("a negative tokens_per_minute"))?;
+        Ok(Self {
+            target,
+            requests_per_minute,
+            tokens_per_minute,
+            enabled: row.enabled,
+            effective_from: utc(row.effective_from),
+        })
+    }
 }
 
 #[derive(sqlx::FromRow)]
@@ -247,6 +298,7 @@ pub(super) async fn load(
 ) -> Result<HashMap<Uuid, Arc<OrgRules>>, sqlx::Error> {
     let budgets: Vec<BudgetRow> = sqlx::query_as(BUDGETS).fetch_all(&mut *conn).await?;
     let policies: Vec<PolicyRow> = sqlx::query_as(POLICIES).fetch_all(&mut *conn).await?;
+    let rate_limits: Vec<RateLimitRow> = sqlx::query_as(RATE_LIMITS).fetch_all(&mut *conn).await?;
     let overrides: Vec<OverrideRow> = sqlx::query_as(OVERRIDES).fetch_all(&mut *conn).await?;
 
     let orgs: Vec<Uuid> = sqlx::query_scalar(ORGS).fetch_all(&mut *conn).await?;
@@ -261,6 +313,14 @@ pub(super) async fn load(
     for row in policies {
         let org = row.org_id;
         parts.entry(org).or_default().policies.push(row.try_into()?);
+    }
+    for row in rate_limits {
+        let org = row.org_id;
+        parts
+            .entry(org)
+            .or_default()
+            .rate_limits
+            .push(row.try_into()?);
     }
     for row in overrides {
         let org = row.org_id;
@@ -279,6 +339,7 @@ pub(super) async fn load(
             let rules = OrgRules {
                 budgets: parts.budgets,
                 policies: parts.policies,
+                rate_limits: parts.rate_limits,
                 prices: {
                     warn_ignored_overrides(
                         org,
@@ -297,6 +358,7 @@ pub(super) async fn load(
 struct Parts {
     budgets: Vec<BudgetVersion>,
     policies: Vec<PolicyVersion>,
+    rate_limits: Vec<RateLimitVersion>,
     /// By provider slug.
     overrides: HashMap<String, Vec<PriceOverride>>,
 }

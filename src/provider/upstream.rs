@@ -151,6 +151,7 @@ mod tests {
             auth,
             connect_timeout: Duration::from_secs(1),
             read_timeout: Duration::from_secs(1),
+            tokens_per_minute: None,
         }
     }
 

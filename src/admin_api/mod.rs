@@ -242,6 +242,21 @@ fn table() -> Vec<(Method, &'static str, MethodRouter<AdminState>)> {
             "/orgs/{id}/price-overrides",
             post(limits::create_price_override),
         ),
+        (
+            Method::GET,
+            "/orgs/{id}/rate-limits",
+            get(limits::list_rate_limits),
+        ),
+        (
+            Method::POST,
+            "/orgs/{id}/rate-limits",
+            post(limits::create_rate_limit),
+        ),
+        (
+            Method::POST,
+            "/orgs/{id}/rate-limits/disable",
+            post(limits::disable_rate_limit),
+        ),
         (Method::GET, "/orgs/{id}/spend", get(reads::org_spend)),
         (Method::GET, "/catalog", get(catalog::catalog)),
         (Method::GET, "/audit", get(reads::audit)),

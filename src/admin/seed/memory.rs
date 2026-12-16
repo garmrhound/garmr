@@ -9,9 +9,14 @@ use uuid::Uuid;
 
 #[cfg(feature = "mcp")]
 use super::validate::GrantPrincipalRef;
-use super::{Seed, SeedError, invalid, validate::TargetRef};
+use super::{
+    Seed, SeedError, invalid,
+    validate::{RateLimitTargetRef, TargetRef},
+};
 use crate::{
-    budget::rules::{BudgetVersion, OrgRules, PolicyVersion, Target},
+    budget::rules::{
+        BudgetVersion, OrgRules, PolicyVersion, RateLimitTarget, RateLimitVersion, Target,
+    },
     control::{ControlSnapshot, KeyRecord},
     identity::Identity,
     pricing::{Catalogs, PriceBooks, PriceOverride},
@@ -30,7 +35,6 @@ struct Ids {
     developers: HashMap<(String, String), Uuid>,
     /// (org, team, developer) → (membership, developer).
     memberships: HashMap<(String, String, String), (Uuid, Uuid)>,
-    #[cfg(feature = "mcp")]
     keys: HashMap<(String, String, String, String), Uuid>,
 }
 
@@ -75,7 +79,6 @@ impl Ids {
             .ok_or_else(|| invalid(entry, format!("member \"{developer}\" is not in the seed")))
     }
 
-    #[cfg(feature = "mcp")]
     fn key(
         &self,
         entry: &str,
@@ -101,6 +104,7 @@ impl Ids {
 struct Parts {
     budgets: Vec<BudgetVersion>,
     policies: Vec<PolicyVersion>,
+    rate_limits: Vec<RateLimitVersion>,
     overrides: HashMap<String, Vec<PriceOverride>>,
 }
 
@@ -119,12 +123,8 @@ impl Seed {
         catalogs: &Catalogs,
         now: UtcDateTime,
     ) -> Result<ControlSnapshot, SeedError> {
-        #[cfg(feature = "mcp")]
         let mut ids = self.ids()?;
-        #[cfg(not(feature = "mcp"))]
-        let ids = self.ids()?;
         let keys = self.key_records(&ids)?;
-        #[cfg(feature = "mcp")]
         for key in &keys {
             ids.keys.insert(
                 (
@@ -164,6 +164,32 @@ impl Seed {
             };
             org_parts(&mut parts, ids.org(entry, org)?)
                 .budgets
+                .push(version);
+        }
+        for rl in &self.rate_limits {
+            let (entry, org) = (&rl.entry, &rl.org);
+            let target = match &rl.target {
+                RateLimitTargetRef::Team(team) => {
+                    RateLimitTarget::Team(ids.team(entry, org, team)?)
+                }
+                RateLimitTargetRef::Developer { team, developer } => {
+                    RateLimitTarget::Developer(ids.membership(entry, org, team, developer)?.0)
+                }
+                RateLimitTargetRef::Key {
+                    team,
+                    developer,
+                    label,
+                } => RateLimitTarget::Key(ids.key(entry, org, team, developer, label)?),
+            };
+            let version = RateLimitVersion {
+                target,
+                requests_per_minute: rl.limit.requests_per_minute(),
+                tokens_per_minute: rl.limit.tokens_per_minute(),
+                enabled: true,
+                effective_from: starts(rl.effective_from),
+            };
+            org_parts(&mut parts, ids.org(entry, org)?)
+                .rate_limits
                 .push(version);
         }
         for policy in &self.policies {
@@ -327,6 +353,7 @@ fn org_rules(catalogs: &Catalogs, org: Uuid, parts: Parts) -> OrgRules {
     OrgRules {
         budgets: parts.budgets,
         policies: parts.policies,
+        rate_limits: parts.rate_limits,
         prices: PriceBooks::build(catalogs, parts.overrides),
     }
 }

@@ -58,6 +58,7 @@ fn gate(limit: Micros, enforcement: Enforcement) -> (MemoryBudgetGate, MemorySin
             enforcement: Some(enforcement),
             effective_from: UtcDateTime::MIN,
         }],
+        rate_limits: Vec::new(),
         prices: PriceBooks::new([book()]),
     };
     let snapshot = ControlSnapshot::new([KeyRecord {

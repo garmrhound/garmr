@@ -29,6 +29,8 @@ pub(super) struct RawSeed {
     #[serde(default)]
     pub(super) budgets: Vec<RawBudget>,
     #[serde(default)]
+    pub(super) rate_limits: Vec<RawRateLimit>,
+    #[serde(default)]
     pub(super) policies: Vec<RawPolicy>,
     #[serde(default)]
     pub(super) price_overrides: Vec<RawPriceOverride>,
@@ -99,6 +101,31 @@ pub(super) struct RawBudget {
     pub(super) period: Period,
     pub(super) limit_usd: Option<String>,
     pub(super) limit_tokens: Option<u64>,
+    pub(super) effective_from: Option<toml::value::Datetime>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(super) enum RawRateLimitScope {
+    Team,
+    Member,
+    /// Deprecated spelling of `member`.
+    Developer,
+    Key,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct RawRateLimit {
+    pub(super) org: String,
+    pub(super) scope: RawRateLimitScope,
+    pub(super) team: String,
+    pub(super) member: Option<String>,
+    /// Deprecated spelling of `member`.
+    pub(super) developer: Option<String>,
+    pub(super) key: Option<String>,
+    pub(super) requests_per_minute: Option<u64>,
+    pub(super) tokens_per_minute: Option<u64>,
     pub(super) effective_from: Option<toml::value::Datetime>,
 }
 

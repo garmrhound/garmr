@@ -48,13 +48,18 @@ pub struct Provider {
     prices: Option<Arc<Catalog>>,
     /// Whether models no provider lists are sent here.
     unlisted_models: UnlistedModels,
+    /// Shared per-provider tokens-per-minute ceiling (milestone 5b slice 1).
+    tokens_per_minute: Option<u64>,
     upstream: Upstream,
 }
 
 impl Provider {
     /// Anthropic at `upstream`. Its models and prices come from the built-in
     /// catalog. Only [`Providers`] builds providers, after its checks.
-    fn anthropic(upstream: Upstream) -> Result<Self, ProvidersError> {
+    fn anthropic(
+        upstream: Upstream,
+        tokens_per_minute: Option<u64>,
+    ) -> Result<Self, ProvidersError> {
         let prices = Catalog::built_in().map_err(|source| ProvidersError::Prices {
             slug: ANTHROPIC.to_owned(),
             source,
@@ -67,6 +72,7 @@ impl Provider {
             default_model: None,
             prices: Some(Arc::new(prices)),
             unlisted_models: UnlistedModels::Refuse,
+            tokens_per_minute,
             upstream,
         })
     }
@@ -93,6 +99,7 @@ impl Provider {
             default_model: config.default_model,
             prices: prices_of(config, upstream.format())?.map(Arc::new),
             unlisted_models: config.unlisted_models,
+            tokens_per_minute: config.tokens_per_minute,
             upstream,
         })
     }
@@ -185,6 +192,12 @@ impl Provider {
     #[must_use]
     pub fn upstream(&self) -> &Upstream {
         &self.upstream
+    }
+
+    /// Shared per-provider tokens-per-minute ceiling, if configured.
+    #[must_use]
+    pub fn tokens_per_minute(&self) -> Option<u64> {
+        self.tokens_per_minute
     }
 
     /// Its base prices, keyed by its slug; `None` if it has none.
@@ -309,6 +322,8 @@ pub struct Providers {
     /// `[aliases]`: each name's targets, in order, as (index in `others`,
     /// model).
     aliases: BTreeMap<String, Vec<(usize, String)>>,
+    /// Whether any configured provider has a `tokens_per_minute` ceiling.
+    has_rate_limits: bool,
 }
 
 impl Providers {
@@ -318,13 +333,20 @@ impl Providers {
     /// `upstream` isn't in the Anthropic Messages format.
     pub fn anthropic_only(upstream: Upstream) -> Result<Self, ProvidersError> {
         Ok(Self {
-            anthropic: Some(anthropic_provider(upstream)?),
+            anthropic: Some(anthropic_provider(upstream, None)?),
             others: Vec::new(),
             openai_chat: HashMap::new(),
             ollama: HashMap::new(),
             forward: None,
             aliases: BTreeMap::new(),
+            has_rate_limits: false,
         })
+    }
+
+    /// Whether any configured provider has a `tokens_per_minute` ceiling.
+    #[must_use]
+    pub fn has_rate_limits(&self) -> bool {
+        self.has_rate_limits
     }
 
     /// Every provider's base prices, for the price books.
@@ -354,7 +376,7 @@ impl Providers {
                         slug: ANTHROPIC.to_owned(),
                         source,
                     })?;
-                anthropic_provider(upstream)
+                anthropic_provider(upstream, config.tokens_per_minute)
             })
             .transpose()?;
         let others = others
@@ -364,6 +386,10 @@ impl Providers {
         let openai_chat = openai_chat_routes(&others)?;
         let ollama = ollama_routes(&others)?;
         let forward = forward_route(&others)?;
+        let has_rate_limits = anthropic
+            .as_ref()
+            .is_some_and(|p| p.tokens_per_minute().is_some())
+            || others.iter().any(|p| p.tokens_per_minute().is_some());
         Ok(Self {
             anthropic,
             others,
@@ -371,6 +397,7 @@ impl Providers {
             ollama,
             forward,
             aliases: BTreeMap::new(),
+            has_rate_limits,
         })
     }
 
@@ -522,9 +549,12 @@ impl Providers {
 
 /// Anthropic at `upstream`, which must speak Anthropic Messages: otherwise
 /// `/v1/messages` would be sent to another format's endpoint.
-fn anthropic_provider(upstream: Upstream) -> Result<Provider, ProvidersError> {
+fn anthropic_provider(
+    upstream: Upstream,
+    tokens_per_minute: Option<u64>,
+) -> Result<Provider, ProvidersError> {
     if upstream.format() == WireFormat::AnthropicMessages {
-        Provider::anthropic(upstream)
+        Provider::anthropic(upstream, tokens_per_minute)
     } else {
         Err(ProvidersError::Invalid {
             slug: ANTHROPIC.to_owned(),

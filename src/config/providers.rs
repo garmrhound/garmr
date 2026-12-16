@@ -69,6 +69,8 @@ pub struct ProviderConfig {
     /// Whether a model no provider lists is sent here (`forward`, at most
     /// one provider) or refused (`refuse`, the default).
     pub unlisted_models: UnlistedModels,
+    /// Shared per-provider tokens-per-minute ceiling (milestone 5b slice 1).
+    pub tokens_per_minute: Option<u64>,
 }
 
 /// A model listed under `[providers.models."<name>"]`. Rates may be an
@@ -101,6 +103,8 @@ pub(super) struct FileProvider {
     models: BTreeMap<String, FileModel>,
     default_model: Option<FileModel>,
     unlisted_models: Option<UnlistedModels>,
+    /// Shared per-provider tokens-per-minute ceiling (milestone 5b slice 1).
+    tokens_per_minute: Option<u64>,
 }
 
 #[derive(Deserialize, PartialEq, Eq)]
@@ -322,6 +326,7 @@ fn validate_other(
         models,
         default_model,
         unlisted_models: raw.unlisted_models.unwrap_or_default(),
+        tokens_per_minute: raw.tokens_per_minute,
     })
 }
 
@@ -480,12 +485,21 @@ fn connection(entry: &str, raw: &FileProvider) -> Result<Connection, ConfigError
     }
     let (connect_timeout, read_timeout) = timeouts(raw.connect_timeout_secs, raw.read_timeout_secs)
         .map_err(|problem| invalid(entry, problem))?;
+    if let Some(tpm) = raw.tokens_per_minute
+        && !(1..=crate::rate_limit::MAX_TOKENS_PER_MINUTE).contains(&tpm)
+    {
+        return Err(invalid(
+            entry,
+            "tokens_per_minute must be between 1 and 1_000_000_000_000_000",
+        ));
+    }
     Ok(Connection(UpstreamConfig {
         format: raw.format,
         base_url,
         auth: UpstreamAuth::None,
         connect_timeout,
         read_timeout,
+        tokens_per_minute: raw.tokens_per_minute,
     }))
 }
 

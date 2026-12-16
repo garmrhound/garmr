@@ -277,6 +277,7 @@ pub fn dev_snapshot(
             enforcement: Some(Enforcement::Strict),
             effective_from: UtcDateTime::MIN,
         }],
+        rate_limits: Vec::new(),
         prices: PriceBooks::build(catalogs, HashMap::new()),
     };
     let org_id = identity.org_id;

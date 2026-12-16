@@ -13,7 +13,7 @@ use super::{
     SeedError,
     raw::{
         RawBudget, RawDeveloper, RawKey, RawMembership, RawOrg, RawPolicy, RawPriceOverride,
-        RawRates, RawSeed, RawTeam,
+        RawRateLimit, RawRateLimitScope, RawRates, RawSeed, RawTeam,
     },
 };
 #[cfg(feature = "mcp")]
@@ -22,8 +22,10 @@ use crate::mcp::{
     uri::ResourceGrant,
 };
 use crate::{
-    admin::{BudgetLimit, LimitError, NewDeveloper, Scope},
-    alias::{Deprecation, MEMBER_KEY, MEMBERS_TABLE, ON_UNPRICED_MODEL, Spellings},
+    admin::{
+        BudgetLimit, LimitError, NewDeveloper, RateLimitMeasure, RateLimitMeasureError, Scope,
+    },
+    alias::{Deprecation, MEMBER_KEY, MEMBERS_TABLE, ON_UNPRICED_MODEL, SCOPE_MEMBER, Spellings},
     money::Micros,
     period::Period,
     policy::{BudgetExhausted, Enforcement, StoreUnavailable, UnknownModel},
@@ -54,6 +56,7 @@ pub struct Seed {
     pub(super) memberships: Vec<MembershipEntry>,
     pub(super) keys: Vec<KeyEntry>,
     pub(super) budgets: Vec<BudgetEntry>,
+    pub(super) rate_limits: Vec<RateLimitEntry>,
     pub(super) policies: Vec<PolicyEntry>,
     pub(super) price_overrides: Vec<OverrideEntry>,
     #[cfg(feature = "mcp")]
@@ -125,6 +128,29 @@ pub(super) struct BudgetEntry {
     pub(super) target: TargetRef,
     pub(super) period: Period,
     pub(super) limit: BudgetLimit,
+    pub(super) effective_from: Option<OffsetDateTime>,
+}
+
+#[derive(Debug, PartialEq, Eq, Hash)]
+pub(super) enum RateLimitTargetRef {
+    Team(String),
+    Developer {
+        team: String,
+        developer: String,
+    },
+    Key {
+        team: String,
+        developer: String,
+        label: String,
+    },
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub(super) struct RateLimitEntry {
+    pub(super) entry: String,
+    pub(super) org: String,
+    pub(super) target: RateLimitTargetRef,
+    pub(super) limit: RateLimitMeasure,
     pub(super) effective_from: Option<OffsetDateTime>,
 }
 
@@ -216,7 +242,6 @@ pub(super) struct Known {
     pub(super) teams: HashSet<(String, String)>,
     pub(super) developers: HashSet<(String, String)>,
     pub(super) memberships: HashSet<(String, String, String)>,
-    #[cfg(feature = "mcp")]
     pub(super) keys: HashMap<(String, String, String, String), usize>,
 }
 
@@ -266,7 +291,6 @@ impl Known {
         }
     }
 
-    #[cfg(feature = "mcp")]
     fn key(
         &self,
         entry: &str,
@@ -343,7 +367,6 @@ impl Seed {
         let keys = each(raw.keys, |index, key| {
             validate_key(&known, &mut hashes, &mut spellings, index, key)
         })?;
-        #[cfg(feature = "mcp")]
         for key in &keys {
             *known
                 .keys
@@ -359,6 +382,9 @@ impl Seed {
             validate_budget(&known, &mut spellings, index, budget)
         })?;
         refuse_repeated_budgets(&budgets)?;
+        let rate_limits = each(raw.rate_limits, |index, rate_limit| {
+            validate_rate_limit(&known, &mut spellings, index, rate_limit)
+        })?;
         let policies = each(raw.policies, |index, policy| {
             validate_policy(&known, &mut spellings, index, policy)
         })?;
@@ -382,6 +408,7 @@ impl Seed {
             memberships,
             keys,
             budgets,
+            rate_limits,
             policies,
             price_overrides,
             #[cfg(feature = "mcp")]
@@ -742,6 +769,76 @@ fn unpriced_policy(
         )
         .map_err(|rename| invalid(entry, rename.both))?;
     Ok(input.map(|input| input.resolve_noting(spellings)))
+}
+
+fn validate_rate_limit(
+    known: &Known,
+    spellings: &mut Spellings,
+    index: usize,
+    raw: RawRateLimit,
+) -> Result<RateLimitEntry, SeedError> {
+    let entry = format!("rate_limits[{index}]");
+    known.org(&entry, &raw.org)?;
+    known.team(&entry, &raw.org, &raw.team)?;
+    let member = spellings
+        .pick(MEMBER_KEY, raw.member, raw.developer)
+        .map_err(|rename| invalid(&entry, rename.both))?;
+    let target = match (raw.scope, member, raw.key) {
+        (RawRateLimitScope::Team, None, None) => RateLimitTargetRef::Team(raw.team),
+        (RawRateLimitScope::Member, Some(dev), None) => {
+            known.membership(&entry, &raw.org, &raw.team, &dev)?;
+            RateLimitTargetRef::Developer {
+                team: raw.team,
+                developer: dev,
+            }
+        }
+        (RawRateLimitScope::Developer, Some(dev), None) => {
+            spellings.saw(SCOPE_MEMBER, true);
+            known.membership(&entry, &raw.org, &raw.team, &dev)?;
+            RateLimitTargetRef::Developer {
+                team: raw.team,
+                developer: dev,
+            }
+        }
+        (RawRateLimitScope::Key, Some(dev), Some(label)) => {
+            known.key(&entry, &raw.org, &raw.team, &dev, &label)?;
+            RateLimitTargetRef::Key {
+                team: raw.team,
+                developer: dev,
+                label,
+            }
+        }
+        _ => {
+            return Err(invalid(
+                &entry,
+                "scope team takes team only; member takes team and member; key takes team, \
+                 member and key",
+            ));
+        }
+    };
+    let limit =
+        RateLimitMeasure::new(raw.requests_per_minute, raw.tokens_per_minute).map_err(|error| {
+            match error {
+                RateLimitMeasureError::NoMeasure => invalid(
+                    &entry,
+                    "needs requests_per_minute, tokens_per_minute, or both",
+                ),
+                RateLimitMeasureError::Requests => invalid(&entry, error.to_string()),
+                RateLimitMeasureError::Tokens => invalid(&entry, error.to_string()),
+            }
+        })?;
+    let effective_from = raw
+        .effective_from
+        .as_ref()
+        .map(|dt| parse_datetime(&entry, dt))
+        .transpose()?;
+    Ok(RateLimitEntry {
+        entry,
+        org: raw.org,
+        target,
+        limit,
+        effective_from,
+    })
 }
 
 pub(super) fn validate_policy(

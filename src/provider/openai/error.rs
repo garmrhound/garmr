@@ -80,6 +80,7 @@ fn type_and_code(error: &GatewayError) -> (&'static str, Option<&'static str>) {
         GatewayError::CalloutDenied { .. } => (INVALID_REQUEST, Some("callout_denied")),
         GatewayError::RequestTimeout => (INVALID_REQUEST, Some("request_timeout")),
         GatewayError::BudgetExhausted { .. } => ("insufficient_quota", Some("insufficient_quota")),
+        GatewayError::RateLimited { .. } => ("rate_limit_error", Some("rate_limit_exceeded")),
         GatewayError::ModelNotPriced | GatewayError::ProviderNotPriced => {
             (INVALID_REQUEST, Some("model_not_priced"))
         }
