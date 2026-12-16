@@ -116,9 +116,14 @@ impl Rig {
             .await
             .expect("connect through the relay");
         let store = PgStore::from_pool(relayed.clone());
-        let snapshot = store.load_snapshot(&catalog()).await.expect("snapshot");
+        // The rig's own setup reads go straight to Postgres, not through the
+        // relay's pool: that pool's short acquire timeout is for the tests'
+        // faults, and on a loaded runner the setup's first reads could hit it
+        // (`PoolTimedOut`) before any test had begun.
+        let direct = PgStore::from_pool(pool.clone());
+        let snapshot = direct.load_snapshot(&catalog()).await.expect("snapshot");
         let cache = Arc::new(ControlCache::new(snapshot));
-        let outage = Outage::load(&store, buffer).await.expect("counters");
+        let outage = Outage::load(&direct, buffer).await.expect("counters");
         let gate = PgBudgetGate::with_timing(
             store.clone(),
             Arc::clone(&cache),
