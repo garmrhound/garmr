@@ -85,6 +85,9 @@ pub fn parse_url(raw: &str) -> Result<Url, String> {
     if !url.username().is_empty() || url.password().is_some() {
         return Err("callout URL must not contain userinfo".to_owned());
     }
+    if url.query().is_some() || url.fragment().is_some() {
+        return Err("callout URL must not contain a query string or fragment".to_owned());
+    }
     Ok(url)
 }
 
@@ -407,6 +410,14 @@ mod tests {
 
         let ftp = "ftp://example.com/check";
         assert!(parse_url(ftp).is_err());
+
+        let with_query = "http://127.0.0.1:8080/v1/check?token=secret-query";
+        let qerr = parse_url(with_query).unwrap_err();
+        assert!(!qerr.contains("secret-query"), "{qerr}");
+
+        let with_fragment = "http://127.0.0.1:8080/v1/check#secret-frag";
+        let ferr = parse_url(with_fragment).unwrap_err();
+        assert!(!ferr.contains("secret-frag"), "{ferr}");
 
         assert!(parse_url("http://127.0.0.1:8080/v1/check").is_ok());
         assert!(parse_url("https://callout.internal/v1/check").is_ok());

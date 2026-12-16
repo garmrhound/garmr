@@ -144,7 +144,7 @@ fn parse_callout(rest: &[String]) -> Result<Command, String> {
             secret_env = Some(var.clone());
             i += 2;
         } else if arg.starts_with('-') {
-            return Err(format!("unknown option `{arg}` (expected --secret-env)"));
+            return Err("unknown option for `callout test` (expected --secret-env)".to_owned());
         } else if url.is_none() {
             if arg.is_empty() {
                 return Err("`callout test` needs a URL, not an empty one".to_owned());
@@ -152,7 +152,7 @@ fn parse_callout(rest: &[String]) -> Result<Command, String> {
             url = Some(arg.clone());
             i += 1;
         } else {
-            return Err(format!("unexpected argument `{arg}`"));
+            return Err("unexpected extra argument for `callout test`".to_owned());
         }
     }
     let Some(url) = url else {
@@ -309,6 +309,16 @@ mod tests {
             .is_err()
         );
         assert!(parse(&["callout", "test", "http://127.0.0.1/x", "extra"]).is_err());
+        let bad_flag = parse(&["callout", "test", "--token=super-secret-flag"]).unwrap_err();
+        assert!(!bad_flag.contains("super-secret-flag"), "{bad_flag}");
+        let bad_extra = parse(&[
+            "callout",
+            "test",
+            "http://127.0.0.1/x",
+            "super-secret-extra",
+        ])
+        .unwrap_err();
+        assert!(!bad_extra.contains("super-secret-extra"), "{bad_extra}");
     }
 
     #[test]

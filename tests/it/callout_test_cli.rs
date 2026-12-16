@@ -12,10 +12,10 @@ use std::{
 
 use axum::{
     Router,
-    body::Bytes,
+    body::{Body, Bytes},
     extract::DefaultBodyLimit,
     http::{HeaderMap, StatusCode},
-    routing::post,
+    routing::{any, post},
 };
 use garmr::{
     callout::{MAX_PROJECTION_BYTES, signing::SIGNATURE_HEADER},
@@ -209,7 +209,10 @@ async fn accepting_a_bad_signature_fails_the_bad_signature_case() {
 
 #[tokio::test]
 async fn redirect_is_never_followed_and_fails() {
-    // Arrange: /v1/check redirects to /target; /target must never be hit.
+    // Arrange: /v1/check returns 307 Temporary Redirect (preserving POST) to
+    // /target (mounted with `any` so both GET and POST would hit it if
+    // redirects were followed). Removing `Policy::none()` causes /target to
+    // be hit and fails this test.
     let target_hits = Arc::new(AtomicUsize::new(0));
     let target_hits_clone = Arc::clone(&target_hits);
     let app = Router::new()
@@ -217,14 +220,14 @@ async fn redirect_is_never_followed_and_fails() {
             "/v1/check",
             post(|| async {
                 (
-                    StatusCode::FOUND,
+                    StatusCode::TEMPORARY_REDIRECT,
                     [(axum::http::header::LOCATION, "/target")],
                 )
             }),
         )
         .route(
             "/target",
-            post(move || {
+            any(move || {
                 let target_hits = Arc::clone(&target_hits_clone);
                 async move {
                     target_hits.fetch_add(1, Ordering::SeqCst);
@@ -241,6 +244,36 @@ async fn redirect_is_never_followed_and_fails() {
     // Assert
     assert!(!report.all_passed());
     assert_eq!(target_hits.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn chunked_answer_over_16_kib_fails() {
+    // Arrange: streaming chunked response with no Content-Length exceeding the
+    // 16 KiB answer cap.
+    let app = Router::new()
+        .route(
+            "/v1/check",
+            post(|| async {
+                let stream = futures_util::stream::iter([
+                    Ok::<_, std::io::Error>(Bytes::from(vec![b' '; 10 * 1024])),
+                    Ok::<_, std::io::Error>(Bytes::from(vec![b' '; 10 * 1024])),
+                ]);
+                (StatusCode::OK, Body::from_stream(stream))
+            }),
+        )
+        .layer(DefaultBodyLimit::max(2 * 1024 * 1024));
+    let url = spawn_server(app).await;
+
+    // Act
+    let report = run_test(&parse_url(&url).unwrap(), None).await.unwrap();
+
+    // Assert
+    assert!(!report.all_passed());
+    let text = report.format();
+    assert!(
+        text.contains("FAIL metadata (answer exceeded 16 KiB)"),
+        "{text}"
+    );
 }
 
 #[test]
