@@ -38,7 +38,8 @@ pub fn log_filter(rust_log: Option<&str>) -> (EnvFilter, bool) {
 /// Lets one event through per wall-clock window (a second, unless made
 /// with [`LogThrottle::per`]) and counts the rest. Shared by the gateway's
 /// and the admin API's authentication layers, the writer's replay log, the
-/// "no such route" log and the far zone's cut-short passes.
+/// "no such route" log, and the far zone's cut-short passes and claim
+/// failures.
 #[derive(Debug)]
 pub(crate) struct LogThrottle {
     current_window: AtomicU64,

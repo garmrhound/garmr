@@ -291,11 +291,18 @@ impl PgBudgetGate {
             }
         };
         match attempt {
-            Ok(Judged { over_limit, view }) => Ok(Admission {
-                over_limit,
-                view,
-                ..admission
-            }),
+            Ok(Judged { over_limit, view }) => {
+                if admission.enforcement == Enforcement::Strict
+                    && let Some(two_zone) = &self.two_zone
+                {
+                    two_zone.zone().near_admitted();
+                }
+                Ok(Admission {
+                    over_limit,
+                    view,
+                    ..admission
+                })
+            }
             Err(Failure::Refused(error)) => Err(error),
             Err(Failure::Down(why)) => {
                 self.outage.mark_down(&why);

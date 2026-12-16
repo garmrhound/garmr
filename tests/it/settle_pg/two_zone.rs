@@ -94,6 +94,29 @@ impl Gateway {
         assert!(self.resync.pass().await.expect("resync"), "resynced");
     }
 
+    /// Resyncs every interval until just before `at`, then waits for it:
+    /// the far zone stays fresh, and no renewal runs after `at` before the
+    /// next admission. The last pass starts between two intervals and one
+    /// interval before `at`, so it ends before `at` (a pass after it would
+    /// rightly claim again on the new cap) and the admission after `at`
+    /// comes within the three intervals the far zone trusts a resync.
+    async fn keep_fresh_until(&self, at: OffsetDateTime) {
+        while OffsetDateTime::now_utc() + self.interval * 2 < at {
+            self.pass().await;
+            tokio::time::sleep(self.interval).await;
+        }
+        self.pass().await;
+        assert!(
+            OffsetDateTime::now_utc() < at,
+            "the last pass ran past `at`: too slow a machine for this test"
+        );
+        let left = at - OffsetDateTime::now_utc();
+        if left.is_positive() {
+            tokio::time::sleep(left.unsigned_abs()).await;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+
     /// First resync, a request that asks for the far zone (and takes the
     /// Postgres path), two intervals, then the resync that opens the far
     /// zone and claims.
@@ -147,6 +170,23 @@ async fn strict_admits_from_memory_within_its_claim_once_the_far_zone_opens(pool
             tokens: i64::try_from(admission.held_tokens).expect("tokens"),
         }
     );
+}
+
+#[sqlx::test]
+async fn strict_admissions_are_counted_by_zone(pool: PgPool) {
+    // Arrange: a new gateway's first request takes the Postgres path.
+    let gw = gateway(&pool).await;
+
+    // Act
+    gw.open().await;
+    let far = gw.admit().await;
+    let stats = gw.two_zone.stats();
+
+    // Assert: the two counters add up to every strict admission, so the
+    // far zone's share can be worked out.
+    assert!(far.far_zone);
+    assert_eq!(stats.near_admitted_total, 1, "the first, through Postgres");
+    assert_eq!(stats.admitted_total, 1, "the second, from memory");
 }
 
 #[sqlx::test]
@@ -303,6 +343,135 @@ async fn an_alert_budget_takes_the_postgres_path(pool: PgPool) {
     assert_eq!(claims(&pool).await, 0, "nothing to claim for");
 }
 
+/// How far ahead the scheduled versions below take force: past the
+/// gateway's opening and its first far-zone admission.
+const SCHEDULED_IN: Duration = Duration::from_secs(2);
+
+/// Reloads `gw`'s snapshot from Postgres (a version scheduled for later is
+/// in it, not yet in force), then opens the far zone.
+async fn reload_then_open(pool: &PgPool, gw: &Gateway) {
+    let snapshot = PgStore::from_pool(pool.clone())
+        .load_snapshot(&catalog())
+        .await
+        .expect("snapshot");
+    gw.cache.replace(snapshot);
+    gw.open().await;
+}
+
+#[sqlx::test]
+async fn a_scheduled_lower_cap_sends_its_budget_to_postgres_without_a_reload(pool: PgPool) {
+    // Arrange: the $1,000 cap drops to $500 in two seconds; the snapshot
+    // already holds that version, so no reload will come.
+    let gw = gateway(&pool).await;
+    let takes_force = OffsetDateTime::now_utc() + SCHEDULED_IN;
+    let mut conn = conn(&pool).await;
+    admin::create_budget(
+        &mut conn,
+        &ctx(),
+        NewBudget {
+            org_id: gw.who.org_id,
+            target: BudgetTarget::Org,
+            period: Period::Daily,
+            limit: BudgetLimit::new(Some(Micros::new(500_000_000)), None).expect("limit"),
+            effective_from: Some(takes_force),
+        },
+    )
+    .await
+    .expect("scheduled budget");
+    reload_then_open(&pool, &gw).await;
+    assert!(gw.admit().await.far_zone, "within the claim on $1,000");
+
+    // Act
+    gw.keep_fresh_until(takes_force).await;
+    let admission = gw.admit().await;
+
+    // Assert: the claim was sized on the old cap, so it no longer counts;
+    // the next pass claims again on the new one.
+    assert!(
+        !admission.far_zone,
+        "a claim sized on $1,000 admits nothing under $500"
+    );
+    gw.pass().await;
+    assert!(gw.admit().await.far_zone, "claimed again on $500");
+}
+
+/// What this gateway's one claim holds, in micro-USD.
+async fn claimed_micros(pool: &PgPool) -> i64 {
+    sqlx::query_scalar("SELECT claim_micros FROM budget_claims")
+        .fetch_one(pool)
+        .await
+        .expect("one claim")
+}
+
+#[sqlx::test]
+async fn a_scheduled_lower_cap_rewrites_a_claim_with_holds_open_unasked(pool: PgPool) {
+    // Arrange: #49's review, LOW 7 and its follow-up. A hold admitted from
+    // memory stays open; the $1,000 cap drops to $500 on schedule, and no
+    // request comes after it.
+    let gw = gateway(&pool).await;
+    let takes_force = OffsetDateTime::now_utc() + SCHEDULED_IN;
+    let mut conn = conn(&pool).await;
+    admin::create_budget(
+        &mut conn,
+        &ctx(),
+        NewBudget {
+            org_id: gw.who.org_id,
+            target: BudgetTarget::Org,
+            period: Period::Daily,
+            limit: BudgetLimit::new(Some(Micros::new(500_000_000)), None).expect("limit"),
+            effective_from: Some(takes_force),
+        },
+    )
+    .await
+    .expect("scheduled budget");
+    reload_then_open(&pool, &gw).await;
+    assert!(gw.admit().await.far_zone, "a hold left open");
+    gw.keep_fresh_until(takes_force).await;
+    let before = claimed_micros(&pool).await;
+
+    // Act: a pass with no request since the cap changed.
+    gw.pass().await;
+
+    // Assert: the row is sized on $500 now, not left on $1,000 until a
+    // request asks or the hold settles.
+    let after = claimed_micros(&pool).await;
+    // A claim takes a quarter of the headroom with one gateway live.
+    assert!(before > 200_000_000, "sized on $1,000: {before}");
+    assert!(after < 150_000_000, "sized on $500: {after}");
+}
+
+#[sqlx::test]
+async fn a_scheduled_move_to_alert_sends_its_budget_to_postgres_without_a_reload(pool: PgPool) {
+    // Arrange
+    let gw = gateway(&pool).await;
+    let takes_force = OffsetDateTime::now_utc() + SCHEDULED_IN;
+    let mut conn = conn(&pool).await;
+    admin::set_policy(
+        &mut conn,
+        &ctx(),
+        NewPolicy {
+            org_id: gw.who.org_id,
+            team_id: None,
+            on_store_unavailable: None,
+            on_budget_exhausted: Some(garmr::policy::BudgetExhausted::Alert),
+            on_unknown_model: None,
+            enforcement: None,
+            effective_from: Some(takes_force),
+        },
+    )
+    .await
+    .expect("scheduled policy");
+    reload_then_open(&pool, &gw).await;
+    assert!(gw.admit().await.far_zone, "blocking, within the claim");
+
+    // Act
+    gw.keep_fresh_until(takes_force).await;
+    let admission = gw.admit().await;
+
+    // Assert: only the Postgres path flags an alert budget.
+    assert!(!admission.far_zone);
+}
+
 /// A heartbeat from a gateway from before budget claims: no window.
 async fn gateway_without_window(pool: &PgPool) {
     sqlx::query("INSERT INTO gateway_heartbeats (gateway_id, live_for_ms) VALUES ($1, NULL)")
@@ -367,6 +536,38 @@ async fn a_good_resync_after_a_gap_voids_claims_others_may_have_deleted(pool: Pg
     assert!(
         !admission.far_zone,
         "a claim Postgres no longer has admits nothing"
+    );
+}
+
+#[sqlx::test]
+async fn a_heartbeat_postgres_saw_lapse_fences_a_gateway_that_feels_fresh(pool: PgPool) {
+    // Arrange: a far-zone hold left open, its claim renewed since.
+    let gw = gateway(&pool).await;
+    gw.open().await;
+    assert!(gw.admit().await.far_zone);
+    tokio::time::sleep(INTERVAL).await;
+    gw.pass().await;
+
+    // Act: on Postgres's clock the heartbeat is past its window (a paused
+    // VM, or the database's clock stepping forward), while this gateway's
+    // monotonic clock says its last resync was moments ago; another gateway
+    // has deleted its claims as dead and used that room.
+    sqlx::query("UPDATE gateway_heartbeats SET started_at = now() - interval '2 hours', last_seen = now() - interval '1 hour'",
+    )
+        .execute(&pool)
+        .await
+        .expect("age the heartbeat");
+    sqlx::query("DELETE FROM budget_claims")
+        .execute(&pool)
+        .await
+        .expect("delete");
+    gw.pass().await;
+    let admission = gw.admit().await;
+
+    // Assert
+    assert!(
+        !admission.far_zone,
+        "an allowance whose claim Postgres saw lapse admits nothing"
     );
 }
 
