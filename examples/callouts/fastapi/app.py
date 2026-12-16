@@ -121,16 +121,21 @@ def _verify_signature(header: str | None, body: bytes, secret: bytes) -> bool:
             sig_hex = value
     if not timestamp_str or not sig_hex:
         return False
+    if not (timestamp_str.isascii() and timestamp_str.isdigit()):
+        return False
+    if not (sig_hex.isascii() and len(sig_hex) == 64):
+        return False
     try:
         ts = int(timestamp_str)
+        provided = bytes.fromhex(sig_hex)
     except ValueError:
         return False
     if abs(int(time.time()) - ts) > MAX_SIGNATURE_AGE_SECONDS:
         return False
     expected = hmac.new(
         secret, f"{ts}.".encode("ascii") + body, hashlib.sha256
-    ).hexdigest()
-    return hmac.compare_digest(sig_hex, expected)
+    ).digest()
+    return len(provided) == len(expected) and hmac.compare_digest(provided, expected)
 
 
 def _in_office_hours(now_utc: datetime) -> bool:
@@ -144,19 +149,29 @@ SIGNING_SECRET = _load_signing_secret()
 app = FastAPI(title="garmr-callout-fastapi", docs_url=None, redoc_url=None)
 
 
-@app.post("/v1/check")
-async def check_policy(request: Request) -> Response:
+async def _read_bounded_body(request: Request) -> bytes:
     content_length = request.headers.get("content-length")
     if content_length is not None:
         try:
-            if int(content_length) > MAX_BODY_BYTES:
-                raise HTTPException(status_code=413, detail="request body too large")
+            declared = int(content_length)
         except ValueError as exc:
             raise HTTPException(status_code=400, detail="invalid content-length") from exc
+        if declared < 0:
+            raise HTTPException(status_code=400, detail="invalid content-length")
+        if declared > MAX_BODY_BYTES:
+            raise HTTPException(status_code=413, detail="request body too large")
 
-    body = await request.body()
-    if len(body) > MAX_BODY_BYTES:
-        raise HTTPException(status_code=413, detail="request body too large")
+    chunks = bytearray()
+    async for chunk in request.stream():
+        if len(chunks) + len(chunk) > MAX_BODY_BYTES:
+            raise HTTPException(status_code=413, detail="request body too large")
+        chunks.extend(chunk)
+    return bytes(chunks)
+
+
+@app.post("/v1/check")
+async def check_policy(request: Request) -> Response:
+    body = await _read_bounded_body(request)
 
     if not _verify_signature(
         request.headers.get("garmr-signature"), body, SIGNING_SECRET
