@@ -12,10 +12,13 @@
 //! - [`signing`]: the `garmr-signature` header.
 //! - [`messages`]: the message text a `read_prompt` entry receives, read
 //!   from the client's body in either format.
+//! - [`policy`]: the `policy` slot's run over its entries, in order, the
+//!   first denial ending it; it decides, the kernel acts.
 
 pub mod answer;
 pub mod client;
 pub mod messages;
+pub mod policy;
 pub mod projection;
 pub mod signing;
 

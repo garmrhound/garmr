@@ -350,3 +350,91 @@ async fn the_pinned_ca_still_checks_the_servers_name() {
     // Assert
     assert_eq!(reading, Reading::Failure(Failure::Unreachable));
 }
+
+/// The child half of [`a_pinned_ca_replaces_the_system_roots_rather_than_joining_them`]:
+/// run only when the parent starts this binary with `GARMR_TLS_ROOTS_CHILD`
+/// set (`pinned` or `unpinned`) and `SSL_CERT_FILE` naming the test server's
+/// CA, so the system roots trust the server. A no-op in a normal run.
+#[tokio::test]
+async fn system_roots_child() {
+    let Ok(mode) = std::env::var("GARMR_TLS_ROOTS_CHILD") else {
+        return;
+    };
+    let port = mtls_server().await;
+    let ca = (mode == "pinned").then(|| fixture("other-ca.crt"));
+    let client = CalloutClient::from_config(&entry(port, test_client_cert(), ca)).unwrap();
+
+    let reading = client.call(b"{}".to_vec()).await;
+
+    let expected = if mode == "pinned" {
+        Reading::Failure(Failure::Unreachable)
+    } else {
+        Reading::Allow
+    };
+    assert_eq!(reading, expected, "mode {mode}");
+}
+
+/// Rosa's MEDIUM 2 on #137: `tls_ca_file` must be trusted alone
+/// (`tls_certs_only`), never added to the system roots (`tls_certs_merge`).
+/// The test CA is no system root, so only a process whose system roots
+/// trust it can tell the two apart: the child runs with `SSL_CERT_FILE`
+/// naming the server's CA. Unpinned, the server is accepted, which proves
+/// the variable is read; pinned to another CA, it is refused, which fails
+/// if the pin merely joins the system roots.
+#[test]
+fn a_pinned_ca_replaces_the_system_roots_rather_than_joining_them() {
+    // Arrange
+    let me = std::env::current_exe().unwrap();
+    let run = |mode: &str| {
+        std::process::Command::new(&me)
+            .args([
+                "--exact",
+                "callout::client::tls_tests::system_roots_child",
+                "--nocapture",
+            ])
+            .env("GARMR_TLS_ROOTS_CHILD", mode)
+            .env("SSL_CERT_FILE", fixture("ca.crt"))
+            .env_remove("SSL_CERT_DIR")
+            .output()
+            .unwrap()
+    };
+
+    for mode in ["unpinned", "pinned"] {
+        // Act
+        let output = run(mode);
+
+        // Assert: the child ran its one test and it passed.
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            output.status.success() && stdout.contains("1 passed"),
+            "{mode}: {stdout}\n{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn a_fifo_swapped_in_after_the_metadata_check_is_refused_without_blocking() {
+    // Arrange: Rosa's LOW 6 on #137. The open itself is given the FIFO, as
+    // it would be if one replaced the file between the metadata check and
+    // the open; opening one with no writer blocks unless it is non-blocking.
+    let fifo = std::env::temp_dir().join(format!("garmr-fifo-{}", uuid::Uuid::new_v4()));
+    let made = std::process::Command::new("mkfifo")
+        .arg(&fifo)
+        .status()
+        .unwrap();
+    assert!(made.success());
+    let path = fifo.clone();
+    let (sender, receiver) = std::sync::mpsc::channel();
+
+    // Act: on a thread, so a regression fails the test instead of hanging it.
+    std::thread::spawn(move || {
+        let _ = sender.send(open_regular(&path).is_none());
+    });
+    let refused = receiver.recv_timeout(Duration::from_secs(5));
+    let _ = std::fs::remove_file(&fifo);
+
+    // Assert
+    assert_eq!(refused, Ok(true), "the open blocked on a FIFO");
+}

@@ -405,7 +405,7 @@ fn callout_env() -> [(&'static str, &'static str); 3] {
 }
 
 #[test]
-fn check_lists_each_callout_and_warns_about_an_unauthenticated_one_and_that_serve_refuses() {
+fn check_lists_each_callout_and_warns_about_an_unauthenticated_one() {
     // Arrange
     let dir = scratch();
     std::fs::write(dir.join("garmr.toml"), CALLOUTS).unwrap();
@@ -439,18 +439,14 @@ fn check_lists_each_callout_and_warns_about_an_unauthenticated_one_and_that_serv
         ),
         "{report}"
     );
-    assert!(
-        report.contains("this check passes, but serve will not start with these callouts"),
-        "{report}"
-    );
-    assert!(report.contains("not called yet"), "{report}");
+    assert!(!report.contains("serve will not start"), "{report}");
     for part in ["recognisable-host", "tenant-token", SIGNING_SECRET] {
         assert!(!report.contains(part), "{part}: {report}");
     }
 }
 
 #[test]
-fn serve_refuses_to_start_with_callouts_until_the_policy_slot_is_wired() {
+fn serve_starts_with_callouts_and_lists_them_in_its_banner() {
     // Arrange
     let dir = scratch();
     std::fs::write(dir.join("garmr.toml"), CALLOUTS).unwrap();
@@ -458,7 +454,7 @@ fn serve_refuses_to_start_with_callouts_until_the_policy_slot_is_wired() {
     env.push(("GARMR_CONFIG", "garmr.toml"));
     env.push(("GARMR_LISTEN_ADDR", "127.0.0.1:0"));
 
-    // Act: a gateway that started would never exit, so bound the wait.
+    // Act: read stderr until the banner's callouts line, then stop it.
     let mut child = Command::new(env!("CARGO_BIN_EXE_garmr"))
         .arg("serve")
         .current_dir(&dir)
@@ -469,21 +465,46 @@ fn serve_refuses_to_start_with_callouts_until_the_policy_slot_is_wired() {
         .stderr(std::process::Stdio::piped())
         .spawn()
         .unwrap();
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
-    while child.try_wait().unwrap().is_none() {
-        if std::time::Instant::now() > deadline {
-            child.kill().unwrap();
-            panic!("serve started with [[extensions]] instead of refusing");
+    let stderr = child.stderr.take().unwrap();
+    let (lines, seen) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        use std::io::BufRead;
+        for line in std::io::BufReader::new(stderr).lines() {
+            let Ok(line) = line else { break };
+            if lines.send(line).is_err() {
+                break;
+            }
         }
-        std::thread::sleep(std::time::Duration::from_millis(20));
+    });
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+    let mut logs = String::new();
+    let mut banner = None;
+    while std::time::Instant::now() < deadline {
+        match seen.recv_timeout(std::time::Duration::from_millis(100)) {
+            Ok(line) => {
+                logs.push_str(&line);
+                logs.push('\n');
+                if line.trim_start().starts_with("callouts") {
+                    banner = Some(line);
+                    break;
+                }
+            }
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                if child.try_wait().unwrap().is_some() {
+                    break;
+                }
+            }
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+        }
     }
-    let output = child.wait_with_output().unwrap();
+    let _ = child.kill();
+    let _ = child.wait();
 
     // Assert
-    let logs = format!("{}{}", text(&output.stdout), text(&output.stderr));
-    assert!(!output.status.success(), "{logs}");
-    assert!(logs.contains("not called yet"), "{logs}");
-    assert!(!logs.contains("listening on"), "{logs}");
+    let banner = banner.unwrap_or_else(|| panic!("no callouts line in the banner: {logs}"));
+    assert!(banner.contains("office-hours (policy"), "{banner}");
+    assert!(banner.contains("model-ban (policy"), "{banner}");
+    assert!(!logs.contains("not called yet"), "{logs}");
     for part in ["recognisable-host", "tenant-token", SIGNING_SECRET] {
         assert!(!logs.contains(part), "{part}: {logs}");
     }

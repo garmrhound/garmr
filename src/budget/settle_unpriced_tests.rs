@@ -218,3 +218,40 @@ fn every_zero_settle_with_tokens_on_an_unpriced_ticket_is_flagged() {
     );
     assert!(settled.notes.unpriced);
 }
+
+#[test]
+fn a_request_a_callout_was_skipped_for_is_flagged_callout_skipped() {
+    // Arrange: one record whose admit phase skipped a failing callout, one
+    // whose callout allowed, one with a skipped row that names no callout.
+    let row = |outcome: &'static str, callout: Option<&str>| crate::record::DecisionRow {
+        phase: "admit",
+        outcome,
+        provider: Some("openai".to_owned()),
+        reason: None,
+        status: None,
+        alias: None,
+        callout: callout.map(str::to_owned),
+        callout_reason: None,
+        at: time::UtcDateTime::now(),
+    };
+    let skipped = UsageRecord {
+        decisions: vec![row("skipped", Some("flaky")), row("admitted", None)],
+        ..completed("gpt-5.4-nano", 12, 5)
+    };
+    let allowed = UsageRecord {
+        decisions: vec![row("allowed", Some("flaky"))],
+        ..completed("gpt-5.4-nano", 12, 5)
+    };
+    let nameless = UsageRecord {
+        decisions: vec![row("skipped", None)],
+        ..completed("gpt-5.4-nano", 12, 5)
+    };
+
+    // Act
+    let flags = |record: &UsageRecord| budget_spend(record).expect("settled").flags;
+
+    // Assert
+    assert!(flags(&skipped).contains(&CALLOUT_SKIPPED_FLAG));
+    assert!(!flags(&allowed).contains(&CALLOUT_SKIPPED_FLAG));
+    assert!(!flags(&nameless).contains(&CALLOUT_SKIPPED_FLAG));
+}

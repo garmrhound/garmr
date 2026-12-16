@@ -334,6 +334,24 @@ impl std::fmt::Debug for Fallback {
 }
 
 impl Admission {
+    /// The estimate in dollars a callout is shown, or `None` when nothing
+    /// priced the model (an unpriced ticket's `estimated_cost` is $0, never
+    /// the figure). For an alias it is the dearest target's estimate, as
+    /// the hold is, since a fallback reaches the later targets without
+    /// asking the callout again.
+    #[must_use]
+    pub fn priced_estimate(&self) -> Option<Micros> {
+        if self.unpriced {
+            return None;
+        }
+        Some(
+            self.fallbacks
+                .iter()
+                .map(|fallback| fallback.estimated_cost)
+                .fold(self.estimated_cost, Micros::max),
+        )
+    }
+
     /// The provider the request was priced for, such as `anthropic`.
     #[must_use]
     pub fn provider(&self) -> &str {
@@ -550,6 +568,19 @@ pub trait BudgetGate: Send + Sync {
         request: AdmitRequest<'a>,
         database_reads: &'a Semaphore,
     ) -> BoxFuture<'a, Result<Preview, AdmitError>>;
+
+    /// What admission would estimate `request` costs, judged against no
+    /// budget: the figure a `policy` callout receives as
+    /// `cost_estimate_usd` before the gate runs (5c task 4). `Ok(None)`
+    /// when nothing prices the model (a forwarded unpriced one). An error
+    /// is a refusal admission would make before reading any spend (no
+    /// price book, a model not priced under `block`, an unpriceable
+    /// estimate, an org missing from the snapshot); it is not counted, and
+    /// the caller leaves it to admission. Holds, reads and writes nothing.
+    ///
+    /// # Errors
+    /// As above.
+    fn price(&self, request: &AdmitRequest<'_>) -> Result<Option<Micros>, AdmitError>;
 }
 
 /// What admission would decide for a request, without deciding it
@@ -680,6 +711,17 @@ impl BudgetGate for AllowAll {
         _database_reads: &'a Semaphore,
     ) -> BoxFuture<'a, Result<Preview, AdmitError>> {
         Box::pin(async move { self.admit(request).await.map(Preview::admitted) })
+    }
+
+    /// Its one book's estimate, as [`Self::admit`] computes it.
+    fn price(&self, request: &AdmitRequest<'_>) -> Result<Option<Micros>, AdmitError> {
+        if request.provider != self.prices.catalog().provider() {
+            return Err(AdmitError::NoPriceBook);
+        }
+        request
+            .cost(&self.prices, self.default_tool_uses)
+            .map(|costed| (!costed.unpriced).then(|| costed.estimated_cost()))
+            .map_err(|_| AdmitError::Unpriceable)
     }
 
     /// No budgets are enforced, so there are none to show.
@@ -982,6 +1024,38 @@ mod tests {
         }
         .cost(prices, 0)
         .expect("costed")
+    }
+
+    #[test]
+    fn price_is_none_for_a_forwarded_model_nothing_prices_and_the_figure_otherwise() {
+        // Arrange
+        let gate = AllowAll::new(Arc::new(openai_book()), 0);
+        let (request_id, identity) = (RequestId::generate(), alice());
+        let request = |facts, forwarded| AdmitRequest {
+            request_id: &request_id,
+            identity: &identity,
+            provider: "openai",
+            facts,
+            body_len: 3_000,
+            started_at: CHAT_AT,
+            forwarded,
+            alternates: &[],
+        };
+        let unlisted = chat(r#"{"model":"gpt-5.4-nano"}"#);
+        let listed = chat(r#"{"model":"gpt-4.1-mini","max_tokens":100}"#);
+
+        // Act
+        let unpriced = gate.price(&request(&unlisted, true));
+        let priced = gate.price(&request(&listed, false));
+
+        // Assert
+        assert_eq!(unpriced, Ok(None));
+        let figure = priced.expect("priced").expect("a figure");
+        assert_eq!(
+            figure,
+            costed(&openai_book(), &listed, 3_000, CHAT_AT, false).estimated_cost()
+        );
+        assert!(figure > Micros::ZERO);
     }
 
     #[test]

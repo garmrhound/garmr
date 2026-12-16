@@ -16,7 +16,9 @@
 //!    (none is a 404, with no fallback).
 //! 4. **prepare**: the body rewrite the provider needs (OpenAI Chat only),
 //!    decided before admission, so a config gap holds nothing.
-//! 5. **admit**: the budget gate, in its own task ([`super::AdmissionTask`]).
+//! 5. **admit**: the `policy` callouts first ([`Kernel::policy`], 5c), in
+//!    config order, the first denial ending the request before anything is
+//!    held; then the budget gate, in its own task ([`super::AdmissionTask`]).
 //! 6. **rewrite**: the prepared rewrite applied, after admission; a failure
 //!    is a 500 whose record settles as never sent.
 //! 7. **send**, then **observe** and **complete**: the provider's answer
@@ -42,6 +44,11 @@ use super::{
 use crate::{
     AppState,
     budget::{AdmitError, AdmitFacts, AdmitRequest, Alternate, BudgetView, RequestFacts},
+    callout::{
+        self, Messages, RequestView,
+        messages::MessagesError,
+        policy::{CallOutcome, Prompt, Verdict},
+    },
     error::{ErrorShape, GatewayError},
     identity::Identity,
     metrics::EstimateOutcome,
@@ -160,9 +167,29 @@ impl<'a> Kernel<'a> {
         let (alternates, later) = self.alternates(to, &facts);
         // The rewrites are only decided: a provider one can't be made for
         // refuses here, as the real request would be refused.
-        let (recorder, _rewrite, _later) = self
+        let (recorder, _rewrite, later) = self
             .prepare(recorder, &facts, to, &alternates, later, &body)
             .await?;
+        // A callout's denial is part of the answer (5c decision 4); its
+        // failure under `deny`, or an oversized projection, is the error
+        // the request itself would get.
+        let recorder = match self
+            .policy(recorder, &body, &facts, to, &alternates, &later, true)
+            .await
+        {
+            Ok(recorder) => recorder,
+            Err(refused) if matches!(refused.error, GatewayError::CalloutDenied { .. }) => {
+                let Refused { recorder, error } = *refused;
+                drop(recorder);
+                return Ok(estimate::render(
+                    estimate::Answer::Callout(error),
+                    routed.provider.slug(),
+                    facts.model_label(),
+                    self.started_at,
+                ));
+            }
+            Err(refused) => return Err(refused.fail()),
+        };
         let request = AdmitRequest {
             request_id: &self.request_id,
             identity: &self.identity,
@@ -228,6 +255,10 @@ impl<'a> Kernel<'a> {
         let (recorder, rewrite, later) = self
             .prepare(recorder, &facts, to, &alternates, later, &body)
             .await?;
+        let recorder = self
+            .policy(recorder, &body, &facts, to, &alternates, &later, false)
+            .await
+            .map_err(Refused::fail)?;
         let exchange = self.exchange(routed.provider);
         let (recorder, view) = exchange
             .admit(recorder, facts, alternates, body.len(), routed.forwarded)
@@ -600,6 +631,165 @@ impl<'a> Kernel<'a> {
         Ok((recorder, rewrite, targets))
     }
 
+    /// Phase 5's first part (5c task 4): the `policy` callouts, after
+    /// prepare and before the budget gate, so a refusal holds, sends and
+    /// charges nothing. With no entry configured it does nothing at all:
+    /// no estimate is priced and no record written. Otherwise each entry
+    /// gets the request's facts (an alias's every target, the estimate
+    /// admission would make, from the same pricing:
+    /// [`crate::budget::BudgetGate::price`]), and the identity and message
+    /// text where granted; each entry reached writes one `admit` decision
+    /// record naming it, before the gate's. A fallback never calls them
+    /// again: the decision covers every target.
+    #[allow(clippy::too_many_arguments)]
+    async fn policy(
+        &self,
+        recorder: UsageRecorder,
+        body: &Bytes,
+        facts: &AdmitFacts,
+        to: ChatRoute<'a>,
+        alternates: &[Alternate],
+        later: &[Target<'a>],
+        estimate: bool,
+    ) -> Result<UsageRecorder, Box<Refused>> {
+        let callouts = Arc::clone(&self.state.callouts);
+        if callouts.is_empty() {
+            return Ok(recorder);
+        }
+        let provider = to.routed.provider.slug();
+        let mut recorder = recorder;
+        let text = if callouts.needs_prompt() {
+            match self.prompt_text(body).await {
+                Ok(text) => Some(text),
+                Err(error) => {
+                    Decision::refused(Phase::Admit, Some(provider), error.reason())
+                        .write(&mut recorder);
+                    return Err(Box::new(Refused { recorder, error }));
+                }
+            }
+        } else {
+            None
+        };
+        let prompt = match &text {
+            Some(Ok(messages)) => Prompt::Text(messages),
+            Some(Err(MessagesError::TooLarge)) => Prompt::TooLarge,
+            // Only `TooLarge` reaches here; the others refused above.
+            Some(Err(_)) | None => Prompt::Text(&NO_MESSAGES),
+        };
+        let cost_estimate = self
+            .state
+            .budget
+            .price(&AdmitRequest {
+                request_id: &self.request_id,
+                identity: &self.identity,
+                provider,
+                facts,
+                body_len: body.len(),
+                started_at: self.started_at,
+                forwarded: to.routed.forwarded,
+                alternates,
+            })
+            // A refusal before spend is the gate's to send: the callout
+            // gets `null`, and the gate refuses as before.
+            .unwrap_or(None);
+        let model = match to.aliased {
+            Some(alias) => alias.model,
+            None => facts.model_label().unwrap_or_default(),
+        };
+        let alias = to.aliased.map(|alias| {
+            let targets = std::iter::once(callout::Target {
+                provider,
+                model: alias.model,
+            })
+            .chain(later.iter().map(|target| callout::Target {
+                provider: target.provider.slug(),
+                model: target.model,
+            }))
+            .collect();
+            (alias.name, targets)
+        });
+        let view = RequestView {
+            request_id: self.request_id.as_str(),
+            estimate,
+            endpoint: match self.endpoint {
+                Endpoint::Messages => callout::Endpoint::Messages,
+                Endpoint::ChatCompletions => callout::Endpoint::ChatCompletions,
+            },
+            provider,
+            model,
+            alias,
+            cost_estimate,
+        };
+        let Verdict {
+            refusal,
+            skipped: _,
+            records,
+        } = callouts
+            .run(&view, &self.identity, prompt, &self.state.metrics)
+            .await;
+        for record in &records {
+            let decision = match record.reason() {
+                Some(reason) => Decision::refused(Phase::Admit, Some(provider), reason),
+                None => Decision::passed(
+                    Phase::Admit,
+                    if record.outcome == CallOutcome::Skipped {
+                        Outcome::Skipped
+                    } else {
+                        Outcome::Allowed
+                    },
+                    Some(provider),
+                ),
+            };
+            // The `skipped` row is what flags the ledger `callout_skipped`
+            // (`budget::settle`), so the flag can't disagree with it.
+            decision
+                .for_callout(&record.name, record.callout_reason.as_deref())
+                .write(&mut recorder);
+        }
+        match refusal {
+            Some(error) => Err(Box::new(Refused { recorder, error })),
+            None => Ok(recorder),
+        }
+    }
+
+    /// The message text for `read_prompt` entries, read from the client's
+    /// body in the endpoint's format; over 1 MiB on a blocking thread, as
+    /// the facts were. Text over the projection's cap comes back as
+    /// `TooLarge`, for the entry that would receive it to refuse; an
+    /// unknown role or malformed messages refuse the request here, before
+    /// any entry is called (a `400` naming `messages`).
+    async fn prompt_text(
+        &self,
+        body: &Bytes,
+    ) -> Result<Result<Messages, MessagesError>, GatewayError> {
+        let read = match self.endpoint {
+            Endpoint::Messages => callout::messages::from_messages_body,
+            Endpoint::ChatCompletions => callout::messages::from_chat_body,
+        };
+        let owned = body.clone();
+        match self
+            .state
+            .large_bodies
+            .run(body.len(), move || read(&owned))
+            .await?
+        {
+            Ok(messages) => Ok(Ok(messages)),
+            Err(MessagesError::TooLarge) => Ok(Err(MessagesError::TooLarge)),
+            Err(MessagesError::UnknownRole) => Err(GatewayError::InvalidField {
+                message: "a message has a role a callout can't be sent",
+                param: "messages",
+            }),
+            Err(MessagesError::Malformed) => Err(GatewayError::InvalidField {
+                message: "the messages could not be read",
+                param: "messages",
+            }),
+            Err(MessagesError::RenderedUnread { field }) => Err(GatewayError::InvalidField {
+                message: "this field is rendered into the prompt, which a callout reading the prompt can't be shown",
+                param: field,
+            }),
+        }
+    }
+
     /// Phase 6: the prepared rewrite applied ([`chat::Rewriting`]), after
     /// admission. Takes the body by value, so the one sent is the only
     /// copy kept while the provider answers.
@@ -629,6 +819,26 @@ struct Target<'a> {
     /// The model as the operator listed it, sent and recorded.
     model: &'a str,
     rewrite: Option<ChatRewrite>,
+}
+
+/// Message text for a run whose entries read none.
+static NO_MESSAGES: Messages = Messages {
+    parts: Vec::new(),
+    omitted: 0,
+};
+
+/// A `policy` callout refused the request, its records written.
+struct Refused {
+    recorder: UsageRecorder,
+    error: GatewayError,
+}
+
+impl Refused {
+    /// The client's answer: nothing was held, so the record settles
+    /// nothing.
+    fn fail(self: Box<Self>) -> Box<Response> {
+        Box::new(self.recorder.fail(self.error, None, false))
+    }
 }
 
 /// A pre-flight cost read's recorder writes here: nowhere. It holds

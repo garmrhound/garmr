@@ -1494,3 +1494,199 @@ hungchat = ["hung:qwen3-hung", "openai:gpt-6-astra"]
         assert!(!text.contains("garmr_alias_fallbacks_total{"), "{text}");
     }
 }
+
+/// 5c task 4: an alias's callout sees every target, so a fallback never
+/// reaches a target the operator's policy wasn't asked about.
+mod callouts {
+    use super::*;
+
+    use std::time::Duration;
+
+    use common::{RecordingSink, alice_store};
+    use garmr::{
+        AppState, build_app,
+        callout::{
+            Grants,
+            client::CalloutClient,
+            policy::{PolicyCallouts, PolicyEntry},
+        },
+        config::OnFailure,
+    };
+    use http_body_util::BodyExt;
+
+    async fn callout(decision: &str) -> MockServer {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(200).set_body_string(decision.to_owned()))
+            .expect(1)
+            .mount(&server)
+            .await;
+        server
+    }
+
+    fn gateway(
+        providers: Arc<Providers>,
+        check: &MockServer,
+    ) -> (axum::Router, Arc<RecordingSink>) {
+        let url = format!("{}/check", check.uri()).parse().expect("URL");
+        let client = CalloutClient::new(url, Duration::from_millis(200), None).expect("client");
+        let entry = PolicyEntry::new("targets", OnFailure::Deny, Grants::default(), client);
+        let sink = Arc::new(RecordingSink::default());
+        let gate = strict(&providers, "vllm");
+        let state = AppState::from_providers(Arc::new(alice_store()), providers, gate)
+            .with_callouts(PolicyCallouts::from_entries(vec![entry]))
+            .with_usage_sink(sink.clone());
+        (build_app(state), sink)
+    }
+
+    async fn received(server: &MockServer) -> Vec<Value> {
+        server
+            .received_requests()
+            .await
+            .expect("recording")
+            .iter()
+            .map(|request| serde_json::from_slice(&request.body).expect("JSON"))
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn an_alias_s_callout_names_the_alias_and_every_target_in_order() {
+        // Arrange: `chat` is vLLM's `qwen3`, then OpenAI's `gpt-6-astra`.
+        let vllm = openai_answering(completion("qwen3")).await;
+        let openai = untouched().await;
+        let check = callout(r#"{"decision":"allow"}"#).await;
+        let (app, _sink) = gateway(providers(&openai.uri(), &vllm.uri()), &check);
+
+        // Act
+        let response = app.oneshot(chat(&asking_for("chat"))).await.unwrap();
+
+        // Assert: the first target is the routed one, and both are listed.
+        assert_eq!(response.status(), StatusCode::OK);
+        let _ = response.into_body().collect().await.unwrap();
+        let bodies = received(&check).await;
+        assert_eq!(bodies.len(), 1);
+        assert_eq!(bodies[0]["provider"], "vllm");
+        assert_eq!(bodies[0]["model"], "qwen3");
+        assert_eq!(bodies[0]["alias"], "chat");
+        assert_eq!(
+            bodies[0]["alias_targets"],
+            json!([
+                {"provider": "vllm", "model": "qwen3"},
+                {"provider": "openai", "model": "gpt-6-astra"},
+            ])
+        );
+    }
+
+    /// [`gateway`] on ephemeral mode's real in-memory gate (the dev key, a
+    /// strict $5 daily cap), which holds an alias at its dearest target.
+    fn memory_gateway(
+        providers: Arc<Providers>,
+        check: &MockServer,
+    ) -> (axum::Router, Arc<RecordingSink>) {
+        use crate::ephemeral::DEV_KEY;
+        use garmr::{
+            control::{
+                ControlCache,
+                dev::{DevKey, EphemeralSource, dev_snapshot},
+            },
+            store::memory_store,
+        };
+        let EphemeralSource::Dev(settings) = EphemeralSource::from_env(|name: &str| {
+            (name == "GARMR_DEV_KEY").then(|| DEV_KEY.to_owned())
+        })
+        .expect("valid") else {
+            panic!("the dev identity");
+        };
+        let key = DevKey::resolve(settings.key).expect("key");
+        let snapshot = dev_snapshot(key.sha256(), settings.daily_limit, &providers.catalogs());
+        let cache = Arc::new(ControlCache::new(snapshot));
+        let (gate, _settles) = memory_store(Arc::clone(&cache), 10);
+        let url = format!("{}/check", check.uri()).parse().expect("URL");
+        let client = CalloutClient::new(url, Duration::from_millis(200), None).expect("client");
+        let entry = PolicyEntry::new("targets", OnFailure::Deny, Grants::default(), client);
+        let sink = Arc::new(RecordingSink::default());
+        let state = AppState::from_providers(cache, providers, Arc::new(gate))
+            .with_callouts(PolicyCallouts::from_entries(vec![entry]))
+            .with_usage_sink(sink.clone());
+        (build_app(state), sink)
+    }
+
+    #[tokio::test]
+    async fn an_alias_s_callout_gets_the_dearest_target_s_estimate_the_amount_held() {
+        // Arrange: OpenAI's `gpt-6-astra`, the fallback, costs more than
+        // vLLM's `qwen3`, the first target.
+        let vllm = openai_answering(completion("qwen3")).await;
+        let openai = untouched().await;
+        let check = callout(r#"{"decision":"allow"}"#).await;
+        let (app, sink) = memory_gateway(providers(&openai.uri(), &vllm.uri()), &check);
+        let request = Request::post("/v1/chat/completions")
+            .header(
+                header::AUTHORIZATION,
+                format!("Bearer {}", crate::ephemeral::DEV_KEY),
+            )
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(asking_for("chat").to_string()))
+            .unwrap();
+
+        // Act
+        let response = app.oneshot(request).await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let _ = response.into_body().collect().await.unwrap();
+
+        // Assert: a fallback can't spend more than the callout was shown.
+        let record = sink.reports().remove(0);
+        let admission = record.admission.as_ref().expect("admitted");
+        assert!(
+            admission.held > admission.estimated_cost,
+            "the fallback is dearer: {admission:?}"
+        );
+        let shown = received(&check).await[0]["cost_estimate_usd"]
+            .as_str()
+            .map(|usd| Micros::parse_usd(usd).expect("dollars"));
+        assert_eq!(shown, Some(admission.held));
+    }
+
+    #[tokio::test]
+    async fn a_model_named_directly_has_no_alias_or_targets() {
+        // Arrange
+        let vllm = openai_answering(completion("qwen3")).await;
+        let openai = untouched().await;
+        let check = callout(r#"{"decision":"allow"}"#).await;
+        let (app, _sink) = gateway(providers(&openai.uri(), &vllm.uri()), &check);
+
+        // Act
+        let response = app.oneshot(chat(&asking_for("qwen3"))).await.unwrap();
+
+        // Assert: both keys are present and null, as the schema requires.
+        assert_eq!(response.status(), StatusCode::OK);
+        let _ = response.into_body().collect().await.unwrap();
+        let body = &received(&check).await[0];
+        assert_eq!(body["alias"], Value::Null);
+        assert_eq!(body["alias_targets"], Value::Null);
+        assert!(body.as_object().unwrap().contains_key("alias_targets"));
+    }
+
+    #[tokio::test]
+    async fn a_denied_alias_reaches_no_target_and_never_falls_back() {
+        // Arrange: neither target may be called.
+        let vllm = untouched().await;
+        let openai = untouched().await;
+        let check = callout(r#"{"decision":"deny","reason":"no_aliases"}"#).await;
+        let (app, sink) = gateway(providers(&openai.uri(), &vllm.uri()), &check);
+
+        // Act
+        let response = app.oneshot(chat(&asking_for("chat"))).await.unwrap();
+
+        // Assert: refused, nothing held, no send row and no fallback.
+        assert_eq!(response.status(), StatusCode::FORBIDDEN);
+        assert_eq!(response.headers()["x-garmr-reason"], "callout_denied");
+        let _ = response.into_body().collect().await.unwrap();
+        let record = sink.reports().remove(0);
+        assert!(record.admission.is_none(), "nothing held");
+        assert!(
+            record.decisions.iter().all(|row| row.phase != "send"),
+            "never sent: {:?}",
+            record.decisions
+        );
+    }
+}

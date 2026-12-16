@@ -417,7 +417,7 @@ fn to_json(rows: &[DecisionRow]) -> String {
         .iter()
         .take(MAX_ROWS_PER_REQUEST)
         .map(|row| {
-            serde_json::json!({
+            let mut value = serde_json::json!({
                 "phase": row.phase,
                 "outcome": row.outcome,
                 "provider": row.provider,
@@ -425,7 +425,18 @@ fn to_json(rows: &[DecisionRow]) -> String {
                 "upstream_status": row.status,
                 "alias": row.alias,
                 "at": row.at.format(&Rfc3339).ok(),
-            })
+            });
+            // A callout's fields only on its own rows, so every other row
+            // (and every row written before 5c) reads as it did.
+            if let Some(fields) = value.as_object_mut() {
+                if let Some(callout) = &row.callout {
+                    fields.insert("callout".to_owned(), callout.as_str().into());
+                }
+                if let Some(reason) = &row.callout_reason {
+                    fields.insert("callout_reason".to_owned(), reason.as_str().into());
+                }
+            }
+            value
         })
         .collect();
     serde_json::Value::Array(rows).to_string()
@@ -576,6 +587,8 @@ mod tests {
             reason: Some(ReasonCode::BudgetExhausted),
             status: None,
             alias: Some("chat".to_owned()),
+            callout: None,
+            callout_reason: None,
             at: time::macros::utc_datetime!(2026-12-10 01:02:03.004),
         }
     }
@@ -598,6 +611,30 @@ mod tests {
                  "at": "2026-12-10T01:02:03.004Z"},
             ])
         );
+    }
+
+    #[test]
+    fn a_callout_s_row_names_the_entry_and_its_code_and_other_rows_leave_them_out() {
+        // Arrange
+        let callout = DecisionRow {
+            outcome: "refused",
+            reason: Some(ReasonCode::CalloutDenied),
+            alias: None,
+            callout: Some("office-hours".to_owned()),
+            callout_reason: Some("outside_office_hours".to_owned()),
+            ..row("admit")
+        };
+
+        // Act
+        let json = to_json(&[callout, row("admit")]);
+
+        // Assert
+        let value: serde_json::Value = serde_json::from_str(&json).unwrap();
+        assert_eq!(value[0]["callout"], "office-hours");
+        assert_eq!(value[0]["callout_reason"], "outside_office_hours");
+        assert_eq!(value[0]["reason"], "callout_denied");
+        assert!(value[1].get("callout").is_none(), "{value}");
+        assert!(value[1].get("callout_reason").is_none(), "{value}");
     }
 
     #[test]

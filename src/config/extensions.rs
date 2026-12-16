@@ -35,16 +35,6 @@ pub const MIN_SIGNING_SECRET_BYTES: usize = 32;
 /// Longest entry name: it is a metrics label value and an error field.
 const MAX_NAME_LEN: usize = 64;
 
-/// Why `serve` refuses to start with `[[extensions]]` while 5c is being
-/// built: the entries are read and checked (so `garmr check` reports them),
-/// but nothing calls them until the `policy` slot is wired (5c task 4), and
-/// a policy the operator thinks is running, and isn't, is worse than a
-/// refusal (ADR 0005).
-pub const NOT_CALLED_YET: &str = "[[extensions]] entries are valid but not called yet: the \
-     policy slot is wired into requests in a later 5c task, and starting without the checks \
-     they ask for would let through what they deny. Remove the [[extensions]] entries to start \
-     (garmr check still validates them)";
-
 /// Where in a request an extension runs. 5c opens only `policy`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ExtensionSlot {

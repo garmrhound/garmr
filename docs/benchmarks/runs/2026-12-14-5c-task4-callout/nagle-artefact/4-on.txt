@@ -1,0 +1,9 @@
+== building garmr (release)
+== starting the stub upstream
+== starting the loopback callout
+== durable, strict
+decisions: 0 decision records stored
+== durable, loose
+decisions: 0 decision records stored
+== ephemeral, strict
+== ephemeral, loose

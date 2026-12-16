@@ -74,7 +74,10 @@ fn type_and_code(error: &GatewayError) -> (&'static str, Option<&'static str>) {
         GatewayError::BadRequest(_) | GatewayError::InvalidField { .. } => (INVALID_REQUEST, None),
         GatewayError::NotFound => (INVALID_REQUEST, Some("unknown_url")),
         GatewayError::ModelNotFound => (INVALID_REQUEST, Some("model_not_found")),
-        GatewayError::PayloadTooLarge => (INVALID_REQUEST, Some("request_too_large")),
+        GatewayError::PayloadTooLarge | GatewayError::CalloutRequestTooLarge { .. } => {
+            (INVALID_REQUEST, Some("request_too_large"))
+        }
+        GatewayError::CalloutDenied { .. } => (INVALID_REQUEST, Some("callout_denied")),
         GatewayError::RequestTimeout => (INVALID_REQUEST, Some("request_timeout")),
         GatewayError::BudgetExhausted { .. } => ("insufficient_quota", Some("insufficient_quota")),
         GatewayError::ModelNotPriced | GatewayError::ProviderNotPriced => {
@@ -87,7 +90,8 @@ fn type_and_code(error: &GatewayError) -> (&'static str, Option<&'static str>) {
         | GatewayError::BudgetUnavailable
         | GatewayError::Busy
         | GatewayError::Unpriceable
-        | GatewayError::Internal => (SERVER_ERROR, None),
+        | GatewayError::Internal
+        | GatewayError::CalloutUnavailable { .. } => (SERVER_ERROR, None),
     }
 }
 
