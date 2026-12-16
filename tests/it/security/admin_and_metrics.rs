@@ -1377,7 +1377,6 @@ async fn metrics_requires_single_bearer_token_exposes_no_secrets_and_ephemeral_s
 }
 
 #[test]
-#[ignore = "security: SEC-20261215-2"]
 fn config_refuses_non_ascii_or_multiline_admin_and_metrics_tokens() {
     // Arrange
     let non_ascii = "é".repeat(20); // 40 UTF-8 bytes, non-ASCII (unsendable in HeaderValue::to_str)
@@ -1409,7 +1408,6 @@ fn config_refuses_non_ascii_or_multiline_admin_and_metrics_tokens() {
 }
 
 #[sqlx::test]
-#[ignore = "security: SEC-20261215-3"]
 async fn admin_declared_content_length_over_64_kib_is_refused_from_headers(pool: PgPool) {
     // Arrange
     let app = admin(&pool);
