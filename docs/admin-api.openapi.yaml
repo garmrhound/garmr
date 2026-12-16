@@ -1110,7 +1110,7 @@ components:
           description: The new admin key, shown this once.
     BudgetScopeInput:
       type: string
-      enum: [org, team, team_default_member, member, team_default_developer, developer]
+      enum: [org, team, team_default_member, member, key, team_default_developer, developer]
       description: |
         What a request may write for a scope: a `BudgetScope`, or one of the
         two deprecated spellings, `team_default_developer` (for

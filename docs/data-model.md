@@ -56,7 +56,7 @@ erDiagram
     }
     budgets {
         uuid id PK
-        text scope "org, team, team_default_developer, developer"
+        text scope "org, team, team_default_developer, developer, key"
         text period "daily, weekly, monthly"
         bigint limit_micros
         bigint limit_tokens
@@ -90,7 +90,7 @@ erDiagram
         jsonb usage_detail "settle only"
     }
     spend_counters {
-        text subject_kind PK "org, team, membership"
+        text subject_kind PK "org, team, membership, key"
         uuid subject_id PK
         text period PK
         date period_start PK
@@ -131,11 +131,13 @@ erDiagram
 
 `allowlist_grants` (migration 0009) are the allowlist: one row per grant of a target to an org, team, member or key (`principal_level`, with only that level's id columns set), and `created_at`, `created_by`, `revoked_at`, `revoked_by`. A grant is revoked, never deleted or edited, and stays revoked; at most one active grant exists per principal and target (`allowlist_grants_active_unique`). The only target domain the schema accepts so far is `mcp` (milestone 17, whose code is compiled only with a build feature that is off by default, so a default build never reads or writes the table); milestone 6a is to add model allowlists to the same table. Every insert or revocation sends the control-plane change notice. Constraints: `allowlist_grants_pkey`, the foreign keys `allowlist_grants_org_fk`, `_team_fk`, `_developer_fk`, `_membership_fk` and `_key_fk` (each carrying the org or membership, as every link does), `allowlist_grants_principal_level_known`, `allowlist_grants_principal_matches_level`, `allowlist_grants_target_domain_known`, `allowlist_grants_server_slug_not_sentinel`, `allowlist_grants_target_kind_known`, `allowlist_grants_target_name_bounded`, `allowlist_grants_mcp_target_shape`, `allowlist_grants_revoked_pair`, `allowlist_grants_revoked_after_created`; indexes `allowlist_grants_active_unique`, `allowlist_grants_by_org_active`.
 
+Migration 0014 (milestone 5b, slice 2) adds key budgets: `budgets.key_id` and the scope `key` (with `team_id` and `membership_id` also set, and the key of that membership, `budgets_key_fk`), and the `spend_counters` and `budget_claims` subject kind `key`, so each request counts against twelve counters (org, team, membership and key, each daily, weekly and monthly). A key budget sits inside its member's: it is checked first, so it refuses before the member's.
+
 Migration 0010 added a `tool_calls` measure (`budgets.limit_tool_calls`, `spend_counters.spent_tool_calls`, `budget_claims.claim_tool_calls`, `ledger_entries.tool_calls`) and migration 0011 drops all four again, with their constraints, restoring `budgets_enabled_has_limit` and `budget_claims_something_claimed` to their earlier definitions; so the schema has no `tool_calls` column. Before dropping them, 0011 disables any enabled budget that capped only tool calls (it turns `budgets_no_update` off for that one statement, in the migration's transaction) and deletes any claim on tool calls alone.
 
 `gateway_heartbeats` stand apart too: one row per running gateway (`gateway_id`, a new id each start; `started_at`; `last_seen`, on Postgres's clock), written by each gateway's spend resync about once a second and deleted after a week unseen. Two-zone strict admission (milestone 5a, [ADR 0007](adr/0007-admission-from-memory.md)) reads them to count the live gateways when `[database] two_zone_strict` is on. Constraints: `gateway_heartbeats_pkey`, `gateway_heartbeats_seen_after_start`, `gateway_heartbeats_live_for_positive`.
 
-`budget_claims` belong to them: one row per gateway and budget (a spend counter: `subject_kind`, `subject_id`, `period`, `period_start`), with `claim_micros` and `claim_tokens` (`NULL` for a measure the budget didn't cap when the claim was written) and `written_at`. Under the hard cap with `[database] two_zone_strict` on (off by default), a gateway admits from memory for a budget only within its claim ([ADR 0007](adr/0007-admission-from-memory.md), Decision 3). A claim is written, renewed or shrunk in one transaction that creates and locks the counter and checks counter + every other live claim + the new claim against the cap. A claim counts while its gateway's heartbeat is within that heartbeat's own window (`gateway_heartbeats.live_for_ms`, written by each resync; a heartbeat without one, from a gateway that predates claims, takes no part), on Postgres's clock. A dead gateway's claims are deleted by the next claim on the budget, all of them when its lapsed heartbeat is written again, and with the heartbeat row. A hard-cap admission through Postgres counts every live claim on its nine counters beside their spend, in one statement inside its reservation transaction after the counters are locked, and deletes the dead ones there (a live claim unbounded in a measure the budget now caps refuses with a retryable 503 until renewed). Claims are written, renewed and released by each gateway's spend resync while `two_zone_strict` is on (`store::two_zone`, through `store::claims`); with it off, nothing writes them. Constraints: `budget_claims_pkey`, `budget_claims_gateway_fkey` (on delete cascade), `budget_claims_micros_not_negative`, `budget_claims_tokens_not_negative`, `budget_claims_something_claimed`, and from migration 0012 `budget_claims_subject_kind_known` and `budget_claims_period_known` (the counters' own subject kinds and periods); index `budget_claims_by_counter`.
+`budget_claims` belong to them: one row per gateway and budget (a spend counter: `subject_kind`, `subject_id`, `period`, `period_start`), with `claim_micros` and `claim_tokens` (`NULL` for a measure the budget didn't cap when the claim was written) and `written_at`. Under the hard cap with `[database] two_zone_strict` on (off by default), a gateway admits from memory for a budget only within its claim ([ADR 0007](adr/0007-admission-from-memory.md), Decision 3). A claim is written, renewed or shrunk in one transaction that creates and locks the counter and checks counter + every other live claim + the new claim against the cap. A claim counts while its gateway's heartbeat is within that heartbeat's own window (`gateway_heartbeats.live_for_ms`, written by each resync; a heartbeat without one, from a gateway that predates claims, takes no part), on Postgres's clock. A dead gateway's claims are deleted by the next claim on the budget, all of them when its lapsed heartbeat is written again, and with the heartbeat row. A hard-cap admission through Postgres counts every live claim on its twelve counters beside their spend, in one statement inside its reservation transaction after the counters are locked, and deletes the dead ones there (a live claim unbounded in a measure the budget now caps refuses with a retryable 503 until renewed). Claims are written, renewed and released by each gateway's spend resync while `two_zone_strict` is on (`store::two_zone`, through `store::claims`); with it off, nothing writes them. Constraints: `budget_claims_pkey`, `budget_claims_gateway_fkey` (on delete cascade), `budget_claims_micros_not_negative`, `budget_claims_tokens_not_negative`, `budget_claims_something_claimed`, and from migration 0012 `budget_claims_subject_kind_known` and `budget_claims_period_known` (the counters' own subject kinds and periods); index `budget_claims_by_counter`.
 
 `request_decisions` stand apart as well (milestone 5a slice 5): one best-effort row per request (`request_id`, the gateway's `req_garmr_` ID; `recorded_at`, on Postgres's clock; `decisions`, a JSON array with one element per phase: phase, outcome, provider slug, reason code, upstream status, alias name and time, never request or response text) for the admin lookup `GET /admin/v1/requests/{id}`. Rows are written after the request ends by a writer of their own, never in the ledger's transaction, and deleted after `[database] decision_retention_days` (default 0, which stores no new rows and deletes none: storing is opt-in; so rows already stored stay until a gateway with retention above 0 expires them or an operator runs `TRUNCATE request_decisions`). A row can be missing (dropped under back-pressure or on a failed write, not written by the end of a graceful shutdown's deadline (the writer flushes what is queued beside the ledger's flush, and drops and counts what it can't), lost to a crash or a killed process, expired, from a gateway in ephemeral mode, or lost in a database crash: the writer gathers up to 50 ms of requests into one insert and commits without waiting for the WAL flush, so its rows never slow the ledger's), so no row never means no request. Constraints: `request_decisions_pkey`, `request_decisions_id_shape`, `request_decisions_is_array`, `request_decisions_bounded`; index `request_decisions_by_age` (btree: rows are deleted all the time, so their pages don't stay in time order).
 
@@ -179,21 +181,21 @@ sequenceDiagram
     participant L as ledger_entries
     participant C as spend_counters
     alt strict (default)
-        G->>C: lock the 9 counters (org, team, membership × day, week, month), in key order
+        G->>C: lock the 12 counters (org, team, membership, key × day, week, month), in key order
         G->>G: refuse (403) if the estimate doesn't fit a limit
-        G->>C: add the estimate to all 9
+        G->>C: add the estimate to all 12
         G->>L: insert reserve (request_id, started_at, amount held, provider, strict)
     else loose
-        G->>C: read the 9 counters
+        G->>C: read the 12 counters
         G->>G: refuse (403) only if a limit is already used up
     end
     Note over G: request runs
     alt strict
         G->>L: insert settle (same ids, start, provider and strategy, final amount, usage)
-        G->>C: add final − held to the same 9 counters
+        G->>C: add final − held to the same 12 counters
     else loose
         G->>L: insert reserve (amount 0) and settle together
-        G->>C: add final to the same 9 counters
+        G->>C: add final to the same 12 counters
     end
     opt strict, no settle within 72 hours (a crash, a lost settlement)
         G->>L: hold reaper: insert settle at the reserve's amount, outcome and flag hold_expired
@@ -224,6 +226,7 @@ These hold whoever writes: the gateway, the admin API, the seed or someone in `p
 | A key hash is 32 bytes and unique | `keys_sha256_length`, `keys_sha256_unique`, `admin_keys_sha256_length`, `admin_keys_sha256_unique` | 23514, 23505 |
 | An admin key's name is unique and a plain identifier (lowercase letters, digits, `.`, `_`, `-`; at most 100), so the `admin-key:<name>` it is audited under can't pass for another; its revoke time matches its status; it expires after it was made | `admin_keys_name_unique`, `admin_keys_name_format`, `admin_keys_revoked_at_matches_status`, `admin_keys_expiry_after_creation` | 23505, 23514 |
 | A budget's target matches its scope | `budgets_target_matches_scope` | 23514 |
+| A key budget names a key of its own membership (migration 0014) | `budgets_key_fk` | 23503 |
 | Amounts, token counts and limits are 0 to 10^15; spend never goes negative | Range CHECKs | 23514 |
 | Weekly counters start on a Monday, monthly ones on the 1st | `spend_counters_period_start_aligned` | 23514 |
 | Names, labels and the audit log's callers are safe to display: no control, invisible, bidi or line-separator characters, no edge spaces | `garmr_is_display_text()` | 23514 |

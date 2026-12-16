@@ -279,7 +279,7 @@ Every admitted response, on either route, carries the tightest of your own and y
 | Header | Example | Meaning |
 |---|---|---|
 | `x-garmr-budget-remaining-usd` | `41.25` | Dollars left. Decimal, with at least two places, and exact to a millionth (`41.250001`). |
-| `x-garmr-budget-remaining-usd-for` | `member/daily` | Whose budget that is (`member` or `team`) and its period. |
+| `x-garmr-budget-remaining-usd-for` | `member/daily` | Whose budget that is (`key`, `member` or `team`) and its period. |
 | `x-garmr-budget-remaining-tokens` | `1200000` | Tokens left of the tightest token budget. |
 | `x-garmr-budget-remaining-tokens-for` | `team/weekly` | Whose token budget that is, and its period. |
 | `x-garmr-budget-over-limit` | `true` | An `alert` policy let this request past one of your own or your team's budgets. |
@@ -288,7 +288,7 @@ A measure that no budget limits has no header. The headers are on streamed respo
 
 They are estimates made at admission. Under `strict` the request's own hold is already taken off, so the figure errs low. Settlement corrects the spend afterwards, and a response only shows the figure as it stood when the request was admitted.
 
-A budget refusal (403) carries only `x-garmr-budget-exhausted: team/daily` (or `member/…`), naming the team or member budget that is used up. It carries nothing for the organisation's budget, and no remaining amounts.
+A budget refusal (403) carries only `x-garmr-budget-exhausted: team/daily` (or `member/…`, or `key/…` for a budget on the key you sent), naming the team, member or key budget that is used up. It carries nothing for the organisation's budget, and no remaining amounts.
 
 **A gateway in ephemeral mode** (no database: a local trial) adds `x-garmr-store: ephemeral` to every response, errors and 404s included. Its spend lives in memory and is lost on restart, so the figures above start again from the full budget. A durable gateway sends no such header.
 
@@ -332,7 +332,7 @@ curl -s http://127.0.0.1:8080/garmr/v1/budget -H "x-api-key: sk-garmr-…"
 }
 ```
 
-(The figures above are an example.) `budgets` lists your own and your team's budgets, in the order admission applies them. `null` means no limit. `tightest` is the budget with the least left, per measure, and is `null` when no budget limits that measure. The endpoint holds nothing and writes nothing.
+(The figures above are an example.) `budgets` lists your own and your team's budgets, in the order admission applies them, with your key's own line (`"scope": "key"`) when the key you sent has a budget of its own. `null` means no limit. `tightest` is the budget with the least left, per measure, and is `null` when no budget limits that measure. The endpoint holds nothing and writes nothing.
 
 `as_of` is when the spend behind the answer was read:
 
