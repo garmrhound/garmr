@@ -110,6 +110,16 @@ With `tls_client_cert_file` and `tls_client_key_file`, Garmr presents a client c
 
 Signing proves to you that Garmr sent the call; it does nothing for your answer on the way back. Only TLS protects the answer, so a `policy` callout beyond loopback must use `https://`: `allow_cleartext` is refused for it, because a forged `{"decision": "allow"}` would admit what you denied.
 
+## Testing your service
+
+Run `garmr callout test <url>` against your service before wiring it into a config file (pass `--secret-env VAR` when your service verifies `garmr-signature`; `VAR_FILE` is honoured too):
+
+```bash
+garmr callout test http://127.0.0.1:8080/v1/check --secret-env CALLOUT_SIGNING_SECRET
+```
+
+It sends the published `garmr-callout/v1` fixture cases (`metadata`, `identity`, `content`, `estimate`, `unpriced`, `unknown_field`), checks every answer against the answer schema (HTTP 200, at most 16 KiB, valid `allow` or `deny` with no unknown or duplicate keys), tests an `oversized_body` (> 1 MiB), and with `--secret-env` also sends `bad_signature` and `stale_signature` (600 s old) cases that your service must refuse with a 4xx status. It prints one `PASS` or `FAIL` line per case, exits `1` on any failure, never prints the secret, never follows redirects, and makes no other network calls.
+
 ## Not in `v1`
 
 - Free text from your service to the client.

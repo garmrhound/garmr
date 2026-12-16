@@ -4,6 +4,7 @@
 
 use std::{io::Write, path::PathBuf, process::ExitCode};
 
+pub mod callout;
 pub mod check;
 pub mod init;
 pub mod version;
@@ -25,6 +26,11 @@ pub enum Command {
     Version,
     /// Print a new gateway key and its config entry.
     Keygen,
+    /// Test a callout service against the `garmr-callout/v1` fixture cases.
+    CalloutTest {
+        url: String,
+        secret_env: Option<String>,
+    },
     /// Print usage.
     Help,
 }
@@ -43,6 +49,11 @@ Usage:
   garmr version              Print the version, build commit, built-in price
                              catalogs and minimum Rust version
   garmr keygen               Print a new gateway key and the config entry for it
+  garmr callout test <url> [--secret-env VAR]
+                             Test a callout service against the garmr-callout/v1
+                             fixture cases (allow/deny schema, unknown fields,
+                             oversized body, and with --secret-env signature
+                             verification); exit 1 on any failure
   garmr help                 Show this help
 
 Environment:
@@ -89,6 +100,7 @@ pub fn parse_args<I: IntoIterator<Item = String>>(args: I) -> Result<Command, St
         }),
         "version" | "--version" | "-V" => no_more(rest).map(|()| Command::Version),
         "keygen" => no_more(rest).map(|()| Command::Keygen),
+        "callout" => parse_callout(rest),
         "help" | "--help" | "-h" => no_more(rest).map(|()| Command::Help),
         other => Err(format!("unknown command `{other}`")),
     }
@@ -100,6 +112,53 @@ pub fn print_stdout(text: &str) -> ExitCode {
         Ok(()) => ExitCode::SUCCESS,
         Err(_) => ExitCode::FAILURE,
     }
+}
+
+/// Parses `garmr callout test <url> [--secret-env VAR]`.
+fn parse_callout(rest: &[String]) -> Result<Command, String> {
+    let Some((sub, args)) = rest.split_first() else {
+        return Err("`callout` needs a subcommand (expected `test`)".to_owned());
+    };
+    if sub != "test" {
+        return Err(format!(
+            "unknown callout subcommand `{sub}` (expected `test`)"
+        ));
+    }
+    let mut url: Option<String> = None;
+    let mut secret_env: Option<String> = None;
+    let mut i = 0;
+    while i < args.len() {
+        let arg = &args[i];
+        if arg == "--secret-env" {
+            if secret_env.is_some() {
+                return Err("--secret-env may be given only once".to_owned());
+            }
+            let Some(var) = args.get(i + 1) else {
+                return Err("--secret-env needs an environment variable name".to_owned());
+            };
+            if var.is_empty() {
+                return Err(
+                    "--secret-env needs an environment variable name, not an empty one".to_owned(),
+                );
+            }
+            secret_env = Some(var.clone());
+            i += 2;
+        } else if arg.starts_with('-') {
+            return Err("unknown option for `callout test` (expected --secret-env)".to_owned());
+        } else if url.is_none() {
+            if arg.is_empty() {
+                return Err("`callout test` needs a URL, not an empty one".to_owned());
+            }
+            url = Some(arg.clone());
+            i += 1;
+        } else {
+            return Err("unexpected extra argument for `callout test`".to_owned());
+        }
+    }
+    let Some(url) = url else {
+        return Err("`callout test` needs a URL".to_owned());
+    };
+    Ok(Command::CalloutTest { url, secret_env })
 }
 
 /// Refuses anything after a command that takes no options.
@@ -196,6 +255,70 @@ mod tests {
                 config: Some(PathBuf::from("garmr.toml"))
             })
         );
+    }
+
+    #[test]
+    fn callout_test_parses_url_and_optional_secret_env() {
+        assert_eq!(
+            parse(&["callout", "test", "http://127.0.0.1:8080/v1/check"]),
+            Ok(Command::CalloutTest {
+                url: "http://127.0.0.1:8080/v1/check".to_owned(),
+                secret_env: None,
+            })
+        );
+        assert_eq!(
+            parse(&[
+                "callout",
+                "test",
+                "http://127.0.0.1:8080/v1/check",
+                "--secret-env",
+                "CALLOUT_SECRET",
+            ]),
+            Ok(Command::CalloutTest {
+                url: "http://127.0.0.1:8080/v1/check".to_owned(),
+                secret_env: Some("CALLOUT_SECRET".to_owned()),
+            })
+        );
+        assert_eq!(
+            parse(&[
+                "callout",
+                "test",
+                "--secret-env",
+                "CALLOUT_SECRET",
+                "http://127.0.0.1:8080/v1/check",
+            ]),
+            Ok(Command::CalloutTest {
+                url: "http://127.0.0.1:8080/v1/check".to_owned(),
+                secret_env: Some("CALLOUT_SECRET".to_owned()),
+            })
+        );
+        assert!(parse(&["callout"]).is_err());
+        assert!(parse(&["callout", "other"]).is_err());
+        assert!(parse(&["callout", "test"]).is_err());
+        assert!(parse(&["callout", "test", "http://127.0.0.1/x", "--secret-env"]).is_err());
+        assert!(
+            parse(&[
+                "callout",
+                "test",
+                "http://127.0.0.1/x",
+                "--secret-env",
+                "A",
+                "--secret-env",
+                "B"
+            ])
+            .is_err()
+        );
+        assert!(parse(&["callout", "test", "http://127.0.0.1/x", "extra"]).is_err());
+        let bad_flag = parse(&["callout", "test", "--token=super-secret-flag"]).unwrap_err();
+        assert!(!bad_flag.contains("super-secret-flag"), "{bad_flag}");
+        let bad_extra = parse(&[
+            "callout",
+            "test",
+            "http://127.0.0.1/x",
+            "super-secret-extra",
+        ])
+        .unwrap_err();
+        assert!(!bad_extra.contains("super-secret-extra"), "{bad_extra}");
     }
 
     #[test]
