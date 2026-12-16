@@ -8,12 +8,18 @@ use axum::{
     http::{Request, StatusCode},
 };
 use garmr::{
-    admin_api::{ADMIN_REQUEST_TIMEOUT, MAX_CONCURRENT_ADMIN_REQUESTS},
+    accept::{self, Limits},
+    admin_api::{ADMIN_REQUEST_TIMEOUT, MAX_ADMIN_BODY_BYTES, MAX_CONCURRENT_ADMIN_REQUESTS},
     store::{ADMIN_CONNECTIONS, ADMIN_STATEMENT_TIMEOUT, PgStore},
 };
 use http_body_util::BodyExt;
 use serde_json::Value;
 use sqlx::PgPool;
+use tokio::{
+    io::{AsyncReadExt, AsyncWriteExt},
+    net::{TcpListener, TcpStream},
+    sync::oneshot,
+};
 use tower::ServiceExt;
 
 use crate::admin_api::fixtures::{TOKEN, admin, call};
@@ -176,4 +182,125 @@ async fn a_request_that_cannot_log_in_never_takes_an_in_flight_slot() {
     for request in held {
         request.abort();
     }
+}
+
+#[tokio::test]
+async fn an_oversized_declared_body_is_a_413_before_it_arrives() {
+    // Arrange: an authenticated request declaring one byte over 64 KiB whose
+    // body never arrives, and an unauthenticated one with the same header.
+    let pool = PgPool::connect_lazy("postgres://garmr@127.0.0.1:1/never").expect("lazy pool");
+    let app = admin(&pool);
+    let oversized = MAX_ADMIN_BODY_BYTES + 1;
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (stop, stopped) = oneshot::channel::<()>();
+    let server = tokio::spawn(accept::serve(
+        listener,
+        app,
+        Limits::default(),
+        async move {
+            let _ = stopped.await;
+        },
+    ));
+
+    let send_raw = |head: String| async move {
+        let mut client = TcpStream::connect(addr).await.unwrap();
+        client.write_all(head.as_bytes()).await.unwrap();
+        let mut read = Vec::new();
+        let mut buffer = [0_u8; 4096];
+        let _ = tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                match client.read(&mut buffer).await {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => {
+                        read.extend_from_slice(&buffer[..n]);
+                        if read.windows(4).any(|w| w == b"\r\n\r\n") {
+                            break;
+                        }
+                    }
+                }
+            }
+        })
+        .await;
+        String::from_utf8_lossy(&read).into_owned()
+    };
+
+    // Act
+    let authed = send_raw(format!(
+        "POST /admin/v1/orgs HTTP/1.1\r\nhost: x\r\nauthorization: Bearer {TOKEN}\r\n\
+         content-type: application/json\r\ncontent-length: {oversized}\r\n\r\n"
+    ))
+    .await;
+    let unauthed = send_raw(format!(
+        "POST /admin/v1/orgs HTTP/1.1\r\nhost: x\r\n\
+         content-type: application/json\r\ncontent-length: {oversized}\r\n\r\n"
+    ))
+    .await;
+
+    let _ = stop.send(());
+    let _ = tokio::time::timeout(Duration::from_secs(5), server).await;
+
+    // Assert: authenticated gets 413 from headers (well before the 10 s
+    // request timeout), unauthenticated still gets 401.
+    assert!(
+        authed.starts_with("HTTP/1.1 413 "),
+        "a 413 from the headers: {authed}"
+    );
+    assert!(authed.contains("\"request_too_large\""), "{authed}");
+    assert!(
+        unauthed.starts_with("HTTP/1.1 401 "),
+        "unauthenticated still gets 401: {unauthed}"
+    );
+}
+
+#[tokio::test]
+async fn both_transfer_encoding_and_content_length_close_the_admin_connection_after_the_answer() {
+    // Arrange: a chunked body and a disagreeing content-length on /admin/v1,
+    // behind Garmr's accept loop. Hyper reads by transfer-encoding and closes
+    // the connection after answering (RFC 9112 section 6.3).
+    let pool = PgPool::connect_lazy("postgres://garmr@127.0.0.1:1/never").expect("lazy pool");
+    let app = admin(&pool);
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (stop, stopped) = oneshot::channel::<()>();
+    let server = tokio::spawn(accept::serve(
+        listener,
+        app,
+        Limits::default(),
+        async move {
+            let _ = stopped.await;
+        },
+    ));
+    let body = r#"{"slug":"acme","name":"Acme"}"#;
+    let head = format!(
+        "POST /admin/v1/orgs HTTP/1.1\r\nhost: x\r\nauthorization: Bearer wrong-token\r\n\
+         content-type: application/json\r\ntransfer-encoding: chunked\r\n\
+         content-length: 4\r\n\r\n{:x}\r\n{body}\r\n0\r\n\r\n",
+        body.len()
+    );
+
+    // Act
+    let mut client = TcpStream::connect(addr).await.unwrap();
+    client.write_all(head.as_bytes()).await.unwrap();
+    let mut read = Vec::new();
+    let mut buffer = [0_u8; 4096];
+    let closed = tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            match client.read(&mut buffer).await {
+                Ok(0) | Err(_) => return true,
+                Ok(n) => read.extend_from_slice(&buffer[..n]),
+            }
+        }
+    })
+    .await
+    .unwrap_or(false);
+    let _ = stop.send(());
+    let _ = tokio::time::timeout(Duration::from_secs(5), server).await;
+    let answer = String::from_utf8_lossy(&read).into_owned();
+
+    // Assert: one answer, then the connection closed.
+    assert!(answer.starts_with("HTTP/1.1 401 "), "{answer}");
+    assert_eq!(answer.matches("HTTP/1.1 ").count(), 1, "{answer}");
+    assert!(closed, "the connection stayed open: {answer}");
 }

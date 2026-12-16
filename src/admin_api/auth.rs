@@ -20,7 +20,7 @@ use axum::{
 use sha2::{Digest, Sha256};
 
 use super::{AdminCaller, AdminState, error::ApiError};
-use crate::{admin, config::Secret, logging::LogThrottle};
+use crate::{admin, config::Secret, loggable_path, logging::LogThrottle};
 
 /// What the audit log records for every change made with the admin token.
 pub const ADMIN_CALLER: &str = "bootstrap-admin";
@@ -128,7 +128,7 @@ fn reject(request: &Request) -> Response {
             .map(|ConnectInfo(addr)| addr.ip().to_string());
         tracing::warn!(
             peer,
-            path = request.uri().path(),
+            path = loggable_path(request.uri().path()).as_str(),
             suppressed,
             "rejected admin request without a valid admin token"
         );
