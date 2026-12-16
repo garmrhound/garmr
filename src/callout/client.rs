@@ -108,6 +108,23 @@ impl TlsMaterial {
     }
 }
 
+/// Opens `path` for reading only if it is a regular file. On unix the
+/// open is non-blocking, so a FIFO swapped in after the caller's metadata
+/// check is refused here (by the check on the opened file) instead of
+/// blocking startup until something writes to it; for a regular file the
+/// flag changes nothing.
+fn open_regular(path: &std::path::Path) -> Option<std::fs::File> {
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        options.custom_flags(libc::O_NONBLOCK);
+    }
+    let file = options.open(path).ok()?;
+    file.metadata().ok()?.is_file().then_some(file)
+}
+
 /// The file at `path`, if it is a regular file (a symbolic link to one is
 /// followed), can be read, and is at most [`MAX_TLS_FILE_BYTES`]. A FIFO or
 /// a device is refused before it is opened, since opening or reading one
@@ -117,10 +134,7 @@ fn read_capped(path: &std::path::Path) -> Option<Vec<u8>> {
     if !std::fs::metadata(path).ok()?.is_file() {
         return None;
     }
-    let file = std::fs::File::open(path).ok()?;
-    if !file.metadata().ok()?.is_file() {
-        return None;
-    }
+    let file = open_regular(path)?;
     let mut bytes = Vec::new();
     file.take(MAX_TLS_FILE_BYTES + 1)
         .read_to_end(&mut bytes)

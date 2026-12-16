@@ -37,6 +37,11 @@ uuid = { version = "1.29.0", features = ["v4", "serde"] }
 
 # Small, fast binary for the container image. No `panic = "abort"`: a panic in
 # one request handler must not kill every other in-flight stream.
+# The callout client opens TLS files non-blocking (O_NONBLOCK); already in
+# the tree through tokio and others.
+[target.'cfg(unix)'.dependencies]
+libc = "0.2.191"
+
 [profile.release]
 lto = "thin"
 codegen-units = 1

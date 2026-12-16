@@ -24,6 +24,8 @@ fn decided() -> Vec<DecisionRow> {
         reason: None,
         status,
         alias: None,
+        callout: None,
+        callout_reason: None,
         at,
     };
     vec![

@@ -5,7 +5,6 @@ use std::{path::PathBuf, time::Duration};
 use crate::config::{
     Capabilities, ClientTls, Config, ConfigError, DataClassification, ExtensionSlot, OnFailure,
     Secret,
-    extensions::NOT_CALLED_YET,
     tests::{config_toml, env_with_secrets},
 };
 
@@ -671,12 +670,6 @@ fn the_summary_names_everything_but_the_url_and_the_secret() {
         summary,
         "office-hours (policy, identity, read_identity, on_failure deny, 50 ms, auth signed)"
     );
-}
-
-#[test]
-fn the_refusal_to_serve_says_how_to_start_and_that_check_still_validates() {
-    assert!(NOT_CALLED_YET.contains("Remove the [[extensions]] entries to start"));
-    assert!(NOT_CALLED_YET.contains("garmr check"));
 }
 
 #[test]

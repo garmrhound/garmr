@@ -1484,11 +1484,13 @@ components:
         phase: { type: string, enum: [read, route, admit, send] }
         outcome:
           type: string
-          description: accepted, routed, forwarded, aliased, admitted, refused, answered, failed or fell_back (an alias's target failed before the first byte and the next was tried).
+          description: accepted, routed, forwarded, aliased, admitted, refused, answered, failed, fell_back (an alias's target failed before the first byte and the next was tried), allowed or skipped (a callout's record in the admit phase).
         provider: { type: [string, 'null'], description: The provider's slug, once the request had one. }
         reason: { type: [string, 'null'], description: The reason code that ended the request here, as in the error body's `garmr.reason`. }
         upstream_status: { type: [integer, 'null'], description: The provider's HTTP status, once it answered. }
         alias: { type: [string, 'null'], description: The `[aliases]` name the request used, on the route's record. }
+        callout: { type: string, description: "On a callout's record only: the callout entry's `name` from the config." }
+        callout_reason: { type: string, description: "On a callout's denial only: the callout's own reason code, or `invalid_reason` for a malformed denial." }
         at: { type: string, format: date-time }
     AuditEntry:
       type: object

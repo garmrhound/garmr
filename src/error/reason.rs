@@ -56,6 +56,12 @@ pub enum ReasonCode {
     /// A model alias's provider failed before the first byte: a pinned
     /// alias's one, or every target of one with several (ADR 0006).
     AliasUnavailable,
+    /// A `policy` callout denied the request (milestone 5c).
+    CalloutDenied,
+    /// A `policy` callout failed and its entry says `on_failure = "deny"`.
+    CalloutUnavailable,
+    /// The callout's request body would pass its 1 MiB cap.
+    CalloutRequestTooLarge,
     /// A request-rate or token-rate limit was exceeded (milestone 5b slice 1).
     RateLimited,
     /// The caller's grants do not allow the requested MCP target, or the
@@ -91,7 +97,7 @@ pub enum ReasonCode {
 
 impl ReasonCode {
     /// Every code, in the order `docs/clients.md` lists them.
-    pub const ALL: [Self; 21] = [
+    pub const ALL: [Self; 24] = [
         Self::MissingApiKey,
         Self::InvalidApiKey,
         Self::UnknownRoute,
@@ -112,6 +118,9 @@ impl ReasonCode {
         Self::CostNotEstimable,
         Self::InternalError,
         Self::AliasUnavailable,
+        Self::CalloutDenied,
+        Self::CalloutUnavailable,
+        Self::CalloutRequestTooLarge,
         Self::RateLimited,
     ];
 
@@ -151,6 +160,9 @@ impl ReasonCode {
             Self::CostNotEstimable => "cost_not_estimable",
             Self::InternalError => "internal_error",
             Self::AliasUnavailable => "alias_unavailable",
+            Self::CalloutDenied => "callout_denied",
+            Self::CalloutUnavailable => "callout_unavailable",
+            Self::CalloutRequestTooLarge => "callout_request_too_large",
             Self::RateLimited => "rate_limited",
             #[cfg(feature = "mcp")]
             Self::McpNotAllowed => "mcp_not_allowed",
@@ -226,6 +238,9 @@ mod tests {
                 "cost_not_estimable",
                 "internal_error",
                 "alias_unavailable",
+                "callout_denied",
+                "callout_unavailable",
+                "callout_request_too_large",
                 "rate_limited",
             ]
         );

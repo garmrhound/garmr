@@ -61,8 +61,21 @@ pub struct DecisionRow {
     pub status: Option<u16>,
     /// The `[aliases]` name the request used, on the route's row.
     pub alias: Option<String>,
+    /// The callout entry's configured `name`, on a callout's row (5c).
+    pub callout: Option<String>,
+    /// The callout's own reason code (or `invalid_reason`), on a denial.
+    pub callout_reason: Option<String>,
     /// When the phase decided.
     pub at: time::UtcDateTime,
+}
+
+impl DecisionRow {
+    /// A `policy` callout failed and its `on_failure = "skip"` let the
+    /// request on: the ledger entry is flagged `callout_skipped`.
+    #[must_use]
+    pub fn is_callout_skip(&self) -> bool {
+        self.callout.is_some() && self.outcome == "skipped"
+    }
 }
 
 /// How a response body ended.

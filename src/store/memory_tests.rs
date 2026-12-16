@@ -458,6 +458,60 @@ async fn a_loose_request_with_alternates_holds_nothing() {
     assert_eq!(admission.held, Micros::ZERO);
     assert_eq!(admission.held_tokens, 0);
 }
+
+/// `BODY` to `provider`, priced without admitting.
+fn price_for(gate: &MemoryBudgetGate, provider: &str) -> Result<Option<Micros>, AdmitError> {
+    let facts = AdmitFacts::from(RequestFacts::parse(BODY.as_bytes()).expect("facts"));
+    let (request_id, who) = (RequestId::generate(), alice());
+    gate.price(&AdmitRequest {
+        request_id: &request_id,
+        identity: &who,
+        provider,
+        facts: &facts,
+        body_len: BODY.len(),
+        started_at: AT,
+        forwarded: false,
+        alternates: &[],
+    })
+}
+
+#[tokio::test]
+async fn price_is_admission_s_estimate_and_holds_or_counts_nothing() {
+    // Arrange: a budget the estimate alone would pass, and metrics.
+    let limit = Micros::new(1);
+    let (gate, _sink) = gate(limit, Enforcement::Strict);
+    let metrics = Arc::new(Metrics::new(false));
+    gate.attach_metrics(Arc::clone(&metrics));
+
+    // Act
+    let priced = price_for(&gate, crate::provider::ANTHROPIC);
+
+    // Assert: the same figure admission would carry, though admission
+    // would refuse; nothing held, no refusal counted.
+    assert_eq!(priced, Ok(Some(estimate())));
+    let view = gate.remaining(&alice(), AT).await.expect("view");
+    assert_eq!(view.budgets[0].remaining_micros, Some(limit));
+    let text = crate::metrics::render(&metrics, &crate::metrics::Gauges::default());
+    assert!(
+        !text
+            .lines()
+            .any(|line| line.contains("reason=\"budget_exhausted\"") && line.ends_with(" 1")),
+        "{text}"
+    );
+}
+
+#[test]
+fn price_refuses_what_admission_refuses_before_reading_spend() {
+    // Arrange
+    let (gate, _sink) = gate(Micros::new(1_000_000), Enforcement::Strict);
+
+    // Act
+    let refused = price_for(&gate, "ollama");
+
+    // Assert
+    assert_eq!(refused, Err(AdmitError::NoPriceBook));
+}
+
 #[cfg(feature = "mcp")]
 #[tokio::test]
 async fn consume_ignores_tool_call_events_even_with_an_admission() {

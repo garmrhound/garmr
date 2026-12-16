@@ -95,6 +95,9 @@ pub struct AppState {
     /// How long the gateway's routes give a request's body
     /// ([`body_deadline`]).
     body_deadline: std::time::Duration,
+    /// The `policy` callouts (5c), called after prepare and before the
+    /// budget gate; none by default, and then the slot does nothing.
+    callouts: Arc<callout::policy::PolicyCallouts>,
     /// Per-instance sliding-window rate limiter (milestone 5b slice 1).
     pub(crate) rate_limiter: Arc<rate_limit::RateLimiter>,
     /// Control-plane cache providing live org rules (rate limits) to the kernel.
@@ -152,6 +155,17 @@ impl AppState {
             mcp_grants: None,
             #[cfg(feature = "mcp")]
             mcp_outbox: Arc::new(record::outbox::Outbox::new(vec![Arc::new(LogUsageSink)])),
+            callouts: Arc::default(),
+        }
+    }
+
+    /// Calls `callouts` for every proxied and estimated request, after
+    /// prepare and before the budget gate (5c).
+    #[must_use]
+    pub fn with_callouts(self, callouts: callout::policy::PolicyCallouts) -> Self {
+        Self {
+            callouts: Arc::new(callouts),
+            ..self
         }
     }
 
