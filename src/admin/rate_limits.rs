@@ -122,9 +122,15 @@ async fn require_active_key(
     let row: Option<(Uuid, Uuid, Uuid, bool)> = sqlx::query_as(
         "SELECT m.org_id, m.team_id, k.membership_id,
                 k.status = 'active' AND m.removed_at IS NULL
+                AND t.archived_at IS NULL AND d.archived_at IS NULL
+                AND o.archived_at IS NULL
          FROM keys k
          JOIN memberships m ON m.id = k.membership_id
-         WHERE k.id = $1",
+         JOIN teams t ON t.id = m.team_id
+         JOIN developers d ON d.id = m.developer_id
+         JOIN orgs o ON o.id = m.org_id
+         WHERE k.id = $1
+         FOR SHARE OF k, m, t, d, o",
     )
     .bind(key_id)
     .fetch_optional(conn)

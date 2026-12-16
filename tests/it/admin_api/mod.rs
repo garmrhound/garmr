@@ -17,6 +17,7 @@ mod logs;
 #[cfg(feature = "mcp")]
 mod mcp;
 mod providers;
+mod rate_limit_targets;
 mod requests;
 mod slugs;
 mod spec;
