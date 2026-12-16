@@ -23,7 +23,12 @@ use garmr::{
         rules::{OrgRules, RateLimitTarget, RateLimitVersion},
     },
     build_app,
-    config::{ANTHROPIC_API_KEY_ENV, Config, DATABASE_URL_ENV, Secret},
+    callout::{
+        Grants,
+        client::CalloutClient,
+        policy::{PolicyCallouts, PolicyEntry},
+    },
+    config::{ANTHROPIC_API_KEY_ENV, Config, DATABASE_URL_ENV, OnFailure, Secret},
     control::{ControlCache, ControlSnapshot, KeyRecord},
     identity::{Identity, hash_key},
     pricing::{Catalog, PriceBooks},
@@ -469,6 +474,13 @@ async fn settled_request_below_estimate_frees_difference_within_same_minute() {
 struct AlwaysRefuseBudget;
 
 impl BudgetGate for AlwaysRefuseBudget {
+    fn price(
+        &self,
+        _request: &AdmitRequest<'_>,
+    ) -> Result<Option<garmr::money::Micros>, AdmitError> {
+        Ok(Some(garmr::money::Micros::ZERO))
+    }
+
     fn admit<'a>(
         &'a self,
         _request: AdmitRequest<'a>,
@@ -555,6 +567,13 @@ struct BlockingBudget {
 }
 
 impl BudgetGate for BlockingBudget {
+    fn price(
+        &self,
+        _request: &AdmitRequest<'_>,
+    ) -> Result<Option<garmr::money::Micros>, AdmitError> {
+        Ok(Some(garmr::money::Micros::ZERO))
+    }
+
     fn admit<'a>(
         &'a self,
         request: AdmitRequest<'a>,
@@ -1005,4 +1024,71 @@ chat = ["vllm:qwen3", "openai:gpt-6-astra"]
     assert_eq!(r2.headers().get("x-should-retry").unwrap(), "true");
     assert!(r2.headers().get("retry-after").is_some());
     // wiremock `.expect(1)` on `openai` verifies the second request never reached openai!
+}
+
+#[tokio::test]
+async fn callout_denial_after_rate_limit_check_frees_counted_request_and_tokens() {
+    // Arrange: RPM = 1 on the key, and a `policy` callout that denies
+    // every request, called after the rate limit and before the budget.
+    let upstream = MockServer::start().await;
+    let callout = MockServer::start().await;
+    Mock::given(method("POST"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_string(r#"{"decision":"deny","reason":"outside_office_hours"}"#),
+        )
+        .expect(2)
+        .mount(&callout)
+        .await;
+    let alice = common::alice();
+    let rl = vec![RateLimitVersion {
+        target: RateLimitTarget::Key(alice.key_id),
+        requests_per_minute: Some(1),
+        tokens_per_minute: Some(500),
+        enabled: true,
+        effective_from: UtcDateTime::MIN,
+    }];
+    let (state, _) = build_state(
+        &upstream.uri(),
+        None,
+        None,
+        vec![(ALICE_KEY, alice)],
+        rl,
+        gate::allow_all(),
+    );
+    let url = format!("{}/check", callout.uri()).parse().expect("URL");
+    let client =
+        CalloutClient::new(url, std::time::Duration::from_millis(500), None).expect("client");
+    let entry = PolicyEntry::new(
+        "office-hours",
+        OnFailure::Deny,
+        Grants {
+            identity: false,
+            prompt: false,
+        },
+        client,
+    );
+    let app = build_app(state.with_callouts(PolicyCallouts::from_entries(vec![entry])));
+
+    // Act: two requests in a row; the first counted one request against
+    // an RPM of 1 before the callout denied it.
+    let first = app
+        .clone()
+        .oneshot(anthropic_request(ALICE_KEY, 100))
+        .await
+        .unwrap();
+    let second = app
+        .oneshot(anthropic_request(ALICE_KEY, 100))
+        .await
+        .unwrap();
+
+    // Assert: both are the callout's 403, never a 429: the denial freed
+    // what the rate limit counted.
+    for response in [&first, &second] {
+        assert_eq!(response.status(), StatusCode::FORBIDDEN);
+        assert_eq!(
+            response.headers().get("x-garmr-reason").unwrap(),
+            "callout_denied"
+        );
+    }
 }

@@ -52,6 +52,7 @@ It needs `python3`, `psql`, `curl` and `cargo`; only durable mode uses Postgres.
 | `BENCH_ROUNDS` | `3` | Alternating direct and gateway rounds |
 | `BENCH_DELAY_MS` | `0` | The stub's wait before each answer |
 | `BENCH_TWO_ZONE` | `0` | `1`: durable runs set `[database] two_zone_strict`, so the hard cap admits from memory within its claims; the run's label gains `/two-zone`, and the script prints how many reserves the far zone admitted |
+| `BENCH_CALLOUT` | `0` | `1`: every run configures one `policy` callout, `scripts/bench/callout.py` on loopback, which allows every request (a metadata entry, so plain `http` to loopback, no signing); the run's label gains `/callout`. It measures what calling a callout costs, compared with a run without it on the same machine, and is not judged against the bar (5c task 4) |
 | `BENCH_OUT` | `target/bench/results-<time>.jsonl` | One JSON line per measurement. Each run's gateway log is kept beside it, for diagnosis (Garmr's logs never hold keys or prompts). |
 | `BENCH_BUILD_FLAGS` | (none) | Extra flags for the release build, such as `--ignore-rust-version` on a machine that cannot install the minimum Rust version; say so beside the results |
 

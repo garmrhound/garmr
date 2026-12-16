@@ -962,6 +962,16 @@ impl BudgetGate for PgBudgetGate {
         Box::pin(self.preview_request(request, database_reads))
     }
 
+    /// Planned from the snapshot as admission plans, judged against no
+    /// spend: no store read, no refusal counted.
+    fn price(
+        &self,
+        request: &AdmitRequest<'_>,
+    ) -> Result<Option<crate::money::Micros>, AdmitError> {
+        plan(&self.cache, self.default_tool_uses, request, |_| {})
+            .map(|planned| planned.admission.priced_estimate())
+    }
+
     fn remaining_in_memory(
         &self,
         identity: &Identity,

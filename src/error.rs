@@ -19,6 +19,8 @@ use axum::{
     http::{HeaderName, HeaderValue, StatusCode},
     response::{IntoResponse, Response},
 };
+use std::sync::Arc;
+
 use serde_json::{Map, Value, json};
 use time::{UtcDateTime, format_description::well_known::Rfc3339};
 
@@ -100,6 +102,20 @@ pub enum GatewayError {
     },
     #[error("internal error")]
     Internal,
+    /// A `policy` callout denied the request (5c, ADR 0005 amendment 3):
+    /// 403. `callout` is the entry's `name` from the config; `reason` is
+    /// the callout's own code, or `invalid_reason` for a malformed denial,
+    /// and is shown as `invalid_reason` unless it matches the pattern
+    /// (`callout_reason`). The message stays static.
+    #[error("a policy check set by the gateway's operator denied this request")]
+    CalloutDenied { callout: Arc<str>, reason: Arc<str> },
+    /// A `policy` callout failed under `on_failure = "deny"`: a retryable 503.
+    #[error("a policy check set by the gateway's operator is unavailable; retry shortly")]
+    CalloutUnavailable { callout: Arc<str> },
+    /// The callout's request body, sized by the client's text, would pass
+    /// 1 MiB: a 413 under either `on_failure`, never a skip.
+    #[error("the request is too large for a policy check set by the gateway's operator")]
+    CalloutRequestTooLarge { callout: Arc<str> },
 }
 
 /// Anthropic's SDKs obey this before the status: `false` stops a retry of
@@ -143,17 +159,21 @@ impl GatewayError {
             Self::MissingKey | Self::InvalidKey => StatusCode::UNAUTHORIZED,
             Self::BadRequest(_) | Self::InvalidField { .. } => StatusCode::BAD_REQUEST,
             Self::NotFound | Self::ModelNotFound => StatusCode::NOT_FOUND,
-            Self::PayloadTooLarge => StatusCode::PAYLOAD_TOO_LARGE,
+            Self::PayloadTooLarge | Self::CalloutRequestTooLarge { .. } => {
+                StatusCode::PAYLOAD_TOO_LARGE
+            }
             Self::RequestTimeout => StatusCode::REQUEST_TIMEOUT,
             Self::UpstreamUnavailable => StatusCode::BAD_GATEWAY,
             Self::UpstreamTimeout => StatusCode::GATEWAY_TIMEOUT,
             Self::AuthUnavailable
             | Self::BudgetUnavailable
             | Self::Busy
-            | Self::AliasUnavailable => StatusCode::SERVICE_UNAVAILABLE,
-            Self::BudgetExhausted { .. } | Self::ModelNotPriced | Self::ProviderNotPriced => {
-                StatusCode::FORBIDDEN
-            }
+            | Self::AliasUnavailable
+            | Self::CalloutUnavailable { .. } => StatusCode::SERVICE_UNAVAILABLE,
+            Self::BudgetExhausted { .. }
+            | Self::ModelNotPriced
+            | Self::ProviderNotPriced
+            | Self::CalloutDenied { .. } => StatusCode::FORBIDDEN,
             Self::RateLimited { .. } => StatusCode::TOO_MANY_REQUESTS,
             Self::Unpriceable | Self::Internal => StatusCode::INTERNAL_SERVER_ERROR,
         }
@@ -167,11 +187,16 @@ impl GatewayError {
             Self::BudgetExhausted { .. }
             | Self::ModelNotPriced
             | Self::ProviderNotPriced
-            | Self::Unpriceable => &[(SHOULD_RETRY, "false")],
+            | Self::Unpriceable
+            | Self::CalloutDenied { .. }
+            | Self::CalloutRequestTooLarge { .. } => &[(SHOULD_RETRY, "false")],
             Self::AuthUnavailable
             | Self::BudgetUnavailable
             | Self::Busy
-            | Self::AliasUnavailable => &[(SHOULD_RETRY, "true"), (RETRY_AFTER, RETRY_AFTER_SECS)],
+            | Self::AliasUnavailable
+            | Self::CalloutUnavailable { .. } => {
+                &[(SHOULD_RETRY, "true"), (RETRY_AFTER, RETRY_AFTER_SECS)]
+            }
             Self::RateLimited { .. } => &[(SHOULD_RETRY, "true")],
             Self::MissingKey
             | Self::NotFound
@@ -211,6 +236,9 @@ impl GatewayError {
             Self::Unpriceable => ReasonCode::CostNotEstimable,
             Self::RateLimited { .. } => ReasonCode::RateLimited,
             Self::Internal => ReasonCode::InternalError,
+            Self::CalloutDenied { .. } => ReasonCode::CalloutDenied,
+            Self::CalloutUnavailable { .. } => ReasonCode::CalloutUnavailable,
+            Self::CalloutRequestTooLarge { .. } => ReasonCode::CalloutRequestTooLarge,
         }
     }
 
@@ -225,7 +253,21 @@ impl GatewayError {
 
     /// The `garmr` object of this error's body.
     pub(crate) fn garmr_object(&self) -> Value {
-        garmr_object(self.reason(), self.resets_at())
+        let mut object = garmr_object(self.reason(), self.resets_at());
+        let (callout, reason) = match self {
+            Self::CalloutDenied { callout, reason } => (callout, Some(callout_reason(reason))),
+            Self::CalloutUnavailable { callout } | Self::CalloutRequestTooLarge { callout } => {
+                (callout, None)
+            }
+            _ => return object,
+        };
+        if let Value::Object(fields) = &mut object {
+            fields.insert("callout".to_owned(), Value::from(&**callout));
+            if let Some(reason) = reason {
+                fields.insert("callout_reason".to_owned(), Value::from(reason));
+            }
+        }
+        object
     }
 
     /// Anthropic's `error.type` value for this error.
@@ -236,11 +278,12 @@ impl GatewayError {
                 "invalid_request_error"
             }
             Self::NotFound | Self::ModelNotFound => "not_found_error",
-            Self::BudgetExhausted { .. } | Self::ModelNotPriced | Self::ProviderNotPriced => {
-                "permission_error"
-            }
+            Self::BudgetExhausted { .. }
+            | Self::ModelNotPriced
+            | Self::ProviderNotPriced
+            | Self::CalloutDenied { .. } => "permission_error",
             Self::RateLimited { .. } => "rate_limit_error",
-            Self::PayloadTooLarge => "request_too_large",
+            Self::PayloadTooLarge | Self::CalloutRequestTooLarge { .. } => "request_too_large",
             Self::UpstreamUnavailable
             | Self::UpstreamTimeout
             | Self::AliasUnavailable
@@ -248,7 +291,8 @@ impl GatewayError {
             | Self::BudgetUnavailable
             | Self::Busy
             | Self::Unpriceable
-            | Self::Internal => "api_error",
+            | Self::Internal
+            | Self::CalloutUnavailable { .. } => "api_error",
         }
     }
 }
@@ -307,6 +351,22 @@ pub(crate) fn garmr_object(reason: ReasonCode, resets_at: Option<UtcDateTime>) -
             .filter_map(|(name, value)| Some((name.to_owned(), value?)))
             .collect::<Map<_, _>>(),
     )
+}
+
+/// The `callout_reason` shown for a callout's code: the code when it is
+/// `^[a-z0-9_]{1,64}$`, else (and for nothing a callout may send) the fixed
+/// `invalid_reason`. The answer reader already enforces this; checking it
+/// again here keeps a code that bypassed it out of the client's body.
+fn callout_reason(code: &str) -> &str {
+    let valid = (1..=64).contains(&code.len())
+        && code
+            .bytes()
+            .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'_');
+    if valid {
+        code
+    } else {
+        crate::callout::answer::INVALID_REASON
+    }
 }
 
 /// The [`REASON_HEADER`] value for `reason`.
@@ -432,6 +492,13 @@ mod tests {
                 retry_after_secs: 10,
             },
             GatewayError::Internal,
+            denied("x"),
+            GatewayError::CalloutUnavailable {
+                callout: "x".into(),
+            },
+            GatewayError::CalloutRequestTooLarge {
+                callout: "x".into(),
+            },
         ]
     }
 
@@ -634,6 +701,121 @@ mod tests {
             body["error"]["message"],
             "the request's cost cannot be estimated"
         );
+    }
+
+    fn denied(reason: &str) -> GatewayError {
+        GatewayError::CalloutDenied {
+            callout: "office-hours".into(),
+            reason: reason.into(),
+        }
+    }
+
+    #[tokio::test]
+    async fn a_callout_denial_is_a_403_naming_the_entry_and_its_code_in_both_shapes() {
+        for (shape, error_type) in [
+            (ErrorShape::Anthropic, "permission_error"),
+            (ErrorShape::OpenAi, "invalid_request_error"),
+        ] {
+            // Act
+            let response = denied("outside_office_hours").into_response_as(shape);
+
+            // Assert
+            assert_eq!(response.status(), StatusCode::FORBIDDEN, "{shape:?}");
+            assert_eq!(response.headers()[REASON_HEADER], "callout_denied");
+            assert_eq!(response.headers()["x-should-retry"], "false");
+            let body = body_json(response).await;
+            let garmr = &body["error"]["garmr"];
+            assert_eq!(garmr["reason"], "callout_denied", "{shape:?}");
+            assert_eq!(garmr["callout"], "office-hours", "{shape:?}");
+            assert_eq!(garmr["callout_reason"], "outside_office_hours", "{shape:?}");
+            assert_eq!(body["error"]["type"], error_type, "{shape:?}");
+            assert_eq!(
+                body["error"]["message"],
+                "a policy check set by the gateway's operator denied this request"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_callout_code_that_breaks_the_pattern_is_shown_as_invalid_reason() {
+        for code in [
+            "",
+            "Has Spaces",
+            "<script>",
+            &"a".repeat(65),
+            "invalid_reason",
+        ] {
+            // Act
+            let body = body_json(denied(code).into_response()).await;
+
+            // Assert
+            assert_eq!(
+                body["error"]["garmr"]["callout_reason"], "invalid_reason",
+                "{code:?}"
+            );
+        }
+        let body = body_json(denied(&"a".repeat(64)).into_response()).await;
+        assert_eq!(body["error"]["garmr"]["callout_reason"], "a".repeat(64));
+    }
+
+    #[tokio::test]
+    async fn a_callout_that_fails_under_deny_is_a_retryable_503_naming_the_entry() {
+        for shape in [ErrorShape::Anthropic, ErrorShape::OpenAi] {
+            // Act
+            let response = GatewayError::CalloutUnavailable {
+                callout: "office-hours".into(),
+            }
+            .into_response_as(shape);
+
+            // Assert
+            assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+            assert_eq!(response.headers()["x-should-retry"], "true");
+            assert_eq!(response.headers()["retry-after"], "1");
+            let body = body_json(response).await;
+            assert_eq!(body["error"]["garmr"]["reason"], "callout_unavailable");
+            assert_eq!(body["error"]["garmr"]["callout"], "office-hours");
+            assert!(body["error"]["garmr"].get("callout_reason").is_none());
+        }
+    }
+
+    #[tokio::test]
+    async fn a_projection_over_the_cap_is_a_413_that_says_not_to_retry() {
+        for (shape, error_type) in [
+            (ErrorShape::Anthropic, "request_too_large"),
+            (ErrorShape::OpenAi, "invalid_request_error"),
+        ] {
+            // Act
+            let response = GatewayError::CalloutRequestTooLarge {
+                callout: "office-hours".into(),
+            }
+            .into_response_as(shape);
+
+            // Assert
+            assert_eq!(response.status(), StatusCode::PAYLOAD_TOO_LARGE);
+            assert_eq!(response.headers()["x-should-retry"], "false");
+            let body = body_json(response).await;
+            assert_eq!(body["error"]["type"], error_type, "{shape:?}");
+            assert_eq!(
+                body["error"]["garmr"]["reason"],
+                "callout_request_too_large"
+            );
+            assert_eq!(body["error"]["garmr"]["callout"], "office-hours");
+        }
+    }
+
+    #[tokio::test]
+    async fn errors_from_no_callout_carry_no_callout_fields() {
+        for error in every_error() {
+            if error.reason().as_str().starts_with("callout_") {
+                continue;
+            }
+            // Act
+            let body = body_json(error.into_response()).await;
+
+            // Assert
+            assert!(body["error"]["garmr"].get("callout").is_none());
+            assert!(body["error"]["garmr"].get("callout_reason").is_none());
+        }
     }
 
     #[cfg(feature = "mcp")]

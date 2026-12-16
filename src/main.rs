@@ -123,9 +123,6 @@ async fn run() -> anyhow::Result<()> {
         .context("the request kernel's modules don't fit together")?;
     let config = Config::load(location.file.as_deref()).context("failed to load configuration")?;
     warn_deprecated(&config.deprecations);
-    if !config.extensions.is_empty() {
-        anyhow::bail!(garmr::config::extensions::NOT_CALLED_YET);
-    }
     match &location.file {
         Some(file) => tracing::info!(file = %file.display(), "config file loaded"),
         None => tracing::info!(
@@ -378,6 +375,7 @@ async fn run_durable(
         Some(metrics) => state.with_metrics(metrics),
         None => state,
     };
+    let state = with_callouts(state, config)?;
     let readiness = Readiness::starting();
     let (gateway_app, admin_app, metrics_app) = place(
         config,
@@ -418,6 +416,23 @@ async fn run_durable(
     };
     tokio::join!(writer.finish(left), decisions_finished);
     served
+}
+
+/// The `policy` callouts (5c), each with its client, called by every
+/// proxied and estimated request; their metrics series registered on the
+/// instance the gateway counts into, so each is written from the first
+/// scrape. A client that can't be built (a TLS file it names) stops
+/// startup, naming the field, never the path.
+fn with_callouts(state: AppState, config: &Config) -> anyhow::Result<AppState> {
+    let callouts = garmr::callout::policy::PolicyCallouts::from_config(&config.extensions)
+        .context("a callout's client could not be built")?;
+    state.metrics.register_callouts(
+        config
+            .extensions
+            .iter()
+            .map(|entry| (entry.name.as_str(), entry.slot.as_str())),
+    );
+    Ok(state.with_callouts(callouts))
 }
 
 /// Ephemeral mode: keys, budgets and spend in memory, lost on restart.
@@ -514,6 +529,7 @@ async fn run_ephemeral(
         Some(metrics) => state.with_metrics(metrics),
         None => state,
     };
+    let state = with_callouts(state, config)?;
     let readiness = Readiness::starting();
     let (gateway_app, _, metrics_app) = place(
         config,

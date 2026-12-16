@@ -28,6 +28,7 @@ use super::kernel::{Endpoint, Kernel};
 use crate::{
     AppState,
     budget::{AdmitError, BudgetView, Preview, headers::Cost},
+    error::GatewayError,
     identity::Identity,
     metrics::EstimateOutcome,
     my_budget::Left,
@@ -73,6 +74,10 @@ pub(super) enum Answer {
     Unpriced(AdmitError),
     /// Refused by a rate limit (without counting anything).
     RateLimited(RateLimitExceeded),
+    /// Denied by a `policy` callout before the gate (5c decision 4): the
+    /// refusal the request would get, with the entry's name and the
+    /// callout's code, and no estimate, as nothing reached the gate.
+    Callout(GatewayError),
 }
 
 /// The answer's body: money as decimal-dollar strings, like the budget read.
@@ -122,16 +127,29 @@ struct Refusal {
     resets_at: Option<OffsetDateTime>,
     #[serde(skip_serializing_if = "Option::is_none")]
     retry_after_secs: Option<u64>,
+    /// The `policy` entry that denied it, and the callout's code, as the
+    /// request's error body's `garmr` object would carry them (5c).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    callout: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    callout_reason: Option<String>,
 }
 
 impl Refusal {
     fn of(error: AdmitError, started_at: UtcDateTime) -> Self {
-        let error = error.into_gateway_error(started_at);
+        Self::of_gateway(&error.into_gateway_error(started_at))
+    }
+
+    fn of_gateway(error: &GatewayError) -> Self {
+        let garmr = error.garmr_object();
+        let text = |key: &str| garmr.get(key).and_then(|v| v.as_str()).map(str::to_owned);
         Self {
             reason: error.reason().as_str(),
             message: error.to_string(),
             resets_at: error.resets_at().map(OffsetDateTime::from),
             retry_after_secs: None,
+            callout: text("callout"),
+            callout_reason: text("callout_reason"),
         }
     }
 
@@ -142,6 +160,8 @@ impl Refusal {
             message: error.to_string(),
             resets_at: None,
             retry_after_secs: Some(exceeded.retry_after_secs),
+            callout: None,
+            callout_reason: None,
         }
     }
 }
@@ -194,6 +214,16 @@ pub(super) fn render(
             over_limit: false,
             left: Left::new(&BudgetView::default()),
             refusal: Some(Refusal::rate_limited(*exceeded)),
+        },
+        Answer::Callout(error) => Estimated {
+            admitted: false,
+            provider,
+            model,
+            estimate: None,
+            hold: None,
+            over_limit: false,
+            left: Left::new(&BudgetView::default()),
+            refusal: Some(Refusal::of_gateway(error)),
         },
     };
     let outcome = if body.admitted {

@@ -233,6 +233,13 @@ impl BudgetGate for TimedGate {
         self.inner.preview(request, database_reads)
     }
 
+    fn price(
+        &self,
+        request: &garmr::budget::AdmitRequest<'_>,
+    ) -> Result<Option<garmr::money::Micros>, AdmitError> {
+        self.inner.price(request)
+    }
+
     fn remaining_in_memory(
         &self,
         identity: &Identity,

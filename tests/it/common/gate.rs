@@ -210,6 +210,13 @@ impl BudgetGate for FakeGate {
         Box::pin(async move { self.decide(&request, false).map(Preview::admitted) })
     }
 
+    /// As `preview`'s ticket: a test double, so a refusing fake refuses here
+    /// too (the real gates judge no budget; `store::memory`'s tests).
+    fn price(&self, request: &AdmitRequest<'_>) -> Result<Option<Micros>, AdmitError> {
+        self.decide(request, false)
+            .map(|admission| admission.priced_estimate())
+    }
+
     fn remaining<'a>(
         &'a self,
         _identity: &'a Identity,
