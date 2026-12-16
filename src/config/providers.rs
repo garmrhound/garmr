@@ -409,7 +409,7 @@ fn check_catalog(
 /// `name` must look like an environment variable, so a key-shaped value is
 /// refused before any error names it. It must not be a `_FILE` form, nor one
 /// of Garmr's own secrets except `allowed`.
-pub(super) fn check_env_var_name(
+pub(crate) fn check_env_var_name(
     entry: &str,
     field: &str,
     name: &str,

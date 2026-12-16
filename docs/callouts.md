@@ -1,6 +1,6 @@
 # Callouts: `garmr-callout/v1`
 
-> **Not called yet.** This page is the contract for milestone 5c. The schema and the fixtures are published now so callout authors and Garmr's own code are held to the same thing. Until 5c's later tasks wire the `policy` slot into requests, Garmr calls nothing: the config reads and validates `[[extensions]]` tables with every load-time refusal, and `garmr check` also reads each callout's TLS files, lists the callouts and, if they are valid, passes (exit 0) with a warning that `serve` will not start with them, while `garmr serve` refuses to start while any is configured, rather than run without the checks they ask for.
+> **Live in the `policy` slot.** `[[extensions]]` entries in the `policy` slot run on every `/v1/messages`, `/v1/chat/completions` and `/garmr/v1/estimate/*` request, after prepare and before the budget gate. Other slots (`guardrail`, `sink`, `router`) remain refused at config load until milestones 10, 9 and 12.
 
 A callout lets you add a check to Garmr without forking it. You run a small HTTP service in any language. Garmr calls it once per request, before it holds any budget and before it sends anything upstream, and your service answers allow or deny. The decision is recorded in [ADR 0005](adr/0005-extensions-config.md).
 
@@ -109,6 +109,25 @@ The secret comes from the named environment variable, or the file its `*_FILE` v
 With `tls_client_cert_file` and `tls_client_key_file`, Garmr presents a client certificate; `tls_ca_file` pins your server's CA. A callout beyond loopback with neither signing nor a client certificate is refused at load unless its entry sets `allow_unauthenticated = true`, and `garmr check` warns while it does.
 
 Signing proves to you that Garmr sent the call; it does nothing for your answer on the way back. Only TLS protects the answer, so a `policy` callout beyond loopback must use `https://`: `allow_cleartext` is refused for it, because a forged `{"decision": "allow"}` would admit what you denied.
+
+## Testing your service
+
+Run `garmr callout test <url>` against your service before wiring it into a config file (pass `--secret-env VAR` when your service verifies `garmr-signature`; `VAR_FILE` is honoured too):
+
+```bash
+garmr callout test http://127.0.0.1:8080/v1/check --secret-env CALLOUT_SIGNING_SECRET
+```
+
+It sends the published `garmr-callout/v1` fixture cases (`metadata`, `identity`, `content`, `estimate`, `unpriced`, `unknown_field`), checks every answer against the answer schema (HTTP 200, at most 16 KiB, valid `allow` or `deny` with no unknown or duplicate keys), tests an `oversized_body` (> 1 MiB), and with `--secret-env` also sends `bad_signature` and `stale_signature` (600 s old) cases that your service must refuse with a 4xx status. It prints one `PASS` or `FAIL` line per case, exits `1` on any failure, never prints the secret, never follows redirects, and makes no other network calls.
+
+## Worked examples
+
+Two runnable templates implement an office-hours `policy` callout with constant-time `garmr-signature` verification (300 s replay window), a 1 MiB body limit, typed `garmr-callout/v1` parsing that ignores unknown fields, and pinned dependencies:
+
+- **Python (FastAPI):** [`examples/callouts/fastapi/`](../examples/callouts/fastapi/)
+- **Node.js (Hono):** [`examples/callouts/hono/`](../examples/callouts/hono/)
+
+`scripts/callout-templates.sh` starts both templates on loopback ports with fresh signing secrets and runs `garmr callout test` against each.
 
 ## Not in `v1`
 
