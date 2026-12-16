@@ -45,19 +45,19 @@ fn budget_targets_must_match_their_scope() {
     let cases = [
         (
             budget("scope = \"team\"\n"),
-            "a team budget needs a team and no member",
+            "a team budget needs a team and no member or key",
         ),
         (
             budget("scope = \"team_default_member\"\nteam = \"payments\"\nmember = \"a\"\n"),
-            "a team_default_member budget needs a team and no member",
+            "a team_default_member budget needs a team and no member or key",
         ),
         (
             budget("scope = \"member\"\nteam = \"payments\"\n"),
-            "a member budget needs a team and a member",
+            "a member budget needs a team and a member, and no key",
         ),
         (
             budget("scope = \"org\"\nmember = \"a\"\n"),
-            "an org budget takes no team or member",
+            "an org budget takes no team, member or key",
         ),
         (
             format!(
@@ -69,11 +69,11 @@ fn budget_targets_must_match_their_scope() {
         // The old spellings are refused in the new words.
         (
             budget("scope = \"team_default_developer\"\nteam = \"payments\"\ndeveloper = \"a\"\n"),
-            "a team_default_member budget needs a team and no member",
+            "a team_default_member budget needs a team and no member or key",
         ),
         (
             budget("scope = \"developer\"\nteam = \"payments\"\n"),
-            "a member budget needs a team and a member",
+            "a member budget needs a team and a member, and no key",
         ),
         (
             budget("scope = \"team\"\nteam = \"search\"\n"),
@@ -679,7 +679,7 @@ fn a_misspelled_name_is_offered_only_current_spellings() {
         ),
         (
             format!("{ORG}[[budgets]]\norg = \"acme\"\nscope = \"memberr\"\n"),
-            "expected one of `org`, `team`, `team_default_member`, `member`",
+            "expected one of `org`, `team`, `team_default_member`, `member`, `key`",
         ),
         (
             format!("{ORG}[[policies]]\norg = \"acme\"\non_unpriced_model = \"nope\"\n"),

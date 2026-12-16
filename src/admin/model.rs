@@ -35,7 +35,7 @@ macro_rules! key_columns {
 }
 macro_rules! budget_columns {
     () => {
-        "id, org_id, scope, team_id, membership_id, period, limit_micros, limit_tokens, \
+        "id, org_id, scope, team_id, membership_id, key_id, period, limit_micros, limit_tokens, \
          enabled, effective_from, created_at, created_by"
     };
 }
@@ -156,10 +156,11 @@ pub struct Key {
 pub struct Budget {
     pub id: Uuid,
     pub org_id: Uuid,
-    /// `org`, `team`, `team_default_developer` or `developer`.
+    /// `org`, `team`, `team_default_developer`, `developer` or `key`.
     pub scope: String,
     pub team_id: Option<Uuid>,
     pub membership_id: Option<Uuid>,
+    pub key_id: Option<Uuid>,
     /// `daily`, `weekly` or `monthly`.
     pub period: String,
     pub limit_micros: Option<i64>,

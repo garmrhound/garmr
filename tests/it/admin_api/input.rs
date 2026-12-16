@@ -140,7 +140,7 @@ async fn a_budget_target_must_match_its_scope(pool: PgPool) {
     assert_eq!(
         reply.message(),
         "scope org takes no ids; team and team_default_member take team_id; \
-         member takes membership_id"
+         member takes membership_id; key takes key_id"
     );
 }
 
@@ -172,7 +172,7 @@ async fn member_scopes_must_be_aimed_at_a_membership_or_a_team(pool: PgPool) {
         assert_eq!(
             reply.message(),
             "scope org takes no ids; team and team_default_member take team_id; \
-             member takes membership_id",
+             member takes membership_id; key takes key_id",
             "{body}"
         );
     }

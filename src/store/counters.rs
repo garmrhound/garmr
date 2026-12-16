@@ -1,6 +1,6 @@
-//! The nine spend counters one request counts against (org, team and
-//! membership × day, week, month), and the one way to lock them: create
-//! any missing, then lock all nine in primary-key order. Admission and
+//! The twelve spend counters one request counts against (org, team,
+//! membership and key × day, week, month), and the one way to lock them:
+//! create any missing, then lock all twelve in primary-key order. Admission and
 //! settlement both lock this way, so they can't deadlock each other.
 
 use std::collections::HashMap;
@@ -15,8 +15,8 @@ use crate::{
     period::{Period, PeriodStarts},
 };
 
-/// Counters per request: org, team and membership × three periods.
-pub(super) const COUNTERS: usize = 9;
+/// Counters per request: org, team, membership and key × three periods.
+pub(super) const COUNTERS: usize = 12;
 
 /// A token count as stored (limits and counts are at most 10^15).
 pub(super) fn stored(tokens: u64) -> i64 {
@@ -44,7 +44,7 @@ impl Spent {
     }
 }
 
-/// The nine counters one request counts against, as parallel arrays for
+/// The twelve counters one request counts against, as parallel arrays for
 /// `unnest`.
 pub(super) struct Counters {
     kinds: Vec<&'static str>,
@@ -55,6 +55,7 @@ pub(super) struct Counters {
     org: Uuid,
     team: Uuid,
     membership: Uuid,
+    key: Uuid,
 }
 
 /// One counter: its subject, period and the period's first day. Subjects
@@ -203,6 +204,7 @@ impl Counters {
             ("org", identity.org_id),
             ("team", identity.team_id),
             ("membership", identity.membership_id),
+            ("key", identity.key_id),
         ];
         let all = subjects
             .into_iter()
@@ -230,6 +232,7 @@ impl Counters {
             org: identity.org_id,
             team: identity.team_id,
             membership: identity.membership_id,
+            key: identity.key_id,
         }
     }
 
@@ -239,6 +242,7 @@ impl Counters {
             BudgetScope::Org => self.org,
             BudgetScope::Team => self.team,
             BudgetScope::Developer => self.membership,
+            BudgetScope::Key => self.key,
         }
     }
 
@@ -277,7 +281,7 @@ impl Counters {
     }
 
     /// Creates any counter not yet written (in key order), then locks all
-    /// nine in key order and returns their spend.
+    /// twelve in key order and returns their spend.
     ///
     /// Insert first, then lock, as the settlement batch does: a session
     /// that waited on another's uncommitted insert while already holding
@@ -308,14 +312,14 @@ impl Counters {
         }
     }
 
-    /// Every live budget claim on the nine counters, summed per counter,
+    /// Every live budget claim on the twelve counters, summed per counter,
     /// after deleting the dead ones on them (their gateway's heartbeat is
     /// past its window: that room is free, and they must never count
     /// again; a dead row another session has locked, such as a resync
     /// voiding its gateway's claims, is skipped rather than waited for, so
     /// this never queues or deadlocks behind it while holding the counter
     /// locks, and the liveness filter leaves it out anyway). One statement
-    /// over the nine keys, inside the caller's
+    /// over the twelve keys, inside the caller's
     /// transaction and after [`Counters::lock`]: a claim is written only
     /// under its counter's lock, so a new statement here sees every claim
     /// committed while this transaction waited for the locks, and none can
@@ -389,7 +393,7 @@ impl Counters {
         Ok(claims)
     }
 
-    /// Adds `micros` and `tokens` (either may be negative) to all nine,
+    /// Adds `micros` and `tokens` (either may be negative) to all twelve,
     /// which the caller has locked (so this statement's own row order
     /// doesn't matter). Never below zero: a refund larger than what was
     /// counted (only a bug could cause one) stops at zero; the caller
@@ -418,7 +422,7 @@ impl Counters {
         Ok(())
     }
 
-    /// The nine counters' keys.
+    /// The twelve counters' keys.
     pub(super) fn entries(&self) -> &[CounterKey] {
         &self.entries
     }

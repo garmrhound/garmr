@@ -17,6 +17,8 @@ pub enum Scope {
     /// The budget every member of a team gets.
     TeamDefaultMember,
     Member,
+    /// One gateway key's own budget inside its member's (milestone 5b slice 2).
+    Key,
 }
 
 impl Scope {
@@ -28,6 +30,7 @@ impl Scope {
             Self::Team => "team",
             Self::TeamDefaultMember => "team_default_member",
             Self::Member => "member",
+            Self::Key => "key",
         }
     }
 
@@ -39,6 +42,7 @@ impl Scope {
             "team" => Some(Self::Team),
             "team_default_developer" => Some(Self::TeamDefaultMember),
             "developer" => Some(Self::Member),
+            "key" => Some(Self::Key),
             _ => None,
         }
     }
@@ -53,6 +57,7 @@ pub enum ScopeInput {
     Team,
     TeamDefaultMember,
     Member,
+    Key,
     /// Deprecated spelling of `TeamDefaultMember`.
     TeamDefaultDeveloper,
     /// Deprecated spelling of `Member`.
@@ -69,6 +74,7 @@ impl ScopeInput {
             Self::Team => Scope::Team,
             Self::TeamDefaultMember | Self::TeamDefaultDeveloper => Scope::TeamDefaultMember,
             Self::Member | Self::Developer => Scope::Member,
+            Self::Key => Scope::Key,
         };
         let old = self
             .spelling()
@@ -93,7 +99,7 @@ impl ScopeInput {
     #[must_use]
     pub fn spelling(self) -> Option<(Rename, bool)> {
         match self {
-            Self::Org | Self::Team => None,
+            Self::Org | Self::Team | Self::Key => None,
             Self::TeamDefaultMember => Some((SCOPE_TEAM_DEFAULT_MEMBER, false)),
             Self::TeamDefaultDeveloper => Some((SCOPE_TEAM_DEFAULT_MEMBER, true)),
             Self::Member => Some((SCOPE_MEMBER, false)),
@@ -230,7 +236,7 @@ mod tests {
         // Assert
         assert_eq!(
             message,
-            "unknown variant …, expected one of `org`, `team`, `team_default_member`, `member`"
+            "unknown variant …, expected one of `org`, `team`, `team_default_member`, `member`, `key`"
         );
     }
 

@@ -270,7 +270,7 @@ async fn strict_refuses_what_does_not_fit_naming_each_layer(pool: PgPool) {
 }
 
 #[sqlx::test]
-async fn strict_holds_the_estimate_on_all_nine_counters_and_writes_a_reserve(pool: PgPool) {
+async fn strict_holds_the_estimate_on_all_twelve_counters_and_writes_a_reserve(pool: PgPool) {
     // Arrange
     let mut conn = conn(&pool).await;
     let t = tenant(&mut conn, "acme", ALICE_KEY).await;
@@ -299,7 +299,7 @@ async fn strict_holds_the_estimate_on_all_nine_counters_and_writes_a_reserve(poo
             .fetch_all(&pool)
             .await
             .expect("counters");
-    assert_eq!(counters.len(), 9);
+    assert_eq!(counters.len(), 12);
     assert!(
         counters.iter().all(|&spent| spent == (cost, tokens)),
         "{counters:?}"
@@ -538,7 +538,7 @@ async fn the_default_strategy_is_strict_and_counts_without_a_budget(pool: PgPool
     // Assert
     assert_eq!(admission.enforcement, Enforcement::Strict);
     let counters = count(&pool, "SELECT count(*) FROM spend_counters").await;
-    assert_eq!(counters, 9, "kept current for a budget added later");
+    assert_eq!(counters, 12, "kept current for a budget added later");
 }
 
 #[sqlx::test]

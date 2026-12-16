@@ -285,11 +285,11 @@ pub async fn org_exists(conn: &mut PgConnection, org_id: Uuid) -> Result<(), Adm
     require_org(conn, org_id).await
 }
 
-/// What one subject (the org, a team or a membership) has spent in each
+/// What one subject (the org, a team, a membership or a key) has spent in each
 /// current period.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct SubjectSpend {
-    /// `org`, `team` or `membership`, as in `spend_counters`.
+    /// `org`, `team`, `membership` or `key`, as in `spend_counters`.
     pub subject_kind: String,
     pub subject_id: Uuid,
     /// Daily, weekly and monthly, in that order; zero where nothing is
@@ -308,8 +308,8 @@ pub struct PeriodSpend {
     pub spent_tokens: i64,
 }
 
-/// One page of the org, its teams and its memberships (by id; ids are
-/// unique across the three), each joined to its counter for each of the
+/// One page of the org, its teams, its memberships and their keys (by id;
+/// ids are unique across the four), each joined to its counter for each of the
 /// three current periods (`$4`, `$5`), so every key column of
 /// `spend_counters` is bound. The cursor is applied inside each branch so
 /// it narrows the index scans.
@@ -325,6 +325,11 @@ const SPEND: &str = "
         (SELECT 'membership', id FROM memberships
          WHERE org_id = $1 AND id > COALESCE($2::uuid, '00000000-0000-0000-0000-000000000000')
          ORDER BY id LIMIT $3)
+        UNION ALL
+        (SELECT 'key', k.id FROM keys k
+         JOIN memberships m ON m.id = k.membership_id
+         WHERE m.org_id = $1 AND k.id > COALESCE($2::uuid, '00000000-0000-0000-0000-000000000000')
+         ORDER BY k.id LIMIT $3)
         ORDER BY id LIMIT $3
     )
     SELECT s.kind, s.id, p.period, p.period_start,
@@ -338,8 +343,8 @@ const SPEND: &str = "
 
 type SpendRow = (String, Uuid, String, Date, i64, i64);
 
-/// Current spend for an org, its teams and its memberships: one page of
-/// subjects in id order, each with its daily, weekly and monthly counters
+/// Current spend for an org, its teams, its memberships and their keys: one
+/// page of subjects in id order, each with its daily, weekly and monthly counters
 /// for the periods containing `starts`. Read in one repeatable-read
 /// snapshot, so the figures are consistent with each other.
 ///

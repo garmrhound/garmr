@@ -120,7 +120,7 @@ The budget ticket (`Admission`) rides in the same guard, so every record of an a
 
 ## Settlement
 
-Each record reaches the ledger as one completed event through the outbox (`record::outbox`), after metrics and the usage log line. `store::LedgerSink`, the outbox's money consumer, works out its settlement (`budget::settle::budget_spend`), and queues it without blocking; a writer task applies it in one transaction: a `settle` ledger entry (a loose ticket also gets its zero `reserve`), then the nine counters, locked in the same order admission locks them, move by `final − held` (strict) or `final` (loose).
+Each record reaches the ledger as one completed event through the outbox (`record::outbox`), after metrics and the usage log line. `store::LedgerSink`, the outbox's money consumer, works out its settlement (`budget::settle::budget_spend`), and queues it without blocking; a writer task applies it in one transaction: a `settle` ledger entry (a loose ticket also gets its zero `reserve`), then the twelve counters (org, team, membership and key, each daily, weekly and monthly), locked in the same order admission locks them, move by `final − held` (strict) or `final` (loose).
 
 When several settlements are waiting, the writer takes them all (up to 100, never waiting for more) and writes them in one transaction (`store::batch`): one multi-row insert of the entries, then each counter moved once by the sum of its settlements' moves. The result is the same as writing them one by one. If the batch fails, they are written one by one, so one bad settlement can't hold back the rest; if Postgres is down, the whole batch goes to the outage buffer.
 
@@ -180,7 +180,7 @@ While Postgres is down, settlements go to the outage buffer instead, flagged `du
 
 ## Which budgets apply
 
-Admission checks a request against every budget in force for it, per period: the org's, its team's, and its member's (`budget::rules::OrgRules::limits`). The member's is worked out one measure at a time. A measure, dollars or tokens, that the member's own budget sets wins, and a measure it leaves unset comes from the team's default for members (`team_default_member`) for that period. A member with an own token budget and no own dollar limit is therefore still held to the team default's dollar limit. A missing or disabled own budget leaves both measures to the default. The member's own budget and the team default both count against the same counter, the membership's for that period, so combining their measures counts no spend twice.
+Admission checks a request against every budget in force for it, per period: the org's, its team's, its member's, and its key's (`budget::rules::OrgRules::limits`); a key's budget sits inside its member's and is checked first, so it refuses before the member's does. The member's is worked out one measure at a time. A measure, dollars or tokens, that the member's own budget sets wins, and a measure it leaves unset comes from the team's default for members (`team_default_member`) for that period. A member with an own token budget and no own dollar limit is therefore still held to the team default's dollar limit. A missing or disabled own budget leaves both measures to the default. The member's own budget and the team default both count against the same counter, the membership's for that period, so combining their measures counts no spend twice.
 
 ## Remaining budget in headers
 
@@ -191,7 +191,7 @@ The `x-garmr-budget-*` headers on a response (see [clients](clients.md#seeing-wh
 - **Budget claims are never subtracted.** With `database.two_zone_strict`, gateways claim shares of a hard-cap budget's headroom (see [admission from memory](adr/0007-admission-from-memory.md)). A claim is room a gateway may spend, not spend, so the headers show the budget less what is counted and held, in both zones. A request through Postgres (near the cap) is judged against counted spend plus every live claim, so near a cap it can be refused while the headers still show money left, as with the organisation's cap. A request admitted from memory (far from the cap) takes its figure from the gateway's copy of the counters, reread every resync interval, plus every hold this gateway has admitted from memory and not yet settled, this request's included. That copy can miss what other gateways admitted since this gateway's last good resync (the far zone admits while that resync began under three intervals ago), and it never sees their requests admitted from memory and not yet settled, so under two-zone strict a far-zone figure can be high by that much: at most three intervals of the other gateways' spend plus the sum of their claims.
 - **Settlement comes later.** The next response shows the spend as settled by then, which may differ. A response is never updated afterwards, so a long stream shows the figure it started with.
 
-The headers are computed from team and member budgets only. The organisation's budget is never in them, so a header can show money left while the org cap still refuses (see [clients](clients.md#seeing-what-is-left)).
+The headers are computed from team, member and key budgets only. The organisation's budget is never in them, so a header can show money left while the org cap still refuses (see [clients](clients.md#seeing-what-is-left)).
 
 ## Cost in headers
 

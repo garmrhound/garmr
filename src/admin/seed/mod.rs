@@ -360,6 +360,11 @@ impl Seed {
                 TargetRef::Developer { team, developer } => {
                     BudgetTarget::Developer(created.membership(entry, org, team, developer)?)
                 }
+                TargetRef::Key {
+                    team,
+                    developer,
+                    label,
+                } => BudgetTarget::Key(created.key(entry, org, team, developer, label)?),
             };
             let new = NewBudget {
                 org_id: created.org(entry, org)?,

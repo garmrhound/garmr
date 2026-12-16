@@ -118,7 +118,15 @@ pub(super) enum TargetRef {
     Org,
     Team(String),
     TeamDefaultDeveloper(String),
-    Developer { team: String, developer: String },
+    Developer {
+        team: String,
+        developer: String,
+    },
+    Key {
+        team: String,
+        developer: String,
+        label: String,
+    },
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -648,11 +656,12 @@ fn budget_target(
     scope: Scope,
     team: Option<String>,
     member: Option<String>,
+    key: Option<String>,
 ) -> Result<TargetRef, SeedError> {
-    match (scope, team, member) {
-        (Scope::Org, None, None) => Ok(TargetRef::Org),
-        (Scope::Org, _, _) => Err(invalid(entry, "an org budget takes no team or member")),
-        (Scope::Team | Scope::TeamDefaultMember, Some(team), None) => {
+    match (scope, team, member, key) {
+        (Scope::Org, None, None, None) => Ok(TargetRef::Org),
+        (Scope::Org, _, _, _) => Err(invalid(entry, "an org budget takes no team, member or key")),
+        (Scope::Team | Scope::TeamDefaultMember, Some(team), None, None) => {
             known.team(entry, org, &team)?;
             Ok(if scope == Scope::Team {
                 TargetRef::Team(team)
@@ -660,15 +669,33 @@ fn budget_target(
                 TargetRef::TeamDefaultDeveloper(team)
             })
         }
-        (Scope::Team | Scope::TeamDefaultMember, _, _) => Err(invalid(
+        (Scope::Team | Scope::TeamDefaultMember, _, _, _) => Err(invalid(
             entry,
-            format!("a {} budget needs a team and no member", scope.label()),
+            format!(
+                "a {} budget needs a team and no member or key",
+                scope.label()
+            ),
         )),
-        (Scope::Member, Some(team), Some(developer)) => {
+        (Scope::Member, Some(team), Some(developer), None) => {
             known.membership(entry, org, &team, &developer)?;
             Ok(TargetRef::Developer { team, developer })
         }
-        (Scope::Member, _, _) => Err(invalid(entry, "a member budget needs a team and a member")),
+        (Scope::Member, _, _, _) => Err(invalid(
+            entry,
+            "a member budget needs a team and a member, and no key",
+        )),
+        (Scope::Key, Some(team), Some(developer), Some(label)) => {
+            known.key(entry, org, &team, &developer, &label)?;
+            Ok(TargetRef::Key {
+                team,
+                developer,
+                label,
+            })
+        }
+        (Scope::Key, _, _, _) => Err(invalid(
+            entry,
+            "a key budget needs a team, a member and a key",
+        )),
     }
 }
 
@@ -684,6 +711,7 @@ pub(super) fn validate_budget(
         team,
         member,
         developer,
+        key,
         period,
         limit_usd,
         limit_tokens,
@@ -705,7 +733,7 @@ pub(super) fn validate_budget(
         period,
     );
     known.org(&entry, &org)?;
-    let target = budget_target(known, &entry, &org, scope, team, member)?;
+    let target = budget_target(known, &entry, &org, scope, team, member, key)?;
     let micros = limit_usd
         .as_deref()
         .map(Micros::parse_usd)

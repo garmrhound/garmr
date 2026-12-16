@@ -21,7 +21,7 @@ pub(super) struct SpendCounters {
 }
 
 impl SpendCounters {
-    /// The nine counters' spend; a counter never seen has spent nothing.
+    /// The twelve counters' spend; a counter never seen has spent nothing.
     pub(super) fn spent(&self, counters: &Counters) -> SpentBy {
         counters
             .entries()
@@ -37,7 +37,7 @@ impl SpendCounters {
             .collect()
     }
 
-    /// Moves all nine by `micros` and `tokens`, never below zero, as the
+    /// Moves all twelve by `micros` and `tokens`, never below zero, as the
     /// database does.
     pub(super) fn add(&mut self, counters: &Counters, micros: i64, tokens: i64) {
         for key in counters.entries() {

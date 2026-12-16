@@ -98,6 +98,7 @@ pub(super) struct RawBudget {
     pub(super) member: Option<String>,
     /// Deprecated spelling of `member`.
     pub(super) developer: Option<String>,
+    pub(super) key: Option<String>,
     pub(super) period: Period,
     pub(super) limit_usd: Option<String>,
     pub(super) limit_tokens: Option<u64>,

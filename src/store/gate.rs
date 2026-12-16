@@ -3,13 +3,13 @@
 //! The limits and policies come from the in-memory control snapshot; only
 //! the spend counters are read from (and, in strict mode, written to) the
 //! database, once per request:
-//! - **strict**: one transaction locks the request's nine counters (three
+//! - **strict**: one transaction locks the request's twelve counters (four
 //!   subjects × three periods) in primary-key order, refuses if the estimate
-//!   doesn't fit a limit, adds it to all nine, and writes the `reserve`
+//!   doesn't fit a limit, adds it to all twelve, and writes the `reserve`
 //!   ledger entry;
 //! - **loose**: refused only if a budget is already used up, judged by the
 //!   in-memory counters while the spend resync is fresh ([`super::resync`]),
-//!   else by one read of the nine counters. Nothing is written until the
+//!   else by one read of the twelve counters. Nothing is written until the
 //!   response settles.
 //!
 //! **Policies.** The org cap is checked under the org's own policies; the
@@ -730,7 +730,7 @@ impl PgBudgetGate {
         Ok(preview)
     }
 
-    /// One unlocked read of the nine counters, under the gate's timeouts.
+    /// One unlocked read of the twelve counters, under the gate's timeouts.
     async fn read_spent(&self, check: &Check) -> Result<SpentBy, Failure> {
         let mut conn = self.connection().await?;
         let read = check.counters.spent(&mut conn, false);
@@ -1160,7 +1160,7 @@ struct Reserve<'a> {
     flags: &'a [&'a str],
 }
 
-/// Adds the hold to the nine counters (which the caller has locked) and
+/// Adds the hold to the twelve counters (which the caller has locked) and
 /// writes the `reserve` entry, in one statement. Returns the transaction's
 /// ID (as text) if the entry was written; `None` on a replay, and the
 /// caller must roll the update back.

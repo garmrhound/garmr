@@ -427,6 +427,8 @@ pub enum BudgetScope {
     /// The member's own budget in the team, or the team's default one.
     /// Shown to callers as `member`; the variant keeps the schema's name.
     Developer,
+    /// One gateway key's own budget inside its member's (milestone 5b slice 2).
+    Key,
 }
 
 impl BudgetScope {
@@ -437,6 +439,7 @@ impl BudgetScope {
             Self::Org => "org",
             Self::Team => "team",
             Self::Developer => "member",
+            Self::Key => "key",
         }
     }
 }
@@ -505,12 +508,15 @@ pub fn exhausted_message(scope: BudgetScope, period: Period) -> &'static str {
         (Period::Daily, BudgetScope::Org) => "daily budget exhausted for this organization",
         (Period::Daily, BudgetScope::Team) => "daily budget exhausted for this team",
         (Period::Daily, BudgetScope::Developer) => "daily budget exhausted for this member",
+        (Period::Daily, BudgetScope::Key) => "daily budget exhausted for this key",
         (Period::Weekly, BudgetScope::Org) => "weekly budget exhausted for this organization",
         (Period::Weekly, BudgetScope::Team) => "weekly budget exhausted for this team",
         (Period::Weekly, BudgetScope::Developer) => "weekly budget exhausted for this member",
+        (Period::Weekly, BudgetScope::Key) => "weekly budget exhausted for this key",
         (Period::Monthly, BudgetScope::Org) => "monthly budget exhausted for this organization",
         (Period::Monthly, BudgetScope::Team) => "monthly budget exhausted for this team",
         (Period::Monthly, BudgetScope::Developer) => "monthly budget exhausted for this member",
+        (Period::Monthly, BudgetScope::Key) => "monthly budget exhausted for this key",
     }
 }
 

@@ -12,7 +12,7 @@
 //!   admitted from memory in the far zone, with the amount it held there,
 //!   flagged `far_zone` (Postgres held nothing for it);
 //! - the `settle` entry is inserted; a replay inserts nothing and stops;
-//! - the nine counters are locked in key order (as admission locks them)
+//! - the twelve counters are locked in key order (as admission locks them)
 //!   and moved by the difference: `final − held` for strict (negative when
 //!   the request cost less than its estimate), `final` for loose and for
 //!   the far zone. Once it commits, a far-zone hold leaves memory

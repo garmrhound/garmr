@@ -301,7 +301,7 @@ async fn a_scope_in_either_spelling_is_aimed_by_the_same_rule(pool: PgPool) {
     let tenant = tenant(&app).await;
     let path = format!("{V1}/orgs/{}/budgets", tenant.org);
     let message = "scope org takes no ids; team and team_default_member take team_id; \
-                   member takes membership_id";
+                   member takes membership_id; key takes key_id";
 
     for (scope, aimed_at, notice) in [
         ("member", json!({"team_id": tenant.team}), None),
