@@ -322,6 +322,8 @@ pub struct Providers {
     /// `[aliases]`: each name's targets, in order, as (index in `others`,
     /// model).
     aliases: BTreeMap<String, Vec<(usize, String)>>,
+    /// Whether any configured provider has a `tokens_per_minute` ceiling.
+    has_rate_limits: bool,
 }
 
 impl Providers {
@@ -337,7 +339,14 @@ impl Providers {
             ollama: HashMap::new(),
             forward: None,
             aliases: BTreeMap::new(),
+            has_rate_limits: false,
         })
+    }
+
+    /// Whether any configured provider has a `tokens_per_minute` ceiling.
+    #[must_use]
+    pub fn has_rate_limits(&self) -> bool {
+        self.has_rate_limits
     }
 
     /// Every provider's base prices, for the price books.
@@ -377,6 +386,10 @@ impl Providers {
         let openai_chat = openai_chat_routes(&others)?;
         let ollama = ollama_routes(&others)?;
         let forward = forward_route(&others)?;
+        let has_rate_limits = anthropic
+            .as_ref()
+            .is_some_and(|p| p.tokens_per_minute().is_some())
+            || others.iter().any(|p| p.tokens_per_minute().is_some());
         Ok(Self {
             anthropic,
             others,
@@ -384,6 +397,7 @@ impl Providers {
             ollama,
             forward,
             aliases: BTreeMap::new(),
+            has_rate_limits,
         })
     }
 

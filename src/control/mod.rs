@@ -14,7 +14,10 @@ pub use grants::{GrantPrincipal, McpGrants};
 
 use std::{
     collections::HashMap,
-    sync::{Arc, OnceLock, PoisonError, RwLock},
+    sync::{
+        Arc, OnceLock, PoisonError, RwLock,
+        atomic::{AtomicBool, Ordering},
+    },
     time::{Duration, Instant},
 };
 
@@ -49,6 +52,8 @@ pub struct ControlSnapshot {
     keys: HashMap<[u8; 32], KeyRecord>,
     /// Budgets, policies and prices, for orgs that have any.
     rules: HashMap<Uuid, Arc<OrgRules>>,
+    /// Whether any org in `rules` has at least one rate-limit version.
+    has_rate_limits: bool,
     /// Active MCP allowlist grants, indexed by principal.
     #[cfg(feature = "mcp")]
     mcp_grants: Arc<McpGrants>,
@@ -75,6 +80,7 @@ impl ControlSnapshot {
         Self {
             keys,
             rules: HashMap::new(),
+            has_rate_limits: false,
             #[cfg(feature = "mcp")]
             mcp_grants: Arc::new(McpGrants::default()),
             loaded_at: Instant::now(),
@@ -90,7 +96,18 @@ impl ControlSnapshot {
     /// The same snapshot, with each org's budgets, policies and prices.
     #[must_use]
     pub fn with_rules(self, rules: HashMap<Uuid, Arc<OrgRules>>) -> Self {
-        Self { rules, ..self }
+        let has_rate_limits = rules.values().any(|org| org.has_rate_limits());
+        Self {
+            rules,
+            has_rate_limits,
+            ..self
+        }
+    }
+
+    /// Whether any org in this snapshot has rate limits configured.
+    #[must_use]
+    pub fn has_rate_limits(&self) -> bool {
+        self.has_rate_limits
     }
 
     /// An org's rules; `None` if it has no budgets, policies or overrides.
@@ -168,6 +185,9 @@ impl AlreadySet {
 #[derive(Debug)]
 pub struct ControlCache {
     current: RwLock<Arc<ControlSnapshot>>,
+    /// Cached copy of `current.has_rate_limits()` so the unconfigured request
+    /// path skips taking the read lock or cloning the snapshot.
+    has_rate_limits: AtomicBool,
     /// Where the refresher counts its failures, once `main` attaches it.
     metrics: OnceLock<Arc<Metrics>>,
     /// Called after each [`ControlCache::replace`], once set.
@@ -186,11 +206,19 @@ impl std::fmt::Debug for ReloadHook {
 impl ControlCache {
     #[must_use]
     pub fn new(snapshot: ControlSnapshot) -> Self {
+        let has_rate_limits = AtomicBool::new(snapshot.has_rate_limits());
         Self {
             current: RwLock::new(Arc::new(snapshot)),
+            has_rate_limits,
             metrics: OnceLock::new(),
             on_replace: OnceLock::new(),
         }
+    }
+
+    /// Whether any org in the current snapshot has rate limits configured.
+    #[must_use]
+    pub fn has_rate_limits(&self) -> bool {
+        self.has_rate_limits.load(Ordering::Acquire)
     }
 
     /// Calls `hook` on every snapshot replaced from now on, just before the
@@ -235,6 +263,7 @@ impl ControlCache {
     /// Makes `snapshot` current. Requests already holding the old one finish
     /// with it.
     pub fn replace(&self, snapshot: ControlSnapshot) {
+        let has_rate_limits = snapshot.has_rate_limits();
         let snapshot = Arc::new(snapshot);
         // Before the swap too: a request planned on the new snapshot must
         // find no claim written under the old one.
@@ -243,6 +272,8 @@ impl ControlCache {
         }
         let old = {
             let mut current = self.current.write().unwrap_or_else(PoisonError::into_inner);
+            self.has_rate_limits
+                .store(has_rate_limits, Ordering::Release);
             std::mem::replace(&mut *current, snapshot)
         };
         if let Some(ReloadHook(hook)) = self.on_replace.get() {

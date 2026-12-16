@@ -49,7 +49,6 @@ use crate::{
     identity::Identity,
     metrics::{EstimateOutcome, Refusal},
     model_name,
-    pricing::Limits,
     provider::{
         Candidate, Provider, Routed, WireFormat,
         anthropic::headers::ANTHROPIC_BETA,
@@ -165,25 +164,34 @@ impl<'a> Kernel<'a> {
         let (alternates, later) = self.alternates(to, &facts);
         // The rewrites are only decided: a provider one can't be made for
         // refuses here, as the real request would be refused.
-        let (recorder, _rewrite, _later) = self
+        let (recorder, _rewrite, later) = self
             .prepare(recorder, &facts, to, &alternates, later, &body)
             .await?;
         // Rate limits run before callouts and budgets; on estimate they count nothing.
-        let rl_checks = self.rate_limit_checks(routed.provider);
-        let rl_tokens =
-            estimate_tokens_for_rate_limit(routed.provider, &facts, body.len(), self.started_at);
-        if let Err(exceeded) =
-            self.state
-                .rate_limiter
-                .preview(Instant::now(), &rl_checks, rl_tokens)
-        {
-            drop(recorder);
-            return Ok(estimate::render(
-                estimate::Answer::RateLimited(exceeded),
-                routed.provider.slug(),
-                facts.model_label(),
-                self.started_at,
-            ));
+        if self.any_rate_limits_configured() {
+            let rl_checks = self.rate_limit_checks(routed.provider);
+            if !rl_checks.is_empty() {
+                let rl_tokens = self.max_estimated_tokens(
+                    routed.provider,
+                    &facts,
+                    &later,
+                    &alternates,
+                    body.len(),
+                );
+                if let Err(exceeded) =
+                    self.state
+                        .rate_limiter
+                        .preview(Instant::now(), &rl_checks, rl_tokens)
+                {
+                    drop(recorder);
+                    return Ok(estimate::render(
+                        estimate::Answer::RateLimited(exceeded),
+                        routed.provider.slug(),
+                        facts.model_label(),
+                        self.started_at,
+                    ));
+                }
+            }
         }
         let request = AdmitRequest {
             request_id: &self.request_id,
@@ -251,7 +259,14 @@ impl<'a> Kernel<'a> {
             .prepare(recorder, &facts, to, &alternates, later, &body)
             .await?;
         // Order in the kernel: allowlists -> rate limits -> callouts -> budgets.
-        let recorder = self.check_rate_limit(recorder, routed.provider, &facts, body.len())?;
+        let recorder = self.check_rate_limit(
+            recorder,
+            routed.provider,
+            &facts,
+            &later,
+            &alternates,
+            body.len(),
+        )?;
         let exchange = self.exchange(routed.provider);
         let (recorder, view) = exchange
             .admit(recorder, facts, alternates, body.len(), routed.forwarded)
@@ -283,6 +298,18 @@ impl<'a> Kernel<'a> {
             .await)
     }
 
+    /// Whether either the control snapshot or any configured provider has rate
+    /// limits, checked lock-free so the unconfigured path does zero locks,
+    /// zero `Arc` clones, and zero heap allocations.
+    fn any_rate_limits_configured(&self) -> bool {
+        self.state.providers.has_rate_limits()
+            || self
+                .state
+                .rules_cache
+                .as_ref()
+                .is_some_and(|cache| cache.has_rate_limits())
+    }
+
     /// Collects the rate-limit checks in force for this request (key, member,
     /// team from the snapshot, plus the routed provider's TPM ceiling).
     fn rate_limit_checks(&self, provider: &Provider) -> Vec<RateLimitCheck> {
@@ -290,8 +317,13 @@ impl<'a> Kernel<'a> {
             .state
             .rules_cache
             .as_ref()
-            .and_then(|cache| cache.snapshot().rules(self.identity.org_id).cloned())
-            .map(|rules| rules.rate_limits_for(&self.identity, self.started_at))
+            .filter(|cache| cache.has_rate_limits())
+            .and_then(|cache| {
+                let snapshot = cache.snapshot();
+                snapshot
+                    .rules(self.identity.org_id)
+                    .map(|rules| rules.rate_limits_for(&self.identity, self.started_at))
+            })
             .unwrap_or_default();
         if let Some(tpm) = provider.tokens_per_minute() {
             checks.push(RateLimitCheck {
@@ -305,6 +337,31 @@ impl<'a> Kernel<'a> {
         checks
     }
 
+    /// Maximum estimated tokens across the primary target and any alias
+    /// fallback targets, so key/member/team TPM buckets cover the dearest
+    /// target an alias may reach.
+    fn max_estimated_tokens(
+        &self,
+        primary: &Provider,
+        facts: &AdmitFacts,
+        later: &[Target<'_>],
+        alternates: &[Alternate],
+        body_len: usize,
+    ) -> u64 {
+        let mut max_tokens =
+            estimate_tokens_for_rate_limit(primary, facts, body_len, self.started_at);
+        for (target, alternate) in later.iter().zip(alternates) {
+            let alt_tokens = estimate_tokens_for_rate_limit(
+                target.provider,
+                &alternate.facts,
+                body_len,
+                self.started_at,
+            );
+            max_tokens = max_tokens.max(alt_tokens);
+        }
+        max_tokens
+    }
+
     /// Evaluates rate limits before callouts and budget admission, attaching
     /// the RAII hold to `recorder` so any later refusal or early disconnect
     /// frees it and completion settles it with real tokens.
@@ -313,13 +370,18 @@ impl<'a> Kernel<'a> {
         mut recorder: UsageRecorder,
         provider: &Provider,
         facts: &AdmitFacts,
+        later: &[Target<'_>],
+        alternates: &[Alternate],
         body_len: usize,
     ) -> Step<UsageRecorder> {
+        if !self.any_rate_limits_configured() {
+            return Ok(recorder);
+        }
         let checks = self.rate_limit_checks(provider);
         if checks.is_empty() {
             return Ok(recorder);
         }
-        let estimated = estimate_tokens_for_rate_limit(provider, facts, body_len, self.started_at);
+        let estimated = self.max_estimated_tokens(provider, facts, later, alternates, body_len);
         match self
             .state
             .rate_limiter
@@ -416,6 +478,22 @@ impl<'a> Kernel<'a> {
                 // can't price the answer.
                 tracing::error!("an alias attempt fell back to a target its ticket can't price");
                 return Ok(attempt.fail(GatewayError::Internal, None, false));
+            }
+            if self.any_rate_limits_configured()
+                && let Err(exceeded) = attempt.switch_rate_limit_provider(
+                    &self.state.rate_limiter,
+                    Instant::now(),
+                    provider.slug(),
+                    target.provider.slug(),
+                    target.provider.tokens_per_minute(),
+                    target.estimated_tokens,
+                )
+            {
+                self.state.metrics.refused(Refusal::RateLimited);
+                Decision::passed(Phase::Admit, Outcome::Refused, Some(target.provider.slug()))
+                    .because(ReasonCode::RateLimited)
+                    .write(&mut attempt);
+                return Ok(attempt.fail(exceeded.into_gateway_error(), None, false));
             }
             recorder = attempt;
             (provider, rewrite) = (target.provider, target.rewrite);
@@ -634,11 +712,24 @@ impl<'a> Kernel<'a> {
                 AdmitFacts::Messages(_) => Ok(None),
             };
             match rewrite {
-                Ok(rewrite) => targets.push(Target {
-                    provider: target.provider,
-                    model: target.model,
-                    rewrite,
-                }),
+                Ok(rewrite) => {
+                    let estimated_tokens = if target.provider.tokens_per_minute().is_some() {
+                        estimate_tokens_for_rate_limit(
+                            target.provider,
+                            &alternate.facts,
+                            body.len(),
+                            self.started_at,
+                        )
+                    } else {
+                        0
+                    };
+                    targets.push(Target {
+                        provider: target.provider,
+                        model: target.model,
+                        rewrite,
+                        estimated_tokens,
+                    });
+                }
                 Err(error) => {
                     return Err(ended(
                         Phase::Route,
@@ -711,6 +802,9 @@ struct Target<'a> {
     /// The model as the operator listed it, sent and recorded.
     model: &'a str,
     rewrite: Option<ChatRewrite>,
+    /// Estimated tokens for this target's provider TPM ceiling (0 when the
+    /// target provider has no `tokens_per_minute` ceiling configured).
+    estimated_tokens: u64,
 }
 
 /// A pre-flight cost read's recorder writes here: nowhere. It holds
@@ -736,23 +830,24 @@ fn ended(
 
 /// Estimates total tokens (input + output) for rate limiting using the same
 /// sizing rules as budget admission (`budget::estimate`).
+///
+/// Returns `0` when `provider.prices()` is `None`, avoiding `u64::MAX` token
+/// inflation so unpriced providers proceed to budget admission and return the
+/// non-retryable `403 provider_not_priced` instead of a retryable `429`.
 fn estimate_tokens_for_rate_limit(
     provider: &Provider,
     facts: &AdmitFacts,
     body_len: usize,
     at: UtcDateTime,
 ) -> u64 {
-    let fallback = Limits {
-        context_window: u64::MAX,
-        max_output: u64::MAX,
+    let Some(cat) = provider.prices() else {
+        return 0;
     };
+    let book = crate::pricing::PriceBook::new(Arc::clone(cat), Vec::new());
     let est = match facts {
         AdmitFacts::Messages(req) => {
             let model_for_limits = if req.beta { None } else { req.model.as_deref() };
-            let limits = provider.prices().map_or(fallback, |cat| {
-                crate::pricing::PriceBook::new(Arc::clone(cat), Vec::new())
-                    .limits(model_for_limits, at)
-            });
+            let limits = book.limits(model_for_limits, at);
             estimate_messages(
                 req,
                 body_len,
@@ -761,13 +856,11 @@ fn estimate_tokens_for_rate_limit(
             )
         }
         AdmitFacts::Chat(chat) => {
-            let limits = provider.prices().map_or(fallback, |cat| {
-                crate::pricing::PriceBook::new(Arc::clone(cat), Vec::new()).limits(
-                    chat.model()
-                        .and_then(crate::provider::openai::RequestedModel::exact),
-                    at,
-                )
-            });
+            let limits = book.limits(
+                chat.model()
+                    .and_then(crate::provider::openai::RequestedModel::exact),
+                at,
+            );
             estimate_chat(chat, body_len, limits)
         }
     };

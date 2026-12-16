@@ -178,6 +178,12 @@ impl OrgRules {
         checks
     }
 
+    /// Whether this org has any rate-limit versions configured.
+    #[must_use]
+    pub fn has_rate_limits(&self) -> bool {
+        !self.rate_limits.is_empty()
+    }
+
     /// The org's own policies at `at`: its latest version's settings, else
     /// the defaults. These govern the org's budgets (the org cap).
     #[must_use]

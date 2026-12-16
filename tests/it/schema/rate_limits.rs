@@ -5,6 +5,7 @@ use uuid::Uuid;
 
 use crate::schema::fixtures::*;
 
+#[allow(clippy::too_many_arguments)]
 async fn insert_rate_limit(
     pool: &PgPool,
     org: Uuid,

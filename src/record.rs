@@ -31,7 +31,9 @@ use crate::{
     },
     error::{ErrorShape, GatewayError, ReasonCode},
     identity::Identity,
-    rate_limit::RateLimitHold,
+    rate_limit::{
+        BucketKey, RateLimitCheck, RateLimitExceeded, RateLimitHold, RateLimitSpec, RateLimiter,
+    },
     request_id::RequestId,
     usage::{StreamOutcome, Usage},
 };
@@ -345,6 +347,45 @@ impl UsageRecorder {
     pub fn with_rate_limit(mut self, hold: RateLimitHold) -> Self {
         self.rate_limit = Some(hold);
         self
+    }
+
+    /// Moves any provider rate-limit hold from `old_provider` to `new_provider`
+    /// on alias fallback, releasing `old_provider` and checking `new_provider`'s
+    /// `tokens_per_minute` ceiling (creating a hold if none existed yet).
+    ///
+    /// # Errors
+    /// Returns [`RateLimitExceeded`] if `new_provider`'s TPM ceiling is exceeded.
+    pub fn switch_rate_limit_provider(
+        &mut self,
+        limiter: &Arc<RateLimiter>,
+        now: Instant,
+        old_provider: &str,
+        new_provider: &str,
+        new_tpm: Option<u64>,
+        new_estimated_tokens: u64,
+    ) -> Result<(), RateLimitExceeded> {
+        if let Some(hold) = self.rate_limit.as_mut() {
+            return hold.swap_provider_bucket(
+                now,
+                old_provider,
+                new_provider,
+                new_tpm,
+                new_estimated_tokens,
+            );
+        }
+        if let Some(tpm) = new_tpm {
+            let check = [RateLimitCheck {
+                bucket: BucketKey::Provider(new_provider.to_owned()),
+                spec: RateLimitSpec {
+                    requests_per_minute: None,
+                    tokens_per_minute: Some(tpm),
+                },
+            }];
+            if let Some(hold) = limiter.check_and_admit(now, &check, new_estimated_tokens)? {
+                self.rate_limit = Some(hold);
+            }
+        }
+        Ok(())
     }
 
     /// The request's budget ticket, which the record carries to settlement.

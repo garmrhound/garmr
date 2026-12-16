@@ -868,3 +868,141 @@ requests_per_minute = 10
         "expected audited rate_limit.disable with scope=member"
     );
 }
+
+#[tokio::test]
+async fn alias_fallback_enforces_fallback_provider_tpm_ceiling() {
+    // Arrange: alias "chat" tries primary ("vllm", returning 503) then falls
+    // back to "openai" which has a tokens_per_minute ceiling of 300.
+    // Request 1 succeeds via fallback and settles at 200 tokens on "openai".
+    // Request 2 (estimated > 100 tokens) falls back to "openai", exceeds its
+    // 300 TPM ceiling, and is refused 429 rate_limited BEFORE "openai" sees it.
+    let vllm = MockServer::start().await;
+    let openai = MockServer::start().await;
+
+    Mock::given(method("POST"))
+        .and(path("/v1/chat/completions"))
+        .respond_with(ResponseTemplate::new(503))
+        .mount(&vllm)
+        .await;
+
+    let openai_body = serde_json::json!({
+        "id": "chatcmpl-fb",
+        "object": "chat.completion",
+        "created": 1_700_000_000,
+        "model": "gpt-6-astra",
+        "choices": [{"index": 0, "message": {"role": "assistant", "content": "hi"}, "finish_reason": "stop"}],
+        "usage": {"prompt_tokens": 100, "completion_tokens": 100, "total_tokens": 200}
+    })
+    .to_string();
+    Mock::given(method("POST"))
+        .and(path("/v1/chat/completions"))
+        .respond_with(ResponseTemplate::new(200).set_body_raw(openai_body, "application/json"))
+        .expect(1)
+        .mount(&openai)
+        .await;
+
+    let toml = format!(
+        r#"
+[server]
+listen_addr = "127.0.0.1:0"
+
+[[providers]]
+slug = "openai"
+format = "openai_chat"
+base_url = "{}/v1"
+api_key_env = "OPENAI_API_KEY"
+catalog = "openai"
+tokens_per_minute = 300
+
+[[providers]]
+slug = "vllm"
+format = "openai_chat"
+base_url = "{}/v1"
+[providers.models."qwen3"]
+input_usd_per_mtok = "0.50"
+output_usd_per_mtok = "1.50"
+context_window = 32768
+max_output_tokens = 4096
+
+[aliases]
+chat = ["vllm:qwen3", "openai:gpt-6-astra"]
+"#,
+        openai.uri(),
+        vllm.uri(),
+    );
+    let config = garmr::config::Config::parse(&toml, |name| match name {
+        "OPENAI_API_KEY" => Some("sk-openai-test".to_owned()),
+        "DATABASE_URL" => Some("postgres://localhost/unused".to_owned()),
+        _ => None,
+    })
+    .expect("valid alias config");
+    let providers = Arc::new(
+        Providers::from_config(config.upstream.as_ref(), &config.providers)
+            .and_then(|p| p.with_aliases(&config.aliases))
+            .expect("providers"),
+    );
+
+    let alice = common::alice();
+    let books = garmr::pricing::PriceBooks::new(providers.iter().filter_map(|p| {
+        p.prices()
+            .map(|c| Arc::new(garmr::pricing::PriceBook::new(Arc::clone(c), Vec::new())))
+    }));
+    let mut rules_map = std::collections::HashMap::new();
+    rules_map.insert(
+        alice.org_id,
+        Arc::new(OrgRules {
+            budgets: Vec::new(),
+            policies: Vec::new(),
+            rate_limits: Vec::new(),
+            prices: books,
+        }),
+    );
+    let cache = Arc::new(ControlCache::new(
+        ControlSnapshot::new([KeyRecord {
+            key_sha256: hash_key(ALICE_KEY),
+            identity: Arc::new(alice),
+            expires_at: None,
+        }])
+        .with_rules(rules_map),
+    ));
+    let (budget, _sink) =
+        garmr::store::memory_store(Arc::clone(&cache), garmr::budget::DEFAULT_SERVER_TOOL_USES);
+    let state = AppState::from_providers(
+        Arc::clone(&cache) as Arc<dyn garmr::identity::KeyStore>,
+        providers,
+        Arc::new(budget),
+    )
+    .with_rules_cache(cache);
+    let app = build_app(state);
+
+    let make_req = || {
+        let body = serde_json::json!({
+            "model": "chat",
+            "max_completion_tokens": 150,
+            "messages": [{"role": "user", "content": "hi"}]
+        })
+        .to_string();
+        Request::builder()
+            .method("POST")
+            .uri("/v1/chat/completions")
+            .header("authorization", format!("Bearer {ALICE_KEY}"))
+            .header("content-type", "application/json")
+            .body(Body::from(body))
+            .unwrap()
+    };
+
+    // Act 1: primary returns 503 -> fallback to openai succeeds (200 tokens settled).
+    let r1 = app.clone().oneshot(make_req()).await.unwrap();
+    assert_eq!(r1.status(), StatusCode::OK);
+    let _ = axum::body::to_bytes(r1.into_body(), 1024 * 1024)
+        .await
+        .unwrap();
+
+    // Act 2: primary returns 503 -> fallback to openai exceeds 300 TPM -> 429 before send.
+    let r2 = app.oneshot(make_req()).await.unwrap();
+    assert_eq!(r2.status(), StatusCode::TOO_MANY_REQUESTS);
+    assert_eq!(r2.headers().get("x-garmr-reason").unwrap(), "rate_limited");
+    assert_eq!(r2.headers().get("x-should-retry").unwrap(), "true");
+    assert!(r2.headers().get("retry-after").is_some());
+    // wiremock `.expect(1)` on `openai` verifies the second request never reached openai!
+}

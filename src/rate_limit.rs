@@ -229,10 +229,40 @@ fn remaining_secs(at: Instant, now: Instant) -> u64 {
     secs.clamp(1, WINDOW.as_secs())
 }
 
+/// Bucket map size above which expired empty buckets are swept at most once
+/// per [`WINDOW`] to bound memory across key rotations.
+const SWEEP_THRESHOLD: usize = 256;
+
 #[derive(Debug, Default)]
 struct State {
     next_ticket: u64,
     buckets: HashMap<BucketKey, Bucket>,
+    last_sweep: Option<Instant>,
+}
+
+impl State {
+    fn evict_and_prune(&mut self, key: &BucketKey, now: Instant) {
+        if let Some(bucket) = self.buckets.get_mut(key) {
+            bucket.evict(now);
+            if bucket.is_empty() {
+                self.buckets.remove(key);
+            }
+        }
+    }
+
+    fn maybe_sweep_expired(&mut self, now: Instant) {
+        if self.buckets.len() > SWEEP_THRESHOLD
+            && self
+                .last_sweep
+                .is_none_or(|at| now.saturating_duration_since(at) >= WINDOW)
+        {
+            self.buckets.retain(|_, bucket| {
+                bucket.evict(now);
+                !bucket.is_empty()
+            });
+            self.last_sweep = Some(now);
+        }
+    }
 }
 
 /// Per-instance in-memory sliding-window rate limiter.
@@ -265,18 +295,16 @@ impl RateLimiter {
         checks: &[RateLimitCheck],
         estimated_tokens: u64,
     ) -> Result<Option<RateLimitHold>, RateLimitExceeded> {
-        let active: Vec<&RateLimitCheck> = checks.iter().filter(|c| !c.spec.is_empty()).collect();
-        if active.is_empty() {
+        if !checks.iter().any(|c| !c.spec.is_empty()) {
             return Ok(None);
         }
 
         let mut state = self.lock();
+        state.maybe_sweep_expired(now);
         let mut refused: Option<RateLimitExceeded> = None;
 
-        for check in &active {
-            if let Some(bucket) = state.buckets.get_mut(&check.bucket) {
-                bucket.evict(now);
-            }
+        for check in checks.iter().filter(|c| !c.spec.is_empty()) {
+            state.evict_and_prune(&check.bucket, now);
             let result = match state.buckets.get(&check.bucket) {
                 Some(bucket) => bucket.check(now, check.spec, estimated_tokens),
                 None => Bucket::default().check(now, check.spec, estimated_tokens),
@@ -301,8 +329,8 @@ impl RateLimiter {
 
         state.next_ticket = state.next_ticket.wrapping_add(1);
         let ticket_id = state.next_ticket;
-        let mut keys = Vec::with_capacity(active.len());
-        for check in active {
+        let mut keys = Vec::with_capacity(checks.len());
+        for check in checks.iter().filter(|c| !c.spec.is_empty()) {
             state
                 .buckets
                 .entry(check.bucket.clone())
@@ -331,18 +359,16 @@ impl RateLimiter {
         checks: &[RateLimitCheck],
         estimated_tokens: u64,
     ) -> Result<(), RateLimitExceeded> {
-        let active: Vec<&RateLimitCheck> = checks.iter().filter(|c| !c.spec.is_empty()).collect();
-        if active.is_empty() {
+        if !checks.iter().any(|c| !c.spec.is_empty()) {
             return Ok(());
         }
 
         let mut state = self.lock();
+        state.maybe_sweep_expired(now);
         let mut refused: Option<RateLimitExceeded> = None;
 
-        for check in &active {
-            if let Some(bucket) = state.buckets.get_mut(&check.bucket) {
-                bucket.evict(now);
-            }
+        for check in checks.iter().filter(|c| !c.spec.is_empty()) {
+            state.evict_and_prune(&check.bucket, now);
             let result = match state.buckets.get(&check.bucket) {
                 Some(bucket) => bucket.check(now, check.spec, estimated_tokens),
                 None => Bucket::default().check(now, check.spec, estimated_tokens),
@@ -425,6 +451,59 @@ impl RateLimitHold {
     pub fn release(mut self) {
         self.finished = true;
         self.limiter.release_ticket(self.ticket_id, &self.buckets);
+    }
+
+    /// Moves this hold's provider bucket from `old_provider` to `new_provider`
+    /// on alias fallback: releases the failed provider's bucket immediately,
+    /// then checks and admits against `new_provider`'s `tokens_per_minute`
+    /// ceiling (if any).
+    ///
+    /// # Errors
+    /// Returns [`RateLimitExceeded`] if `new_provider`'s TPM ceiling would be
+    /// exceeded; `old_provider`'s hold has already been released.
+    pub fn swap_provider_bucket(
+        &mut self,
+        now: Instant,
+        old_provider: &str,
+        new_provider: &str,
+        new_tpm: Option<u64>,
+        new_estimated_tokens: u64,
+    ) -> Result<(), RateLimitExceeded> {
+        let mut state = self.limiter.lock();
+        let old_key = BucketKey::Provider(old_provider.to_owned());
+        if let Some(bucket) = state.buckets.get_mut(&old_key) {
+            bucket.remove(self.ticket_id);
+            if bucket.is_empty() {
+                state.buckets.remove(&old_key);
+            }
+        }
+        self.buckets.retain(|k| k != &old_key);
+
+        if let Some(tpm) = new_tpm {
+            let new_key = BucketKey::Provider(new_provider.to_owned());
+            state.evict_and_prune(&new_key, now);
+            let spec = RateLimitSpec {
+                requests_per_minute: None,
+                tokens_per_minute: Some(tpm),
+            };
+            let check = match state.buckets.get(&new_key) {
+                Some(bucket) => bucket.check(now, spec, new_estimated_tokens),
+                None => Bucket::default().check(now, spec, new_estimated_tokens),
+            };
+            if let Err(retry_after_secs) = check {
+                return Err(RateLimitExceeded {
+                    scope: RateLimitScope::Provider,
+                    retry_after_secs,
+                });
+            }
+            state.buckets.entry(new_key.clone()).or_default().insert(
+                self.ticket_id,
+                now,
+                new_estimated_tokens,
+            );
+            self.buckets.push(new_key);
+        }
+        Ok(())
     }
 }
 
@@ -648,5 +727,63 @@ mod tests {
         // Assert: exactly 50 admitted (50 * 100 == 5,000), 150 refused.
         assert_eq!(admitted, 50);
         assert_eq!(refused, 150);
+    }
+
+    #[test]
+    fn expired_buckets_are_pruned_after_window() {
+        // Arrange: admit and settle across more than SWEEP_THRESHOLD keys.
+        let limiter = RateLimiter::new();
+        let t0 = Instant::now();
+        for _ in 0..=SWEEP_THRESHOLD {
+            let checks = [key_check(Uuid::new_v4(), Some(10), None)];
+            let hold = limiter.check_and_admit(t0, &checks, 10).unwrap().unwrap();
+            hold.settle(10);
+        }
+        assert_eq!(limiter.lock().buckets.len(), SWEEP_THRESHOLD + 1);
+
+        // Act: after the window elapses, one new check sweeps all expired buckets.
+        let fresh_key = Uuid::new_v4();
+        let fresh_checks = [key_check(fresh_key, Some(10), None)];
+        let hold = limiter
+            .check_and_admit(t0 + WINDOW, &fresh_checks, 10)
+            .unwrap()
+            .unwrap();
+        hold.settle(10);
+
+        // Assert: only the fresh bucket remains.
+        assert_eq!(limiter.lock().buckets.len(), 1);
+    }
+
+    #[test]
+    fn swap_provider_bucket_releases_old_and_enforces_new_ceiling() {
+        // Arrange: hold against key + provider "primary" (TPM=100).
+        let limiter = RateLimiter::new();
+        let key = Uuid::new_v4();
+        let t0 = Instant::now();
+        let checks = [
+            key_check(key, Some(10), Some(1_000)),
+            RateLimitCheck {
+                bucket: BucketKey::Provider("primary".to_owned()),
+                spec: RateLimitSpec {
+                    requests_per_minute: None,
+                    tokens_per_minute: Some(100),
+                },
+            },
+        ];
+        let mut hold = limiter.check_and_admit(t0, &checks, 100).unwrap().unwrap();
+
+        // Act: fall back to "secondary" with TPM=50 (exceeded by 80 tokens).
+        let err = hold
+            .swap_provider_bucket(t0, "primary", "secondary", Some(50), 80)
+            .unwrap_err();
+        assert_eq!(err.scope, RateLimitScope::Provider);
+
+        // Assert: "primary" was released so a new request fits on "primary".
+        let hold2 = limiter
+            .check_and_admit(t0, &checks[1..], 100)
+            .unwrap()
+            .unwrap();
+        hold2.release();
+        hold.release();
     }
 }
