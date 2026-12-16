@@ -837,6 +837,15 @@ fn overlaps(a: SocketAddr, b: SocketAddr) -> bool {
 
 /// The secret in `name`, or in the file `<name>_FILE` names; never both.
 /// Trimmed, because secret mounts often end in a newline.
+pub(crate) use providers::check_env_var_name;
+
+pub(crate) fn read_env_secret(
+    env: &impl Fn(&str) -> Option<String>,
+    name: &str,
+) -> Result<Secret, ConfigError> {
+    secret(env, name)
+}
+
 fn secret(env: &impl Fn(&str) -> Option<String>, name: &str) -> Result<Secret, ConfigError> {
     let file_var = format!("{name}{FILE_SUFFIX}");
     let value = match (env(name), env(&file_var)) {
