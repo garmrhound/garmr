@@ -34,17 +34,13 @@ const CASE_TIMEOUT: Duration = Duration::from_secs(5);
 /// well past the documented 300 s window).
 const STALE_SIGNATURE_AGE_SECS: u64 = 600;
 
-const FIXTURE_METADATA: &[u8] =
-    include_bytes!("../../tests/fixtures/callouts/request-metadata.json");
-const FIXTURE_IDENTITY: &[u8] =
-    include_bytes!("../../tests/fixtures/callouts/request-identity.json");
-const FIXTURE_CONTENT: &[u8] = include_bytes!("../../tests/fixtures/callouts/request-content.json");
-const FIXTURE_ESTIMATE: &[u8] =
-    include_bytes!("../../tests/fixtures/callouts/request-estimate.json");
-const FIXTURE_UNPRICED: &[u8] =
-    include_bytes!("../../tests/fixtures/callouts/request-unpriced.json");
-const FIXTURE_FUTURE_FIELD: &[u8] =
-    include_bytes!("../../tests/fixtures/callouts/request-future-field.json");
+pub const FIXTURE_METADATA: &[u8] = include_bytes!("callout_fixtures/request-metadata.json");
+pub const FIXTURE_IDENTITY: &[u8] = include_bytes!("callout_fixtures/request-identity.json");
+pub const FIXTURE_CONTENT: &[u8] = include_bytes!("callout_fixtures/request-content.json");
+pub const FIXTURE_ESTIMATE: &[u8] = include_bytes!("callout_fixtures/request-estimate.json");
+pub const FIXTURE_UNPRICED: &[u8] = include_bytes!("callout_fixtures/request-unpriced.json");
+pub const FIXTURE_FUTURE_FIELD: &[u8] =
+    include_bytes!("callout_fixtures/request-future-field.json");
 
 /// Outcome of one fixture case.
 #[derive(Debug, Clone, PartialEq, Eq)]

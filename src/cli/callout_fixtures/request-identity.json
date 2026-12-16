@@ -1,0 +1,19 @@
+{
+  "version": "garmr-callout/v1",
+  "slot": "policy",
+  "request_id": "req_garmr_0123456789abcdef0123456789abcdef",
+  "estimate": false,
+  "kind": "model_call",
+  "endpoint": "messages",
+  "provider": "anthropic",
+  "model": "claude-sonnet-4-5",
+  "alias": null,
+  "alias_targets": null,
+  "cost_estimate_usd": "0.048300",
+  "identity": {
+    "org": "acme",
+    "team": "search",
+    "member": "ana",
+    "key": "ana-laptop"
+  }
+}
