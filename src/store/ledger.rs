@@ -88,8 +88,9 @@ pub(super) struct Pending {
 impl Pending {
     /// The counters it moves.
     pub(super) fn counters(&self) -> Counters {
-        Counters::of(
+        Counters::with_end_user(
             &self.record.identity,
+            self.admission.end_user.as_ref().map(|eu| eu.id),
             PeriodStarts::at(self.admission.started_at),
         )
     }

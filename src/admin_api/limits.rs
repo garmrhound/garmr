@@ -41,18 +41,23 @@ fn target(
     team_id: Option<Uuid>,
     membership_id: Option<Uuid>,
     key_id: Option<Uuid>,
+    end_user_id: Option<Uuid>,
 ) -> Result<BudgetTarget, ApiError> {
-    match (scope, team_id, membership_id, key_id) {
-        (Scope::Org, None, None, None) => Ok(BudgetTarget::Org),
-        (Scope::Team, Some(team), None, None) => Ok(BudgetTarget::Team(team)),
-        (Scope::TeamDefaultMember, Some(team), None, None) => {
+    match (scope, team_id, membership_id, key_id, end_user_id) {
+        (Scope::Org, None, None, None, None) => Ok(BudgetTarget::Org),
+        (Scope::Team, Some(team), None, None, None) => Ok(BudgetTarget::Team(team)),
+        (Scope::TeamDefaultMember, Some(team), None, None, None) => {
             Ok(BudgetTarget::TeamDefaultDeveloper(team))
         }
-        (Scope::Member, None, Some(membership), None) => Ok(BudgetTarget::Developer(membership)),
-        (Scope::Key, None, None, Some(key)) => Ok(BudgetTarget::Key(key)),
+        (Scope::Member, None, Some(membership), None, None) => {
+            Ok(BudgetTarget::Developer(membership))
+        }
+        (Scope::Key, None, None, Some(key), None) => Ok(BudgetTarget::Key(key)),
+        (Scope::EndUserPlan, None, None, None, None) => Ok(BudgetTarget::EndUserPlan),
+        (Scope::EndUser, None, None, None, Some(eu)) => Ok(BudgetTarget::EndUser(eu)),
         _ => Err(ApiError::bad_request(
-            "scope org takes no ids; team and team_default_member take team_id; \
-                 member takes membership_id; key takes key_id",
+            "scope org and end_user_plan take no ids; team and team_default_member take team_id; \
+             member takes membership_id; key takes key_id; end_user takes end_user_id",
         )),
     }
 }
@@ -73,6 +78,7 @@ pub struct NewBudgetBody {
     team_id: Option<Uuid>,
     membership_id: Option<Uuid>,
     key_id: Option<Uuid>,
+    end_user_id: Option<Uuid>,
     period: Period,
     /// Dollars as a decimal string, such as `"12.50"`.
     limit_usd: Option<String>,
@@ -100,7 +106,13 @@ pub async fn create_budget(
         LimitError::Dollars => ApiError::bad_field("limit_usd", &error),
         LimitError::Tokens => ApiError::bad_field("limit_tokens", &error),
     })?;
-    let target = target(scope, new.team_id, new.membership_id, new.key_id)?;
+    let target = target(
+        scope,
+        new.team_id,
+        new.membership_id,
+        new.key_id,
+        new.end_user_id,
+    )?;
     let mut conn = state.conn().await?;
     let new = NewBudget {
         org_id: lookup::org_id(&mut conn, &org).await?,
@@ -120,6 +132,7 @@ pub struct DisableBudgetBody {
     team_id: Option<Uuid>,
     membership_id: Option<Uuid>,
     key_id: Option<Uuid>,
+    end_user_id: Option<Uuid>,
     period: Period,
     #[serde(default, with = "time::serde::rfc3339::option")]
     effective_from: Option<OffsetDateTime>,
@@ -134,7 +147,13 @@ pub async fn disable_budget(
     Body(body): Body<DisableBudgetBody>,
 ) -> Result<Created<BudgetView>, ApiError> {
     let scope = scope_of(body.scope, &id)?;
-    let target = target(scope, body.team_id, body.membership_id, body.key_id)?;
+    let target = target(
+        scope,
+        body.team_id,
+        body.membership_id,
+        body.key_id,
+        body.end_user_id,
+    )?;
     let mut conn = state.conn().await?;
     let org_id = lookup::org_id(&mut conn, &org).await?;
     let budget = admin::disable_budget(
@@ -493,24 +512,24 @@ mod tests {
 
         // Act + Assert
         assert!(matches!(
-            target(Scope::Org, None, None, None),
+            target(Scope::Org, None, None, None, None),
             Ok(BudgetTarget::Org)
         ));
         assert!(matches!(
-            target(Scope::Team, Some(team), None, None),
+            target(Scope::Team, Some(team), None, None, None),
             Ok(BudgetTarget::Team(id)) if id == team
         ));
         assert!(matches!(
-            target(Scope::TeamDefaultMember, Some(team), None, None),
+            target(Scope::TeamDefaultMember, Some(team), None, None, None),
             Ok(BudgetTarget::TeamDefaultDeveloper(id)) if id == team
         ));
         assert!(matches!(
-            target(Scope::Member, None, Some(membership), None),
+            target(Scope::Member, None, Some(membership), None, None),
             Ok(BudgetTarget::Developer(id)) if id == membership
         ));
         let key = Uuid::new_v4();
         assert!(matches!(
-            target(Scope::Key, None, None, Some(key)),
+            target(Scope::Key, None, None, Some(key), None),
             Ok(BudgetTarget::Key(id)) if id == key
         ));
     }
@@ -534,7 +553,7 @@ mod tests {
             (Scope::Key, Some(team), None, Some(key)),
         ] {
             // Act
-            let error = target(scope, team_id, membership_id, key_id).unwrap_err();
+            let error = target(scope, team_id, membership_id, key_id, None).unwrap_err();
 
             // Assert
             assert_eq!(error.status(), StatusCode::BAD_REQUEST, "{scope:?}");

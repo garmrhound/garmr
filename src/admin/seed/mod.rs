@@ -291,9 +291,16 @@ impl Seed {
         for key in &self.keys {
             let membership_id =
                 created.membership(&key.entry, &key.org, &key.team, &key.developer)?;
-            let imported = super::import_key(conn, ctx, membership_id, &key.label, key.sha256)
-                .await
-                .map_err(at(&key.entry))?;
+            let imported = super::import_key_with_trust(
+                conn,
+                ctx,
+                membership_id,
+                &key.label,
+                key.sha256,
+                key.trusted,
+            )
+            .await
+            .map_err(at(&key.entry))?;
             key_ids.insert(
                 (
                     key.org.clone(),
@@ -353,6 +360,7 @@ impl Seed {
             let org = &budget.org;
             let target = match &budget.target {
                 TargetRef::Org => BudgetTarget::Org,
+                TargetRef::EndUserPlan => BudgetTarget::EndUserPlan,
                 TargetRef::Team(team) => BudgetTarget::Team(created.team(entry, org, team)?),
                 TargetRef::TeamDefaultDeveloper(team) => {
                     BudgetTarget::TeamDefaultDeveloper(created.team(entry, org, team)?)

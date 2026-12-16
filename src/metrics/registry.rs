@@ -58,11 +58,13 @@ pub enum Refusal {
     NoPriceBook,
     /// A request-rate or token-rate limit refused the request.
     RateLimited,
+    /// An untrusted key asserted an end user.
+    EndUserNotAllowed,
 }
 
 impl Refusal {
     /// In declaration order, so a variant's index is `self as usize`.
-    pub const ALL: [Self; 11] = [
+    pub const ALL: [Self; 12] = [
         Self::Exhausted,
         Self::ModelNotPriced,
         Self::Unpriceable,
@@ -74,6 +76,7 @@ impl Refusal {
         Self::OrgMissing,
         Self::NoPriceBook,
         Self::RateLimited,
+        Self::EndUserNotAllowed,
     ];
 
     /// The `reason` label. A refusal a client is also told about is labelled
@@ -92,6 +95,7 @@ impl Refusal {
             Self::OrgMissing => "org_missing",
             Self::NoPriceBook => "provider_not_priced",
             Self::RateLimited => "rate_limited",
+            Self::EndUserNotAllowed => "end_user_not_allowed",
         }
     }
 

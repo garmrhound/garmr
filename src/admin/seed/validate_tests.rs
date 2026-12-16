@@ -166,6 +166,7 @@ fn a_key_entry_never_shows_its_hash() {
         developer: "alice".into(),
         label: "laptop".into(),
         sha256: [0xab; 32],
+        trusted: false,
     };
 
     // Act
@@ -679,7 +680,7 @@ fn a_misspelled_name_is_offered_only_current_spellings() {
         ),
         (
             format!("{ORG}[[budgets]]\norg = \"acme\"\nscope = \"memberr\"\n"),
-            "expected one of `org`, `team`, `team_default_member`, `member`, `key`",
+            "expected one of `org`, `team`, `team_default_member`, `member`, `key`, `end_user_plan`, `end_user`",
         ),
         (
             format!("{ORG}[[policies]]\norg = \"acme\"\non_unpriced_model = \"nope\"\n"),

@@ -1052,6 +1052,12 @@ components:
           type: string
           pattern: '^[0-9a-fA-F]{64}$'
           description: Registers an existing key by its SHA-256 (from `garmr keygen`) instead of issuing one.
+        trusted:
+          type: boolean
+          default: false
+          description: |
+            May assert an end user per request with `x-garmr-end-user`
+            (asserted, never verified). Fixed when the key is issued.
     KeyChange:
       type: object
       additionalProperties: false
@@ -1060,12 +1066,13 @@ components:
         expires_at: { $ref: '#/components/schemas/NullableTimestamp' }
     Key:
       type: object
-      required: [id, membership_id, label, status, expires_at, created_at, revoked_at]
+      required: [id, membership_id, label, status, trusted, expires_at, created_at, revoked_at]
       properties:
         id: { type: string, format: uuid }
         membership_id: { type: string, format: uuid }
         label: { type: string }
         status: { type: string, enum: [active, revoked] }
+        trusted: { type: boolean }
         expires_at: { $ref: '#/components/schemas/NullableTimestamp' }
         created_at: { $ref: '#/components/schemas/Timestamp' }
         revoked_at: { $ref: '#/components/schemas/NullableTimestamp' }
@@ -1110,7 +1117,7 @@ components:
           description: The new admin key, shown this once.
     BudgetScopeInput:
       type: string
-      enum: [org, team, team_default_member, member, key, team_default_developer, developer]
+      enum: [org, team, team_default_member, member, key, end_user_plan, end_user, team_default_developer, developer]
       description: |
         What a request may write for a scope: a `BudgetScope`, or one of the
         two deprecated spellings, `team_default_developer` (for
@@ -1118,12 +1125,15 @@ components:
         Garmr 1.0 and logged as a warning each time.
     BudgetScope:
       type: string
-      enum: [org, team, team_default_member, member, key]
+      enum: [org, team, team_default_member, member, key, end_user_plan, end_user]
       description: |
         `org` takes no ids; `team` (the team's total) and
         `team_default_member` (each member in the team, for each measure,
         dollars or tokens, their own budget for that period leaves unset)
         take `team_id`; `member` takes `membership_id`; `key` takes `key_id`.
+        `end_user_plan` (the org's template, copied to each end user a
+        trusted key asserts, on first sight) takes no ids; `end_user` (one
+        end user's own budget) takes `end_user_id`.
     NewBudget:
       type: object
       additionalProperties: false
@@ -1134,6 +1144,7 @@ components:
         team_id: { type: string, format: uuid }
         membership_id: { type: string, format: uuid }
         key_id: { type: string, format: uuid }
+        end_user_id: { type: string, format: uuid }
         period: { $ref: '#/components/schemas/Period' }
         limit_usd: { $ref: '#/components/schemas/Usd' }
         limit_tokens: { type: integer, minimum: 0, maximum: 1000000000000000 }
@@ -1147,6 +1158,7 @@ components:
         team_id: { type: string, format: uuid }
         membership_id: { type: string, format: uuid }
         key_id: { type: string, format: uuid }
+        end_user_id: { type: string, format: uuid }
         period: { $ref: '#/components/schemas/Period' }
         effective_from: { $ref: '#/components/schemas/Timestamp' }
     RateLimit:
@@ -1206,6 +1218,7 @@ components:
         team_id: { type: [string, 'null'], format: uuid }
         membership_id: { type: [string, 'null'], format: uuid }
         key_id: { type: [string, 'null'], format: uuid }
+        end_user_id: { type: [string, 'null'], format: uuid }
         period: { $ref: '#/components/schemas/Period' }
         limit_micros: { type: [integer, 'null'], format: int64 }
         limit_usd: { $ref: '#/components/schemas/NullableUsdOut' }
@@ -1333,7 +1346,7 @@ components:
       type: object
       required: [subject_kind, subject_id, periods]
       properties:
-        subject_kind: { type: string, enum: [org, team, membership, key] }
+        subject_kind: { type: string, enum: [org, team, membership, key, end_user] }
         subject_id: { type: string, format: uuid }
         periods:
           type: array

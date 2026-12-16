@@ -87,6 +87,9 @@ pub(super) struct RawKey {
     pub(super) developer: Option<String>,
     pub(super) label: String,
     pub(super) key_sha256: String,
+    /// May assert an end user per request (5b slice 3); fixed at issue.
+    #[serde(default)]
+    pub(super) trusted: bool,
 }
 
 #[derive(Deserialize)]

@@ -25,7 +25,7 @@ pub use self::view::{BudgetView, Remaining, Tightest};
 pub use crate::provider::anthropic::facts::{FactsError, RequestFacts, ToolUses};
 use crate::{
     error::GatewayError,
-    identity::Identity,
+    identity::{AssertedEndUser, Identity},
     money::Micros,
     period::Period,
     policy::Enforcement,
@@ -282,6 +282,9 @@ pub struct Admission {
     /// byte and it answers instead ([`Admission::fall_back`]). Empty for
     /// any other request. The hold (`held`) already covers the dearest.
     pub fallbacks: Vec<Fallback>,
+    /// The asserted end user for this request (when sent by a trusted key),
+    /// carrying only its database id and SHA-256 hash — never raw PII.
+    pub end_user: Option<AssertedEndUser>,
 }
 
 /// What an alias's later target would settle by, captured at admission
@@ -429,6 +432,8 @@ pub enum BudgetScope {
     Developer,
     /// One gateway key's own budget inside its member's (milestone 5b slice 2).
     Key,
+    /// An end user asserted by a trusted key (milestone 5b slice 3).
+    EndUser,
 }
 
 impl BudgetScope {
@@ -440,6 +445,7 @@ impl BudgetScope {
             Self::Team => "team",
             Self::Developer => "member",
             Self::Key => "key",
+            Self::EndUser => "end_user",
         }
     }
 }
@@ -509,14 +515,17 @@ pub fn exhausted_message(scope: BudgetScope, period: Period) -> &'static str {
         (Period::Daily, BudgetScope::Team) => "daily budget exhausted for this team",
         (Period::Daily, BudgetScope::Developer) => "daily budget exhausted for this member",
         (Period::Daily, BudgetScope::Key) => "daily budget exhausted for this key",
+        (Period::Daily, BudgetScope::EndUser) => "daily budget exhausted for this end user",
         (Period::Weekly, BudgetScope::Org) => "weekly budget exhausted for this organization",
         (Period::Weekly, BudgetScope::Team) => "weekly budget exhausted for this team",
         (Period::Weekly, BudgetScope::Developer) => "weekly budget exhausted for this member",
         (Period::Weekly, BudgetScope::Key) => "weekly budget exhausted for this key",
+        (Period::Weekly, BudgetScope::EndUser) => "weekly budget exhausted for this end user",
         (Period::Monthly, BudgetScope::Org) => "monthly budget exhausted for this organization",
         (Period::Monthly, BudgetScope::Team) => "monthly budget exhausted for this team",
         (Period::Monthly, BudgetScope::Developer) => "monthly budget exhausted for this member",
         (Period::Monthly, BudgetScope::Key) => "monthly budget exhausted for this key",
+        (Period::Monthly, BudgetScope::EndUser) => "monthly budget exhausted for this end user",
     }
 }
 
@@ -530,6 +539,31 @@ pub trait BudgetGate: Send + Sync {
         &'a self,
         request: AdmitRequest<'a>,
     ) -> BoxFuture<'a, Result<Admission, AdmitError>>;
+
+    /// Resolves (and on first sight atomically provisions from the org's
+    /// `end_user_plan` template) an end user asserted by a trusted key.
+    ///
+    /// Default implementation returns `Ok(None)` for gates without end-user
+    /// storage.
+    fn resolve_end_user<'a>(
+        &'a self,
+        _org_id: uuid::Uuid,
+        _external_id_hash: [u8; 32],
+        _at: UtcDateTime,
+    ) -> BoxFuture<'a, Result<Option<AssertedEndUser>, AdmitError>> {
+        Box::pin(std::future::ready(Ok(None)))
+    }
+
+    /// Admits a request that also carries an asserted end user.
+    ///
+    /// Default implementation delegates to [`Self::admit`].
+    fn admit_with_end_user<'a>(
+        &'a self,
+        request: AdmitRequest<'a>,
+        _end_user: Option<&'a AssertedEndUser>,
+    ) -> BoxFuture<'a, Result<Admission, AdmitError>> {
+        self.admit(request)
+    }
 
     /// What `identity` has left of its own and team budgets at `at`, from
     /// the same spend admission would judge by. Never the org's. Holds and
@@ -699,6 +733,7 @@ impl BudgetGate for AllowAll {
                 view: BudgetView::default(),
                 prices: Arc::clone(&self.prices),
                 fallbacks,
+                end_user: None,
             })
             .map_err(|unpriced| {
                 tracing::warn!(
@@ -783,6 +818,7 @@ pub(crate) mod test_support {
                 Vec::new(),
             )),
             fallbacks: Vec::new(),
+            end_user: None,
         }
     }
 }

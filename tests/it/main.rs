@@ -17,7 +17,7 @@
 
 mod admin;
 mod admin_api;
-mod aliases;
+pub(crate) mod aliases;
 mod body_deadline;
 mod budget_admission;
 mod budget_headers;
@@ -34,6 +34,7 @@ mod common;
 mod control;
 mod cost_header;
 mod deployment_docs;
+mod end_user_budgets;
 mod ephemeral;
 mod estimate;
 mod example_config;

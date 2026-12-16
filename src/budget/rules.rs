@@ -36,6 +36,10 @@ pub enum Target {
     Developer(Uuid),
     /// One gateway key (milestone 5b slice 2).
     Key(Uuid),
+    /// The org's plan template for first-sight end-user budgets (5b slice 3).
+    EndUserPlan,
+    /// One asserted end user (milestone 5b slice 3).
+    EndUser(Uuid),
 }
 
 /// One budget version.
@@ -289,12 +293,61 @@ impl OrgRules {
                             (own, default) => own.or(default),
                         }
                     }
+                    BudgetScope::EndUser => None,
                 }?;
                 Some(Limit {
                     scope,
                     period,
                     micros,
                     tokens,
+                })
+            })
+            .collect()
+    }
+
+    /// The active end-user plan template limits for this org at `at` (one per
+    /// enabled period), used to provision an end user's budget on first sight.
+    #[must_use]
+    pub fn end_user_plan_limits(&self, at: UtcDateTime) -> Vec<Limit> {
+        Period::ALL
+            .into_iter()
+            .filter_map(|period| {
+                let budget = in_force(
+                    self.budgets
+                        .iter()
+                        .filter(|b| b.target == Target::EndUserPlan && b.period == period),
+                    at,
+                    |b| b.effective_from,
+                )?;
+                budget.enabled.then_some(Limit {
+                    scope: BudgetScope::EndUser,
+                    period,
+                    micros: budget.limit_micros,
+                    tokens: budget.limit_tokens,
+                })
+            })
+            .collect()
+    }
+
+    /// The active materialized end-user limits for `end_user_id` at `at` from
+    /// this org's snapshot.
+    #[must_use]
+    pub fn end_user_limits(&self, end_user_id: Uuid, at: UtcDateTime) -> Vec<Limit> {
+        Period::ALL
+            .into_iter()
+            .filter_map(|period| {
+                let budget = in_force(
+                    self.budgets
+                        .iter()
+                        .filter(|b| b.target == Target::EndUser(end_user_id) && b.period == period),
+                    at,
+                    |b| b.effective_from,
+                )?;
+                budget.enabled.then_some(Limit {
+                    scope: BudgetScope::EndUser,
+                    period,
+                    micros: budget.limit_micros,
+                    tokens: budget.limit_tokens,
                 })
             })
             .collect()

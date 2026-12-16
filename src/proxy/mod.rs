@@ -129,6 +129,7 @@ impl<'a> Exchange<'a> {
         alternates: Vec<Alternate>,
         body_len: usize,
         forwarded: bool,
+        end_user: Option<crate::identity::AssertedEndUser>,
     ) -> Result<(UsageRecorder, BudgetView), Box<Response>> {
         AdmissionTask {
             gate: Arc::clone(&self.state.budget),
@@ -142,6 +143,7 @@ impl<'a> Exchange<'a> {
             started_at: self.started_at,
             forwarded,
             shape: self.shape,
+            end_user,
         }
         .run(recorder)
         .await
@@ -545,6 +547,8 @@ struct AdmissionTask {
     /// Routed only because its provider forwards unlisted models.
     forwarded: bool,
     shape: ErrorShape,
+    /// Optional end user asserted by a trusted key (carrying only id + hash).
+    end_user: Option<crate::identity::AssertedEndUser>,
 }
 
 impl AdmissionTask {
@@ -568,16 +572,19 @@ impl AdmissionTask {
                 let asked = std::time::Instant::now();
                 let admitted = self
                     .gate
-                    .admit(AdmitRequest {
-                        forwarded: self.forwarded,
-                        alternates: &self.alternates,
-                        request_id: &self.request_id,
-                        identity: &self.identity,
-                        provider: &self.provider,
-                        facts: &self.facts,
-                        body_len: self.body_len,
-                        started_at: self.started_at,
-                    })
+                    .admit_with_end_user(
+                        AdmitRequest {
+                            forwarded: self.forwarded,
+                            alternates: &self.alternates,
+                            request_id: &self.request_id,
+                            identity: &self.identity,
+                            provider: &self.provider,
+                            facts: &self.facts,
+                            body_len: self.body_len,
+                            started_at: self.started_at,
+                        },
+                        self.end_user.as_ref(),
+                    )
                     .await;
                 self.metrics.admission_took(asked.elapsed());
                 match admitted {

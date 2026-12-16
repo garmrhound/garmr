@@ -62,6 +62,62 @@ pub fn hash_key(presented_key: &str) -> [u8; 32] {
     Sha256::digest(presented_key.as_bytes()).into()
 }
 
+/// Request header a trusted key may send to assert an end user (milestone 5b slice 3).
+pub const END_USER_HEADER: &str = "x-garmr-end-user";
+/// Maximum byte length of an asserted end-user identifier.
+pub const MAX_END_USER_LEN: usize = 256;
+
+/// An end user asserted by a trusted key on one request.
+///
+/// The raw identifier from the request header is hashed with SHA-256 on
+/// arrival and dropped immediately; it is never stored, logged or returned.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AssertedEndUser {
+    /// Database id in `end_users` (asserted, never verified).
+    pub id: Uuid,
+    /// Lowercase 64-character hex SHA-256 of the asserted end-user id.
+    pub hash_hex: String,
+}
+
+/// SHA-256 of an asserted end-user identifier: the only form stored or logged.
+#[must_use]
+pub fn hash_end_user(raw: &str) -> [u8; 32] {
+    Sha256::digest(raw.as_bytes()).into()
+}
+
+/// Reads and hashes the optional [`END_USER_HEADER`] header.
+///
+/// Returns `Ok(None)` when the header is absent, `Ok(Some((hash, hash_hex)))`
+/// when present and valid (dropping the raw string immediately), or `Err` with
+/// a static message (never echoing the raw header) when malformed or duplicated.
+///
+/// # Errors
+/// Returns a static message if the header is duplicated, non-ASCII/control,
+/// empty, has leading/trailing whitespace, or exceeds [`MAX_END_USER_LEN`].
+pub fn parse_end_user_header(
+    headers: &axum::http::HeaderMap,
+) -> Result<Option<([u8; 32], String)>, &'static str> {
+    let mut values = headers.get_all(END_USER_HEADER).iter();
+    let Some(first) = values.next() else {
+        return Ok(None);
+    };
+    if values.next().is_some() {
+        return Err("duplicate x-garmr-end-user header");
+    }
+    let raw = first
+        .to_str()
+        .map_err(|_| "invalid x-garmr-end-user header")?;
+    if raw.is_empty()
+        || raw.len() > MAX_END_USER_LEN
+        || raw.trim() != raw
+        || !raw.bytes().all(|b| b.is_ascii_graphic() || b == b' ')
+    {
+        return Err("invalid x-garmr-end-user header");
+    }
+    let hash = hash_end_user(raw);
+    Ok(Some((hash, hex::encode(hash))))
+}
+
 #[cfg(test)]
 pub(crate) mod test_support {
     use super::*;

@@ -330,6 +330,10 @@ const SPEND: &str = "
          JOIN memberships m ON m.id = k.membership_id
          WHERE m.org_id = $1 AND k.id > COALESCE($2::uuid, '00000000-0000-0000-0000-000000000000')
          ORDER BY k.id LIMIT $3)
+        UNION ALL
+        (SELECT 'end_user', eu.id FROM end_users eu
+         WHERE eu.org_id = $1 AND eu.id > COALESCE($2::uuid, '00000000-0000-0000-0000-000000000000')
+         ORDER BY eu.id LIMIT $3)
         ORDER BY id LIMIT $3
     )
     SELECT s.kind, s.id, p.period, p.period_start,

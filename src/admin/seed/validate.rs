@@ -103,6 +103,7 @@ pub(super) struct KeyEntry {
     pub(super) developer: String,
     pub(super) label: String,
     pub(super) sha256: [u8; 32],
+    pub(super) trusted: bool,
 }
 
 impl std::fmt::Debug for KeyEntry {
@@ -116,6 +117,8 @@ impl std::fmt::Debug for KeyEntry {
 #[derive(Debug, PartialEq, Eq, Hash)]
 pub(super) enum TargetRef {
     Org,
+    /// The org's template for first-sight end-user budgets (5b slice 3).
+    EndUserPlan,
     Team(String),
     TeamDefaultDeveloper(String),
     Developer {
@@ -591,6 +594,7 @@ pub(super) fn validate_key(
         developer,
         label,
         key_sha256,
+        trusted,
     } = key;
     let member = spellings
         .pick(MEMBER_KEY, member, developer)
@@ -617,6 +621,7 @@ pub(super) fn validate_key(
         developer,
         label,
         sha256,
+        trusted,
     })
 }
 
@@ -695,6 +700,15 @@ fn budget_target(
         (Scope::Key, _, _, _) => Err(invalid(
             entry,
             "a key budget needs a team, a member and a key",
+        )),
+        (Scope::EndUserPlan, None, None, None) => Ok(TargetRef::EndUserPlan),
+        (Scope::EndUserPlan, _, _, _) => Err(invalid(
+            entry,
+            "an end_user_plan budget takes no team, member or key",
+        )),
+        (Scope::EndUser, _, _, _) => Err(invalid(
+            entry,
+            "an end_user budget is made from the org's end_user_plan on first sight, never seeded",
         )),
     }
 }

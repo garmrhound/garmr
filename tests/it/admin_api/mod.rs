@@ -8,6 +8,7 @@ use crate::common;
 
 mod admin_keys;
 mod auth;
+mod end_users;
 pub(crate) mod fixtures;
 mod flow;
 mod input;

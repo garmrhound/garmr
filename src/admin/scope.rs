@@ -19,6 +19,10 @@ pub enum Scope {
     Member,
     /// One gateway key's own budget inside its member's (milestone 5b slice 2).
     Key,
+    /// Org-level plan template for first-sight end-user budgets (5b slice 3).
+    EndUserPlan,
+    /// One asserted end user's budget (milestone 5b slice 3).
+    EndUser,
 }
 
 impl Scope {
@@ -31,6 +35,8 @@ impl Scope {
             Self::TeamDefaultMember => "team_default_member",
             Self::Member => "member",
             Self::Key => "key",
+            Self::EndUserPlan => "end_user_plan",
+            Self::EndUser => "end_user",
         }
     }
 
@@ -43,6 +49,8 @@ impl Scope {
             "team_default_developer" => Some(Self::TeamDefaultMember),
             "developer" => Some(Self::Member),
             "key" => Some(Self::Key),
+            "end_user_plan" => Some(Self::EndUserPlan),
+            "end_user" => Some(Self::EndUser),
             _ => None,
         }
     }
@@ -58,6 +66,8 @@ pub enum ScopeInput {
     TeamDefaultMember,
     Member,
     Key,
+    EndUserPlan,
+    EndUser,
     /// Deprecated spelling of `TeamDefaultMember`.
     TeamDefaultDeveloper,
     /// Deprecated spelling of `Member`.
@@ -75,6 +85,8 @@ impl ScopeInput {
             Self::TeamDefaultMember | Self::TeamDefaultDeveloper => Scope::TeamDefaultMember,
             Self::Member | Self::Developer => Scope::Member,
             Self::Key => Scope::Key,
+            Self::EndUserPlan => Scope::EndUserPlan,
+            Self::EndUser => Scope::EndUser,
         };
         let old = self
             .spelling()
@@ -99,7 +111,7 @@ impl ScopeInput {
     #[must_use]
     pub fn spelling(self) -> Option<(Rename, bool)> {
         match self {
-            Self::Org | Self::Team | Self::Key => None,
+            Self::Org | Self::Team | Self::Key | Self::EndUserPlan | Self::EndUser => None,
             Self::TeamDefaultMember => Some((SCOPE_TEAM_DEFAULT_MEMBER, false)),
             Self::TeamDefaultDeveloper => Some((SCOPE_TEAM_DEFAULT_MEMBER, true)),
             Self::Member => Some((SCOPE_MEMBER, false)),
@@ -236,7 +248,7 @@ mod tests {
         // Assert
         assert_eq!(
             message,
-            "unknown variant …, expected one of `org`, `team`, `team_default_member`, `member`, `key`"
+            "unknown variant …, expected one of `org`, `team`, `team_default_member`, `member`, `key`, `end_user_plan`, `end_user`"
         );
     }
 

@@ -64,6 +64,8 @@ pub enum ReasonCode {
     CalloutRequestTooLarge,
     /// A request-rate or token-rate limit was exceeded (milestone 5b slice 1).
     RateLimited,
+    /// An untrusted key asserted an end user via header (milestone 5b slice 3).
+    EndUserNotAllowed,
     /// The caller's grants do not allow the requested MCP target, or the
     /// method is disallowed by policy (ADR 0009, section 3 and section 7).
     #[cfg(feature = "mcp")]
@@ -97,7 +99,7 @@ pub enum ReasonCode {
 
 impl ReasonCode {
     /// Every code, in the order `docs/clients.md` lists them.
-    pub const ALL: [Self; 24] = [
+    pub const ALL: [Self; 25] = [
         Self::MissingApiKey,
         Self::InvalidApiKey,
         Self::UnknownRoute,
@@ -122,6 +124,7 @@ impl ReasonCode {
         Self::CalloutUnavailable,
         Self::CalloutRequestTooLarge,
         Self::RateLimited,
+        Self::EndUserNotAllowed,
     ];
 
     /// Every MCP refusal code (milestone 17, ADR 0009 section 7).
@@ -164,6 +167,7 @@ impl ReasonCode {
             Self::CalloutUnavailable => "callout_unavailable",
             Self::CalloutRequestTooLarge => "callout_request_too_large",
             Self::RateLimited => "rate_limited",
+            Self::EndUserNotAllowed => "end_user_not_allowed",
             #[cfg(feature = "mcp")]
             Self::McpNotAllowed => "mcp_not_allowed",
             #[cfg(feature = "mcp")]
@@ -242,6 +246,7 @@ mod tests {
                 "callout_unavailable",
                 "callout_request_too_large",
                 "rate_limited",
+                "end_user_not_allowed",
             ]
         );
     }

@@ -1,6 +1,7 @@
-//! The twelve spend counters one request counts against (org, team,
-//! membership and key × day, week, month), and the one way to lock them:
-//! create any missing, then lock all twelve in primary-key order. Admission and
+//! The spend counters one request counts against (org, team, membership
+//! and key, and an end user a trusted key asserted, × day, week, month:
+//! twelve, or fifteen), and the one way to lock them: create any missing,
+//! then lock them all in primary-key order. Admission and
 //! settlement both lock this way, so they can't deadlock each other.
 
 use std::collections::HashMap;
@@ -14,9 +15,6 @@ use crate::{
     identity::Identity,
     period::{Period, PeriodStarts},
 };
-
-/// Counters per request: org, team, membership and key × three periods.
-pub(super) const COUNTERS: usize = 12;
 
 /// A token count as stored (limits and counts are at most 10^15).
 pub(super) fn stored(tokens: u64) -> i64 {
@@ -56,6 +54,7 @@ pub(super) struct Counters {
     team: Uuid,
     membership: Uuid,
     key: Uuid,
+    end_user: Option<Uuid>,
 }
 
 /// One counter: its subject, period and the period's first day. Subjects
@@ -200,21 +199,32 @@ impl ClaimsBy {
 
 impl Counters {
     pub(super) fn of(identity: &Identity, starts: PeriodStarts) -> Self {
-        let subjects = [
-            ("org", identity.org_id),
-            ("team", identity.team_id),
-            ("membership", identity.membership_id),
-            ("key", identity.key_id),
-        ];
+        Self::with_end_user(identity, None, starts)
+    }
+
+    pub(super) fn with_end_user(
+        identity: &Identity,
+        end_user: Option<Uuid>,
+        starts: PeriodStarts,
+    ) -> Self {
+        let mut subjects = Vec::with_capacity(if end_user.is_some() { 5 } else { 4 });
+        subjects.push(("org", identity.org_id));
+        subjects.push(("team", identity.team_id));
+        subjects.push(("membership", identity.membership_id));
+        subjects.push(("key", identity.key_id));
+        if let Some(eu) = end_user {
+            subjects.push(("end_user", eu));
+        }
+        let cap = subjects.len() * Period::ALL.len();
         let all = subjects
             .into_iter()
             .flat_map(|subject| Period::ALL.map(|period| (subject, period)));
         let (mut kinds, mut ids, mut periods, mut dates, mut entries) = (
-            Vec::with_capacity(COUNTERS),
-            Vec::with_capacity(COUNTERS),
-            Vec::with_capacity(COUNTERS),
-            Vec::with_capacity(COUNTERS),
-            Vec::with_capacity(COUNTERS),
+            Vec::with_capacity(cap),
+            Vec::with_capacity(cap),
+            Vec::with_capacity(cap),
+            Vec::with_capacity(cap),
+            Vec::with_capacity(cap),
         );
         for ((kind, id), period) in all {
             kinds.push(kind);
@@ -233,6 +243,7 @@ impl Counters {
             team: identity.team_id,
             membership: identity.membership_id,
             key: identity.key_id,
+            end_user,
         }
     }
 
@@ -243,6 +254,7 @@ impl Counters {
             BudgetScope::Team => self.team,
             BudgetScope::Developer => self.membership,
             BudgetScope::Key => self.key,
+            BudgetScope::EndUser => self.end_user.unwrap_or(self.key),
         }
     }
 
@@ -303,7 +315,7 @@ impl Counters {
         .execute(&mut *conn)
         .await?;
         let spent = self.spent(conn, true).await?;
-        if spent.0.len() == COUNTERS {
+        if spent.0.len() == self.entries.len() {
             Ok(spent)
         } else {
             // Not a connection failure (those are `Protocol` or `Io`), so

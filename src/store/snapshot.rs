@@ -17,7 +17,7 @@ use crate::{
 /// and its membership, team, developer and org are all live. Expiry is
 /// checked again on every lookup.
 const USABLE_KEYS: &str = "
-    SELECT k.id AS key_id, k.label AS key_label, k.key_sha256, k.expires_at,
+    SELECT k.id AS key_id, k.label AS key_label, k.key_sha256, k.expires_at, k.trusted,
            m.id AS membership_id,
            o.id AS org_id, o.slug AS org,
            t.id AS team_id, t.slug AS team,
@@ -40,6 +40,7 @@ struct KeyRow {
     key_label: String,
     key_sha256: Vec<u8>,
     expires_at: Option<OffsetDateTime>,
+    trusted: bool,
     membership_id: Uuid,
     org_id: Uuid,
     org: String,
@@ -109,11 +110,18 @@ impl PgStore {
         #[cfg(feature = "mcp")]
         let mcp_grants = super::mcp_grants::load(&mut tx).await?;
         tx.commit().await?;
+        let trusted_keys: Vec<Uuid> = rows
+            .iter()
+            .filter(|row| row.trusted)
+            .map(|row| row.key_id)
+            .collect();
         let keys = rows
             .into_iter()
             .map(KeyRecord::try_from)
             .collect::<Result<Vec<_>, _>>()?;
-        let snapshot = ControlSnapshot::new(keys).with_rules(rules);
+        let snapshot = ControlSnapshot::new(keys)
+            .with_rules(rules)
+            .with_trusted_keys(trusted_keys);
         #[cfg(feature = "mcp")]
         let snapshot = snapshot.with_mcp_grants(mcp_grants);
         Ok(snapshot)

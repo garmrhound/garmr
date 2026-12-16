@@ -62,10 +62,12 @@ use super::{
 use crate::{
     budget::{
         Admission, AdmitError, AdmitRequest, BudgetGate, BudgetScope, BudgetView, Dearest,
-        Fallback, MemoryRead, Preview, rules::OrgRules, settle::DURING_OUTAGE_FLAG,
+        Fallback, MemoryRead, Preview,
+        rules::{Limit, OrgRules},
+        settle::DURING_OUTAGE_FLAG,
     },
     control::{AlreadySet, ControlCache},
-    identity::Identity,
+    identity::{AssertedEndUser, Identity},
     metrics::Refusal,
     period::PeriodStarts,
     policy::{BudgetExhausted, Enforcement, StoreUnavailable, UnknownModel},
@@ -245,13 +247,30 @@ impl PgBudgetGate {
         self
     }
 
-    async fn decide(&self, request: AdmitRequest<'_>) -> Result<Admission, AdmitError> {
+    async fn decide(
+        &self,
+        request: AdmitRequest<'_>,
+        end_user: Option<&AssertedEndUser>,
+    ) -> Result<Admission, AdmitError> {
+        let eu_limits = if let Some(eu) = end_user {
+            self.load_end_user_limits(request.identity.org_id, eu.id, request.started_at)
+                .await?
+        } else {
+            Vec::new()
+        };
         let Planned {
             check,
             admission,
             charge,
             on_outage,
-        } = self.plan(&request)?;
+        } = plan_with_end_user(
+            &self.cache,
+            self.default_tool_uses,
+            &request,
+            end_user,
+            &eu_limits,
+            |reason| self.outage.refused(reason),
+        )?;
         let health = self.outage.health();
         if health == Health::Down {
             return self.during_outage(on_outage, &request, admission, charge, &check, Counted::No);
@@ -324,13 +343,6 @@ impl PgBudgetGate {
                 Err(unavailable(&why))
             }
         }
-    }
-
-    /// Everything admission decides before it asks for the spend ([`plan`]).
-    fn plan(&self, request: &AdmitRequest<'_>) -> Result<Planned, AdmitError> {
-        plan(&self.cache, self.default_tool_uses, request, |reason| {
-            self.outage.refused(reason);
-        })
     }
 
     /// The store is down: refuse under `block`; under `allow`, judge and
@@ -730,6 +742,136 @@ impl PgBudgetGate {
         Ok(preview)
     }
 
+    /// Resolves (and on first sight atomically provisions from the org's
+    /// `end_user_plan` template) an end user asserted by a trusted key.
+    async fn resolve_end_user_pg(
+        &self,
+        org_id: uuid::Uuid,
+        external_id_hash: [u8; 32],
+        at: UtcDateTime,
+    ) -> Result<Option<AssertedEndUser>, AdmitError> {
+        let plan_limits = self
+            .cache
+            .snapshot()
+            .rules(org_id)
+            .map(|r| r.end_user_plan_limits(at))
+            .unwrap_or_default();
+
+        // One transaction: a concurrent first sight of the same end user
+        // waits on the unique index until this one commits, then finds the
+        // row with its plan budgets already written, so a burst creates one
+        // end user and one budget per plan period, and no request is judged
+        // before its budgets exist.
+        let fut = async {
+            let mut conn = self.connection().await?;
+            let mut tx = sqlx::Connection::begin(&mut *conn)
+                .await
+                .map_err(Failure::from)?;
+            let created: Option<uuid::Uuid> = sqlx::query_scalar(
+                "INSERT INTO end_users (org_id, external_id_hash, asserted)
+                 VALUES ($1, $2, true)
+                 ON CONFLICT (org_id, external_id_hash) DO NOTHING
+                 RETURNING id",
+            )
+            .bind(org_id)
+            .bind(&external_id_hash[..])
+            .fetch_optional(&mut *tx)
+            .await
+            .map_err(Failure::from)?;
+            // In force from the request's own start, on the gateway's clock,
+            // which admission judges by: Postgres's clock may run ahead.
+            let in_force_from = time::OffsetDateTime::from(at);
+            let eu_id = if let Some(eu_id) = created {
+                for limit in &plan_limits {
+                    insert_end_user_budget(&mut tx, org_id, eu_id, limit, in_force_from).await?;
+                }
+                eu_id
+            } else {
+                sqlx::query_scalar(
+                    "SELECT id FROM end_users WHERE org_id = $1 AND external_id_hash = $2",
+                )
+                .bind(org_id)
+                .bind(&external_id_hash[..])
+                .fetch_one(&mut *tx)
+                .await
+                .map_err(Failure::from)?
+            };
+            tx.commit().await.map_err(Failure::from)?;
+            Ok::<uuid::Uuid, Failure>(eu_id)
+        };
+
+        let eu_id = match tokio::time::timeout(self.timeout, fut).await {
+            Ok(Ok(id)) => id,
+            Ok(Err(failure)) => return Err(read_failed(failure)),
+            Err(_) => {
+                return Err(unavailable(&"resolving end user timed out"));
+            }
+        };
+
+        Ok(Some(AssertedEndUser {
+            id: eu_id,
+            hash_hex: hex::encode(external_id_hash),
+        }))
+    }
+
+    /// Loads active materialized budgets for `end_user_id` at `at` from
+    /// Postgres so first-sight budgets take effect immediately on request #1.
+    async fn load_end_user_limits(
+        &self,
+        org_id: uuid::Uuid,
+        end_user_id: uuid::Uuid,
+        at: UtcDateTime,
+    ) -> Result<Vec<Limit>, AdmitError> {
+        let snap_limits = self
+            .cache
+            .snapshot()
+            .rules(org_id)
+            .map(|r| r.end_user_limits(end_user_id, at))
+            .unwrap_or_default();
+        if !snap_limits.is_empty() {
+            return Ok(snap_limits);
+        }
+
+        let fut = async {
+            let mut conn = self.connection().await?;
+            let rows: Vec<(String, Option<i64>, Option<i64>, bool, time::OffsetDateTime)> =
+                sqlx::query_as(
+                    "SELECT period, limit_micros, limit_tokens, enabled, effective_from
+                     FROM budgets
+                     WHERE org_id = $1 AND scope = 'end_user' AND end_user_id = $2",
+                )
+                .bind(org_id)
+                .bind(end_user_id)
+                .fetch_all(&mut *conn)
+                .await
+                .map_err(Failure::from)?;
+            Ok::<_, Failure>(rows)
+        };
+
+        let rows = match tokio::time::timeout(self.timeout, fut).await {
+            Ok(Ok(rows)) => rows,
+            Ok(Err(failure)) => return Err(read_failed(failure)),
+            Err(_) => return Err(unavailable(&"loading end-user budgets timed out")),
+        };
+
+        let mut limits = Vec::new();
+        for period in crate::period::Period::ALL {
+            let latest = rows
+                .iter()
+                .filter(|(p, _, _, _, eff)| p == period.as_str() && eff.to_utc() <= at)
+                .max_by_key(|(_, _, _, _, eff)| *eff);
+            if let Some((_, micros, tokens, true, _)) = latest {
+                limits.push(Limit {
+                    scope: BudgetScope::EndUser,
+                    period,
+                    micros: micros.map(crate::money::Micros::new),
+                    tokens: tokens.and_then(|t| u64::try_from(t).ok()),
+                });
+            }
+        }
+        Ok(limits)
+    }
+
     /// One unlocked read of the twelve counters, under the gate's timeouts.
     async fn read_spent(&self, check: &Check) -> Result<SpentBy, Failure> {
         let mut conn = self.connection().await?;
@@ -752,6 +894,17 @@ pub(super) fn plan(
     cache: &ControlCache,
     default_tool_uses: u64,
     request: &AdmitRequest<'_>,
+    refused: impl Fn(Refusal),
+) -> Result<Planned, AdmitError> {
+    plan_with_end_user(cache, default_tool_uses, request, None, &[], refused)
+}
+
+pub(super) fn plan_with_end_user(
+    cache: &ControlCache,
+    default_tool_uses: u64,
+    request: &AdmitRequest<'_>,
+    end_user: Option<&AssertedEndUser>,
+    extra_end_user_limits: &[Limit],
     refused: impl Fn(Refusal),
 ) -> Result<Planned, AdmitError> {
     let identity = request.identity;
@@ -822,7 +975,13 @@ pub(super) fn plan(
         Enforcement::Loose => Charge::NOTHING,
     };
     Ok(Planned {
-        check: check_for(&rules, identity, at),
+        check: check_for_with_end_user(
+            &rules,
+            identity,
+            at,
+            end_user.map(|eu| eu.id),
+            extra_end_user_limits,
+        ),
         admission: Admission {
             enforcement,
             started_at: at,
@@ -838,6 +997,7 @@ pub(super) fn plan(
             far_zone: false,
             view: BudgetView::default(),
             fallbacks,
+            end_user: end_user.cloned(),
         },
         charge,
         on_outage: team_policies.on_store_unavailable,
@@ -860,6 +1020,16 @@ pub(super) fn refusal_reason(error: AdmitError) -> Option<Refusal> {
 /// each with whether its policy is `alert`. The org cap follows the org's
 /// policies; team and developer budgets the team's (which only tighten).
 pub(super) fn check_for(rules: &OrgRules, identity: &Identity, at: UtcDateTime) -> Check {
+    check_for_with_end_user(rules, identity, at, None, &[])
+}
+
+pub(super) fn check_for_with_end_user(
+    rules: &OrgRules,
+    identity: &Identity,
+    at: UtcDateTime,
+    end_user_id: Option<uuid::Uuid>,
+    extra_end_user_limits: &[Limit],
+) -> Check {
     let team_policies = rules.policies(identity.team_id, at);
     let org_policies = rules.org_policies(at);
     let alerts = |scope| {
@@ -870,17 +1040,59 @@ pub(super) fn check_for(rules: &OrgRules, identity: &Identity, at: UtcDateTime) 
         };
         policies.on_budget_exhausted == BudgetExhausted::Alert
     };
+    let mut limits: Vec<(Limit, bool)> = rules
+        .limits(identity, at)
+        .into_iter()
+        .map(|limit| (limit, alerts(limit.scope)))
+        .collect();
+    if let Some(eu_id) = end_user_id {
+        let eu_limits = if extra_end_user_limits.is_empty() {
+            rules.end_user_limits(eu_id, at)
+        } else {
+            extra_end_user_limits.to_vec()
+        };
+        limits.extend(
+            eu_limits
+                .into_iter()
+                .map(|limit| (limit, alerts(limit.scope))),
+        );
+    }
     Check {
-        counters: Counters::of(identity, PeriodStarts::at(at)),
-        limits: rules
-            .limits(identity, at)
-            .into_iter()
-            .map(|limit| (limit, alerts(limit.scope)))
-            .collect(),
+        counters: Counters::with_end_user(identity, end_user_id, PeriodStarts::at(at)),
+        limits,
     }
 }
 
 /// A failed budget read is a retryable 503, whatever the cause.
+/// One `end_user` budget copied from the org's plan at first sight, in
+/// force from `in_force_from`.
+async fn insert_end_user_budget(
+    conn: &mut sqlx::PgConnection,
+    org_id: uuid::Uuid,
+    end_user_id: uuid::Uuid,
+    limit: &Limit,
+    in_force_from: time::OffsetDateTime,
+) -> Result<(), Failure> {
+    let limit_tokens = limit.tokens.map(|t| i64::try_from(t).unwrap_or(i64::MAX));
+    sqlx::query(
+        "INSERT INTO budgets
+             (org_id, scope, end_user_id, period, limit_micros, limit_tokens,
+              enabled, effective_from, created_by)
+         VALUES ($1, 'end_user', $2, $3, $4, $5, true, $6, 'end_user_plan')
+         ON CONFLICT DO NOTHING",
+    )
+    .bind(org_id)
+    .bind(end_user_id)
+    .bind(limit.period.as_str())
+    .bind(limit.micros.map(crate::money::Micros::get))
+    .bind(limit_tokens)
+    .bind(in_force_from)
+    .execute(conn)
+    .await
+    .map_err(Failure::from)?;
+    Ok(())
+}
+
 fn read_failed(failure: Failure) -> AdmitError {
     match failure {
         Failure::Refused(error) => error,
@@ -924,6 +1136,23 @@ impl BudgetGate for PgBudgetGate {
         &'a self,
         request: AdmitRequest<'a>,
     ) -> BoxFuture<'a, Result<Admission, AdmitError>> {
+        self.admit_with_end_user(request, None)
+    }
+
+    fn resolve_end_user<'a>(
+        &'a self,
+        org_id: uuid::Uuid,
+        external_id_hash: [u8; 32],
+        at: UtcDateTime,
+    ) -> BoxFuture<'a, Result<Option<AssertedEndUser>, AdmitError>> {
+        Box::pin(self.resolve_end_user_pg(org_id, external_id_hash, at))
+    }
+
+    fn admit_with_end_user<'a>(
+        &'a self,
+        request: AdmitRequest<'a>,
+        end_user: Option<&'a AssertedEndUser>,
+    ) -> BoxFuture<'a, Result<Admission, AdmitError>> {
         Box::pin(async move {
             // Room for this request's settlement, kept from the start: no
             // room is a retryable 503 now, never a settlement lost later.
@@ -931,7 +1160,7 @@ impl BudgetGate for PgBudgetGate {
                 self.outage.refused(Refusal::Backlog);
                 return Err(AdmitError::StoreUnavailable);
             };
-            let decided = self.decide(request).await;
+            let decided = self.decide(request, end_user).await;
             match &decided {
                 Ok(_) => slot.keep(),
                 // The store's own refusals are counted where they happen,

@@ -56,7 +56,7 @@ erDiagram
     }
     budgets {
         uuid id PK
-        text scope "org, team, team_default_developer, developer, key"
+        text scope "org, team, team_default_developer, developer, key, end_user_plan, end_user"
         text period "daily, weekly, monthly"
         bigint limit_micros
         bigint limit_tokens
@@ -90,7 +90,7 @@ erDiagram
         jsonb usage_detail "settle only"
     }
     spend_counters {
-        text subject_kind PK "org, team, membership, key"
+        text subject_kind PK "org, team, membership, key, end_user"
         uuid subject_id PK
         text period PK
         date period_start PK
@@ -132,6 +132,8 @@ erDiagram
 `allowlist_grants` (migration 0009) are the allowlist: one row per grant of a target to an org, team, member or key (`principal_level`, with only that level's id columns set), and `created_at`, `created_by`, `revoked_at`, `revoked_by`. A grant is revoked, never deleted or edited, and stays revoked; at most one active grant exists per principal and target (`allowlist_grants_active_unique`). The only target domain the schema accepts so far is `mcp` (milestone 17, whose code is compiled only with a build feature that is off by default, so a default build never reads or writes the table); milestone 6a is to add model allowlists to the same table. Every insert or revocation sends the control-plane change notice. Constraints: `allowlist_grants_pkey`, the foreign keys `allowlist_grants_org_fk`, `_team_fk`, `_developer_fk`, `_membership_fk` and `_key_fk` (each carrying the org or membership, as every link does), `allowlist_grants_principal_level_known`, `allowlist_grants_principal_matches_level`, `allowlist_grants_target_domain_known`, `allowlist_grants_server_slug_not_sentinel`, `allowlist_grants_target_kind_known`, `allowlist_grants_target_name_bounded`, `allowlist_grants_mcp_target_shape`, `allowlist_grants_revoked_pair`, `allowlist_grants_revoked_after_created`; indexes `allowlist_grants_active_unique`, `allowlist_grants_by_org_active`.
 
 Migration 0014 (milestone 5b, slice 2) adds key budgets: `budgets.key_id` and the scope `key` (with `team_id` and `membership_id` also set, and the key of that membership, `budgets_key_fk`), and the `spend_counters` and `budget_claims` subject kind `key`, so each request counts against twelve counters (org, team, membership and key, each daily, weekly and monthly). A key budget sits inside its member's: it is checked first, so it refuses before the member's.
+
+Migration 0015 (milestone 5b, slice 3) adds end users: `keys.trusted` (whether a key may name an end user; fixed when the key is issued) and the table `end_users`, one row per org and end user a trusted key named (`external_id_hash`, the SHA-256 of what was sent, never the identifier itself; `asserted`, always true until milestone 6a verifies end users; `first_seen_at`), never updated or deleted (`end_users_no_update`, `end_users_no_delete`, `end_users_no_truncate`). Budgets gain the scopes `end_user_plan` (the org's template, no ids) and `end_user` (one end user's own, `end_user_id`, linked within the org by `budgets_end_user_fk`), and `spend_counters` and `budget_claims` the subject kind `end_user`, so a request naming an end user counts against fifteen counters. On an end user's first request the gateway writes its row and a copy of each plan period in force, in one transaction (`created_by` `end_user_plan`); a burst of first requests waits on `end_users_org_hash_unique` and makes one of each. Constraints: `end_users_hash_len`, `end_users_asserted_only`, `end_users_org_hash_unique`, `end_users_org_id_unique`.
 
 Migration 0010 added a `tool_calls` measure (`budgets.limit_tool_calls`, `spend_counters.spent_tool_calls`, `budget_claims.claim_tool_calls`, `ledger_entries.tool_calls`) and migration 0011 drops all four again, with their constraints, restoring `budgets_enabled_has_limit` and `budget_claims_something_claimed` to their earlier definitions; so the schema has no `tool_calls` column. Before dropping them, 0011 disables any enabled budget that capped only tool calls (it turns `budgets_no_update` off for that one statement, in the migration's transaction) and deletes any claim on tool calls alone.
 

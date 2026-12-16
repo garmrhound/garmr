@@ -102,6 +102,10 @@ pub enum BudgetTarget {
     Developer(Uuid),
     /// One gateway key (milestone 5b slice 2).
     Key(Uuid),
+    /// Org-level plan template for first-sight end-user budgets (5b slice 3).
+    EndUserPlan,
+    /// One asserted end user (milestone 5b slice 3).
+    EndUser(Uuid),
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -131,6 +135,10 @@ enum Resolved {
         membership_id: Uuid,
         key_id: Uuid,
     },
+    EndUserPlan,
+    EndUser {
+        end_user_id: Uuid,
+    },
 }
 
 impl Resolved {
@@ -140,12 +148,14 @@ impl Resolved {
             Self::Team { scope, .. } => scope,
             Self::Developer { .. } => "developer",
             Self::Key { .. } => "key",
+            Self::EndUserPlan => "end_user_plan",
+            Self::EndUser { .. } => "end_user",
         }
     }
 
     fn team_id(self) -> Option<Uuid> {
         match self {
-            Self::Org => None,
+            Self::Org | Self::EndUserPlan | Self::EndUser { .. } => None,
             Self::Team { team_id, .. }
             | Self::Developer { team_id, .. }
             | Self::Key { team_id, .. } => Some(team_id),
@@ -157,14 +167,29 @@ impl Resolved {
             Self::Developer { membership_id, .. } | Self::Key { membership_id, .. } => {
                 Some(membership_id)
             }
-            Self::Org | Self::Team { .. } => None,
+            Self::Org | Self::Team { .. } | Self::EndUserPlan | Self::EndUser { .. } => None,
         }
     }
 
     fn key_id(self) -> Option<Uuid> {
         match self {
             Self::Key { key_id, .. } => Some(key_id),
-            Self::Org | Self::Team { .. } | Self::Developer { .. } => None,
+            Self::Org
+            | Self::Team { .. }
+            | Self::Developer { .. }
+            | Self::EndUserPlan
+            | Self::EndUser { .. } => None,
+        }
+    }
+
+    fn end_user_id(self) -> Option<Uuid> {
+        match self {
+            Self::EndUser { end_user_id } => Some(end_user_id),
+            Self::Org
+            | Self::Team { .. }
+            | Self::Developer { .. }
+            | Self::Key { .. }
+            | Self::EndUserPlan => None,
         }
     }
 }
@@ -245,6 +270,19 @@ async fn resolve(
                     key_id,
                 }),
             }
+        }
+        BudgetTarget::EndUserPlan => Ok(Resolved::EndUserPlan),
+        BudgetTarget::EndUser(end_user_id) => {
+            let exists: Option<i32> =
+                sqlx::query_scalar("SELECT 1 FROM end_users WHERE org_id = $1 AND id = $2")
+                    .bind(org_id)
+                    .bind(end_user_id)
+                    .fetch_optional(conn)
+                    .await?;
+            if exists.is_none() {
+                return Err(AdminError::NotFound(EntityKind::Budget));
+            }
+            Ok(Resolved::EndUser { end_user_id })
         }
     }
 }
@@ -333,28 +371,35 @@ async fn latest_budget(
         "SELECT ",
         budget_columns!(),
         " FROM budgets WHERE org_id = $1 AND scope = $2 AND period = $3
-            AND team_id IS NULL AND membership_id IS NULL AND key_id IS NULL
+            AND team_id IS NULL AND membership_id IS NULL AND key_id IS NULL AND end_user_id IS NULL
           ORDER BY effective_from DESC LIMIT 1"
     );
     const TEAM: &str = concat!(
         "SELECT ",
         budget_columns!(),
         " FROM budgets WHERE org_id = $1 AND scope = $2 AND period = $3
-            AND team_id = $4 AND membership_id IS NULL AND key_id IS NULL
+            AND team_id = $4 AND membership_id IS NULL AND key_id IS NULL AND end_user_id IS NULL
           ORDER BY effective_from DESC LIMIT 1"
     );
     const DEVELOPER: &str = concat!(
         "SELECT ",
         budget_columns!(),
         " FROM budgets WHERE org_id = $1 AND scope = $2 AND period = $3
-            AND team_id = $4 AND membership_id = $5 AND key_id IS NULL
+            AND team_id = $4 AND membership_id = $5 AND key_id IS NULL AND end_user_id IS NULL
           ORDER BY effective_from DESC LIMIT 1"
     );
     const KEY: &str = concat!(
         "SELECT ",
         budget_columns!(),
         " FROM budgets WHERE org_id = $1 AND scope = $2 AND period = $3
-            AND team_id = $4 AND membership_id = $5 AND key_id = $6
+            AND team_id = $4 AND membership_id = $5 AND key_id = $6 AND end_user_id IS NULL
+          ORDER BY effective_from DESC LIMIT 1"
+    );
+    const END_USER: &str = concat!(
+        "SELECT ",
+        budget_columns!(),
+        " FROM budgets WHERE org_id = $1 AND scope = $2 AND period = $3
+            AND team_id IS NULL AND membership_id IS NULL AND key_id IS NULL AND end_user_id = $4
           ORDER BY effective_from DESC LIMIT 1"
     );
     let base = |sql: &'static str| {
@@ -364,7 +409,7 @@ async fn latest_budget(
             .bind(period.as_str())
     };
     let query = match target {
-        Resolved::Org => base(ORG),
+        Resolved::Org | Resolved::EndUserPlan => base(ORG),
         Resolved::Team { team_id, .. } => base(TEAM).bind(team_id),
         Resolved::Developer {
             team_id,
@@ -375,6 +420,7 @@ async fn latest_budget(
             membership_id,
             key_id,
         } => base(KEY).bind(team_id).bind(membership_id).bind(key_id),
+        Resolved::EndUser { end_user_id } => base(END_USER).bind(end_user_id),
     };
     Ok(query.fetch_optional(conn).await?)
 }
@@ -396,9 +442,9 @@ async fn insert_budget(
 ) -> Result<Budget, AdminError> {
     let limit = version.limit;
     let budget = sqlx::query_as(concat!(
-        "INSERT INTO budgets (org_id, scope, team_id, membership_id, key_id, period, limit_micros,
+        "INSERT INTO budgets (org_id, scope, team_id, membership_id, key_id, end_user_id, period, limit_micros,
                               limit_tokens, enabled, effective_from, created_by)
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, COALESCE($10, clock_timestamp()), $11)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, COALESCE($11, clock_timestamp()), $12)
          RETURNING ",
         budget_columns!()
     ))
@@ -407,6 +453,7 @@ async fn insert_budget(
     .bind(version.target.team_id())
     .bind(version.target.membership_id())
     .bind(version.target.key_id())
+    .bind(version.target.end_user_id())
     .bind(version.period.as_str())
     .bind(limit.and_then(|limit| limit.micros))
     .bind(limit.and_then(|limit| limit.tokens))

@@ -146,6 +146,7 @@ reason_tests! {
         message: "rate limit exceeded for this key; retry shortly",
         retry_after_secs: 10,
     } => "rate_limited";
+    end_user_not_allowed: || GatewayError::EndUserNotAllowed => "end_user_not_allowed";
 }
 
 fn messages() -> Request<Body> {

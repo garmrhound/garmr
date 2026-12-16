@@ -13,7 +13,7 @@ mod grants;
 pub use grants::{GrantPrincipal, McpGrants};
 
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     sync::{
         Arc, OnceLock, PoisonError, RwLock,
         atomic::{AtomicBool, Ordering},
@@ -54,6 +54,8 @@ pub struct ControlSnapshot {
     rules: HashMap<Uuid, Arc<OrgRules>>,
     /// Whether any org in `rules` has at least one rate-limit version.
     has_rate_limits: bool,
+    /// Active gateway key ids marked `trusted = true` (may assert an end user).
+    trusted_keys: HashSet<Uuid>,
     /// Active MCP allowlist grants, indexed by principal.
     #[cfg(feature = "mcp")]
     mcp_grants: Arc<McpGrants>,
@@ -81,6 +83,7 @@ impl ControlSnapshot {
             keys,
             rules: HashMap::new(),
             has_rate_limits: false,
+            trusted_keys: HashSet::new(),
             #[cfg(feature = "mcp")]
             mcp_grants: Arc::new(McpGrants::default()),
             loaded_at: Instant::now(),
@@ -108,6 +111,21 @@ impl ControlSnapshot {
     #[must_use]
     pub fn has_rate_limits(&self) -> bool {
         self.has_rate_limits
+    }
+
+    /// The same snapshot, with the set of gateway key ids marked `trusted`.
+    #[must_use]
+    pub fn with_trusted_keys(self, trusted_keys: impl IntoIterator<Item = Uuid>) -> Self {
+        Self {
+            trusted_keys: trusted_keys.into_iter().collect(),
+            ..self
+        }
+    }
+
+    /// Whether `key_id` is marked trusted to assert an end user via header.
+    #[must_use]
+    pub fn is_trusted_key(&self, key_id: Uuid) -> bool {
+        self.trusted_keys.contains(&key_id)
     }
 
     /// An org's rules; `None` if it has no budgets, policies or overrides.

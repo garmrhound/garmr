@@ -273,6 +273,7 @@ Every error Garmr writes, on any route and in either shape, names its cause twic
 | `callout_unavailable` | 503 | A policy check the operator runs (a callout) couldn't give an answer, and the operator set it to refuse when that happens. `error.garmr.callout` names it. | Retry after `retry-after` (1 s). If it persists, tell your admin. |
 | `callout_request_too_large` | 413 | Your request's text is over the 1 MiB a policy check (a callout) may be sent. `error.garmr.callout` names the check. | Send less text. Retrying it unchanged fails the same way. |
 | `rate_limited` | 429 | A request-rate or token-rate limit (per key, member, team, or provider ceiling) was exceeded. | Retry after `retry-after` (seconds). |
+| `end_user_not_allowed` | 403 | Your key isn't trusted to name an end user (`x-garmr-end-user`). | Leave the header out, or ask your admin for a trusted key. Retrying it unchanged fails the same way. |
 
 A hosted provider's own error (OpenAI's, Anthropic's) is passed through as the provider sent it, so it has no `garmr` object and no `x-garmr-reason` header. That absence tells you the error came from the provider, not from Garmr.
 
@@ -401,6 +402,21 @@ curl -s http://127.0.0.1:8080/garmr/v1/estimate/messages -H "x-api-key: sk-garmr
 - **Sizing:** agents keep many requests open at once. See [capacity](operations.md#capacity) and the [sizing example](operations.md#sizing-example).
 
 An agent on a managed platform that calls Claude through the Anthropic SDK works as above. One that reaches Claude through its cloud's own model service (Vertex AI, Bedrock), with that cloud's credentials, doesn't go through Garmr: those providers come in milestone 8.
+
+### Budgets per end user
+
+An app that serves its own users through one gateway key can give each of them a budget. Ask your admin for a **trusted** key (`trusted = true` in the seed's `[[keys]]`, or `"trusted": true` when the admin API issues it; a key's trust is fixed when it is issued) and for an end-user plan on your org (a budget of scope `end_user_plan`). Then send the end user's own identifier on each request:
+
+```sh
+curl http://127.0.0.1:8080/v1/messages -H "x-api-key: sk-garmr-…" \
+  -H "x-garmr-end-user: customer-4711" …
+```
+
+- The first request that names an end user creates its budget from the plan as it stands then; later requests naming the same end user, from any trusted key in your org, count against that budget, and against your key's, member's, team's and org's, as usual. A refusal says `x-garmr-budget-exhausted: end_user/daily` (or the period).
+- The identifier is hashed (SHA-256) as it arrives and only the hash is stored or logged (`end_user_hash` on the usage line). It is never sent to the provider or a callout. It is asserted by your key, never verified: Garmr trusts it because it trusts the key (verified end users come with milestone 6a).
+- At most 256 printable ASCII characters, no leading or trailing space, one header per request; anything else is a `400`. An untrusted key that sends the header gets `403` `end_user_not_allowed`.
+- It needs a database: in ephemeral mode a seed with a trusted key or an end-user plan is refused at start.
+- The estimate routes check the key's trust but don't judge an end user's budget.
 
 ## What doesn't work yet
 

@@ -100,6 +100,10 @@ pub enum GatewayError {
         message: &'static str,
         retry_after_secs: u64,
     },
+    /// An untrusted key attempted to assert an end user via header.
+    /// Non-retryable 403 with its own reason code (`end_user_not_allowed`).
+    #[error("this key is not trusted to assert an end user")]
+    EndUserNotAllowed,
     #[error("internal error")]
     Internal,
     /// A `policy` callout denied the request (5c, ADR 0005 amendment 3):
@@ -173,7 +177,8 @@ impl GatewayError {
             Self::BudgetExhausted { .. }
             | Self::ModelNotPriced
             | Self::ProviderNotPriced
-            | Self::CalloutDenied { .. } => StatusCode::FORBIDDEN,
+            | Self::CalloutDenied { .. }
+            | Self::EndUserNotAllowed => StatusCode::FORBIDDEN,
             Self::RateLimited { .. } => StatusCode::TOO_MANY_REQUESTS,
             Self::Unpriceable | Self::Internal => StatusCode::INTERNAL_SERVER_ERROR,
         }
@@ -189,7 +194,8 @@ impl GatewayError {
             | Self::ProviderNotPriced
             | Self::Unpriceable
             | Self::CalloutDenied { .. }
-            | Self::CalloutRequestTooLarge { .. } => &[(SHOULD_RETRY, "false")],
+            | Self::CalloutRequestTooLarge { .. }
+            | Self::EndUserNotAllowed => &[(SHOULD_RETRY, "false")],
             Self::AuthUnavailable
             | Self::BudgetUnavailable
             | Self::Busy
@@ -235,6 +241,7 @@ impl GatewayError {
             Self::ProviderNotPriced => ReasonCode::ProviderNotPriced,
             Self::Unpriceable => ReasonCode::CostNotEstimable,
             Self::RateLimited { .. } => ReasonCode::RateLimited,
+            Self::EndUserNotAllowed => ReasonCode::EndUserNotAllowed,
             Self::Internal => ReasonCode::InternalError,
             Self::CalloutDenied { .. } => ReasonCode::CalloutDenied,
             Self::CalloutUnavailable { .. } => ReasonCode::CalloutUnavailable,
@@ -281,7 +288,8 @@ impl GatewayError {
             Self::BudgetExhausted { .. }
             | Self::ModelNotPriced
             | Self::ProviderNotPriced
-            | Self::CalloutDenied { .. } => "permission_error",
+            | Self::CalloutDenied { .. }
+            | Self::EndUserNotAllowed => "permission_error",
             Self::RateLimited { .. } => "rate_limit_error",
             Self::PayloadTooLarge | Self::CalloutRequestTooLarge { .. } => "request_too_large",
             Self::UpstreamUnavailable
@@ -491,6 +499,7 @@ mod tests {
                 message: "rate limit exceeded for this key; retry shortly",
                 retry_after_secs: 10,
             },
+            GatewayError::EndUserNotAllowed,
             GatewayError::Internal,
             denied("x"),
             GatewayError::CalloutUnavailable {

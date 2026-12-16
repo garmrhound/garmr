@@ -16,6 +16,7 @@
 //! Postgres's. One instance owns the counters, so they are exact.
 
 use std::{
+    collections::HashMap,
     panic::{AssertUnwindSafe, catch_unwind},
     sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError},
 };
@@ -23,20 +24,21 @@ use std::{
 use futures_util::future::BoxFuture;
 use time::UtcDateTime;
 use tokio::sync::Semaphore;
+use uuid::Uuid;
 
 use super::{
     check::{Charge, Judged},
-    gate::{Planned, check_for, plan, preview_of, refusal_reason},
+    gate::{Planned, check_for, plan, plan_with_end_user, preview_of, refusal_reason},
     ledger::Pending,
     spend::SpendCounters,
 };
 use crate::{
     budget::{
         Admission, AdmitError, AdmitRequest, BudgetGate, BudgetView, MemoryRead, Preview,
-        settle::budget_spend,
+        rules::Limit, settle::budget_spend,
     },
     control::ControlCache,
-    identity::Identity,
+    identity::{AssertedEndUser, Identity},
     metrics::{Metrics, Refusal},
     policy::Enforcement,
     record::{
@@ -47,6 +49,8 @@ use crate::{
 
 /// The counters a [`MemoryBudgetGate`] and its [`MemorySink`] share.
 type Shared = Arc<Mutex<SpendCounters>>;
+
+type EndUserMap = HashMap<(Uuid, [u8; 32]), (Uuid, Vec<Limit>)>;
 
 /// A gate and the sink that settles its requests, over one set of
 /// counters that start at zero.
@@ -61,6 +65,7 @@ pub fn memory_store(
             cache,
             default_tool_uses,
             spend: Arc::clone(&spend),
+            end_users: Mutex::new(HashMap::new()),
             metrics: OnceLock::new(),
         },
         MemorySink { spend },
@@ -73,6 +78,8 @@ pub struct MemoryBudgetGate {
     cache: Arc<ControlCache>,
     default_tool_uses: u64,
     spend: Shared,
+    /// First-sight provisioned end users: `(org_id, hash) -> (end_user_id, limits)`.
+    end_users: Mutex<EndUserMap>,
     /// Where refusals are counted, once `main` attaches it.
     metrics: OnceLock<Arc<Metrics>>,
 }
@@ -91,15 +98,37 @@ impl MemoryBudgetGate {
         }
     }
 
-    fn decide(&self, request: &AdmitRequest<'_>) -> Result<Admission, AdmitError> {
+    fn decide(
+        &self,
+        request: &AdmitRequest<'_>,
+        end_user: Option<&AssertedEndUser>,
+    ) -> Result<Admission, AdmitError> {
+        let eu_limits = end_user
+            .and_then(|eu| {
+                let map = self
+                    .end_users
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner);
+                map.values()
+                    .find(|(id, _)| *id == eu.id)
+                    .map(|(_, limits)| limits.clone())
+            })
+            .unwrap_or_default();
         let Planned {
             check,
             admission,
             charge,
             on_outage: _,
-        } = plan(&self.cache, self.default_tool_uses, request, |reason| {
-            self.refused(reason);
-        })?;
+        } = plan_with_end_user(
+            &self.cache,
+            self.default_tool_uses,
+            request,
+            end_user,
+            &eu_limits,
+            |reason| {
+                self.refused(reason);
+            },
+        )?;
         // Judged and held under one lock, so requests sharing a counter
         // see each other's holds.
         let mut spend = lock(&self.spend);
@@ -138,7 +167,41 @@ impl BudgetGate for MemoryBudgetGate {
         &'a self,
         request: AdmitRequest<'a>,
     ) -> BoxFuture<'a, Result<Admission, AdmitError>> {
-        let decided = self.decide(&request);
+        self.admit_with_end_user(request, None)
+    }
+
+    fn resolve_end_user<'a>(
+        &'a self,
+        org_id: Uuid,
+        external_id_hash: [u8; 32],
+        at: UtcDateTime,
+    ) -> BoxFuture<'a, Result<Option<AssertedEndUser>, AdmitError>> {
+        let plan_limits = self
+            .cache
+            .snapshot()
+            .rules(org_id)
+            .map(|r| r.end_user_plan_limits(at))
+            .unwrap_or_default();
+        let mut map = self
+            .end_users
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let (id, _) = map
+            .entry((org_id, external_id_hash))
+            .or_insert_with(|| (Uuid::new_v4(), plan_limits));
+        let eu = AssertedEndUser {
+            id: *id,
+            hash_hex: hex::encode(external_id_hash),
+        };
+        Box::pin(std::future::ready(Ok(Some(eu))))
+    }
+
+    fn admit_with_end_user<'a>(
+        &'a self,
+        request: AdmitRequest<'a>,
+        end_user: Option<&'a AssertedEndUser>,
+    ) -> BoxFuture<'a, Result<Admission, AdmitError>> {
+        let decided = self.decide(&request, end_user);
         if let Err(error) = &decided
             && let Some(reason) = refusal_reason(*error)
         {

@@ -191,7 +191,11 @@ impl TwoZone {
     ) -> bool {
         // An alert budget admits past its cap, flagged: only the Postgres
         // path judges and flags it. No budget at all: nothing to claim.
-        if limits.is_empty() || limits.iter().any(|(_, alert)| *alert) {
+        if limits.is_empty()
+            || limits
+                .iter()
+                .any(|(limit, alert)| *alert || limit.scope == BudgetScope::EndUser)
+        {
             return false;
         }
         let starts = PeriodStarts::at(at);
@@ -505,6 +509,7 @@ fn key_of(limit: &Limit, identity: &Identity, starts: PeriodStarts) -> BudgetKey
         BudgetScope::Team => identity.team_id,
         BudgetScope::Developer => identity.membership_id,
         BudgetScope::Key => identity.key_id,
+        BudgetScope::EndUser => identity.key_id,
     };
     BudgetKey {
         scope: limit.scope,

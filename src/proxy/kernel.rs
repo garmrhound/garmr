@@ -174,6 +174,10 @@ impl<'a> Kernel<'a> {
         let (recorder, _rewrite, later) = self
             .prepare(recorder, &facts, to, &alternates, later, &body)
             .await?;
+        // Check x-garmr-end-user header before rate limits and budgets:
+        // an untrusted key asserting an end user is refused with 403.
+        let (recorder, _end_user_hash) =
+            self.check_end_user_header(recorder, headers, routed.provider.slug())?;
         // Rate limits run before callouts and budgets; on estimate they count nothing.
         if self.any_rate_limits_configured() {
             let rl_checks = self.rate_limit_checks(routed.provider);
@@ -285,6 +289,10 @@ impl<'a> Kernel<'a> {
         let (recorder, rewrite, later) = self
             .prepare(recorder, &facts, to, &alternates, later, &body)
             .await?;
+        // Check x-garmr-end-user header: untrusted key -> 403 end_user_not_allowed;
+        // trusted key -> atomically provision/resolve end user (never keeping raw ID).
+        let (recorder, end_user_hash) =
+            self.check_end_user_header(recorder, headers, routed.provider.slug())?;
         // Order in the kernel: allowlists -> rate limits -> callouts -> budgets.
         let recorder = self.check_rate_limit(
             recorder,
@@ -298,9 +306,35 @@ impl<'a> Kernel<'a> {
             .policy(recorder, &body, &facts, to, &alternates, &later, false)
             .await
             .map_err(Refused::fail)?;
+        let end_user = match end_user_hash {
+            Some(hash) => match self
+                .state
+                .budget
+                .resolve_end_user(self.identity.org_id, hash, self.started_at)
+                .await
+            {
+                Ok(eu) => eu,
+                Err(error) => {
+                    return Err(ended(
+                        Phase::Admit,
+                        Some(routed.provider.slug()),
+                        recorder,
+                        error.into_gateway_error(self.started_at),
+                    ));
+                }
+            },
+            None => None,
+        };
         let exchange = self.exchange(routed.provider);
         let (recorder, view) = exchange
-            .admit(recorder, facts, alternates, body.len(), routed.forwarded)
+            .admit(
+                recorder,
+                facts,
+                alternates,
+                body.len(),
+                routed.forwarded,
+                end_user,
+            )
             .await?;
         if !later.is_empty() {
             return self
@@ -327,6 +361,49 @@ impl<'a> Kernel<'a> {
         Ok(exchange
             .send(recorder, &view, body, headers, on_failure)
             .await)
+    }
+
+    /// Validates the optional `x-garmr-end-user` header and ensures the caller's
+    /// key is marked `trusted` when the header is present.
+    ///
+    /// Returns `Ok((recorder, None))` when absent, `Ok((recorder, Some(hash)))`
+    /// when valid and trusted (dropping the raw header immediately), `400` when
+    /// malformed, or `403 end_user_not_allowed` when the key is untrusted.
+    fn check_end_user_header(
+        &self,
+        mut recorder: UsageRecorder,
+        headers: &HeaderMap,
+        provider: &str,
+    ) -> Step<(UsageRecorder, Option<[u8; 32]>)> {
+        let parsed = match crate::identity::parse_end_user_header(headers) {
+            Ok(Some((hash, _))) => hash,
+            Ok(None) => return Ok((recorder, None)),
+            Err(msg) => {
+                return Err(ended(
+                    Phase::Read,
+                    Some(provider),
+                    recorder,
+                    GatewayError::BadRequest(msg),
+                ));
+            }
+        };
+        let trusted = self
+            .state
+            .rules_cache
+            .as_ref()
+            .is_some_and(|cache| cache.snapshot().is_trusted_key(self.identity.key_id));
+        if !trusted {
+            self.state.metrics.refused(Refusal::EndUserNotAllowed);
+            Decision::passed(Phase::Admit, Outcome::Refused, Some(provider))
+                .because(ReasonCode::EndUserNotAllowed)
+                .write(&mut recorder);
+            return Err(Box::new(recorder.fail(
+                GatewayError::EndUserNotAllowed,
+                None,
+                false,
+            )));
+        }
+        Ok((recorder, Some(parsed)))
     }
 
     /// Whether either the control snapshot or any configured provider has rate

@@ -25,7 +25,7 @@ use crate::common;
 /// thread with no subscriber of its own caches "no". The only global
 /// subscriber in the binary. Each test reads the lines of its own requests,
 /// by request ID.
-static LOG: LazyLock<fixtures::Captured> = LazyLock::new(|| {
+pub(crate) static LOG: LazyLock<fixtures::Captured> = LazyLock::new(|| {
     let captured = fixtures::Captured::default();
     let subscriber = tracing_subscriber::fmt()
         .json()
@@ -39,7 +39,7 @@ static LOG: LazyLock<fixtures::Captured> = LazyLock::new(|| {
 
 /// Starts keeping the log. A test calls it before the requests whose lines
 /// it reads.
-fn watch_log() {
+pub(crate) fn watch_log() {
     LazyLock::force(&LOG);
 }
 

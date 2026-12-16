@@ -123,6 +123,7 @@ impl Seed {
         catalogs: &Catalogs,
         now: UtcDateTime,
     ) -> Result<ControlSnapshot, SeedError> {
+        self.refuse_end_users()?;
         let mut ids = self.ids()?;
         let keys = self.key_records(&ids)?;
         for key in &keys {
@@ -146,6 +147,7 @@ impl Seed {
             let (entry, org) = (&budget.entry, &budget.org);
             let target = match &budget.target {
                 TargetRef::Org => Target::Org,
+                TargetRef::EndUserPlan => Target::EndUserPlan,
                 TargetRef::Team(team) => Target::Team(ids.team(entry, org, team)?),
                 TargetRef::TeamDefaultDeveloper(team) => {
                     Target::TeamDefaultDeveloper(ids.team(entry, org, team)?)
@@ -308,6 +310,29 @@ impl Seed {
             ids.memberships.insert(key, (Uuid::new_v4(), developer));
         }
         Ok(ids)
+    }
+
+    /// End users are stored in Postgres (5b slice 3), so a seed that marks
+    /// a key trusted or sets an end-user plan is refused in ephemeral mode
+    /// rather than run without the budgets it asks for.
+    fn refuse_end_users(&self) -> Result<(), SeedError> {
+        if let Some(key) = self.keys.iter().find(|key| key.trusted) {
+            return Err(invalid(
+                &key.entry,
+                "a trusted key needs a database: end users are stored in Postgres",
+            ));
+        }
+        if let Some(budget) = self
+            .budgets
+            .iter()
+            .find(|budget| budget.target == TargetRef::EndUserPlan)
+        {
+            return Err(invalid(
+                &budget.entry,
+                "an end_user_plan budget needs a database: end users are stored in Postgres",
+            ));
+        }
+        Ok(())
     }
 
     /// Every key, with the identity it resolves to. Seed keys never expire.

@@ -34,6 +34,9 @@ pub struct NewKey {
     label: String,
     /// Registers an existing key by its hash instead of issuing a new one.
     key_sha256: Option<String>,
+    /// Whether this key is trusted to assert an end user via header (default false).
+    #[serde(default)]
+    trusted: bool,
 }
 
 /// A new key: `secret` is shown this once and stored only as its hash.
@@ -71,13 +74,27 @@ pub async fn create_key(
     let ctx = change(&caller, &id);
     let response = match hash {
         Some(hash) => {
-            let key = admin::import_key(&mut conn, &ctx, membership_id, &new.label, hash).await?;
+            let key = admin::import_key_with_trust(
+                &mut conn,
+                &ctx,
+                membership_id,
+                &new.label,
+                hash,
+                new.trusted,
+            )
+            .await?;
             let issued = Issued { key, secret: None };
             (StatusCode::CREATED, Json(issued)).into_response()
         }
         None => {
-            let (key, generated) =
-                admin::create_key(&mut conn, &ctx, membership_id, &new.label).await?;
+            let (key, generated) = admin::create_key_with_trust(
+                &mut conn,
+                &ctx,
+                membership_id,
+                &new.label,
+                new.trusted,
+            )
+            .await?;
             let issued = Issued {
                 key,
                 secret: Some(generated.key()),

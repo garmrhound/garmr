@@ -57,7 +57,8 @@ pub use directory::{
     create_team, remove_membership, update_developer, update_org, update_team,
 };
 pub use keys::{
-    MAX_ACTIVE_KEYS_PER_MEMBERSHIP, create_key, import_key, revoke_key, set_key_expiry,
+    MAX_ACTIVE_KEYS_PER_MEMBERSHIP, create_key, create_key_with_trust, import_key,
+    import_key_with_trust, revoke_key, set_key_expiry,
 };
 pub use limits::{
     BudgetLimit, BudgetTarget, LimitError, MAX_LIMIT_MICROS, MAX_LIMIT_TOKENS, NewBudget,

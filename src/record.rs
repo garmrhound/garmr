@@ -231,6 +231,7 @@ macro_rules! log_usage_record {
             enforcement = record.admission.as_ref().map(|admission| admission.enforcement.as_str()),
             estimated_cost_micros = record.admission.as_ref().map(|admission| admission.estimated_cost.get()),
             held_micros = record.admission.as_ref().map(|admission| admission.held.get()),
+            end_user_hash = record.admission.as_ref().and_then(|a| a.end_user.as_ref()).map(|eu| eu.hash_hex.as_str()),
             "usage"
         )
     }};

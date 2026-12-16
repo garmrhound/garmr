@@ -139,8 +139,8 @@ async fn a_budget_target_must_match_its_scope(pool: PgPool) {
     assert_eq!(reply.kind(), "invalid_request");
     assert_eq!(
         reply.message(),
-        "scope org takes no ids; team and team_default_member take team_id; \
-         member takes membership_id; key takes key_id"
+        "scope org and end_user_plan take no ids; team and team_default_member take team_id; \
+         member takes membership_id; key takes key_id; end_user takes end_user_id"
     );
 }
 
@@ -171,8 +171,8 @@ async fn member_scopes_must_be_aimed_at_a_membership_or_a_team(pool: PgPool) {
         assert_eq!(reply.status, StatusCode::BAD_REQUEST, "{body}: {reply:?}");
         assert_eq!(
             reply.message(),
-            "scope org takes no ids; team and team_default_member take team_id; \
-             member takes membership_id; key takes key_id",
+            "scope org and end_user_plan take no ids; team and team_default_member take team_id; \
+             member takes membership_id; key takes key_id; end_user takes end_user_id",
             "{body}"
         );
     }

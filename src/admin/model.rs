@@ -30,12 +30,12 @@ macro_rules! membership_columns {
 /// Never `key_sha256`.
 macro_rules! key_columns {
     () => {
-        "id, membership_id, label, status, expires_at, created_at, revoked_at"
+        "id, membership_id, label, status, trusted, expires_at, created_at, revoked_at"
     };
 }
 macro_rules! budget_columns {
     () => {
-        "id, org_id, scope, team_id, membership_id, key_id, period, limit_micros, limit_tokens, \
+        "id, org_id, scope, team_id, membership_id, key_id, end_user_id, period, limit_micros, limit_tokens, \
          enabled, effective_from, created_at, created_by"
     };
 }
@@ -143,6 +143,8 @@ pub struct Key {
     pub label: String,
     /// `active` or `revoked`.
     pub status: String,
+    /// Whether this key may assert an end user via `x-garmr-end-user`.
+    pub trusted: bool,
     #[serde(with = "time::serde::rfc3339::option")]
     pub expires_at: Option<OffsetDateTime>,
     #[serde(with = "time::serde::rfc3339")]
@@ -161,6 +163,7 @@ pub struct Budget {
     pub team_id: Option<Uuid>,
     pub membership_id: Option<Uuid>,
     pub key_id: Option<Uuid>,
+    pub end_user_id: Option<Uuid>,
     /// `daily`, `weekly` or `monthly`.
     pub period: String,
     pub limit_micros: Option<i64>,

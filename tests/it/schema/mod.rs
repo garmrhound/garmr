@@ -10,6 +10,7 @@ mod budgets;
 mod claims;
 mod control;
 mod decisions;
+mod end_user_budgets;
 mod fixtures;
 mod grants;
 mod heartbeats;

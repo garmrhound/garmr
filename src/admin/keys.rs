@@ -36,6 +36,21 @@ pub async fn create_key(
     membership_id: Uuid,
     label: &str,
 ) -> Result<(Key, GeneratedKey), AdminError> {
+    create_key_with_trust(conn, ctx, membership_id, label, false).await
+}
+
+/// Issues a new key to an active membership, optionally marked `trusted` to
+/// assert an end user per request.
+///
+/// # Errors
+/// As [`create_key`].
+pub async fn create_key_with_trust(
+    conn: &mut PgConnection,
+    ctx: &ChangeContext,
+    membership_id: Uuid,
+    label: &str,
+    trusted: bool,
+) -> Result<(Key, GeneratedKey), AdminError> {
     let generated = GeneratedKey::generate().map_err(AdminError::Random)?;
     let key = insert(
         conn,
@@ -43,6 +58,7 @@ pub async fn create_key(
         membership_id,
         label,
         generated.sha256(),
+        trusted,
         "key.create",
     )
     .await?;
@@ -61,7 +77,31 @@ pub async fn import_key(
     label: &str,
     key_sha256: [u8; 32],
 ) -> Result<Key, AdminError> {
-    insert(conn, ctx, membership_id, label, key_sha256, "key.import").await
+    import_key_with_trust(conn, ctx, membership_id, label, key_sha256, false).await
+}
+
+/// Registers an existing key by its SHA-256, optionally marked `trusted`.
+///
+/// # Errors
+/// As [`import_key`].
+pub async fn import_key_with_trust(
+    conn: &mut PgConnection,
+    ctx: &ChangeContext,
+    membership_id: Uuid,
+    label: &str,
+    key_sha256: [u8; 32],
+    trusted: bool,
+) -> Result<Key, AdminError> {
+    insert(
+        conn,
+        ctx,
+        membership_id,
+        label,
+        key_sha256,
+        trusted,
+        "key.import",
+    )
+    .await
 }
 
 async fn insert(
@@ -70,6 +110,7 @@ async fn insert(
     membership_id: Uuid,
     label: &str,
     key_sha256: [u8; 32],
+    trusted: bool,
     action: &'static str,
 ) -> Result<Key, AdminError> {
     lookup::refuse_uuid_shaped(label, "keys_label_not_uuid")?;
@@ -93,12 +134,13 @@ async fn insert(
         return Err(AdminError::TooManyKeys);
     }
     let key: Key = sqlx::query_as(concat!(
-        "INSERT INTO keys (membership_id, label, key_sha256) VALUES ($1, $2, $3) RETURNING ",
+        "INSERT INTO keys (membership_id, label, key_sha256, trusted) VALUES ($1, $2, $3, $4) RETURNING ",
         key_columns!()
     ))
     .bind(membership_id)
     .bind(label)
     .bind(key_sha256.as_slice())
+    .bind(trusted)
     .fetch_one(&mut *tx)
     .await?;
     let change = Change::created(action, EntityKind::Key, key.id, &key)?;

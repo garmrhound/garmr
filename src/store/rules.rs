@@ -23,7 +23,7 @@ use crate::{
 /// Every version of every budget of a live org. Old versions are few, and
 /// the one in force is picked per request.
 const BUDGETS: &str = "
-    SELECT b.org_id, b.scope, b.team_id, b.membership_id, b.key_id, b.period,
+    SELECT b.org_id, b.scope, b.team_id, b.membership_id, b.key_id, b.end_user_id, b.period,
            b.limit_micros, b.limit_tokens, b.enabled, b.effective_from
     FROM budgets b JOIN orgs o ON o.id = b.org_id
     WHERE o.archived_at IS NULL";
@@ -59,6 +59,7 @@ struct BudgetRow {
     team_id: Option<Uuid>,
     membership_id: Option<Uuid>,
     key_id: Option<Uuid>,
+    end_user_id: Option<Uuid>,
     period: String,
     limit_micros: Option<i64>,
     limit_tokens: Option<i64>,
@@ -161,14 +162,17 @@ impl TryFrom<BudgetRow> for BudgetVersion {
             row.team_id,
             row.membership_id,
             row.key_id,
+            row.end_user_id,
         ) {
-            ("org", None, None, None) => Target::Org,
-            ("team", Some(team), None, None) => Target::Team(team),
-            ("team_default_developer", Some(team), None, None) => {
+            ("org", None, None, None, None) => Target::Org,
+            ("team", Some(team), None, None, None) => Target::Team(team),
+            ("team_default_developer", Some(team), None, None, None) => {
                 Target::TeamDefaultDeveloper(team)
             }
-            ("developer", Some(_), Some(membership), None) => Target::Developer(membership),
-            ("key", Some(_), Some(_), Some(key)) => Target::Key(key),
+            ("developer", Some(_), Some(membership), None, None) => Target::Developer(membership),
+            ("key", Some(_), Some(_), Some(key), None) => Target::Key(key),
+            ("end_user_plan", None, None, None, None) => Target::EndUserPlan,
+            ("end_user", None, None, None, Some(end_user)) => Target::EndUser(end_user),
             _ => return Err(undecodable("a budget's scope doesn't match its target")),
         };
         let tokens = row
