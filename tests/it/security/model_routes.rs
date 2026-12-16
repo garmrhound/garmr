@@ -79,7 +79,7 @@ async fn anthropic_answering(template: ResponseTemplate) -> MockServer {
 
 /// Builds a durable gateway router backed by `pool` and `cache`, routing
 /// Anthropic Messages to `anthropic_url` and OpenAI Chat to `openai_url`.
-fn durable_gateway(
+async fn durable_gateway(
     pool: &PgPool,
     cache: Arc<ControlCache>,
     anthropic_url: &str,
@@ -115,8 +115,14 @@ catalog = "openai"
     let built_providers = Arc::new(
         Providers::from_config(config.upstream.as_ref(), &config.providers).expect("providers"),
     );
+    let store = PgStore::from_pool(pool.clone());
+    let snapshot = store
+        .load_snapshot(built_providers.catalogs())
+        .await
+        .expect("load snapshot with provider catalogs");
+    cache.replace(snapshot);
     let gate = Arc::new(PgBudgetGate::new(
-        PgStore::from_pool(pool.clone()),
+        store,
         Arc::clone(&cache),
         10,
         Duration::from_secs(5),
@@ -1159,7 +1165,7 @@ async fn reserved_serde_rawvalue_key_is_refused_before_budget_admission(pool: Pg
 
     let anthropic = untouched().await;
     let openai = untouched().await;
-    let gateway = durable_gateway(&pool, Arc::clone(&cache), &anthropic.uri(), &openai.uri());
+    let gateway = durable_gateway(&pool, Arc::clone(&cache), &anthropic.uri(), &openai.uri()).await;
 
     // Act
     for payload in [
@@ -1173,6 +1179,11 @@ async fn reserved_serde_rawvalue_key_is_refused_before_budget_admission(pool: Pg
             .unwrap();
         let (status, _, body) = send_json(&gateway, request).await;
         assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+        assert_eq!(body["error"]["type"], "invalid_request_error", "{body}");
+        assert_eq!(
+            body["error"]["garmr"]["reason"], "invalid_request",
+            "{body}"
+        );
     }
 
     // Assert: rejected before admission, so zero ledger rows exist.
@@ -1365,7 +1376,7 @@ async fn pipelined_http1_requests_isolate_caller_identities_on_one_socket(pool: 
         "http://127.0.0.1:9",
         "http://127.0.0.1:9",
     );
-    let server = LiveServer::start(gateway).await;
+    let server = LiveServer::start(gateway.await).await;
 
     // Act: pipeline Alice -> unauthenticated -> Bob in one TCP write.
     let pipelined = format!(
@@ -1468,7 +1479,8 @@ async fn expired_and_revoked_gateway_keys_stop_authenticating(pool: PgPool) {
         .as_str()
         .unwrap()
         .to_owned();
-    let soon = (OffsetDateTime::now_utc() + time::Duration::milliseconds(400))
+    let expires_at = OffsetDateTime::now_utc() + time::Duration::milliseconds(1500);
+    let soon = expires_at
         .format(&time::format_description::well_known::Rfc3339)
         .unwrap();
     let patched = call(
@@ -1507,10 +1519,13 @@ async fn expired_and_revoked_gateway_keys_stop_authenticating(pool: PgPool) {
         Arc::clone(&cache),
         "http://127.0.0.1:9",
         "http://127.0.0.1:9",
-    );
+    )
+    .await;
 
-    // Act: wait for `alice-short` to expire and revoke `alice-main`.
-    tokio::time::sleep(Duration::from_millis(500)).await;
+    // Act: wait until `alice-short` has expired, then revoke `alice-main`.
+    while OffsetDateTime::now_utc() <= expires_at + time::Duration::milliseconds(100) {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
     let revoke = call(
         &admin,
         "POST",

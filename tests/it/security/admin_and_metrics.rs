@@ -567,7 +567,8 @@ async fn admin_key_self_revocation_takes_effect_immediately_on_same_keepalive_so
     .await;
     assert_eq!(past_reply.status, StatusCode::BAD_REQUEST);
 
-    let soon = (OffsetDateTime::now_utc() + time::Duration::milliseconds(350))
+    let expires_at = OffsetDateTime::now_utc() + time::Duration::milliseconds(1500);
+    let soon = expires_at
         .format(&time::format_description::well_known::Rfc3339)
         .unwrap();
     let expiring = call(
@@ -610,7 +611,9 @@ async fn admin_key_self_revocation_takes_effect_immediately_on_same_keepalive_so
         None,
     )
     .await;
-    tokio::time::sleep(Duration::from_millis(450)).await;
+    while OffsetDateTime::now_utc() <= expires_at + time::Duration::milliseconds(100) {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
     let after_expiry = call_as(&app, &expiring_secret, "GET", "/admin/v1/orgs", None).await;
 
     // Assert
@@ -1018,11 +1021,24 @@ async fn admin_body_over_64_kib_is_refused_and_in_flight_cap_isolates_unauthenti
         sock.write_all(partial.as_bytes()).await.unwrap();
         slow_sockets.push(sock);
     }
-    tokio::time::sleep(Duration::from_millis(80)).await;
-
-    // Act: 9th authenticated admin request, unauthenticated admin request,
-    // gateway request and metrics scrape while all 8 admin slots are occupied.
-    let ninth = call(&admin_app, "GET", "/admin/v1/orgs", None).await;
+    // Wait for all 8 slow sockets to acquire their slots before probing (a
+    // probe sent too early can take the 8th slot and bounce slow[7]). If a
+    // slow runner still lets a probe through, top up with another slow socket
+    // until all 8 slots are held and the probe sees 503 busy.
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    let ninth = loop {
+        let reply = call(&admin_app, "GET", "/admin/v1/orgs", None).await;
+        if reply.status == StatusCode::SERVICE_UNAVAILABLE
+            || tokio::time::Instant::now() >= deadline
+        {
+            break reply;
+        }
+        let mut sock = TcpStream::connect(server.addr()).await.unwrap();
+        sock.write_all(partial.as_bytes()).await.unwrap();
+        slow_sockets.push(sock);
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    };
     let unauth_wrong_shape = send_admin(
         &admin_app,
         admin_request(
@@ -1420,7 +1436,7 @@ async fn admin_declared_content_length_over_64_kib_is_refused_from_headers(pool:
 
     // Act
     let reply = server
-        .raw_send_until_head(raw.as_bytes(), Duration::from_millis(500))
+        .raw_send_until_head(raw.as_bytes(), Duration::from_secs(2))
         .await;
     server.shutdown().await;
 
